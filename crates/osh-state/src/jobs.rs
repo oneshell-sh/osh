@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use osh_core::{ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes, Symbol};
 use rustc_hash::FxHashMap;
 
 /// Execution status of a background or stopped job.
@@ -28,11 +28,21 @@ pub struct JobEntry {
     pub notified: bool,
 }
 
+#[derive(Clone, Eq, PartialEq, Debug)]
+struct BashCoproc {
+    name: Symbol,
+    pid_sym: Symbol,
+    pid: Pid,
+    rfd: Option<Fd>,
+    wfd: Option<Fd>,
+}
+
 /// Deterministic job table tracking active, stopped, and completed jobs.
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct JobTable {
     jobs: BTreeMap<JobId, JobEntry>,
     procsub_statuses: FxHashMap<Pid, ExitStatus>,
+    bash_coprocs: Vec<BashCoproc>,
     next_id: u32,
     current: Option<JobId>,
     previous: Option<JobId>,
@@ -113,6 +123,7 @@ impl JobTable {
     /// Marks the current jobs as a read-only parent snapshot upon entering a forked subshell.
     pub fn mark_inherited_snapshot(&mut self) {
         self.inherited_snapshot = true;
+        self.bash_coprocs.clear();
         self.warned_on_exit = false;
         self.just_warned_on_exit = false;
     }
@@ -136,6 +147,14 @@ impl JobTable {
     #[must_use]
     pub fn get_mut(&mut self, id: JobId) -> Option<&mut JobEntry> {
         self.jobs.get_mut(&id)
+    }
+
+    /// Promotes `id` to the current (`%+`) job, demoting the old current job to `%-`.
+    pub fn promote_to_current(&mut self, id: JobId) {
+        if self.jobs.contains_key(&id) && self.current != Some(id) {
+            self.previous = self.current;
+            self.current = Some(id);
+        }
     }
 
     /// Updates a job's state, resetting `notified` when the state changes.
@@ -281,5 +300,41 @@ impl JobTable {
     /// Returns and removes the recorded exit status for a process-substitution child `pid`.
     pub fn take_procsub_status(&mut self, pid: Pid) -> Option<ExitStatus> {
         self.procsub_statuses.remove(&pid)
+    }
+
+    /// Registers an active Bash coprocess for FD-close (`-1`) and wait cleanup.
+    pub fn push_bash_coproc(&mut self, name: Symbol, pid_sym: Symbol, pid: Pid, rfd: Fd, wfd: Fd) {
+        self.bash_coprocs.push(BashCoproc {
+            name,
+            pid_sym,
+            pid,
+            rfd: Some(rfd),
+            wfd: Some(wfd),
+        });
+    }
+
+    /// Clears any matching Bash coprocess FD and returns `(name_sym, slot_index)` if matched.
+    pub fn mark_bash_coproc_fd_closed(&mut self, fd: Fd) -> Option<(Symbol, i64)> {
+        for coproc in &mut self.bash_coprocs {
+            if coproc.rfd == Some(fd) {
+                coproc.rfd = None;
+                return Some((coproc.name, 0));
+            }
+            if coproc.wfd == Some(fd) {
+                coproc.wfd = None;
+                return Some((coproc.name, 1));
+            }
+        }
+        None
+    }
+
+    /// Removes and returns `(name_sym, pid_sym, rfd, wfd)` for the Bash coprocess owned by `pid`.
+    pub fn take_bash_coproc_by_pid(
+        &mut self,
+        pid: Pid,
+    ) -> Option<(Symbol, Symbol, Option<Fd>, Option<Fd>)> {
+        let idx = self.bash_coprocs.iter().position(|c| c.pid == pid)?;
+        let c = self.bash_coprocs.swap_remove(idx);
+        Some((c.name, c.pid_sym, c.rfd, c.wfd))
     }
 }

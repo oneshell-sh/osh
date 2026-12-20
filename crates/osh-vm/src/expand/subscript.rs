@@ -14,7 +14,8 @@ use crate::error::VmError;
 use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
 pub(crate) use crate::expand::subscript::range::{apply_array_filter, param_val_len};
 pub(crate) use crate::expand::subscript::scalar::{
-    index_param_val, normalize_ksh_zero_idx, resolve_pos, slice_param_val,
+    index_param_val, is_unquoted_subscript, maybe_expand_bash_tilde_key, normalize_ksh_zero_idx,
+    resolve_pos, slice_param_val,
 };
 use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{append_fragment_scalar, expand_part, expand_word_pattern, expand_word_scalar};
@@ -103,7 +104,7 @@ pub(super) fn expand_subscript_key_word<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut qualifiers = Vec::new();
             for part in &word.parts[1..] {
                 let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-                append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                append_fragment_scalar(&frag, b" ", &mut buf);
             }
             return Ok((Some(flags), SmallBytes::from(buf)));
         }
@@ -127,11 +128,18 @@ pub(crate) fn expand_assoc_key_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
     let (flags, key) = expand_subscript_key_word(ctx, unit, word_id)?;
-    if flags.as_ref().is_none_or(|f| f.mode.is_none()) {
-        Ok(key)
+    let expanded = if flags.as_ref().is_none_or(|f| f.mode.is_none()) {
+        key
     } else {
-        expand_word_scalar(ctx, unit, word_id)
-    }
+        expand_word_scalar(ctx, unit, word_id)?
+    };
+    Ok(maybe_expand_bash_tilde_key(
+        ctx,
+        unit,
+        Some(word_id),
+        None,
+        expanded,
+    ))
 }
 
 /// Attempts to interpret a `Subscript::Key(word_id)` as a Zsh subscript flag expression
@@ -184,7 +192,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut qualifiers = Vec::new();
             for part in &word.parts[1..] {
                 let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-                append_fragment_scalar(&frag, Some(b' '), &mut scalar_buf);
+                append_fragment_scalar(&frag, b" ", &mut scalar_buf);
             }
             let pat_buf = if flags.exact || flags.mode.is_none() {
                 scalar_buf.clone()
@@ -207,7 +215,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             (flags, pat_rest.to_vec(), scalar_rest.to_vec())
         };
 
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     let ksh_zero = ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT);
     let count = match &flags.count_expr {
         Some(expr) => {
@@ -457,7 +465,7 @@ fn apply_array_pattern_sub(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
     ksh_zero: bool,
 ) -> ParamVal {
     let offset = usize::from(base == ArrayBase::OneBased);

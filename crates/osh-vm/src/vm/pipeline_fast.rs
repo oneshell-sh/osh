@@ -1,6 +1,6 @@
 //! Zero-fork `posix_spawn` fast path for multi-stage external command pipelines.
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, RedirFd, RedirKind, Stmt, StmtId};
 use osh_state::{HotOptions, TrapTrigger};
 use osh_sys::{FdAction, OpenFlags, OsWorld};
@@ -73,10 +73,7 @@ impl PipeSet {
 
     fn close_all<W: OsWorld>(&mut self, world: &mut W) {
         for (r, w) in &mut self.0 {
-            if let Some(fd) = r.take() {
-                let _ = world.close_fd(fd);
-            }
-            if let Some(fd) = w.take() {
+            for fd in [r.take(), w.take()].into_iter().flatten() {
                 let _ = world.close_fd(fd);
             }
         }
@@ -111,9 +108,27 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
     if crate::vm::unwind::needs_zsh_argv0_strip(ctx.state, &envp) {
         return None;
     }
+    let mut stage_envp = Vec::new();
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
         let pgid = fg.as_deref().map(FgJobControl::next_spawn_pgid);
+        let env_slice: &[NulFreeBytes] = if is_bash
+            && let Ok(under) = NulFreeBytes::new([b"_=", stage.program.as_bytes()].concat())
+        {
+            stage_envp.clear();
+            stage_envp.extend_from_slice(&envp);
+            match stage_envp
+                .iter_mut()
+                .find(|e| e.as_bytes().starts_with(b"_="))
+            {
+                Some(slot) => *slot = under,
+                None => stage_envp.push(under),
+            }
+            &stage_envp
+        } else {
+            &envp
+        };
         let spec = build_external_spawn_spec(
             ctx.state,
             stage.program,
@@ -122,7 +137,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
             stage.fd_actions,
             pgid,
         );
-        match ctx.world.spawn_external_with_envp(&spec, &envp) {
+        match ctx.world.spawn_external_with_envp(&spec, env_slice) {
             Ok(pid) => {
                 if let Some(job) = fg.as_deref_mut() {
                     job.attach_child(ctx.world, pid, true);
@@ -352,15 +367,12 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let final_st = if ctx.state.hot_opt(HotOptions::PIPE_FAIL) {
-        statuses
-            .iter()
-            .rev()
-            .find(|st| !st.is_success())
-            .copied()
-            .unwrap_or(ExitStatus::SUCCESS)
+        statuses.iter().rev().find(|st| !st.is_success())
     } else {
-        statuses.last().copied().unwrap_or(ExitStatus::SUCCESS)
-    };
+        statuses.last()
+    }
+    .copied()
+    .unwrap_or(ExitStatus::SUCCESS);
     ctx.state.last_status = final_st;
     Ok(Some(strip_trailing_newlines(raw)))
 }
@@ -373,10 +385,10 @@ fn run_inproc_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ExitStatus, VmError> {
     let pipe0_w = pipe_set.0[0].1.expect("stage 0 write pipe must be open");
     let mut saved = SavedFdFrame::new();
-    let targets: &[Fd] = if pipe_err {
-        &[Fd::STDOUT, Fd::STDERR]
+    let targets = if pipe_err {
+        [Fd::STDOUT, Fd::STDERR].as_slice()
     } else {
-        &[Fd::STDOUT]
+        [Fd::STDOUT].as_slice()
     };
     for &dst in targets {
         if let Err(err) = saved
@@ -515,22 +527,14 @@ fn claim_fd(seen_fds: &mut u64, fd: Fd) -> bool {
     true
 }
 
-fn expand_pure_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    word: osh_hir::WordId,
-) -> Option<SmallBytes> {
-    word_is_pure_no_side_effect(unit, word)
-        .then(|| expand_word_scalar(ctx, unit, word).ok())
-        .flatten()
-}
-
 fn expand_pure_nfb<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     word: osh_hir::WordId,
 ) -> Option<NulFreeBytes> {
-    NulFreeBytes::new(expand_pure_scalar(ctx, unit, word)?.as_bytes()).ok()
+    let val = word_is_pure_no_side_effect(unit, word)
+        .then(|| expand_word_scalar(ctx, unit, word).ok())??;
+    NulFreeBytes::new(val.as_bytes()).ok()
 }
 
 fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -650,7 +654,8 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if !claim_fd(&mut seen_fds, dst) {
                     return None;
                 }
-                let val = expand_pure_scalar(ctx, unit, *target)?;
+                let val = word_is_pure_no_side_effect(unit, *target)
+                    .then(|| expand_word_scalar(ctx, unit, *target).ok())??;
                 if val.as_bytes() == b"-" {
                     actions.push(FdAction::Close(dst));
                 } else if let Some(src_num) = std::str::from_utf8(val.as_bytes())
@@ -668,13 +673,13 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
             RedirKind::Close => {
-                let RedirFd::Explicit(dst) = redir.fd else {
-                    return None;
-                };
-                if !claim_fd(&mut seen_fds, dst) {
+                if let RedirFd::Explicit(dst) = redir.fd
+                    && claim_fd(&mut seen_fds, dst)
+                {
+                    actions.push(FdAction::Close(dst));
+                } else {
                     return None;
                 }
-                actions.push(FdAction::Close(dst));
             }
             RedirKind::HereDoc { .. } | RedirKind::HereString(_) => return None,
         }
@@ -693,10 +698,7 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
             first if first.starts_with(b"-") => return None,
             _ => &argv[1..],
         };
-        if rest.is_empty() {
-            return None;
-        }
-        (rest, true)
+        (!rest.is_empty()).then_some((rest, true))?
     } else {
         (argv, false)
     };
@@ -722,15 +724,17 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
             return None;
         }
     }
-    let program = if cmd.contains(&b'/') {
+    let program = if !cmd.contains(&b'/') {
+        resolve_command_path(ctx, cmd)?
+    } else if ctx.state.hot_opt(HotOptions::RESTRICTED) {
+        return None;
+    } else {
         let nfb = NulFreeBytes::new(cmd).ok()?;
         ctx.world
             .stat(&nfb)
             .ok()
             .filter(|m| !m.is_dir && (m.mode & 0o111) != 0)?;
         nfb
-    } else {
-        resolve_command_path(ctx, cmd)?
     };
     let c_argv = slice
         .iter()

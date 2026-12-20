@@ -3,7 +3,7 @@
 
 pub(crate) mod transform;
 
-pub(crate) use transform::apply_bash_transform;
+pub(crate) use transform::{apply_bash_transform, resolve_bash_nameref_cycle_expand};
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{CaseMode, HirUnit, WordId};
@@ -30,6 +30,9 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let mode = ctx.state.policy.scope_mode;
     let (mut target, mut sub, _) = ctx.state.scopes.lookup_nameref_direct(sym, mode)?;
+    if ctx.state.scopes.is_empty_nameref_target(target) {
+        return None;
+    }
     for _ in 0..64 {
         if sub.is_some() {
             break;
@@ -38,6 +41,9 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
         else {
             break;
         };
+        if ctx.state.scopes.is_empty_nameref_target(next_target) {
+            break;
+        }
         target = next_target;
         sub = next_sub;
     }
@@ -124,6 +130,27 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
 ) -> Result<ParamVal, VmError> {
     let mode = ctx.state.policy.scope_mode;
     let base = ctx.state.policy.array_base;
+    if matches!(sub_raw, b"@" | b"*") {
+        let val = ctx
+            .state
+            .scopes
+            .try_get(target_sym, mode)?
+            .and_then(|s| s.value.clone());
+        return Ok(match val {
+            Some(osh_state::Value::AssocArray(map)) => {
+                let mut pairs: Vec<(SmallBytes, SmallBytes)> =
+                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                osh_state::sort_assoc_pairs_bash(&mut pairs);
+                ParamVal::Assoc(pairs)
+            }
+            Some(osh_state::Value::SparseArray(map)) => {
+                ParamVal::Array(map.into_values().collect())
+            }
+            Some(osh_state::Value::DenseArray(elems)) => ParamVal::Array(elems),
+            Some(other) => ParamVal::Array(vec![other.to_scalar_bytes(b' ')]),
+            None => ParamVal::Array(Vec::new()),
+        });
+    }
     let kind = ctx
         .state
         .scopes
@@ -135,7 +162,27 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             _ => 2u8,
         });
     match kind {
-        None => Ok(ParamVal::Unset),
+        None => {
+            let expanded;
+            let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+                && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
+                && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
+            {
+                expanded =
+                    ctx.host
+                        .expand_text(ctx.state, ctx.world, SmallBytes::from_slice(sub_raw))?;
+                expanded.as_bytes()
+            } else {
+                sub_raw
+            };
+            let _ = if eff_sub.contains(&b'=') || eff_sub.contains(&b'+') || eff_sub.contains(&b'-')
+            {
+                ctx.host.eval_arith(ctx.state, ctx.world, eff_sub)?
+            } else {
+                coerce_scalar_to_arith(ctx, eff_sub, 0)?
+            };
+            Ok(ParamVal::Unset)
+        }
         Some(0) => Ok(ctx
             .state
             .scopes
@@ -143,8 +190,55 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(sub_raw))
             .map_or(ParamVal::Unset, ParamVal::Scalar)),
+        Some(2) => {
+            let expanded;
+            let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+                && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
+                && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
+            {
+                expanded =
+                    ctx.host
+                        .expand_text(ctx.state, ctx.world, SmallBytes::from_slice(sub_raw))?;
+                expanded.as_bytes()
+            } else {
+                sub_raw
+            };
+            let idx =
+                if eff_sub.contains(&b'=') || eff_sub.contains(&b'+') || eff_sub.contains(&b'-') {
+                    ctx.host.eval_arith(ctx.state, ctx.world, eff_sub)?.to_int()
+                } else {
+                    coerce_scalar_to_arith(ctx, eff_sub, 0)?.to_int()
+                };
+            if idx != 0 {
+                return Ok(ParamVal::Unset);
+            }
+            Ok(ctx
+                .state
+                .scopes
+                .try_get(target_sym, mode)?
+                .and_then(|s| s.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '))
+                .map_or(ParamVal::Unset, ParamVal::Scalar))
+        }
         Some(_) => {
-            let idx = coerce_scalar_to_arith(ctx, sub_raw, 0)?.to_int();
+            let expanded;
+            let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+                && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
+                && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
+            {
+                expanded =
+                    ctx.host
+                        .expand_text(ctx.state, ctx.world, SmallBytes::from_slice(sub_raw))?;
+                expanded.as_bytes()
+            } else {
+                sub_raw
+            };
+            let idx =
+                if eff_sub.contains(&b'=') || eff_sub.contains(&b'+') || eff_sub.contains(&b'-') {
+                    ctx.host.eval_arith(ctx.state, ctx.world, eff_sub)?.to_int()
+                } else {
+                    coerce_scalar_to_arith(ctx, eff_sub, 0)?.to_int()
+                };
             Ok(ctx
                 .state
                 .scopes
@@ -244,7 +338,7 @@ pub(crate) fn apply_bash_case_mod<W: OsWorld, B: BuiltinDispatcher<W>>(
     mode: CaseMode,
     pattern: Option<WordId>,
 ) -> Result<ParamVal, VmError> {
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     let compiled = if let Some(pat_id) = pattern {
         let pat_bytes = expand_word_pattern(ctx, unit, pat_id)?;
         Some(
@@ -274,7 +368,7 @@ pub(super) fn transform_case_string(
     mode: CaseMode,
     first_only: bool,
     pat: Option<&osh_pattern::CompiledPattern>,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> SmallBytes {
     if s.is_empty() {
         return s;
@@ -348,4 +442,283 @@ pub(super) fn transform_case_string(
         }
     }
     SmallBytes::from(bytes)
+}
+
+/// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.
+pub(crate) fn normalize_replace_anchors(
+    mode: osh_hir::ReplaceMode,
+    pat: &[u8],
+) -> (osh_hir::ReplaceMode, &[u8]) {
+    match mode {
+        osh_hir::ReplaceMode::All => {
+            if let Some(rest) = pat.strip_prefix(b"#%") {
+                (osh_hir::ReplaceMode::Whole, rest)
+            } else if let Some(rest) = pat.strip_prefix(b"#") {
+                (osh_hir::ReplaceMode::Prefix, rest)
+            } else if let Some(rest) = pat.strip_prefix(b"%") {
+                (osh_hir::ReplaceMode::Suffix, rest)
+            } else {
+                (mode, pat)
+            }
+        }
+        osh_hir::ReplaceMode::Prefix => {
+            if let Some(rest) = pat.strip_prefix(b"%") {
+                (osh_hir::ReplaceMode::Whole, rest)
+            } else {
+                (mode, pat)
+            }
+        }
+        _ => (mode, pat),
+    }
+}
+
+/// Expands a scalar word in Bash assignment / fallback contexts, joining `$@` / `${arr[@]}`
+/// with spaces while joining `$*` / `${arr[*]}` with the first byte of `$IFS`.
+pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<SmallBytes, VmError> {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return crate::expand::expand_word_scalar(ctx, unit, word_id);
+    }
+    let Some((word, _)) = unit.word(word_id) else {
+        return crate::expand::expand_word_scalar(ctx, unit, word_id);
+    };
+    let parts = word.parts.clone();
+    if parts.len() == 1
+        && let osh_hir::WordPart::Param(p) = &parts[0]
+    {
+        let mut res = crate::expand::expand_param_scalar(ctx, unit, p)?;
+        if is_unquoted_bash_star_slice(p) && res.as_bytes().contains(&0x7f) {
+            res = SmallBytes::from(
+                res.as_bytes()
+                    .iter()
+                    .copied()
+                    .filter(|&b| b != 0x7f)
+                    .collect::<Vec<u8>>(),
+            );
+        }
+        return Ok(res);
+    }
+    let has_param = parts.iter().any(part_has_param);
+    if !has_param {
+        return crate::expand::expand_word_scalar(ctx, unit, word_id);
+    }
+    let sep = crate::expand::param::slice_ops::first_ifs_sep(ctx);
+    let mut qualifiers = Vec::new();
+    let mut buf = Vec::new();
+    for part in &parts {
+        append_bash_scalar_part(
+            ctx,
+            unit,
+            part,
+            false,
+            sep.as_bytes(),
+            &mut qualifiers,
+            &mut buf,
+        )?;
+    }
+    Ok(SmallBytes::from(buf))
+}
+
+fn is_unquoted_bash_star_slice(p: &osh_hir::ParamExpand) -> bool {
+    matches!(
+        p.op,
+        osh_hir::ParamOp::Slice { .. } | osh_hir::ParamOp::SliceText(_)
+    ) && (matches!(
+        p.target,
+        osh_hir::ParamTarget::Special(
+            osh_hir::SpecialParam::AllStar | osh_hir::SpecialParam::AllAt
+        )
+    ) || matches!(
+        p.subscript,
+        Some(osh_hir::Subscript::Star | osh_hir::Subscript::At)
+    ))
+}
+
+fn append_bash_scalar_part<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    part: &osh_hir::WordPart,
+    in_dq: bool,
+    ifs_sep: &[u8],
+    qualifiers: &mut Vec<crate::expand::ZshGlobQualifier>,
+    buf: &mut Vec<u8>,
+) -> Result<(), VmError> {
+    if let osh_hir::WordPart::DoubleQuoted(inner) = part {
+        for sub in inner {
+            append_bash_scalar_part(ctx, unit, sub, true, ifs_sep, qualifiers, buf)?;
+        }
+        return Ok(());
+    }
+    let frag = crate::expand::expand_part(ctx, unit, part, true, qualifiers)?;
+    let elem_sep = if matches!(
+        part,
+        osh_hir::WordPart::Param(p) if crate::expand::param::keeps_elements_in_dquotes(unit, p)
+    ) {
+        b" ".as_slice()
+    } else {
+        ifs_sep
+    };
+    let start = buf.len();
+    crate::expand::append_fragment_scalar(&frag, elem_sep, buf);
+    if !in_dq
+        && let osh_hir::WordPart::Param(p) = part
+        && is_unquoted_bash_star_slice(p)
+        && buf[start..].contains(&0x7f)
+    {
+        let mut w = start;
+        for r in start..buf.len() {
+            if buf[r] != 0x7f {
+                buf[w] = buf[r];
+                w += 1;
+            }
+        }
+        buf.truncate(w);
+    }
+    Ok(())
+}
+
+fn part_has_param(part: &osh_hir::WordPart) -> bool {
+    match part {
+        osh_hir::WordPart::Param(_) => true,
+        osh_hir::WordPart::DoubleQuoted(inner) => inner.iter().any(part_has_param),
+        _ => false,
+    }
+}
+
+/// Expands a Bash trim/replace pattern word, joining unquoted `$*` / `${arr[*]}` with `first_ifs_sep`.
+pub(crate) fn expand_bash_trim_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<SmallBytes, VmError> {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return expand_word_pattern(ctx, unit, word_id);
+    }
+    let Some((word, _)) = unit.word(word_id) else {
+        return expand_word_pattern(ctx, unit, word_id);
+    };
+    let word = word.clone();
+    let mut qualifiers = Vec::new();
+    let mut out = Vec::new();
+    for part in &word.parts {
+        let frag = crate::expand::expand_part(ctx, unit, part, false, &mut qualifiers)?;
+        if let osh_hir::WordPart::Param(p) = part
+            && !crate::expand::param::preserves_array_in_dquotes(unit, p)
+            && let crate::expand::WordFragment::Splice(items) = &frag
+        {
+            let sep = crate::expand::param::slice_ops::first_ifs_sep(ctx);
+            for (idx, segs) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.extend_from_slice(sep.as_bytes());
+                }
+                for s in segs {
+                    if !s.glob_eligible {
+                        osh_pattern::escape_pattern_bytes(s.bytes.as_bytes(), &mut out);
+                    } else {
+                        out.extend_from_slice(s.bytes.as_bytes());
+                    }
+                }
+            }
+            continue;
+        }
+        crate::expand::append_fragment_pattern(&frag, &mut out);
+    }
+    Ok(SmallBytes::from(out))
+}
+
+pub(crate) fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &osh_hir::ParamExpand,
+) -> Result<(i64, Option<i64>, Option<String>), VmError> {
+    match &param.op {
+        osh_hir::ParamOp::Slice { offset, length } => {
+            let mut eval = |id| match crate::arith::eval_arith(ctx, unit, id) {
+                Ok(val) => Ok(val.to_int()),
+                Err(VmError::Arith(msg)) if ctx.state.policy.dialect != DialectId::Zsh => {
+                    let label =
+                        crate::expand::param::label::param_label(ctx.state, unit, None, param)
+                            .unwrap_or_default();
+                    Err(VmError::Arith(format!("{label}: {msg}")))
+                }
+                Err(err) => Err(err),
+            };
+            let off = eval(*offset)?;
+            Ok((off, length.map(eval).transpose()?, None))
+        }
+        osh_hir::ParamOp::SliceText(wid) => {
+            let raw = crate::expand::expand_word_scalar(ctx, unit, *wid)?;
+            let bytes = raw.as_bytes();
+            let (off_bytes, len_opt) = split_slice_colon(bytes);
+            let raw_len = split_slice_colon(unit.written_text(*wid))
+                .1
+                .map(|b| String::from_utf8_lossy(b.trim_ascii()).into_owned());
+            let off_trim = off_bytes.trim_ascii();
+            let off = if off_trim.is_empty() {
+                0
+            } else {
+                coerce_scalar_to_arith(ctx, off_trim, 0)?.to_int()
+            };
+            let len = match len_opt {
+                None => None,
+                Some(lb) => {
+                    if lb.is_empty() {
+                        return Err(VmError::Runtime("unrecognized modifier".to_owned()));
+                    }
+                    let lt = lb.trim_ascii();
+                    if lt.is_empty() {
+                        Some(0)
+                    } else {
+                        Some(coerce_scalar_to_arith(ctx, lt, 0)?.to_int())
+                    }
+                }
+            };
+            Ok((off, len, raw_len))
+        }
+        _ => Ok((0, None, None)),
+    }
+}
+
+fn split_slice_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => return (&bytes[..i], Some(&bytes[i + 1..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    (bytes, None)
+}
+
+/// Formats a Bash negative substring slice length error (`expr: substring expression < 0`).
+pub(crate) fn neg_slice_len_error(
+    unit: &HirUnit,
+    param: &osh_hir::ParamExpand,
+    neg: i64,
+    raw_len_src: Option<&str>,
+) -> VmError {
+    let expr = raw_len_src
+        .map(str::to_owned)
+        .unwrap_or_else(|| match &param.op {
+            osh_hir::ParamOp::Slice {
+                length: Some(len_id),
+                ..
+            } => unit
+                .arith_text(*len_id)
+                .map(|src| {
+                    String::from_utf8_lossy(src.text.as_bytes())
+                        .trim()
+                        .to_owned()
+                })
+                .unwrap_or_else(|| neg.to_string()),
+            _ => neg.to_string(),
+        });
+    VmError::Runtime(format!("{expr}: substring expression < 0"))
 }

@@ -1,6 +1,8 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
 mod decl;
+mod exec_builtin;
+pub(crate) mod keyword;
 mod nullcmd;
 pub(crate) mod special;
 
@@ -17,15 +19,15 @@ use crate::bytecode::{BytecodeChunk, Op};
 use crate::cond::eval_cond_status;
 use crate::error::{ControlFlow, VmError};
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
-use crate::redir::apply_redirs;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::debug_trap::announce_children;
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
+use crate::vm::step::exec_builtin::try_exec_special_simple_cmd;
 use crate::vm::step::special::{
     exec_call_anon, exec_def_func, run_arith_cmd, run_for_clause, step_for_in_next,
-    step_select_next, try_exec_special_simple_cmd,
+    step_select_next,
 };
 use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
@@ -64,20 +66,18 @@ impl ShellVm {
                     self.push_proc_sub_scope_for_redirs(state, unit, redirs);
                     let res = {
                         let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                        apply_redirs(&mut ctx, unit, redirs)
+                        crate::redir::apply_redirs_unrestored(&mut ctx, unit, redirs)
                     };
                     let (psubs, temps) = self.pop_proc_sub_scope(state);
                     let mut saved = match res {
                         Ok(s) => s,
-                        Err(
-                            err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)),
-                        ) => {
+                        Err(boxed) => {
+                            let (err, partial) = *boxed;
+                            let ferr = crate::vm::diag::finish_redir_err(
+                                self, state, world, unit, redirs, err, partial,
+                            );
                             self.cleanup_proc_subs(state, world, (psubs, temps));
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            self.cleanup_proc_subs(state, world, (psubs, temps));
-                            write_diag_stderr(state, world, None, err.to_string().as_bytes());
+                            ferr?;
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
                             return check_err_action(state, world, host);
@@ -119,7 +119,19 @@ impl ShellVm {
                         record_simple_pipestatus(state, unit, stmt_id);
                         return check_err_action(state, world, host);
                     }
-                    match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
+                    let outcome = match exec_simple_cmd(&mut ctx, unit, stmt_id) {
+                        Ok(o) => o,
+                        Err(VmError::Control(flow)) => {
+                            if let Some(handled) =
+                                nullcmd::maybe_handle_orphan_loop_flow(frames, state, world, flow)
+                            {
+                                return Ok(handled);
+                            }
+                            return Err(VmError::Control(flow));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    match outcome {
                         SimpleOutcome::Done(_st) => {
                             record_simple_pipestatus(state, unit, stmt_id);
                             check_err_action(state, world, host)
@@ -133,7 +145,8 @@ impl ShellVm {
                         } => {
                             let (func_name, func_dialect) = (entry.name, entry.dialect);
                             let depth = current_function_depth(state);
-                            if depth >= effective_funcnest(self, state) {
+                            let limit = effective_funcnest(self, state);
+                            if depth >= limit {
                                 if has_temp_env {
                                     let _ = state.scopes.pop_frame();
                                 }
@@ -143,22 +156,8 @@ impl ShellVm {
                                     .interner
                                     .try_resolve(func_name)
                                     .map_or("osh".into(), |b| String::from_utf8_lossy(b));
-                                let msg = if state.policy.dialect == osh_core::DialectId::Zsh
-                                    && state.current_lineno > 0
-                                {
-                                    format!(
-                                        "{name_s}:{}: maximum nested function level reached; increase FUNCNEST?\n",
-                                        state.current_lineno
-                                    )
-                                } else {
-                                    format!(
-                                        "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
-                                    )
-                                };
-                                let _ = osh_sys::write_all_fd(
-                                    world,
-                                    osh_core::Fd::STDERR,
-                                    msg.as_bytes(),
+                                crate::vm::diag::write_funcnest_exceeded(
+                                    state, world, &name_s, limit,
                                 );
                                 state.last_status = ExitStatus::FAILURE;
                                 return Ok(ControlFlow::Normal);
@@ -383,6 +382,7 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ForInInit { stmt, .. } => {
+                    special::validate_bash_loop_ident(state, world, unit, stmt)?;
                     let (items_opt, empty_body, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
                         Some(Stmt::Loop(LoopStmt::ForIn { items, body, .. })) => (
                             items.clone(),
@@ -637,6 +637,7 @@ pub(super) fn current_function_depth(state: &ShellState) -> usize {
 }
 
 pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
+    let min_nest = i64::from(state.policy.dialect == osh_core::DialectId::Bash);
     vm.lookup_funcnest_sym(&state.interner)
         .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
@@ -645,7 +646,7 @@ pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize 
                 .ok()
                 .and_then(|s| s.trim().parse::<i64>().ok())
         })
-        .filter(|&n| n >= 0)
+        .filter(|&n| n >= min_nest)
         .map_or(state.max_call_depth as usize, |n| n as usize)
 }
 
@@ -724,10 +725,7 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
 
 /// Records the status of a simple command in `$pipestatus`. Zsh leaves out plain assignments.
 fn record_simple_pipestatus(state: &mut ShellState, unit: &HirUnit, stmt_id: StmtId) {
-    let only_assigns = matches!(
-        unit.stmt(stmt_id),
-        Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty()
-    );
+    let only_assigns = matches!(unit.stmt(stmt_id), Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty());
     if !only_assigns || state.policy.dialect == osh_core::DialectId::Bash {
         state.record_single_pipestatus();
     }

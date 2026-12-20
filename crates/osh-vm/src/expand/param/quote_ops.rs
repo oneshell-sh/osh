@@ -14,7 +14,7 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Zsh `(qqqq)` `$'...'` quoting (including empty string -> `$''`).
-pub(crate) fn zsh_quote_ansi_c(input: &[u8], indexing: StrIndexing) -> SmallBytes {
+pub(crate) fn zsh_quote_ansi_c(input: &[u8], indexing: &StrIndexing) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len() + 6);
     out.extend_from_slice(b"$'");
     let mut i = 0usize;
@@ -75,7 +75,7 @@ pub(crate) fn zsh_quote_minus(input: &[u8]) -> SmallBytes {
 /// When `indexing.is_utf8()` is true, valid printable UTF-8 scalar values (`>= U+00A0`) are
 /// emitted verbatim, while C1 controls (`U+0080..=U+009F`) and invalid UTF-8 bytes are formatted
 /// using `\M-` meta notation.
-pub(crate) fn zsh_visible_bytes(input: &[u8], indexing: StrIndexing) -> SmallBytes {
+pub(crate) fn zsh_visible_bytes(input: &[u8], indexing: &StrIndexing) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len() + 8);
     let mut i = 0;
     while i < input.len() {
@@ -380,7 +380,7 @@ pub(crate) fn apply_pad_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ParamVal,
     unit: &HirUnit,
     flags: &ZshFlags,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
     let left = eval_pad_flag(ctx, unit, flags.pad_left.as_ref(), true)?;
     let right = eval_pad_flag(ctx, unit, flags.pad_right.as_ref(), false)?;
@@ -442,7 +442,7 @@ fn eval_pad_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     }))
 }
 
-fn split_midpoint_byte(s: &SmallBytes, indexing: StrIndexing) -> usize {
+fn split_midpoint_byte(s: &SmallBytes, indexing: &StrIndexing) -> usize {
     if indexing.is_utf8()
         && let Ok(text) = s.as_str()
     {
@@ -454,7 +454,7 @@ fn split_midpoint_byte(s: &SmallBytes, indexing: StrIndexing) -> usize {
 }
 
 /// Zsh `(l:w::s1::s2:)` / `(r:w::s1::s2:)` left/right padding and truncation.
-fn apply_zsh_pad_spec(s: SmallBytes, spec: &PadSpec, indexing: StrIndexing) -> SmallBytes {
+fn apply_zsh_pad_spec(s: SmallBytes, spec: &PadSpec, indexing: &StrIndexing) -> SmallBytes {
     let is_left = spec.is_left;
     let width = spec.width;
     let pad_raw = spec.pad.as_bytes();
@@ -570,7 +570,7 @@ pub(crate) fn apply_zsh_codepoint_flag<
     ctx: &mut crate::vm::ExecCtx<'_, W, B>,
     val: ParamVal,
     has_x_flag: bool,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
     let multibyte = ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE);
     let convert = |ctx: &mut ExecCtx<'_, W, B>, input: &[u8]| -> Result<SmallBytes, VmError> {

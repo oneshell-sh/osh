@@ -1,8 +1,8 @@
 //! Deferred Stage-A / Stage-B brace expansion so parameter/splice/`RC_EXPAND_PARAM` expansion
 //! finishes before braces expand independently on each resulting word.
 
-use osh_core::SmallBytes;
-use osh_hir::{BraceExpr, HirUnit, WordPart, ZshGlobQualifier};
+use osh_core::{DialectId, SmallBytes, is_ident_cont};
+use osh_hir::{BraceExpr, HirUnit, ParamExpand, ParamOp, ParamTarget, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -75,10 +75,11 @@ pub(crate) fn expand_parts_with_braces<W: OsWorld, B: BuiltinDispatcher<W>>(
         &mut open_dyn_ids,
         &mut atom_frags,
     )?;
+    let bash_mode = ctx.state.policy.dialect == DialectId::Bash;
     let stage_a_words = combine_atoms(atom_frags);
     let mut out = Vec::with_capacity(stage_a_words.len());
     for word_atoms in stage_a_words {
-        out.extend(expand_braces_in_atoms(&word_atoms)?);
+        out.extend(expand_braces_in_atoms(&word_atoms, bash_mode)?);
     }
     Ok(out)
 }
@@ -116,7 +117,86 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
     open_dyn_ids: &mut Vec<u32>,
     out: &mut Vec<AtomFragment<WordAtom>>,
 ) -> Result<(), VmError> {
-    for part in parts {
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let part = &parts[idx];
+        if ctx.state.policy.dialect == DialectId::Bash
+            && !ctx.state.syntax.ignore_braces
+            && let WordPart::Param(param) = part
+            && !param.braced
+            && param.subscript.is_none()
+            && param.op == ParamOp::None
+            && let ParamTarget::Named(base_sym) = param.target
+            && matches!(parts.get(idx + 1), Some(WordPart::Brace(_)))
+            && !brace_starts_with_expansion(unit, &parts[idx + 1])
+        {
+            let mut run_end = idx + 2;
+            while matches!(
+                parts.get(run_end),
+                Some(WordPart::Brace(_) | WordPart::Literal { quoted: false, .. })
+            ) {
+                run_end += 1;
+            }
+            let base_name = ctx
+                .state
+                .interner
+                .try_resolve(base_sym)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            let branches = expand_parts_with_braces(
+                ctx,
+                unit,
+                Vec::new(),
+                &parts[idx + 1..run_end],
+                qualifiers,
+            )?;
+            let mut items = Vec::with_capacity(branches.len());
+            for branch_segs in branches {
+                let mut merged = base_name.clone();
+                let mut seg_idx = 0usize;
+                let mut byte_idx = 0usize;
+                while let Some(seg) = branch_segs.get(seg_idx) {
+                    if seg.quoted {
+                        break;
+                    }
+                    let raw = seg.bytes.as_bytes();
+                    let take = raw.iter().take_while(|&&b| is_ident_cont(b)).count();
+                    merged.extend_from_slice(&raw[..take]);
+                    if take < raw.len() {
+                        byte_idx = take;
+                        break;
+                    }
+                    seg_idx += 1;
+                }
+                let sym = ctx.state.intern(&merged);
+                let merged_part = WordPart::Param(Box::new(ParamExpand::named(sym)));
+                let frag = expand_part(ctx, unit, &merged_part, false, qualifiers)?;
+                let mut item_atoms = match frag {
+                    WordFragment::Single(segs) => segs.into_iter().map(WordAtom::Seg).collect(),
+                    _ => fragment_to_atom_vec(frag),
+                };
+                if let Some(first) = branch_segs.get(seg_idx) {
+                    if byte_idx < first.bytes.len() {
+                        item_atoms.push(WordAtom::Seg(Segment {
+                            bytes: first.bytes.slice(byte_idx..),
+                            quoted: first.quoted,
+                            split_eligible: first.split_eligible,
+                            glob_eligible: first.glob_eligible,
+                        }));
+                    }
+                    for seg in &branch_segs[seg_idx + 1..] {
+                        item_atoms.push(WordAtom::Seg(seg.clone()));
+                    }
+                }
+                items.push(item_atoms);
+            }
+            out.push(AtomFragment::Cartesian {
+                items,
+                empty_annihilates: false,
+            });
+            idx = run_end;
+            continue;
+        }
         if let WordPart::Literal {
             bytes,
             quoted: false,
@@ -167,6 +247,7 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }));
             }
             out.push(AtomFragment::Single(atoms));
+            idx += 1;
             continue;
         }
         if let WordPart::Brace(brace) = part
@@ -214,11 +295,42 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
             let frag = expand_part(ctx, unit, part, false, qualifiers)?;
             out.push(fragment_to_atom(frag));
         }
+        idx += 1;
     }
     Ok(())
 }
 
-fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmError> {
+fn brace_starts_with_expansion(unit: &HirUnit, part: &WordPart) -> bool {
+    let WordPart::Brace(brace) = part else {
+        return false;
+    };
+    let BraceExpr::Alternation(words) = brace.as_ref() else {
+        return false;
+    };
+    words.iter().any(|&wid| {
+        unit.word(wid).is_some_and(|(w, _)| {
+            matches!(
+                w.parts.first(),
+                Some(p) if !matches!(p, WordPart::Literal { quoted: false, .. } | WordPart::Brace(_))
+            )
+        })
+    })
+}
+
+fn fragment_to_atom_vec(frag: WordFragment) -> Vec<WordAtom> {
+    match frag {
+        WordFragment::Single(segs) => segs.into_iter().map(WordAtom::Seg).collect(),
+        WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => items
+            .into_iter()
+            .flat_map(|w| w.into_iter().map(WordAtom::Seg))
+            .collect(),
+    }
+}
+
+fn expand_braces_in_atoms(
+    atoms: &[WordAtom],
+    bash_mode: bool,
+) -> Result<Vec<Vec<Segment>>, VmError> {
     let mut first_op: Option<(usize, Option<usize>)> = None;
     for (idx, atom) in atoms.iter().enumerate() {
         match atom {
@@ -258,7 +370,7 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
             let WordAtom::BraceSeq(items) = &atoms[op_idx] else {
                 return Ok(vec![flatten_literal_atoms(atoms)]);
             };
-            let suffixes = expand_braces_in_atoms(&atoms[op_idx + 1..])?;
+            let suffixes = expand_braces_in_atoms(&atoms[op_idx + 1..], bash_mode)?;
             let mut out = Vec::with_capacity(items.len() * suffixes.len());
             for item in items {
                 for suf in &suffixes {
@@ -273,43 +385,79 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
         }
         Some(close_idx) => match atoms[op_idx] {
             WordAtom::DynBraceOpen(_) => {
-                let inside_segs = flatten_literal_atoms(&atoms[op_idx + 1..close_idx]);
-                let mut raw = Vec::new();
-                for s in &inside_segs {
-                    raw.extend_from_slice(s.bytes.as_bytes());
-                }
-                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..])?;
+                let inner_atoms = &atoms[op_idx + 1..close_idx];
+                let has_inner_braces = inner_atoms.iter().any(|a| {
+                    matches!(
+                        a,
+                        WordAtom::BraceOpen(_) | WordAtom::BraceSeq(_) | WordAtom::DynBraceOpen(_)
+                    )
+                });
+                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..], bash_mode)?;
                 let mut items: Vec<Vec<Segment>> = Vec::new();
-                if let Some(seq) = try_parse_dynamic_brace_seq(&raw) {
-                    match seq {
-                        BraceExpr::IntSeq {
-                            start,
-                            end,
-                            step,
-                            pad_width,
-                        } => expand_int_seq(start, end, step, pad_width, true, &mut items)?,
-                        BraceExpr::CharSeq { start, end, step } => {
-                            expand_char_seq(start, end, step, true, &mut items)?;
-                        }
-                        _ => {}
+                if has_inner_braces {
+                    let expanded_inner = expand_braces_in_atoms(inner_atoms, bash_mode)?;
+                    for inside_segs in expanded_inner {
+                        let mut lit = Vec::with_capacity(inside_segs.len() + 2);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"{"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        lit.extend(inside_segs);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"}"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        items.push(lit);
                     }
-                }
-                if items.is_empty() {
-                    let mut lit = Vec::with_capacity(inside_segs.len() + 2);
-                    lit.push(Segment {
-                        bytes: SmallBytes::from_slice(b"{"),
-                        quoted: false,
-                        split_eligible: false,
-                        glob_eligible: false,
-                    });
-                    lit.extend(inside_segs);
-                    lit.push(Segment {
-                        bytes: SmallBytes::from_slice(b"}"),
-                        quoted: false,
-                        split_eligible: false,
-                        glob_eligible: false,
-                    });
-                    items.push(lit);
+                } else {
+                    let inside_segs = flatten_literal_atoms(inner_atoms);
+                    let mut raw = Vec::new();
+                    for s in &inside_segs {
+                        raw.extend_from_slice(s.bytes.as_bytes());
+                    }
+                    if let Some(seq) = try_parse_dynamic_brace_seq(&raw, bash_mode) {
+                        let reverse_neg = !bash_mode;
+                        match seq {
+                            BraceExpr::IntSeq {
+                                start,
+                                end,
+                                step,
+                                pad_width,
+                            } => expand_int_seq(
+                                start,
+                                end,
+                                step,
+                                pad_width,
+                                reverse_neg,
+                                &mut items,
+                            )?,
+                            BraceExpr::CharSeq { start, end, step } => {
+                                expand_char_seq(start, end, step, reverse_neg, &mut items)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if items.is_empty() {
+                        let mut lit = Vec::with_capacity(inside_segs.len() + 2);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"{"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        lit.extend(inside_segs);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"}"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        items.push(lit);
+                    }
                 }
                 let mut out = Vec::with_capacity(items.len() * suffixes.len());
                 for item in items {
@@ -335,10 +483,10 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
                 }
                 alts.push(&inside[start..]);
 
-                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..])?;
+                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..], bash_mode)?;
                 let mut out = Vec::new();
                 for alt in alts {
-                    let alt_words = expand_braces_in_atoms(alt)?;
+                    let alt_words = expand_braces_in_atoms(alt, bash_mode)?;
                     for aw in alt_words {
                         for suf in &suffixes {
                             let mut w = Vec::with_capacity(prefix.len() + aw.len() + suf.len());

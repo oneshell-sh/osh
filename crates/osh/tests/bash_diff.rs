@@ -620,7 +620,7 @@ fn bash_special_version_and_argv0_symlink_dispatch() {
     let script = r#"echo "$BASH_VERSION|${BASH_VERSINFO[0]}|${BASH_VERSINFO[1]}""#;
     let (out, _, code) = run_ref_shell(OSH_BIN, &["--dialect=bash", "-fc", script], None);
     assert_eq!(code, 0);
-    assert_eq!(out, b"5.2.0(1)-osh|5|2\n");
+    assert_eq!(out, b"5.3.0(1)-osh|5|3\n");
 
     // Verify BusyBox-style `argv[0]` symlink dispatch (`bash` and `sh`) and `--dialect`.
     let dir = make_temp_dir("argv0");

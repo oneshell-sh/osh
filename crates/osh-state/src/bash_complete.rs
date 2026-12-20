@@ -44,12 +44,23 @@ pub struct BashCompletionSpec {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BashCompletions {
     pub commands: BTreeMap<SmallBytes, BashCompletionSpec>,
+    pub insert_order: BTreeMap<SmallBytes, u64>,
+    pub next_seq: u64,
     pub default_spec: Option<BashCompletionSpec>,
     pub empty_spec: Option<BashCompletionSpec>,
     pub initial_spec: Option<BashCompletionSpec>,
 }
 
 impl BashCompletions {
+    /// Inserts or updates a command specification, preserving initial hash-bucket insertion rank.
+    pub fn insert(&mut self, name: SmallBytes, spec: BashCompletionSpec) {
+        if !self.insert_order.contains_key(&name) {
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.insert_order.insert(name.clone(), self.next_seq);
+        }
+        self.commands.insert(name, spec);
+    }
+
     /// Returns the specification slot for a command name, if present.
     #[must_use]
     pub fn get(&self, name: &[u8]) -> Option<&BashCompletionSpec> {
@@ -63,6 +74,7 @@ impl BashCompletions {
 
     /// Removes the specification for `name`, returning `true` if it existed.
     pub fn remove(&mut self, name: &[u8]) -> bool {
+        self.insert_order.remove(name);
         self.commands.remove(name).is_some()
     }
 }

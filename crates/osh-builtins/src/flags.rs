@@ -224,39 +224,58 @@ impl<'a> FlagParser<'a> {
         flag: u8,
     ) -> Result<Fd, ExitStatus> {
         let raw = self.take_arg_or_err(state, world, cmd, flag)?;
+        let is_bash = state.policy.dialect == osh_core::DialectId::Bash;
         let Some(n) = parse_int_arg(raw) else {
-            write_builtin_stderr(
-                state,
-                world,
-                cmd,
-                &format!(
-                    "number expected after -{}: {}",
-                    flag as char,
-                    String::from_utf8_lossy(raw)
-                ),
-            );
+            let s = String::from_utf8_lossy(raw);
+            let msg = if is_bash {
+                format!("{s}: invalid file descriptor specification")
+            } else {
+                format!("number expected after -{}: {s}", flag as char)
+            };
+            write_builtin_stderr(state, world, cmd, &msg);
             return Err(ExitStatus::FAILURE);
         };
         let fd = i32::try_from(n)
             .ok()
             .and_then(|fd| Fd::new(fd).ok())
             .ok_or_else(|| {
-                write_builtin_stderr(
-                    state,
-                    world,
-                    cmd,
-                    &format!("bad file number: {}", String::from_utf8_lossy(raw)),
-                );
+                let s = String::from_utf8_lossy(raw);
+                let msg = if is_bash {
+                    format!("{s}: invalid file descriptor: Bad file descriptor")
+                } else {
+                    format!("bad file number: {s}")
+                };
+                write_builtin_stderr(state, world, cmd, &msg);
                 ExitStatus::FAILURE
             })?;
         if !osh_vm::check_user_fd(state, fd) {
-            write_builtin_stderr(
-                state,
-                world,
-                cmd,
-                &format!("{}: bad file descriptor", fd.as_raw()),
-            );
+            let msg = if is_bash {
+                format!(
+                    "{}: invalid file descriptor: Bad file descriptor",
+                    fd.as_raw()
+                )
+            } else {
+                format!("{}: bad file descriptor", fd.as_raw())
+            };
+            write_builtin_stderr(state, world, cmd, &msg);
             return Err(ExitStatus::FAILURE);
+        }
+        if is_bash {
+            match world.dup_high_cloexec(fd, Fd::new(10).unwrap_or(Fd::STDERR)) {
+                Ok(probe) => {
+                    let _ = world.close_fd(probe);
+                }
+                Err(e) => {
+                    let reason = osh_sys::SysError::new(e.errno(), "").reason();
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        cmd,
+                        &format!("{}: invalid file descriptor: {reason}", fd.as_raw()),
+                    );
+                    return Err(ExitStatus::FAILURE);
+                }
+            }
         }
         Ok(fd)
     }

@@ -237,6 +237,10 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         .rest()
         .first()
         .map_or(b"MAPFILE".as_slice(), SmallBytes::as_bytes);
+    if target_name.is_empty() {
+        write_builtin_stderr(state, world, "mapfile", "empty array variable name");
+        return Ok(ExitStatus::MISUSE);
+    }
     if !is_valid_ident(target_name) {
         write_builtin_stderr(
             state,
@@ -254,6 +258,36 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
     // variables, nameref chains, and associative-array targets) and input FD openness BEFORE
     // consuming any stream bytes or mutating the destination array.
     let sym = state.intern(target_name);
+    if let Ok((tsym, sub_opt, is_empty_nr, _)) =
+        state
+            .scopes
+            .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+    {
+        if let Some(sub) = sub_opt {
+            let base = state.interner.try_resolve(tsym).unwrap_or(target_name);
+            write_builtin_stderr(
+                state,
+                world,
+                "mapfile",
+                &format!(
+                    "`{}[{}]': not a valid identifier",
+                    String::from_utf8_lossy(base),
+                    String::from_utf8_lossy(sub.as_bytes()),
+                ),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        if is_empty_nr {
+            crate::util::write_shell_stderr(
+                state,
+                world,
+                &format!(
+                    "warning: {}: removing nameref attribute",
+                    String::from_utf8_lossy(target_name)
+                ),
+            );
+        }
+    }
     let existing_slot =
         match state
             .scopes
@@ -284,11 +318,12 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
             let _ = world.close_fd(probe);
         }
         Err(e) => {
+            let reason = osh_sys::SysError::new(e.errno(), "").reason();
             write_builtin_stderr(
                 state,
                 world,
                 "mapfile",
-                &format!("{}: invalid file descriptor: {e}", in_fd.as_raw()),
+                &format!("{}: invalid file descriptor: {reason}", in_fd.as_raw()),
             );
             return Ok(ExitStatus::FAILURE);
         }

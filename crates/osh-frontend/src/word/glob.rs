@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 
 use super::{WordCtx, WordSyntax, parse_word_pattern};
 use crate::context::Diagnostic;
+use crate::scan::Scanner;
 
 /// Parses the tilde prefix at the start of `raw` and returns its length.
 pub(super) fn parse_tilde<S: WordSyntax>(
@@ -152,4 +153,152 @@ where
             Ok(ctx.unit.alloc_word(word, span))
         })
         .collect()
+}
+
+/// Expands Bash lexical braces that become unquoted inside nested `"..."` within `"${...}"`
+/// (e.g. `"${letters["{2..6}"]}"` or `"${foo:-"{a,b}"}"`).
+pub(crate) fn try_expand_cross_quote_brace(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    expand_cross_quote_rec(raw, 0)
+}
+
+fn expand_cross_quote_rec(raw: &[u8], depth: usize) -> Option<Vec<Vec<u8>>> {
+    if depth >= 8 {
+        return None;
+    }
+    let mut in_dquote = false;
+    let mut in_squote = false;
+    let mut param_depth = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        match b {
+            b'\\' if !in_squote => {
+                i = (i + 2).min(raw.len());
+                continue;
+            }
+            b'\'' if !in_dquote => in_squote = !in_squote,
+            b'"' if !in_squote => in_dquote = !in_dquote,
+            b'$' if !in_squote && raw.get(i + 1) == Some(&b'{') => {
+                if !in_dquote {
+                    i = Scanner::BASH.find_matching_param_brace(raw, i + 1, false)? + 1;
+                    continue;
+                }
+                param_depth += 1;
+                i += 2;
+                continue;
+            }
+            b'$' if !in_squote && raw.get(i + 1) == Some(&b'(') => {
+                if raw.get(i + 2) == Some(&b'(')
+                    && let Some(end) = Scanner::BASH.find_arith_end(raw, i + 3)
+                {
+                    i = end + 2;
+                    continue;
+                }
+                i = Scanner::BASH.find_matching_paren_shell(raw, i + 1)? + 1;
+                continue;
+            }
+            b'}' if !in_squote && !in_dquote && param_depth > 0 => param_depth -= 1,
+            b'{' if !in_squote && !in_dquote && param_depth > 0 => {
+                if let Some(close) = Scanner::BASH.find_matching_brace(raw, i)
+                    && let Some(items) = expand_bash_brace_items(&raw[i + 1..close])
+                {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let mut branch = Vec::with_capacity(raw.len());
+                        branch.extend_from_slice(&raw[..i]);
+                        branch.extend_from_slice(&item);
+                        branch.extend_from_slice(&raw[close + 1..]);
+                        if let Some(nested) = expand_cross_quote_rec(&branch, depth + 1) {
+                            out.extend(nested);
+                        } else {
+                            out.push(branch);
+                        }
+                    }
+                    return Some(out);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let parts = Scanner::BASH.split_top_level(inner, b',');
+    if parts.len() > 1 {
+        return Some(parts.into_iter().map(<[u8]>::to_vec).collect());
+    }
+    match parse_sequence(inner, false)? {
+        BraceExpr::IntSeq {
+            start,
+            end,
+            step,
+            pad_width,
+        } => {
+            let step = step.unwrap_or(1);
+            if step == 0 {
+                return None;
+            }
+            let step = step.unsigned_abs();
+            let steps = start.abs_diff(end) / step;
+            if steps >= 4096 {
+                return None;
+            }
+            let count = steps + 1;
+            let mut out = Vec::with_capacity(count as usize);
+            let mut cur = start;
+            loop {
+                let s = if pad_width > 0 {
+                    if cur < 0 {
+                        format!(
+                            "-{:0width$}",
+                            cur.unsigned_abs(),
+                            width = (pad_width as usize).saturating_sub(1)
+                        )
+                    } else {
+                        format!("{cur:0width$}", width = pad_width as usize)
+                    }
+                } else {
+                    cur.to_string()
+                };
+                out.push(s.into_bytes());
+                if start <= end {
+                    match cur.checked_add_unsigned(step) {
+                        Some(next) if next <= end => cur = next,
+                        _ => break,
+                    }
+                } else {
+                    match cur.checked_sub_unsigned(step) {
+                        Some(next) if next >= end => cur = next,
+                        _ => break,
+                    }
+                }
+            }
+            Some(out)
+        }
+        BraceExpr::CharSeq { start, end, step } => {
+            let step = step.map_or(1, i64::unsigned_abs).max(1);
+            let (a, b) = (u64::from(start as u32), u64::from(end as u32));
+            let mut out = Vec::new();
+            let mut cur = a;
+            loop {
+                let code = u32::try_from(cur).ok()?;
+                let ch = char::from_u32(code)?;
+                out.push(vec![ch as u8]);
+                if a <= b {
+                    match cur.checked_add(step) {
+                        Some(next) if next <= b => cur = next,
+                        _ => break,
+                    }
+                } else if cur < step || cur - step < b {
+                    break;
+                } else {
+                    cur -= step;
+                }
+            }
+            Some(out)
+        }
+        BraceExpr::Alternation(_) | BraceExpr::Ccl(_) => None,
+    }
 }

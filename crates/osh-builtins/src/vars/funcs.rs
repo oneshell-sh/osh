@@ -1,9 +1,11 @@
 //! Shell function listing, tracing, copying, and formatting helpers for `typeset -f` / `functions`.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::ShellState;
+use osh_state::{ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
+
+use super::TypesetOpts;
 
 pub(crate) use super::func_format::{format_autoload_entry, format_function_entry};
 use crate::util::{write_all_fd, write_builtin_stderr, write_shell_stderr};
@@ -88,37 +90,187 @@ pub(super) fn list_functions<W: OsWorld>(
     })
 }
 
-/// `declare -f [name ...]`, or `declare -F [name ...]` if `names_only`.
-pub(super) fn list_bash_functions<W: OsWorld>(
+/// `export -f [name ...]` / `export -fn [name ...]`.
+pub(super) fn export_bash_functions<W: OsWorld>(
     names: &[SmallBytes],
-    names_only: bool,
-    state: &ShellState,
+    unexport: bool,
+    print_mode: bool,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
+    if names.is_empty() {
+        let mut exported: Vec<&[u8]> = state
+            .scopes
+            .bash_exported_funcs
+            .iter()
+            .filter_map(|(sym, _)| state.interner.try_resolve(*sym))
+            .collect();
+        exported.sort_unstable();
+        let mut out = Vec::new();
+        for name in exported {
+            out.extend_from_slice(if print_mode {
+                b"export -f "
+            } else {
+                b"declare -fx "
+            });
+            out.extend_from_slice(name);
+            out.push(b'\n');
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+    let mut status = ExitStatus::SUCCESS;
+    for arg in names {
+        let name = arg.as_bytes();
+        if name.is_empty() || name.contains(&b'=') || name.contains(&b'/') {
+            write_builtin_stderr(
+                state,
+                world,
+                "export",
+                &format!("{}: cannot export", String::from_utf8_lossy(name)),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+        let sym = state.intern(name);
+        if unexport {
+            state.scopes.remove_exported_bash_func(sym);
+            continue;
+        }
+        let Some(entry) = state.functions.get(sym) else {
+            write_builtin_stderr(
+                state,
+                world,
+                "export",
+                &format!("{}: not a function", String::from_utf8_lossy(name)),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        };
+        if let Ok(hir) = entry.try_hir() {
+            let formatted =
+                osh_hir::bash_text::format_bash_function(b"", hir, entry.root, &state.interner);
+            let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
+            state
+                .scopes
+                .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+        }
+    }
+    Ok(status)
+}
+
+/// `declare -f [name ...]`, `declare -F [name ...]`, `readonly -f [name ...]`, or `declare -xf`.
+pub(super) fn list_bash_functions<W: OsWorld>(
+    cmd_name: &str,
+    names: &[SmallBytes],
+    opts: &TypesetOpts,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let names_only = opts.functions_names_only;
+    let print_mode = opts.print_mode;
+    let want_ro = opts.add_flags.contains(VarFlags::READONLY);
+    let rem_ro = opts.remove_flags.contains(VarFlags::READONLY);
+    let want_ex = opts.add_flags.contains(VarFlags::EXPORT);
+    let unexport = opts.remove_flags.contains(VarFlags::EXPORT);
+    let want_tr = opts.func_trace == Some(true);
+
+    if names.iter().any(|n| n.as_bytes().contains(&b'=')) {
+        write_builtin_stderr(state, world, cmd_name, "cannot use `-f' to make functions");
+        return Ok(ExitStatus::FAILURE);
+    }
+
     let mut out = Vec::new();
     let mut status = ExitStatus::SUCCESS;
     if names.is_empty() {
         let mut functions: Vec<_> = state
             .functions
             .iter()
-            .filter_map(|(&symbol, entry)| Some((state.interner.try_resolve(symbol)?, entry)))
+            .filter_map(|(&symbol, entry)| {
+                Some((symbol, state.interner.try_resolve(symbol)?, entry))
+            })
             .collect();
-        functions.sort_unstable_by_key(|(name, _)| *name);
-        for (name, entry) in functions {
+        functions.sort_unstable_by_key(|(_, name, _)| *name);
+        for (sym, name, entry) in functions {
+            let is_ro = state.scopes.is_readonly_bash_func(sym);
+            let is_ex = state.scopes.is_exported_bash_func(sym);
+            let is_tr = entry.traced;
+            if want_ro && !is_ro {
+                continue;
+            }
+            if want_ex && !is_ex {
+                continue;
+            }
+            if want_tr && !is_tr {
+                continue;
+            }
             if !names_only {
                 format_function_entry(name, entry, None, state, &mut out);
             }
-            if names_only || entry.traced {
-                out.extend_from_slice(if entry.traced {
-                    b"declare -ft "
-                } else {
-                    b"declare -f "
-                });
+            if names_only || is_ro || is_tr || is_ex {
+                out.extend_from_slice(b"declare -f");
+                if is_ro {
+                    out.push(b'r');
+                }
+                if is_tr {
+                    out.push(b't');
+                }
+                if is_ex {
+                    out.push(b'x');
+                }
+                out.push(b' ');
                 out.extend_from_slice(name);
                 out.push(b'\n');
             }
         }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(status);
     }
+
+    if !names_only && !print_mode && (want_ro || rem_ro || want_ex || unexport) {
+        for name in names {
+            let nb = name.as_bytes();
+            let sym = state.interner.lookup(nb);
+            let entry = sym.and_then(|s| state.functions.get(s));
+            let Some((sym, entry)) = sym.zip(entry) else {
+                let text = String::from_utf8_lossy(nb);
+                let msg = if matches!(cmd_name, "readonly" | "export") {
+                    format!("{text}: not a function")
+                } else {
+                    format!("{text}: not found")
+                };
+                write_builtin_stderr(state, world, cmd_name, &msg);
+                status = ExitStatus::FAILURE;
+                continue;
+            };
+            if rem_ro && state.scopes.is_readonly_bash_func(sym) {
+                let text = String::from_utf8_lossy(nb);
+                write_builtin_stderr(
+                    state,
+                    world,
+                    cmd_name,
+                    &format!("{text}: readonly function"),
+                );
+                status = ExitStatus::FAILURE;
+                continue;
+            }
+            if want_ro {
+                state.scopes.set_readonly_bash_func(sym);
+            }
+            if unexport {
+                state.scopes.remove_exported_bash_func(sym);
+            } else if want_ex && let Ok(hir) = entry.try_hir() {
+                let formatted =
+                    osh_hir::bash_text::format_bash_function(b"", hir, entry.root, &state.interner);
+                let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
+                state
+                    .scopes
+                    .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+            }
+        }
+        return Ok(status);
+    }
+
     for name in names {
         let symbol = state.interner.lookup(name.as_bytes());
         match symbol.and_then(|symbol| state.functions.get(symbol)) {
@@ -127,7 +279,13 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 out.push(b'\n');
             }
             Some(entry) => format_function_entry(name.as_bytes(), entry, None, state, &mut out),
-            None => status = ExitStatus::FAILURE,
+            None => {
+                if print_mode {
+                    let msg = format!("{}: not found", String::from_utf8_lossy(name.as_bytes()));
+                    write_builtin_stderr(state, world, cmd_name, &msg);
+                }
+                status = ExitStatus::FAILURE;
+            }
         }
     }
     write_all_fd(world, Fd::STDOUT, &out)?;

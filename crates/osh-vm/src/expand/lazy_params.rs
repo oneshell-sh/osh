@@ -135,6 +135,17 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
     let mode = ctx.state.policy.scope_mode;
+    if ctx.state.policy.dialect != DialectId::Zsh && !need_meta {
+        let bash_opt_name: Option<&[u8]> = match ctx.state.interner.try_resolve(sym) {
+            Some(b"BASHOPTS") => Some(b"BASHOPTS"),
+            Some(b"SHELLOPTS") => Some(b"SHELLOPTS"),
+            _ => None,
+        };
+        if let Some(name) = bash_opt_name {
+            let val = resolve_bash_param(ctx, name);
+            return Ok(ResolvedTarget::plain(val, Some(sym)));
+        }
+    }
     if let Some((target_sym, sub)) = ctx.state.scopes.resolve_nameref_subscript(sym, mode)? {
         let val = crate::expand::bash_ops::resolve_nameref_subscript_val(
             ctx,

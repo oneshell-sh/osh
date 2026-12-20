@@ -9,7 +9,11 @@ mod emulate;
 pub(crate) mod format;
 mod func_format;
 mod funcs;
+mod inherit;
+mod nameref;
 mod opts;
+mod pattern;
+mod slot_ops;
 mod subscript;
 mod tied;
 mod unset;
@@ -19,15 +23,16 @@ pub(crate) use opts::{
     builtin_set, builtin_setopt, builtin_shift, builtin_unfunction, builtin_unset, builtin_unsetopt,
 };
 
-use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args, apply_typeset_pattern_decl};
+use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args};
 use bash_list::{Selection, list_assignments, list_declarations, print_declarations};
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
-use funcs::list_bash_functions;
+use funcs::{export_bash_functions, list_bash_functions};
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_state::{CaseMap, ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
+use pattern::apply_typeset_pattern_decl;
 use tied::{ensure_special_tied_initialized, handle_tied_typeset};
 
 use crate::flags::FlagParser;
@@ -147,6 +152,7 @@ fn run_typeset<W: OsWorld>(
         force_local,
         ..TypesetOpts::default()
     };
+    let mut var_only_flag: Option<(bool, u8)> = None;
     let mut fp = FlagParser::new(args).with_plus();
     loop {
         if fp.take_raw_if(|b| b == b"+").is_some() {
@@ -160,13 +166,23 @@ fn run_typeset<W: OsWorld>(
         if state.policy.dialect != DialectId::Zsh && !bash_options_of(cmd_name).contains(&c) {
             return Ok(fp.bad_option(state, world, cmd_name, c));
         }
+        if state.policy.dialect == DialectId::Bash
+            && matches!(
+                c,
+                b'a' | b'A' | b'c' | b'g' | b'i' | b'I' | b'l' | b'u' | b'n'
+            )
+            && cmd_name != "export"
+            && cmd_name != "readonly"
+        {
+            var_only_flag.get_or_insert((adding, c));
+        }
         match c {
             b'g' if cmd_name == "local" => return Ok(fp.bad_option(state, world, cmd_name, b'g')),
             b'g' => {
                 opts.global_flag = Some(adding);
                 opts.has_attr_flags = true;
             }
-            b'x' if opts.functions => {
+            b'x' if opts.functions && state.policy.dialect == DialectId::Zsh => {
                 if let Some(n) = fp.take_opt_num(0, 1024) {
                     opts.func_tab_spaces = Some(n as usize);
                 }
@@ -234,14 +250,18 @@ fn run_typeset<W: OsWorld>(
             b'T' if opts.functions => opts.func_trace_local = Some(adding),
             b'T' if adding => opts.tied = true,
             b'T' => opts.untie_error = true,
-            b'n' if cmd_name == "export" => {
+            b'n' if cmd_name == "export" && state.policy.dialect == DialectId::Bash => {
                 opts.unexport = adding;
                 if adding {
                     opts.add_flags.remove(VarFlags::EXPORT);
                     opts.remove_flags |= VarFlags::EXPORT;
                 }
             }
-            b'n' => opts.nameref = adding,
+            b'n' if cmd_name == "readonly" && state.policy.dialect == DialectId::Bash => {}
+            b'n' if state.policy.dialect == DialectId::Bash => {
+                opts.nameref = adding;
+                opts.remove_nameref = !adding;
+            }
             b'p' => {
                 opts.print_mode = adding;
                 if adding && let Some(n) = fp.take_opt_num(1, 1) {
@@ -254,7 +274,13 @@ fn run_typeset<W: OsWorld>(
                     opts.functions_names_only = true;
                 }
             }
-            b'f' => {}
+            b'f' => {
+                opts.functions = true;
+                if !adding {
+                    opts.unexport = true;
+                }
+            }
+            b'I' if state.policy.dialect == DialectId::Bash => opts.inherit = adding,
             b'm' => {
                 opts.pattern_mode = true;
                 if !adding {
@@ -315,6 +341,21 @@ fn run_typeset<W: OsWorld>(
         rest
     };
     if opts.functions {
+        if state.policy.dialect == DialectId::Bash
+            && let Some((adding, bad_c)) = var_only_flag
+        {
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!(
+                    "{}{}: invalid option",
+                    if adding { '-' } else { '+' },
+                    bad_c as char
+                ),
+            );
+            return Ok(ExitStatus::MISUSE);
+        }
         if (opts.func_trace.is_some()
             || opts.func_trace_local.is_some()
             || opts.func_warn_nested.is_some())
@@ -344,8 +385,11 @@ fn run_typeset<W: OsWorld>(
             }
             return Ok(ExitStatus::SUCCESS);
         }
+        if cmd_name == "export" {
+            return export_bash_functions(rest, opts.unexport, opts.print_mode, state, world);
+        }
         if state.policy.dialect != DialectId::Zsh {
-            return list_bash_functions(rest, opts.functions_names_only, state, world);
+            return list_bash_functions(cmd_name, rest, &opts, state, world);
         }
         return list_functions(
             rest,
@@ -385,7 +429,7 @@ fn run_typeset<W: OsWorld>(
     }
     if state.policy.dialect == DialectId::Bash {
         if rest.is_empty() {
-            let selection = Selection::from_options(cmd_name, &opts);
+            let selection = Selection::from_options(cmd_name, &opts, state);
             return if selection.is_everything() && !opts.print_mode {
                 list_assignments(state, world)
             } else {
@@ -480,7 +524,9 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         None => {
             !opts.force_local
                 && (cmd_name == "export"
+                    || (state.policy.dialect == DialectId::Bash && cmd_name == "readonly")
                     || (opts.add_flags.contains(VarFlags::EXPORT)
+                        && state.policy.dialect != DialectId::Bash
                         && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
                     || (cmd_name == "readonly"
                         && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)))

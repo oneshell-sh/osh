@@ -6,7 +6,7 @@ use osh_hir::{CmdSubstMode, ParamExpand, ParamTarget, SpecialParam, WordPart};
 use super::ansi_c::parse_ansi_c_quoted;
 use super::{ParsedPart, WordCtx, WordSyntax, parse_double_quoted};
 use crate::context::Diagnostic;
-use crate::scan::skip_backtick;
+use crate::scan::{MultibyteEncoding, skip_backtick};
 
 /// Parses the expansion whose `$` is at `pos`. A `$` that starts nothing is a literal.
 ///
@@ -39,22 +39,32 @@ pub fn parse_dollar_part<S: WordSyntax>(
             return Ok((WordPart::DoubleQuoted(parts), end));
         }
         b'{' => {
+            let posix = !S::ZSH
+                && (ctx.view.options.dialect == osh_core::DialectId::Posix
+                    || ctx.view.options.posix_aliases);
             let end = S::SCAN
-                .find_matching_param_brace(raw, start, in_double)
+                .find_matching_param_brace_in(raw, start, in_double, posix)
                 .ok_or_else(|| {
                     Diagnostic::unclosed(span, b'}', "unterminated '${...}' parameter expansion")
                 })?;
             let body = &raw[start + 1..end];
             let part = if !S::ZSH
                 && ctx.has_extensions()
-                && matches!(body.first(), Some(b' ' | b'\t' | b'\n' | b'\r'))
+                && matches!(body.first(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'|'))
             {
+                let (code, mode) = if let Some(rest) = body.strip_prefix(b"|") {
+                    (rest, CmdSubstMode::FunsubReply)
+                } else {
+                    (body, CmdSubstMode::NoFork)
+                };
                 WordPart::CmdSubst {
-                    body: ctx.parse_code(body, span)?,
-                    mode: CmdSubstMode::NoFork,
+                    body: ctx.parse_code(code, span)?,
+                    mode,
                 }
             } else {
-                WordPart::Param(Box::new(S::parse_braced_param(body, in_double, span, ctx)?))
+                let mut param = S::parse_braced_param(body, in_double, span, ctx)?;
+                param.braced = true;
+                WordPart::Param(Box::new(param))
             };
             return Ok((part, end + 1));
         }
@@ -159,20 +169,38 @@ pub fn parse_backtick_part<S: WordSyntax>(
     let end = skip_backtick(raw, open).ok_or_else(|| {
         Diagnostic::unclosed(span, b'`', "unterminated backtick command substitution")
     })?;
-    let mut source = Vec::with_capacity(end - open);
-    let mut rest = raw[open + 1..end - 1].iter().copied().peekable();
-    while let Some(b) = rest.next() {
-        if b == b'\\' && rest.next_if_eq(&b'\n').is_some() {
-            continue;
+    let mb = ctx.multibyte();
+    let inner = &raw[open + 1..end - 1];
+    let mut source = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        if mb != MultibyteEncoding::None && inner[i] >= 0x80 {
+            let n = mb.char_len(inner, i);
+            if n > 1 {
+                source.extend_from_slice(&inner[i..i + n]);
+                i += n;
+                continue;
+            }
         }
-        let escaped = (b == b'\\')
-            .then(|| {
-                rest.next_if(|&next| {
-                    matches!(next, b'$' | b'`' | b'\\') || (in_double && next == b'"')
-                })
-            })
-            .flatten();
-        source.push(escaped.unwrap_or(b));
+        let b = inner[i];
+        if b == b'\\' {
+            match inner.get(i + 1).copied() {
+                Some(b'\n') => {
+                    i += 2;
+                    continue;
+                }
+                Some(next)
+                    if matches!(next, b'$' | b'`' | b'\\') || (in_double && next == b'"') =>
+                {
+                    source.push(next);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        source.push(b);
+        i += 1;
     }
     let body = ctx.parse_code(&source, span)?;
     Ok((

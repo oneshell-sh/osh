@@ -8,7 +8,7 @@ use osh_core::{SmallBytes, Span};
 
 use crate::context::SyntaxView;
 use crate::cursor::{SourceCursor, SourceText};
-use crate::scan::{Scanner, is_meta, is_plain};
+use crate::scan::{MultibyteEncoding, Scanner, is_meta, is_plain};
 
 /// The text of an alias, which is read before the source after it.
 #[derive(Clone, Debug)]
@@ -44,6 +44,7 @@ pub struct ShellInput<'src, 'view, 'c> {
     syntax: Scanner,
     /// Whether the text is code that is parsed later, when escaped newlines are dropped from it.
     in_code: bool,
+    mb: Option<MultibyteEncoding>,
     frames: Vec<AliasFrame>,
     ended_with_blank: bool,
 }
@@ -62,6 +63,7 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
             in_array_items: false,
             syntax,
             in_code: false,
+            mb: None,
             frames: Vec::new(),
             ended_with_blank: false,
         }
@@ -81,6 +83,13 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
 
     fn active_frame(&self) -> Option<&AliasFrame> {
         self.frames.iter().rfind(|frame| !frame.rest().is_empty())
+    }
+
+    /// Returns `true` if reading `offset` bytes ahead crosses out of an active alias frame.
+    #[must_use]
+    pub fn crosses_alias_end(&self, offset: usize) -> bool {
+        self.active_frame()
+            .is_some_and(|frame| offset >= frame.rest().len())
     }
 
     /// Returns `true` if the next byte comes from an alias.
@@ -177,6 +186,50 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) const fn set_multibyte(&mut self, mb: MultibyteEncoding) {
+        self.mb = Some(mb);
+    }
+
+    /// Returns the byte length of the character at the current raw position (`0` at EOF).
+    #[inline]
+    pub(crate) fn mb_char_len(&mut self) -> usize {
+        let Some(lead) = self.peek_raw() else {
+            return 0;
+        };
+        if lead < 0x80 {
+            return 1;
+        }
+        let mb = *self.mb.get_or_insert_with(MultibyteEncoding::from_env);
+        if mb == MultibyteEncoding::None {
+            return 1;
+        }
+        let mut buf = [lead, 0, 0, 0];
+        let mut avail = 1usize;
+        while avail < 4 {
+            let Some(b) = self.peek_raw_n(avail) else {
+                break;
+            };
+            buf[avail] = b;
+            avail += 1;
+        }
+        mb.char_len(&buf[..avail], 0)
+    }
+
+    /// If the current raw byte starts a multibyte character (`len > 1`), copies it to `out` and
+    /// returns its lead byte.
+    #[inline]
+    pub(crate) fn copy_multibyte(&mut self, out: &mut Vec<u8>) -> Option<u8> {
+        let len = self.mb_char_len();
+        if len > 1 {
+            let lead = self.peek_raw()?;
+            self.copy(len, out);
+            Some(lead)
+        } else {
+            None
+        }
+    }
+
     /// Reads a run of characters that have no meaning in any dialect, unless they come from an
     /// alias.
     ///
@@ -186,8 +239,23 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
         if self.is_in_alias() {
             return;
         }
+        let mb = *self.mb.get_or_insert_with(MultibyteEncoding::from_env);
         let rest = self.cursor.remaining();
-        let len = rest.iter().take_while(|&&b| is_plain(b)).count();
+        let len = if mb == MultibyteEncoding::None {
+            rest.iter().take_while(|&&b| is_plain(b)).count()
+        } else {
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] >= 0x80 {
+                    i += mb.char_len(rest, i);
+                } else if is_plain(rest[i]) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            i
+        };
         out.extend_from_slice(&rest[..len]);
         self.cursor.advance(len);
     }
@@ -274,6 +342,22 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
                 b'\\' if quote != Some(b'\'') => i += 1,
                 b'\'' | b'"' if quote.is_none() => quote = Some(b),
                 _ if quote == Some(b) => quote = None,
+                b'`' if quote != Some(b'\'') => {
+                    let Some(next) = self.skip_backtick_ahead(i + 1) else {
+                        return false;
+                    };
+                    i = next;
+                    continue;
+                }
+                b'$' if quote != Some(b'\'') => {
+                    if let Some(next) = self.skip_dollar_ahead(i, quote.is_none()) {
+                        i = next;
+                        continue;
+                    }
+                    if matches!(self.peek_raw_n(i + 1), Some(b'(' | b'{')) {
+                        return false;
+                    }
+                }
                 _ if quote.is_some() => {}
                 b'(' => depth += 1,
                 b')' if depth > 0 => depth -= 1,
@@ -283,6 +367,227 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
             i += 1;
         }
         false
+    }
+
+    fn skip_backtick_ahead(&self, mut i: usize) -> Option<usize> {
+        while let Some(b) = self.peek_raw_n(i) {
+            i += 1;
+            if b == b'`' {
+                return Some(i);
+            }
+            if b == b'\\' {
+                self.peek_raw_n(i)?;
+                i += 1;
+            }
+        }
+        None
+    }
+
+    fn skip_dollar_ahead(&self, dollar: usize, allow_ansi_c: bool) -> Option<usize> {
+        match self.peek_raw_n(dollar + 1)? {
+            b'\'' if allow_ansi_c => {
+                let mut i = dollar + 2;
+                while let Some(b) = self.peek_raw_n(i) {
+                    i += 1;
+                    if b == b'\'' {
+                        return Some(i);
+                    }
+                    if b == b'\\' {
+                        self.peek_raw_n(i)?;
+                        i += 1;
+                    }
+                }
+                None
+            }
+            b'{' => self.skip_brace_ahead(dollar + 1),
+            b'(' => self.skip_paren_shell_ahead(dollar + 1),
+            _ => None,
+        }
+    }
+
+    fn skip_brace_ahead(&self, open: usize) -> Option<usize> {
+        let is_cmd = matches!(
+            self.peek_raw_n(open + 1),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'|')
+        );
+        let (mut i, mut depth, mut quote) = (open + 1, 1usize, None);
+        while let Some(b) = self.peek_raw_n(i) {
+            match b {
+                b'\\' if quote != Some(b'\'') => i += 1,
+                b'\'' | b'"' if quote.is_none() => quote = Some(b),
+                _ if quote == Some(b) => quote = None,
+                b'`' if quote != Some(b'\'') => {
+                    i = self.skip_backtick_ahead(i + 1)?;
+                    continue;
+                }
+                b'$' if quote != Some(b'\'') => {
+                    if let Some(next) = self.skip_dollar_ahead(i, quote.is_none()) {
+                        i = next;
+                        continue;
+                    }
+                }
+                _ if quote.is_some() => {}
+                b'{' if is_cmd || self.is_zsh() => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn skip_paren_shell_ahead(&self, open: usize) -> Option<usize> {
+        let mut tracker = crate::scan::CaseParenTracker::new();
+        let mut i = open + 1;
+        let mut quote: Option<u8> = None;
+        while let Some(b) = self.peek_raw_n(i) {
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\\' => {
+                    tracker.on_opaque_part();
+                    i += 2;
+                    continue;
+                }
+                b'\'' | b'"' => {
+                    tracker.on_opaque_part();
+                    quote = Some(b);
+                }
+                b'`' => {
+                    tracker.on_opaque_part();
+                    i = self.skip_backtick_ahead(i + 1)?;
+                    continue;
+                }
+                b'$' => {
+                    if let Some(next) = self.skip_dollar_ahead(i, true) {
+                        tracker.on_opaque_part();
+                        i = next;
+                        continue;
+                    }
+                    tracker.on_opaque_part();
+                }
+                b'#' if self.view.options.interactive_comments && tracker.is_between_words() => {
+                    while self.peek_raw_n(i).is_some_and(|c| c != b'\n') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'<' if self.peek_raw_n(i + 1) == Some(b'<') => {
+                    tracker.on_whitespace();
+                    i += tracker.heredocs.operator_len(|n| self.peek_raw_n(i + n));
+                    continue;
+                }
+                b' ' | b'\t' | b'\r' => tracker.on_whitespace(),
+                b'\n' => {
+                    tracker.on_newline();
+                    i += 1;
+                    i += tracker
+                        .heredocs
+                        .bodies_len(self.is_zsh(), |n| self.peek_raw_n(i + n));
+                    continue;
+                }
+                b';' => {
+                    if tracker.on_semi(self.peek_raw_n(i + 1)) {
+                        i += usize::from(
+                            self.peek_raw_n(i + 1) == Some(b';')
+                                && self.peek_raw_n(i + 2) == Some(b'&'),
+                        ) + 1;
+                    }
+                }
+                b'&' | b'|' => tracker.on_amp_or_pipe(),
+                b'(' => tracker.on_lparen(),
+                b')' => {
+                    if tracker.on_rparen(self.peek_raw_n(i + 1)) {
+                        return Some(i + 1);
+                    }
+                }
+                other => tracker.on_word_byte(other),
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Returns `false` only when `(...)` closes and non-meta bytes immediately follow `)`
+    /// (e.g. `a=(4*3)/2`, which is a scalar assignment rather than an array literal).
+    #[must_use]
+    pub fn is_complete_array_literal_ahead(&self) -> bool {
+        let (mut i, mut depth, mut quote, mut at_ws) = (1usize, 1usize, None, true);
+        while let Some(b) = self.peek_raw_n(i) {
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\\' => {
+                    at_ws = false;
+                    i += 2;
+                    continue;
+                }
+                b'\'' | b'"' => {
+                    at_ws = false;
+                    quote = Some(b);
+                }
+                b'`' => {
+                    at_ws = false;
+                    let Some(next) = self.skip_backtick_ahead(i + 1) else {
+                        return true;
+                    };
+                    i = next;
+                    continue;
+                }
+                b'$' => {
+                    at_ws = false;
+                    if let Some(next) = self.skip_dollar_ahead(i, true) {
+                        i = next;
+                        continue;
+                    }
+                }
+                b'#' if self.view.options.interactive_comments && at_ws => {
+                    while self.peek_raw_n(i).is_some_and(|c| c != b'\n') {
+                        i += 1;
+                    }
+                    at_ws = true;
+                    continue;
+                }
+                b'(' => {
+                    at_ws = true;
+                    depth += 1;
+                }
+                b')' => {
+                    at_ws = false;
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.peek_raw_n(i + 1).is_none_or(is_meta);
+                    }
+                }
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => at_ws = true,
+                _ => at_ws = false,
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Returns the offset of the first byte at or after `offset` that starts no `\` and newline.

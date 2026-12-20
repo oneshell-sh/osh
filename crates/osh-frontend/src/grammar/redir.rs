@@ -5,7 +5,7 @@ use osh_hir::{HereDocBody, OpenMode, Redir, RedirFd, RedirId, RedirKind, WordId}
 use smallvec::SmallVec;
 
 use super::Grammar;
-use crate::context::{Diagnostic, PendingHereDoc};
+use crate::context::{Diagnostic, DiagnosticDetail, PendingHereDoc};
 use crate::token::{RedirOp, RedirPrefix, TokenKind};
 use crate::word::{WordSyntax, unexpected, unquote_heredoc_delimiter};
 
@@ -49,7 +49,7 @@ pub trait RedirGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 raw,
                 op == RedirOp::DLessDash,
                 span,
-            )));
+            )?));
         }
         let is_close = raw == b"-" && !target.quoted;
         let is_dup = matches!(op, RedirOp::LessAmp | RedirOp::GreatAmp);
@@ -76,7 +76,19 @@ pub trait RedirGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     }
 
     /// Allocates a here-document, whose body starts on the next line.
-    fn queue_heredoc(&mut self, fd: RedirFd, raw: &[u8], strip_tabs: bool, span: Span) -> RedirId {
+    fn queue_heredoc(
+        &mut self,
+        fd: RedirFd,
+        raw: &[u8],
+        strip_tabs: bool,
+        span: Span,
+    ) -> Result<RedirId, Diagnostic> {
+        if !Self::Syntax::ZSH && self.heredocs().len() >= 16 {
+            return Err(
+                Diagnostic::new(span, "maximum here-document count exceeded")
+                    .with_detail(DiagnosticDetail::HereDocLimit),
+            );
+        }
         let rc_quotes = self.input().view.options.rc_quotes;
         let (mut delimiter, quoted) = unquote_heredoc_delimiter::<Self::Syntax>(raw, rc_quotes);
         let tabs = delimiter.as_bytes().iter().take_while(|&&b| b == b'\t');
@@ -96,7 +108,7 @@ pub trait RedirGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
             quoted,
             strip_tabs,
         });
-        redir_id
+        Ok(redir_id)
     }
 
     /// Parses the redirections after a compound command.

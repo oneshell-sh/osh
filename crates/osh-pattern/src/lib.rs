@@ -517,6 +517,7 @@ mod tests {
 
         let dis_star = PatternCompileFlags {
             disabled_mask: pattern_disable::mask_from_bytes([b"*".as_slice()]),
+            ..PatternCompileFlags::default()
         };
         let p_star = compile_pattern_bytes_full(
             b"f*g",
@@ -529,6 +530,7 @@ mod tests {
 
         let dis_ksh = PatternCompileFlags {
             disabled_mask: pattern_disable::mask_from_bytes([b"@(".as_slice()]),
+            ..PatternCompileFlags::default()
         };
         let p_ksh = compile_pattern_bytes_full(
             b"@(panic|scramble)",

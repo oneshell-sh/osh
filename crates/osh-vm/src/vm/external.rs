@@ -13,6 +13,9 @@ use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 use crate::vm::traps::poll_signal_traps_after_fg_child;
 
 fn is_exec_file<W: OsWorld>(world: &W, path: &NulFreeBytes) -> bool {
+    if world.spawn_validates_program() {
+        return osh_sys::eaccess_exec(path);
+    }
     world
         .stat(path)
         .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
@@ -49,12 +52,17 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_some_and(|f| matches!(f.kind, ScopeKind::TempEnv) && f.find_slot(ps).is_some())
     });
     let sym = (!has_slash && !path_in_temp_env).then(|| ctx.state.intern(cmd));
+    let checkhash = ctx.state.policy.dialect == DialectId::Bash
+        && ctx.state.get_bash_shopt("checkhash") == Some(true);
     if let Some(s) = sym
-        && let Some(cached) = ctx.state.path_cache.get(&s)
-        && is_exec_file(ctx.world, cached)
+        && let Some(cached) = ctx.state.path_cache.get(&s).cloned()
     {
-        *ctx.state.path_hits.entry(s).or_insert(0) += 1;
-        return Some(cached.clone());
+        if !checkhash || is_exec_file(ctx.world, &cached) {
+            *ctx.state.path_hits.entry(s).or_insert(0) += 1;
+            return Some(cached);
+        }
+        ctx.state.path_cache.remove(&s);
+        ctx.state.path_hits.remove(&s);
     }
 
     let path_val = ctx
@@ -131,16 +139,16 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(found) = resolve_command_path(ctx, cmd) {
         found
     } else {
-        if cmd != b"command_not_found_handler"
-            && let Some(sym) = ctx.state.interner.lookup(b"command_not_found_handler")
+        let cnf_name: &[u8] = if ctx.state.policy.dialect == DialectId::Bash {
+            b"command_not_found_handle"
+        } else {
+            b"command_not_found_handler"
+        };
+        if cmd != cnf_name
+            && let Some(sym) = ctx.state.interner.lookup(cnf_name)
             && ctx.state.functions.contains(sym)
         {
-            return ctx.host.call_function(
-                ctx.state,
-                ctx.world,
-                b"command_not_found_handler",
-                argv,
-            );
+            return ctx.host.call_function(ctx.state, ctx.world, cnf_name, argv);
         }
         let error = LaunchError::unresolved(ctx.state.policy.dialect, cmd);
         return Ok(error.report(ctx.state, ctx.world, cmd, None));
@@ -151,8 +159,19 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
-    let (argv0_env, custom_envp) =
+    let (argv0_env, mut custom_envp) =
         crate::vm::unwind::prepare_child_env_and_argv0(ctx.state, &base_envp, ctx.vm.in_tail_exec);
+    if ctx.state.policy.dialect == DialectId::Bash
+        && let Ok(under) =
+            NulFreeBytes::new([b"_=".as_slice(), program.as_bytes()].concat().as_slice())
+    {
+        let owned = custom_envp.get_or_insert_with(|| base_envp.to_vec());
+        if let Some(slot) = owned.iter_mut().find(|e| e.as_bytes().starts_with(b"_=")) {
+            *slot = under;
+        } else {
+            owned.push(under);
+        }
+    }
     let envp: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
     let first_arg =
         argv0_env.or_else(|| login_dash.then(|| SmallBytes::from([b"-", cmd].concat())));
@@ -216,7 +235,12 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 return finish_spawned_child(ctx, &mut fg, pid, argv);
             }
-            Ok(report_launch_failure(ctx, cmd, &spec.program, err))
+            let err_cmd = if !has_slash && err.is_not_found() {
+                spec.program.as_bytes()
+            } else {
+                cmd
+            };
+            Ok(report_launch_failure(ctx, err_cmd, &spec.program, err))
         }
     }
 }

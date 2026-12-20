@@ -9,22 +9,94 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Controls whether string length, indexing, slicing, case conversion, and quoting
-/// operate on UTF-8 scalar values or single bytes (per `MULTIBYTE` + `LC_ALL`/`LC_CTYPE`/`LANG`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+/// operate on single bytes, UTF-8 scalar values, or a non-UTF-8 multibyte `LC_CTYPE` encoding.
+#[derive(Clone, Debug)]
 pub(crate) enum StrIndexing {
     Bytes,
     Utf8Chars,
+    Multibyte(std::sync::Arc<osh_sys::CtypeLocale>),
 }
 
 impl StrIndexing {
     #[inline]
-    pub(crate) const fn is_utf8(self) -> bool {
+    pub(crate) const fn is_utf8(&self) -> bool {
         matches!(self, Self::Utf8Chars)
+    }
+
+    /// Returns the byte length (`>= 1`) of the first character in non-empty `bytes`.
+    pub(crate) fn first_char_len(&self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        match self {
+            Self::Bytes => 1,
+            Self::Utf8Chars => {
+                if bytes[0] < 0x80 {
+                    1
+                } else {
+                    decode_first_utf8_char(bytes).map_or(1, char::len_utf8)
+                }
+            }
+            Self::Multibyte(loc) => loc.char_len(bytes).max(1),
+        }
+    }
+
+    /// Returns byte offsets `[0, ..., bytes.len()]` for every character boundary in `bytes`.
+    pub(crate) fn char_boundaries(&self, bytes: &[u8]) -> Vec<usize> {
+        match self {
+            Self::Bytes => (0..=bytes.len()).collect(),
+            Self::Utf8Chars => utf8_char_boundaries(bytes),
+            Self::Multibyte(loc) => multibyte_char_boundaries(loc, bytes),
+        }
+    }
+
+    /// Returns character-boundary offsets `[0, ..., bytes.len()]` for slicing, or `None` when
+    /// raw byte offsets should be used (`Bytes` or invalid UTF-8 under `Utf8Chars`).
+    pub(crate) fn char_offsets(&self, bytes: &[u8]) -> Option<Vec<usize>> {
+        match self {
+            Self::Bytes => None,
+            Self::Utf8Chars => {
+                let text = std::str::from_utf8(bytes).ok()?;
+                let mut out: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                out.push(text.len());
+                Some(out)
+            }
+            Self::Multibyte(loc) => Some(multibyte_char_boundaries(loc, bytes)),
+        }
+    }
+
+    /// Counts characters in `bytes` (`Bytes` and invalid UTF-8 fall back to byte length).
+    pub(crate) fn char_count(&self, bytes: &[u8]) -> usize {
+        match self {
+            Self::Bytes => bytes.len(),
+            Self::Utf8Chars => {
+                std::str::from_utf8(bytes).map_or_else(|_| bytes.len(), |t| t.chars().count())
+            }
+            Self::Multibyte(loc) => {
+                let mut count = 0usize;
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    i += loc.char_len(&bytes[i..]).max(1);
+                    count += 1;
+                }
+                count
+            }
+        }
     }
 }
 
-/// Returns [`StrIndexing::Utf8Chars`] when `MULTIBYTE` is enabled and the active locale
-/// (`LC_ALL` > `LC_CTYPE` > `LANG`) uses UTF-8; otherwise [`StrIndexing::Bytes`].
+fn multibyte_char_boundaries(loc: &osh_sys::CtypeLocale, bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(i);
+        i += loc.char_len(&bytes[i..]).max(1);
+    }
+    out.push(bytes.len());
+    out
+}
+
+/// Returns [`StrIndexing`] for the active `MULTIBYTE` option and `LC_ALL` > `LC_CTYPE` > `LANG`.
 pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> StrIndexing {
@@ -32,7 +104,20 @@ pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
         return StrIndexing::Bytes;
     }
     if ctx.state.is_utf8_locale() {
+        return StrIndexing::Utf8Chars;
+    }
+    let Some(lc_ctype) = effective_lc_ctype(ctx.state) else {
+        return StrIndexing::Bytes;
+    };
+    let raw = lc_ctype.as_bytes();
+    if raw.is_empty() || raw == b"C" || raw == b"POSIX" {
+        return StrIndexing::Bytes;
+    }
+    let loc = osh_sys::CtypeLocale::from_name(true, Some(raw));
+    if loc.is_utf8() {
         StrIndexing::Utf8Chars
+    } else if loc.is_multibyte_non_utf8() {
+        StrIndexing::Multibyte(std::sync::Arc::new(loc))
     } else {
         StrIndexing::Bytes
     }
@@ -49,6 +134,53 @@ pub(crate) fn effective_lc_collate(state: &ShellState) -> Option<SmallBytes> {
         }
     }
     None
+}
+
+/// Resolves the effective `LC_CTYPE` locale name from shell state (`LC_ALL` > `LC_CTYPE` > `LANG`).
+#[must_use]
+pub(crate) fn effective_lc_ctype(state: &ShellState) -> Option<SmallBytes> {
+    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
+        if let Some(raw) = lookup_nonempty_locale_var(state, name) {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+/// Expands a deferred [`osh_hir::WordPart::UnicodeEscape`] according to the active locale.
+pub(crate) fn expand_unicode_escape<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    ch: char,
+) -> Result<crate::expand::WordFragment, crate::error::VmError> {
+    if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+        if !ctx.state.is_utf8_locale() {
+            return Err(crate::error::VmError::Runtime(
+                "character not in range".to_owned(),
+            ));
+        }
+        let mut buf = [0u8; 4];
+        return Ok(crate::expand::WordFragment::Single(vec![
+            crate::expand::Segment {
+                bytes: SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()),
+                quoted: true,
+                split_eligible: false,
+                glob_eligible: false,
+            },
+        ]));
+    }
+    let lc_ctype = effective_lc_ctype(ctx.state);
+    let bytes = osh_sys::encode_unicode_for_locale(
+        u32::from(ch),
+        lc_ctype.as_ref().map(SmallBytes::as_bytes),
+    );
+    Ok(crate::expand::WordFragment::Single(vec![
+        crate::expand::Segment {
+            bytes: SmallBytes::from(bytes),
+            quoted: true,
+            split_eligible: false,
+            glob_eligible: false,
+        },
+    ]))
 }
 
 /// Decodes the first valid UTF-8 scalar value at the start of `bytes`, ignoring any trailing invalid bytes.
@@ -110,5 +242,92 @@ fn lookup_nonempty_locale_var(state: &ShellState, name: &[u8]) -> Option<SmallBy
         None
     } else {
         Some(scalar)
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Utf8SplitState {
+    Start,
+    InField,
+    AfterSpace,
+    AfterDelimiter,
+}
+
+#[inline]
+fn next_utf8_unit(bytes: &[u8], i: usize) -> usize {
+    if bytes[i] < 0x80 {
+        1
+    } else {
+        decode_first_utf8_char(&bytes[i..]).map_or(1, char::len_utf8)
+    }
+}
+
+pub(crate) fn split_field_by_ifs_utf8(
+    field: Vec<crate::expand::Segment>,
+    ifs_bytes: &[u8],
+    out: &mut Vec<Vec<crate::expand::Segment>>,
+) {
+    let mut ifs_chars: Vec<&[u8]> = Vec::new();
+    let mut j = 0usize;
+    while j < ifs_bytes.len() {
+        let step = next_utf8_unit(ifs_bytes, j);
+        let ch = &ifs_bytes[j..j + step];
+        if !ifs_chars.contains(&ch) {
+            ifs_chars.push(ch);
+        }
+        j += step;
+    }
+
+    let mut cur: Vec<crate::expand::Segment> = Vec::new();
+    let mut state = Utf8SplitState::Start;
+
+    for seg in field {
+        if !seg.split_eligible {
+            state = Utf8SplitState::InField;
+            cur.push(seg);
+            continue;
+        }
+        let bytes = seg.bytes.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let step = next_utf8_unit(bytes, i);
+            let ch = &bytes[i..i + step];
+            let is_ifs = ifs_chars.contains(&ch);
+            let is_ws = is_ifs && step == 1 && matches!(ch[0], b' ' | b'\t' | b'\n');
+            if is_ws {
+                if state == Utf8SplitState::InField {
+                    out.push(std::mem::take(&mut cur));
+                    state = Utf8SplitState::AfterSpace;
+                }
+                i += step;
+            } else if is_ifs {
+                if state != Utf8SplitState::AfterSpace {
+                    out.push(std::mem::take(&mut cur));
+                }
+                state = Utf8SplitState::AfterDelimiter;
+                i += step;
+            } else {
+                let start = i;
+                i += step;
+                while i < bytes.len() {
+                    let s2 = next_utf8_unit(bytes, i);
+                    if ifs_chars.contains(&&bytes[i..i + s2]) {
+                        break;
+                    }
+                    i += s2;
+                }
+                cur.push(crate::expand::Segment {
+                    bytes: seg.bytes.slice(start..i),
+                    quoted: false,
+                    split_eligible: false,
+                    glob_eligible: seg.glob_eligible,
+                });
+                state = Utf8SplitState::InField;
+            }
+        }
+    }
+
+    if state == Utf8SplitState::InField {
+        out.push(cur);
     }
 }

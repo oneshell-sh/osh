@@ -144,6 +144,10 @@ fn builtin_hash_bash<W: OsWorld>(
             _ => return Ok(fp.bad_option(state, world, "hash", c)),
         }
     }
+    if !state.get_bash_option("hashall").unwrap_or(true) {
+        write_builtin_stderr(state, world, "hash", "hashing disabled");
+        return Ok(ExitStatus::FAILURE);
+    }
     if clear_table {
         state.path_cache.clear();
         state.path_hits.clear();
@@ -152,6 +156,10 @@ fn builtin_hash_bash<W: OsWorld>(
     if rest.is_empty() {
         if clear_table && !list_reusable {
             return Ok(ExitStatus::SUCCESS);
+        }
+        if delete_mode {
+            write_builtin_stderr(state, world, "hash", "-d: option requires an argument");
+            return Ok(ExitStatus::FAILURE);
         }
         if print_targets {
             write_builtin_stderr(state, world, "hash", "-t: option requires an argument");
@@ -172,13 +180,19 @@ fn builtin_hash_bash<W: OsWorld>(
             }
             return Ok(ExitStatus::SUCCESS);
         }
-        items.sort_unstable_by_key(|&(_, name, path)| {
-            if list_reusable {
-                (name, path)
-            } else {
-                (path, name)
-            }
-        });
+        if list_reusable {
+            items.sort_unstable_by_key(|&(_, name, path)| (name, path));
+        } else {
+            let mask = (osh_state::bash_hash::effective_buckets(
+                osh_state::bash_hash::FILENAME_HASH_BUCKETS,
+                items.len(),
+            ) - 1) as u32;
+            items.sort_unstable_by(|&(_, na, _), &(_, nb, _)| {
+                let ba = osh_state::bash_hash::hash_string(na) & mask;
+                let bb = osh_state::bash_hash::hash_string(nb) & mask;
+                ba.cmp(&bb).then_with(|| na.cmp(nb))
+            });
+        }
         let mut out = Vec::new();
         if !list_reusable {
             out.extend_from_slice(b"hits\tcommand\n");
@@ -224,12 +238,20 @@ fn builtin_hash_bash<W: OsWorld>(
             if let Some(sym) = state.interner.lookup(name)
                 && let Some(path) = state.path_cache.get(&sym)
             {
-                if rest.len() > 1 {
+                if list_reusable {
+                    out.extend_from_slice(b"builtin hash -p ");
+                    out.extend_from_slice(path.as_bytes());
+                    out.push(b' ');
                     out.extend_from_slice(name);
-                    out.push(b'\t');
+                    out.push(b'\n');
+                } else {
+                    if rest.len() > 1 {
+                        out.extend_from_slice(name);
+                        out.push(b'\t');
+                    }
+                    out.extend_from_slice(path.as_bytes());
+                    out.push(b'\n');
                 }
-                out.extend_from_slice(path.as_bytes());
-                out.push(b'\n');
             } else {
                 write_builtin_stderr(
                     state,
@@ -240,7 +262,43 @@ fn builtin_hash_bash<W: OsWorld>(
                 status = ExitStatus::FAILURE;
             }
         } else if let Some(ref p) = custom_path {
+            if state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+                if p.as_bytes().contains(&b'/') {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "hash",
+                        &format!("{}: restricted", String::from_utf8_lossy(p.as_bytes())),
+                    );
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
+                if let Some(resolved) = resolve_path_exec(state, world, p.as_bytes(), None) {
+                    let sym = state.intern(name);
+                    state.path_cache.insert(sym, resolved);
+                    state.path_hits.insert(sym, 0);
+                } else {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "hash",
+                        &format!("{}: not found", String::from_utf8_lossy(p.as_bytes())),
+                    );
+                    status = ExitStatus::FAILURE;
+                }
+                continue;
+            }
             if let Ok(nfb) = NulFreeBytes::new(p.as_bytes()) {
+                if world.stat(&nfb).is_ok_and(|m| m.is_dir) {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "hash",
+                        &format!("{}: Is a directory", String::from_utf8_lossy(p.as_bytes())),
+                    );
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
                 let sym = state.intern(name);
                 state.path_cache.insert(sym, nfb);
                 state.path_hits.insert(sym, 0);

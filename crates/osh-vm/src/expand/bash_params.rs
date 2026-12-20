@@ -55,7 +55,13 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> ParamVal {
     match name {
         b"LINENO" => return scalar(ctx.state.current_lineno),
-        b"RANDOM" => return scalar(ctx.vm.next_random()),
+        b"RANDOM" => {
+            return scalar(if ctx.state.policy.dialect == DialectId::Bash {
+                ctx.state.scopes.bash_rng.next_val()
+            } else {
+                ctx.vm.next_random()
+            });
+        }
         b"SECONDS" => return scalar(ctx.state.elapsed_seconds_f64() as i64),
         _ if ctx.state.policy.dialect != DialectId::Bash || !name.iter().all(is_name_byte) => {
             return ParamVal::Unset;
@@ -90,12 +96,23 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Array(groups.iter().map(text).collect())
         }
         b"DIRSTACK" => {
-            let current = ctx.world.getcwd();
-            let current = current.map(|dir| SmallBytes::from_slice(dir.as_bytes()));
+            let pwd = ctx
+                .state
+                .interner
+                .lookup(b"PWD")
+                .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+                .and_then(|slot| slot.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '));
+            let current = pwd.or_else(|| {
+                ctx.world
+                    .getcwd()
+                    .ok()
+                    .map(|dir| SmallBytes::from_slice(dir.as_bytes()))
+            });
             ParamVal::Array(
                 current
                     .into_iter()
-                    .chain(state.dir_stack.iter().cloned())
+                    .chain(state.dir_stack.iter().rev().cloned())
                     .collect(),
             )
         }

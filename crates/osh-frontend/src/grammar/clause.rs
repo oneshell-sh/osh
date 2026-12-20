@@ -8,9 +8,25 @@ use smallvec::SmallVec;
 
 use super::{Grammar, RedirGrammar};
 use crate::cond::parse_cond_expr;
-use crate::context::Diagnostic;
+use crate::context::{Diagnostic, DiagnosticDetail, DiagnosticKind};
 use crate::token::TokenKind;
 use crate::word::{WordSyntax, unexpected};
+
+fn with_open_command<T>(
+    res: Result<T, Diagnostic>,
+    keyword: &'static str,
+    start: Span,
+) -> Result<T, Diagnostic> {
+    res.map_err(|mut diag| {
+        if diag.kind == DiagnosticKind::AtEnd && matches!(diag.detail, DiagnosticDetail::None) {
+            diag.detail = DiagnosticDetail::OpenCommand {
+                keyword,
+                open_offset: start.start,
+            };
+        }
+        diag
+    })
+}
 
 /// Parsing of clauses, for every [`Grammar`].
 pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
@@ -27,8 +43,17 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         };
         let texts = Self::Syntax::SCAN.split_top_level(raw.as_bytes(), b';');
         if texts.len() != 3 {
-            let message = "expected 'for (( init; cond; step ))' with 3 clauses";
-            return Err(unexpected::<Self::Syntax>(&token, message));
+            let message = if texts.len() < 3 {
+                "syntax error: arithmetic expression required"
+            } else {
+                "syntax error: `;' unexpected"
+            };
+            let detail = if texts.len() < 3 {
+                DiagnosticDetail::ArithForRequired
+            } else {
+                DiagnosticDetail::ArithForSemiUnexpected
+            };
+            return Err(unexpected::<Self::Syntax>(&token, message).with_detail(detail));
         }
         let mut clauses = [None; 3];
         let mut rest = token.span.trim(2, 2);
@@ -106,7 +131,7 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         };
         let mut arms: Vec<CaseArm> = Vec::new();
         loop {
-            self.skip_newlines()?;
+            with_open_command(self.skip_newlines(), "case", start)?;
             let is_end = match self.lookahead() {
                 Some((token, _)) => token.is_keyword(end),
                 None => self.input().is_keyword_ahead(end),
@@ -120,13 +145,21 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 None => self.input().peek_raw().is_none(),
             };
             if is_text_end {
-                return Err(Diagnostic::at_end(start, "unterminated 'case' statement"));
+                let eof_span = self.input().current_span();
+                return Err(
+                    Diagnostic::at_end(eof_span, "unterminated 'case' statement").with_detail(
+                        DiagnosticDetail::OpenCommand {
+                            keyword: "case",
+                            open_offset: start.start,
+                        },
+                    ),
+                );
             }
             if self.has_peeked() {
                 let span = self.peek(true)?.span;
                 return Err(Diagnostic::new(span, "expected pattern in 'case' arm"));
             }
-            arms.push(self.parse_case_arm(end)?);
+            arms.push(with_open_command(self.parse_case_arm(end), "case", start)?);
         }
         let redirs = self.parse_trailing_redirs()?;
         let case = Stmt::Case {
@@ -188,9 +221,23 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     ///
     /// Returns a [`Diagnostic`] if a command is malformed or the `)` is missing.
     fn finish_subshell(&mut self, start: Span) -> Result<StmtId, Diagnostic> {
-        let body = self.parse_compound_list(|token| token.kind == TokenKind::RParen)?;
-        let close = self.next_tok(true)?;
+        let body = with_open_command(
+            self.parse_compound_list(|token| token.kind == TokenKind::RParen),
+            "(",
+            start,
+        )?;
+        let close = with_open_command(self.next_tok(true), "(", start)?;
         if close.kind != TokenKind::RParen {
+            if close.kind == TokenKind::Eof {
+                return Err(
+                    Diagnostic::at_end(close.span, "expected ')' closing subshell").with_detail(
+                        DiagnosticDetail::OpenCommand {
+                            keyword: "(",
+                            open_offset: start.start,
+                        },
+                    ),
+                );
+            }
             return Err(unexpected::<Self::Syntax>(
                 &close,
                 "expected ')' closing subshell",
@@ -249,7 +296,12 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 source_text,
             },
         };
-        Ok(self.unit().alloc_stmt(definition, start))
+        let def_span = if Self::Syntax::ZSH {
+            start
+        } else {
+            Span::new(start.source, start.start, body_span.end.max(start.end))
+        };
+        Ok(self.unit().alloc_stmt(definition, def_span))
     }
 
     /// Applies `redirs`, if there are any, to `body`.

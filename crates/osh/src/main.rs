@@ -41,6 +41,12 @@ impl RcStage {
 }
 
 fn main() {
+    osh_sys::register_bash_strmatch(osh_builtins::bash_strmatch);
+    osh_builtins::modules::register_bash_hist_expander(|line, history, cwd, hc| {
+        osh_zle::history_expand::expand_bash_history_line_mut(line, history, cwd, hc)
+            .map(|r| (r.line, r.expanded, r.print_only))
+            .map_err(|e| e.message)
+    });
     let config = match parse_args(std::env::args_os()) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -104,6 +110,11 @@ fn main() {
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
     let is_zsh = session_dialect == osh_core::DialectId::Zsh;
+    let is_bash = session_dialect == osh_core::DialectId::Bash;
+    let mut env_shellopts: Option<Vec<u8>> = None;
+    let mut env_bashopts: Option<Vec<u8>> = None;
+    let mut env_bash_argv0: Option<Vec<u8>> = None;
+    let mut env_bash_funcs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     {
         let env_count = os_environ_count();
         session.state.import_env_bulk(env_count, |insert| {
@@ -112,6 +123,21 @@ fn main() {
             visit_os_environ(|kb, vb| {
                 if kb.is_empty() {
                     return;
+                }
+                if is_bash
+                    && let Some(rest) = kb.strip_prefix(b"BASH_FUNC_")
+                    && let Some(name) = rest.strip_suffix(b"%%")
+                {
+                    env_bash_funcs.push((name.to_vec(), vb.to_vec()));
+                    return;
+                }
+                if is_bash {
+                    match kb {
+                        b"SHELLOPTS" => env_shellopts = Some(vb.to_vec()),
+                        b"BASHOPTS" => env_bashopts = Some(vb.to_vec()),
+                        b"BASH_ARGV0" => env_bash_argv0 = Some(vb.to_vec()),
+                        _ => {}
+                    }
                 }
                 if kb == b"PWD" {
                     saw_pwd = true;
@@ -147,8 +173,48 @@ fn main() {
             session.init_interactive_signals();
             session.init_terminal_size();
         }
+        let implicit_cmd_arg0 =
+            matches!(config.mode, RunMode::Command(_)) && config.arg0 == config.raw_argv0;
+        let effective_arg0 = if is_bash
+            && implicit_cmd_arg0
+            && let Some(ref a0) = env_bash_argv0
+        {
+            osh_core::SmallBytes::from_slice(a0)
+        } else {
+            config.arg0
+        };
         session.set_raw_argv0(config.raw_argv0);
-        session.set_invocation_args(config.arg0, config.positional);
+        session.set_invocation_args(effective_arg0, config.positional);
+
+        if is_bash {
+            if interactive {
+                let _ = session.state.set_bash_option("history", true);
+                let _ = session.state.set_bash_option("histexpand", true);
+            }
+            if config.restricted {
+                session.state.set_bash_restricted(true);
+            }
+            if config.login {
+                session.state.set_bash_login(true);
+            }
+            if let Some(ref raw) = env_shellopts {
+                for name in raw.split(|&b| b == b':') {
+                    if let Ok(s) = std::str::from_utf8(name) {
+                        let _ = session.state.set_bash_option(s, true);
+                    }
+                }
+            }
+            if let Some(ref raw) = env_bashopts {
+                for name in raw.split(|&b| b == b':') {
+                    if let Ok(s) = std::str::from_utf8(name) {
+                        let _ = session.state.set_bash_shopt(s, true);
+                    }
+                }
+            }
+            for (name, body) in env_bash_funcs {
+                session.import_bash_func(&name, &body);
+            }
+        }
 
         if let Some(mode) = effective_emulate {
             session.state.emulate(mode, false);
@@ -156,18 +222,28 @@ fn main() {
         if config.no_rcs {
             let _ = session.state.set_zsh_option("rcs", false);
         }
+        if config.no_editing {
+            let _ = session.state.set_zsh_option("zle", false);
+        }
         let sh_letters = session
             .state
             .get_zsh_option("shoptionletters")
             .unwrap_or(config.dialect == osh_core::DialectId::Posix);
         for (flag, enable) in config.short_opts {
-            if let Some(opt_name) = osh_state::zsh_options::resolve_short_option(flag, sh_letters) {
+            if is_bash {
+                if let Some(opt_name) = ShellState::bash_option_for_letter(flag) {
+                    probe_tty_for_cli_monitor(&mut session, interactive, opt_name);
+                    let _ = session.state.set_bash_option(opt_name, enable);
+                }
+            } else if let Some(opt_name) =
+                osh_state::zsh_options::resolve_short_option(flag, sh_letters)
+            {
                 probe_tty_for_cli_monitor(&mut session, interactive, opt_name);
                 let _ = session.state.set_zsh_option(opt_name, enable);
             }
         }
         for (opt_name, enable) in config.named_opts {
-            if config.dialect == osh_core::DialectId::Bash {
+            if is_bash {
                 probe_tty_for_cli_monitor(&mut session, interactive, &opt_name);
                 if !session.state.set_bash_option(&opt_name, enable) {
                     let _ = writeln!(
@@ -187,22 +263,49 @@ fn main() {
             }
         }
         for (opt_name, enable) in config.bash_shopts {
-            if let Err(err) = session.state.set_bash_shopt(&opt_name, enable) {
-                let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
+            if session.state.set_bash_shopt(&opt_name, enable).is_err() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{}: line 0: {}: invalid shell option name",
+                    session.prog_basename(),
+                    opt_name
+                );
                 process::exit(ExitStatus::MISUSE.code());
             }
         }
 
-        for stage in [
-            RcStage::Zshenv,
-            RcStage::Zprofile,
-            RcStage::Zshrc,
-            RcStage::Zlogin,
-        ] {
-            if session.should_exit() {
-                break;
+        if is_bash
+            && !interactive
+            && !config.login
+            && !config.restricted
+            && !session.state.extra_option("posix", false)
+            && let Some(bash_env) = lookup_non_empty_var(&session.state, b"BASH_ENV")
+        {
+            session.source_rc_if_exists(&bash_env);
+        }
+
+        if is_bash {
+            if config.login && !config.no_profile {
+                source_bash_login_profiles(&mut session);
+            } else if !config.login && interactive && !config.no_rcs {
+                if let Some(ref init_file) = config.init_file {
+                    session.source_rc_if_exists(init_file.as_bytes());
+                } else if let Some(home) = lookup_non_empty_var(&session.state, b"HOME") {
+                    session.source_rc_if_exists(&join_rc(&home, b".bashrc"));
+                }
             }
-            source_rc_stage(&mut session, stage, skip_zsh_rcs, config.login, interactive);
+        } else {
+            for stage in [
+                RcStage::Zshenv,
+                RcStage::Zprofile,
+                RcStage::Zshrc,
+                RcStage::Zlogin,
+            ] {
+                if session.should_exit() {
+                    break;
+                }
+                source_rc_stage(&mut session, stage, skip_zsh_rcs, config.login, interactive);
+            }
         }
     }
 
@@ -212,9 +315,13 @@ fn main() {
                 session.state.command_source = CommandSource::Argument;
                 session.eval_command_string(cmd.as_bytes())
             }
+            RunMode::Script(path) if is_bash && config.pretty_print => {
+                session.pretty_print_file(path.as_bytes())
+            }
             RunMode::Script(path) => session.run_file(path.as_bytes()),
             RunMode::Stdin
                 if interactive
+                    && !config.no_editing
                     && session.world.isatty(Fd::STDIN)
                     && session.state.get_zsh_option("zle").unwrap_or(true) =>
             {
@@ -229,13 +336,22 @@ fn main() {
     }
 
     let exit_status = session.state.last_status;
-    source_rc_stage(
-        &mut session,
-        RcStage::Zlogout,
-        skip_zsh_rcs,
-        config.login,
-        interactive,
-    );
+    if is_bash {
+        if config.login
+            && !config.no_rcs
+            && let Some(home) = lookup_non_empty_var(&session.state, b"HOME")
+        {
+            session.source_rc_if_exists(&join_rc(&home, b".bash_logout"));
+        }
+    } else {
+        source_rc_stage(
+            &mut session,
+            RcStage::Zlogout,
+            skip_zsh_rcs,
+            config.login,
+            interactive,
+        );
+    }
     session.state.last_status = exit_status;
 
     let final_status = session.run_exit_traps();
@@ -260,6 +376,29 @@ fn probe_tty_for_cli_monitor(session: &mut ShellSession<UnixWorld>, interactive:
             || session.world.isatty(Fd::STDERR)
             || std::fs::File::open("/dev/tty").is_ok(),
     );
+}
+
+fn source_bash_login_profiles(session: &mut ShellSession<UnixWorld>) {
+    session.source_rc_if_exists(b"/etc/profile");
+    if session.should_exit() {
+        return;
+    }
+    let Some(home) = lookup_non_empty_var(&session.state, b"HOME") else {
+        return;
+    };
+    for candidate in [
+        b".bash_profile".as_slice(),
+        b".bash_login".as_slice(),
+        b".profile".as_slice(),
+    ] {
+        let path = join_rc(&home, candidate);
+        if let Ok(nfb) = NulFreeBytes::new(path.as_slice())
+            && session.world.stat(&nfb).is_ok_and(|m| !m.is_dir)
+        {
+            session.source_rc_if_exists(&path);
+            break;
+        }
+    }
 }
 
 fn source_rc_stage(

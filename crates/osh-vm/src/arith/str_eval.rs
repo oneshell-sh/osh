@@ -174,6 +174,43 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Int(0));
     }
     let dialect = ctx.state.policy.dialect;
+    if dialect == DialectId::Bash && raw.contains(&b'[') {
+        let key_base = ctx.state.scopes.bash_arith_keys.len();
+        let prep_res = crate::arith::bash_dynamic::preprocess_bash_arith_str(ctx, raw);
+        let res = match prep_res {
+            Ok(eff) => eval_arith_str_strict_preprocessed(ctx, &eff, depth),
+            Err(err) => Err(err),
+        };
+        let res = match res {
+            Err(VmError::Arith(mut msg)) if ctx.state.scopes.bash_arith_keys.len() > key_base => {
+                for (offset, key) in ctx.state.scopes.bash_arith_keys[key_base..]
+                    .iter()
+                    .enumerate()
+                {
+                    let pat = format!("__oshk_{}", key_base + offset);
+                    if msg.contains(&pat) {
+                        msg = msg.replace(&pat, &String::from_utf8_lossy(key.as_bytes()));
+                    }
+                }
+                Err(VmError::Arith(msg))
+            }
+            other => other,
+        };
+        ctx.state.scopes.bash_arith_keys.truncate(key_base);
+        return res;
+    }
+    eval_arith_str_strict_preprocessed(ctx, raw, depth)
+}
+
+pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    eff_raw: &[u8],
+    depth: u8,
+) -> Result<ArithVal, VmError> {
+    if eff_raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(ArithVal::Int(0));
+    }
+    let dialect = ctx.state.policy.dialect;
     if dialect == DialectId::Zsh
         && (depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH)
     {
@@ -182,11 +219,11 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Err(VmError::Arith(format!(
             "bad math expression: {}",
-            String::from_utf8_lossy(raw)
+            String::from_utf8_lossy(eff_raw)
         )));
     };
     let opts = ctx.state.syntax;
-    let (unit, aid) = match (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, raw) {
+    let (unit, aid) = match (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, eff_raw) {
         Ok(parsed) => parsed,
         Err(msg) => return Err(syntax_error(ctx.state, &msg)),
     };

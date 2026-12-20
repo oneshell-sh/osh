@@ -68,14 +68,20 @@ impl ShellInput<'_, '_, '_> {
             return false;
         }
         *quoted = true;
-        self.copy(2, out);
+        self.copy(1, out);
+        let esc = self.mb_char_len().max(1);
+        self.copy(esc, out);
         true
     }
 
     fn scan_single_quoted(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let options = self.view.options;
         self.copy(1, out);
-        while let Some(b) = self.bump_raw() {
+        loop {
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
+            let Some(b) = self.bump_raw() else { break };
             if options.csh_junkie_quotes {
                 if b == b'\\' && self.peek_raw() == Some(b'\n') {
                     self.copy(1, out);
@@ -101,6 +107,9 @@ impl ShellInput<'_, '_, '_> {
         self.copy(1, out);
         loop {
             self.copy_plain(out);
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
             let Some(b) = self.peek_raw() else { break };
             match b {
                 b'"' => {
@@ -131,7 +140,11 @@ impl ShellInput<'_, '_, '_> {
         message: &'static str,
     ) -> Result<(), Diagnostic> {
         self.copy(1, out);
-        while let Some(b) = self.bump_raw() {
+        loop {
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
+            let Some(b) = self.bump_raw() else { break };
             if b == b'\\'
                 && delim == b'`'
                 && self.peek_raw() == Some(b'\n')
@@ -145,7 +158,8 @@ impl ShellInput<'_, '_, '_> {
                 return Ok(());
             }
             if b == b'\\' {
-                self.copy(1, out);
+                let esc = self.mb_char_len().max(1);
+                self.copy(esc, out);
             }
         }
         Err(self.unclosed(mark, delim, message))
@@ -224,11 +238,12 @@ impl ShellInput<'_, '_, '_> {
             self.peek_raw_n(1),
             Some(b' ' | b'\t' | b'\n' | b'\r' | b'|')
         );
-        let inner = match within {
-            _ if is_command => Within::Plain,
-            Within::Double => Within::DoubleParam,
-            other => other,
-        };
+        let posix = !self.is_zsh()
+            && (self.view.options.dialect == osh_core::DialectId::Posix
+                || self.view.options.posix_aliases);
+        let inner = crate::scan::param_inner_within(self.is_zsh(), within, posix, |n| {
+            self.peek_raw_n(1 + n)
+        });
         let nested = is_command || (self.is_zsh() && inner == Within::Plain);
         let message = if self.is_zsh() {
             "closing brace expected"
@@ -236,7 +251,99 @@ impl ShellInput<'_, '_, '_> {
             "unterminated '${...}' parameter expansion"
         };
         self.copy(1, out);
+        if !self.is_zsh() && is_command {
+            return self.scan_command_brace(out, mark, message);
+        }
         self.scan_group(out, mark, *b"{}", inner, nested, message)
+    }
+
+    fn scan_command_brace(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: Mark,
+        message: &'static str,
+    ) -> Result<(), Diagnostic> {
+        let mut tracker = CaseParenTracker::new();
+        if self.peek_raw() == Some(b'|') {
+            self.copy(1, out);
+        }
+        loop {
+            if let Some(lead) = self.copy_multibyte(out) {
+                tracker.on_word_byte(lead);
+                continue;
+            }
+            let Some(b) = self.peek_raw() else { break };
+            if let Some(added) = self.scan_atom(out, &mut false, mark)? {
+                if added {
+                    tracker.on_opaque_part();
+                }
+                continue;
+            }
+            match b {
+                b'#' if tracker.is_between_words() => {
+                    while self.peek_raw().is_some_and(|c| c != b'\n') {
+                        self.copy(1, out);
+                    }
+                    continue;
+                }
+                b'<' if self.peek_raw_n(1) == Some(b'<') => {
+                    tracker.on_whitespace();
+                    let len = tracker.heredocs.operator_len(|n| self.peek_raw_n(n));
+                    self.copy(len, out);
+                    continue;
+                }
+                b' ' | b'\t' | b'\r' => tracker.on_whitespace(),
+                b'\n' => {
+                    tracker.on_newline();
+                    self.copy(1, out);
+                    let scan = tracker
+                        .heredocs
+                        .bodies_scan(self.is_zsh(), |n| self.peek_raw_n(n));
+                    self.copy(scan.len, out);
+                    continue;
+                }
+                b';' => {
+                    if tracker.on_semi(self.peek_raw_n(1)) {
+                        self.copy(1, out);
+                        if self.starts_with(b";&") {
+                            self.copy(1, out);
+                        }
+                    }
+                }
+                b'&' | b'|' => tracker.on_amp_or_pipe_byte(b),
+                b'(' if tracker.is_at_command()
+                    && self.peek_raw_n(1) == Some(b'(')
+                    && self.is_arith_ahead(2) =>
+                {
+                    tracker.on_opaque_part();
+                    self.copy(2, out);
+                    self.scan_arith(out, mark)?;
+                    out.extend_from_slice(b"))");
+                    continue;
+                }
+                b'(' => tracker.on_lparen(),
+                b')' => {
+                    let _ = tracker.on_rparen(self.peek_raw_n(1));
+                }
+                b'{' => {
+                    let _ = tracker.on_lbrace(self.peek_raw_n(1));
+                }
+                b'}' => {
+                    if tracker.on_rbrace() {
+                        self.copy(1, out);
+                        return Ok(());
+                    }
+                }
+                other => tracker.on_word_byte(other),
+            }
+            self.copy(1, out);
+        }
+        let span = if self.is_zsh() {
+            self.finish_span(mark)
+        } else {
+            self.cursor.span_from(self.cursor.pos())
+        };
+        Err(Diagnostic::unclosed(span, b'}', message))
     }
 
     /// Reads the rest of a group after its opener.
@@ -252,6 +359,9 @@ impl ShellInput<'_, '_, '_> {
         let mut depth = 1usize;
         loop {
             self.copy_plain(out);
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
             let Some(b) = self.peek_raw() else { break };
             if self
                 .scan_atom_within(out, &mut false, mark, within)?
@@ -300,7 +410,11 @@ impl ShellInput<'_, '_, '_> {
     /// Returns a [`Diagnostic`] if there is no `))`.
     pub fn scan_arith(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let mut depth = 0usize;
-        while let Some(b) = self.peek_raw() {
+        loop {
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
+            let Some(b) = self.peek_raw() else { break };
             if self.scan_atom(out, &mut false, mark)?.is_some() {
                 continue;
             }
@@ -335,10 +449,34 @@ impl ShellInput<'_, '_, '_> {
 
     fn scan_code(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let mut tracker = CaseParenTracker::new();
-        while let Some(b) = self.peek_raw() {
+        let expand_aliases = !self.is_zsh()
+            && self.view.options.posix_aliases
+            && self.view.options.alias_mode != osh_core::AliasMode::Disabled;
+        let mut allow_alias = expand_aliases;
+        loop {
+            if expand_aliases {
+                self.pop_exhausted_frames();
+                allow_alias |= self.take_ended_with_blank();
+                if allow_alias
+                    && tracker.is_between_words()
+                    && let Some((word, text, origin)) = self.peek_comsub_alias_ahead()
+                {
+                    let len = word.len();
+                    self.skip(len);
+                    self.push_alias(osh_core::SmallBytes::from(word), text, origin);
+                    continue;
+                }
+            }
+            if let Some(lead) = self.copy_multibyte(out) {
+                tracker.on_word_byte(lead);
+                allow_alias = false;
+                continue;
+            }
+            let Some(b) = self.peek_raw() else { break };
             if let Some(added) = self.scan_atom(out, &mut false, mark)? {
                 if added {
                     tracker.on_opaque_part();
+                    allow_alias = false;
                 }
                 continue;
             }
@@ -353,16 +491,34 @@ impl ShellInput<'_, '_, '_> {
                     tracker.on_whitespace();
                     let len = tracker.heredocs.operator_len(|n| self.peek_raw_n(n));
                     self.copy(len, out);
+                    allow_alias = false;
                     continue;
                 }
-                b' ' | b'\t' | b'\r' => tracker.on_whitespace(),
+                b' ' | b'\t' | b'\r' => {
+                    tracker.on_whitespace();
+                    allow_alias = expand_aliases && tracker.is_at_command();
+                }
                 b'\n' => {
                     tracker.on_newline();
                     self.copy(1, out);
-                    let len = tracker
+                    let body_start = self.cursor.pos();
+                    let scan = tracker
                         .heredocs
-                        .bodies_len(self.is_zsh(), |n| self.peek_raw_n(n));
-                    self.copy(len, out);
+                        .bodies_scan(self.is_zsh(), |n| self.peek_raw_n(n));
+                    self.copy(scan.len, out);
+                    if scan.skip_before_rparen > 0 {
+                        self.skip(scan.skip_before_rparen);
+                    }
+                    if let Some(delim) = scan.eof_delimited {
+                        let delim = osh_core::SmallBytes::from(delim);
+                        if scan.closed_by_rparen {
+                            self.cursor
+                                .set_open_heredoc_at(body_start, self.cursor.pos(), delim);
+                        } else {
+                            self.cursor.set_open_heredoc(body_start, delim);
+                        }
+                    }
+                    allow_alias = expand_aliases && tracker.is_at_command();
                     continue;
                 }
                 b';' => {
@@ -372,8 +528,12 @@ impl ShellInput<'_, '_, '_> {
                             self.copy(1, out);
                         }
                     }
+                    allow_alias = expand_aliases && tracker.is_at_command();
                 }
-                b'&' | b'|' => tracker.on_amp_or_pipe(),
+                b'&' | b'|' => {
+                    tracker.on_amp_or_pipe();
+                    allow_alias = expand_aliases && tracker.is_at_command();
+                }
                 b'(' if tracker.is_at_command()
                     && self.peek_raw_n(1) == Some(b'(')
                     && self.is_arith_ahead(2) =>
@@ -382,20 +542,88 @@ impl ShellInput<'_, '_, '_> {
                     self.copy(2, out);
                     self.scan_arith(out, mark)?;
                     out.extend_from_slice(b"))");
+                    allow_alias = false;
                     continue;
                 }
-                b'(' => tracker.on_lparen(),
+                b'(' => {
+                    tracker.on_lparen();
+                    allow_alias = expand_aliases && tracker.is_at_command();
+                }
                 b')' => {
                     if tracker.on_rparen(self.peek_raw_n(1)) {
+                        if !self.is_zsh() && tracker.heredocs.pending_len() > 0 {
+                            self.cursor.set_comsub_unterminated_heredoc(
+                                self.cursor.pos(),
+                                tracker.heredocs.pending_len(),
+                            );
+                        }
                         self.copy(1, out);
                         return Ok(());
                     }
+                    allow_alias = false;
                 }
-                other => tracker.on_word_byte(other),
+                other => {
+                    tracker.on_word_byte(other);
+                    allow_alias = false;
+                }
             }
             self.copy(1, out);
         }
-        Err(self.unclosed(mark, b')', "unterminated parenthesized substitution"))
+        let span = if self.is_zsh() {
+            self.finish_span(mark)
+        } else {
+            self.cursor.span_from(self.cursor.pos())
+        };
+        Err(Diagnostic::unclosed(
+            span,
+            b')',
+            "unterminated parenthesized substitution",
+        ))
+    }
+
+    fn peek_comsub_alias_ahead(&self) -> Option<(Vec<u8>, Vec<u8>, osh_core::Span)> {
+        let mut word = Vec::new();
+        let mut i = 0;
+        while let Some(b) = self.peek_raw_n(i) {
+            if crate::scan::is_meta(b) {
+                break;
+            }
+            if matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'`') {
+                return None;
+            }
+            word.push(b);
+            i += 1;
+        }
+        if word.is_empty()
+            || matches!(
+                word.as_slice(),
+                b"!" | b"{"
+                    | b"}"
+                    | b"case"
+                    | b"do"
+                    | b"done"
+                    | b"elif"
+                    | b"else"
+                    | b"esac"
+                    | b"fi"
+                    | b"for"
+                    | b"if"
+                    | b"in"
+                    | b"then"
+                    | b"until"
+                    | b"while"
+                    | b"[["
+                    | b"]]"
+                    | b"coproc"
+                    | b"function"
+                    | b"select"
+                    | b"time"
+            )
+        {
+            return None;
+        }
+        let text = self.lookup_alias(&word, true)?.to_vec();
+        Some((word, text, self.current_span()))
     }
 
     /// Reads what can follow a `$` in Zsh without braces: operators, a name and its subscripts.

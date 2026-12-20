@@ -1,12 +1,13 @@
 //! Interactive foreground job-control coordinator (`FgJobControl`) and asynchronous
 //! background job / multi-stage pipeline launcher (`exec_async`).
 
-use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, JobId, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{HotOptions, JobEntry, JobState, ShellState};
-use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, write_all_fd};
+use osh_sys::{ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, write_all_fd};
 
-use super::{close_all_pipes, finish_child_and_exit, wait_pid_blocking};
+use super::{close_all_pipes, exec_pipeline_stage_stmt, finish_child_and_exit, wait_pid_blocking};
 use crate::error::VmError;
 use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
@@ -140,7 +141,15 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
     disown: bool,
 ) -> Result<ExitStatus, VmError> {
     let monitor = ctx.state.hot_opt(HotOptions::MONITOR);
-    let cmd_text = SmallBytes::from(format_zsh_stmt(unit, stmt, &ctx.state.interner));
+    let cmd_text = if ctx.state.policy.dialect == DialectId::Bash {
+        SmallBytes::from(format_bash_command(
+            unit,
+            CommandPart::Whole(stmt),
+            &ctx.state.interner,
+        ))
+    } else {
+        SmallBytes::from(format_zsh_stmt(unit, stmt, &ctx.state.interner))
+    };
 
     if let Some((
         Stmt::Pipeline {
@@ -155,6 +164,9 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
         return exec_async_pipeline(ctx, unit, stages, pipe_stderr, disown, monitor, cmd_text);
     }
 
+    let redirect_stdin_devnull =
+        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.state.stdin_from_pipeline;
+
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             if monitor {
@@ -163,6 +175,9 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.state.reset_subshell_exit_traps();
+            if redirect_stdin_devnull {
+                redirect_stdin_to_devnull(ctx.world);
+            }
             enter_child(ctx.state, unit, stmt);
             if matches!(unit.stmt(stmt), Some((Stmt::Simple(_), _))) {
                 ctx.vm.direct_exec_in_child = true;
@@ -218,6 +233,8 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             .push(pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?);
     }
 
+    let redirect_stdin_devnull =
+        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.state.stdin_from_pipeline;
     let mut job_pgid: Option<Pgid> = None;
     let mut child_pids: Vec<Pid> = Vec::with_capacity(n);
     for (i, &stage_id) in stages.iter().enumerate() {
@@ -232,6 +249,8 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ctx.state.reset_subshell_exit_traps();
                 if i > 0 {
                     let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);
+                } else if redirect_stdin_devnull {
+                    redirect_stdin_to_devnull(ctx.world);
                 }
                 if i + 1 < n {
                     let _ = ctx.world.dup2(pipes[i].1, Fd::STDOUT);
@@ -241,8 +260,11 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 close_all_pipes(ctx.world, &pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
+                if i > 0 {
+                    ctx.state.stdin_from_pipeline = true;
+                }
                 enter_child(ctx.state, unit, stage_id);
-                let res = ctx.exec_substatement_in_current_shell(unit, stage_id);
+                let res = exec_pipeline_stage_stmt(ctx, unit, stage_id);
                 finish_child_and_exit(ctx, res, true, false);
             }
             Ok(ForkOutcome::Parent { child }) => {
@@ -291,6 +313,28 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ExitStatus::SUCCESS)
 }
 
+fn redirect_stdin_to_devnull<W: OsWorld>(world: &mut W) {
+    let Ok(path) = NulFreeBytes::new(b"/dev/null") else {
+        return;
+    };
+    let flags = OpenFlags {
+        read: true,
+        write: false,
+        create: false,
+        trunc: false,
+        append: false,
+        excl: false,
+        cloexec: false,
+        nonblock: false,
+    };
+    if let Ok(fd) = world.open_fd(&path, flags, 0)
+        && fd != Fd::STDIN
+    {
+        let _ = world.dup2(fd, Fd::STDIN);
+        let _ = world.close_fd(fd);
+    }
+}
+
 fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
     world.getcwd().map_or_else(
         |_| SmallBytes::from("."),
@@ -299,7 +343,11 @@ fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
-    monitor && state.subshell_depth == 0
+    if state.policy.dialect == DialectId::Bash {
+        state.interactive && monitor && state.subshell_depth == 0
+    } else {
+        monitor && state.subshell_depth == 0
+    }
 }
 
 fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {

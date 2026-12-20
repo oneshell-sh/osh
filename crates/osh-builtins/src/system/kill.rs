@@ -1,7 +1,7 @@
 //! `kill`.
 
 use osh_core::{DialectId, ExitStatus, Fd, Pgid, Pid, Signal, SmallBytes};
-use osh_state::ShellState;
+use osh_state::{JobState, ShellState};
 use osh_sys::{KillTarget, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
@@ -152,14 +152,16 @@ fn report_bad_option<W: OsWorld>(problem: &BadOption, state: &ShellState, world:
 fn send_to<W: OsWorld>(
     operand: &SmallBytes,
     signal: Signal,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> bool {
     let is_zsh = state.policy.dialect == DialectId::Zsh;
     let text = String::from_utf8_lossy(operand.as_bytes());
     let target = if let Some(name) = text.strip_prefix('%') {
-        let job = resolve_jobs_spec(state, operand.as_bytes());
-        if let Some(job) = job.and_then(|id| state.jobs.get(id)) {
+        let job_id = resolve_jobs_spec(state, operand.as_bytes());
+        if let Some(id) = job_id
+            && let Some(job) = state.jobs.get(id).cloned()
+        {
             // Without job control, the processes of a job stay in the group of the shell.
             let mut sent = world
                 .send_signal(KillTarget::Pgid(job.pgid), signal)
@@ -170,6 +172,9 @@ fn send_to<W: OsWorld>(
                 }
             }
             if sent {
+                if signal == Signal::CONT {
+                    state.jobs.update_state(id, JobState::Running);
+                }
                 return true;
             }
         }
@@ -190,6 +195,10 @@ fn send_to<W: OsWorld>(
             _ => Err(format!("`{text}': not a pid or valid job spec")),
         }
     };
+    let target_pid = match &target {
+        Ok(KillTarget::Pid(pid)) => Some(*pid),
+        _ => None,
+    };
     let sent = target.and_then(|target| {
         world.send_signal(target, signal).map_err(|error| {
             let reason = error.reason();
@@ -202,6 +211,11 @@ fn send_to<W: OsWorld>(
     });
     if let Err(message) = &sent {
         write_builtin_stderr(state, world, "kill", message);
+    } else if signal == Signal::CONT
+        && let Some(pid) = target_pid
+        && let Some(id) = state.jobs.find_by_pid(pid).map(|e| e.id)
+    {
+        state.jobs.update_state(id, JobState::Running);
     }
     sent.is_ok()
 }

@@ -15,7 +15,7 @@ use osh_core::Span;
 use osh_hir::{HereDocBody, HirUnit, ListOp, RedirKind, Stmt, StmtId, TimeFormat, WordId};
 use smallvec::{SmallVec, smallvec};
 
-use crate::context::{Diagnostic, HereDocQueue};
+use crate::context::{Diagnostic, DiagnosticKind, HereDocQueue};
 use crate::input::ShellInput;
 use crate::token::{Token, TokenKind};
 use crate::word::{WordCtx, WordSyntax, parse_heredoc_word, parse_word_expr, unexpected};
@@ -160,6 +160,11 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     fn skip_separators(&mut self) -> Result<(), Diagnostic> {
         loop {
             self.skip_newlines()?;
+            if self.peek(true)?.kind == TokenKind::Newline {
+                self.next_tok(true)?;
+                self.drain_heredocs()?;
+                continue;
+            }
             if !Self::Syntax::ZSH || self.peek(true)?.kind != TokenKind::Semi {
                 return Ok(());
             }
@@ -246,11 +251,19 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     /// Returns a [`Diagnostic`] if something else is next.
     fn expect_keyword(&mut self, keyword: &'static str) -> Result<Token, Diagnostic> {
         self.skip_newlines()?;
+        while self.peek(true)?.kind == TokenKind::Newline {
+            self.next_tok(true)?;
+            self.drain_heredocs()?;
+            self.skip_newlines()?;
+        }
         let token = self.next_tok(true)?;
         if token.is_keyword(keyword.as_bytes()) {
             return Ok(token);
         }
         let message = format!("expected keyword '{keyword}'");
+        if token.kind == TokenKind::Eof {
+            return Err(Diagnostic::at_end(token.span, message));
+        }
         Err(unexpected::<Self::Syntax>(&token, message))
     }
 
@@ -260,9 +273,16 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     ///
     /// Returns a [`Diagnostic`] if a command is malformed.
     fn parse_top_unit(&mut self) -> Result<Option<StmtId>, Diagnostic> {
-        self.skip_newlines()?;
-        if self.peek(true)?.kind == TokenKind::Eof {
-            return Ok(None);
+        loop {
+            self.skip_newlines()?;
+            match self.peek(true)?.kind {
+                TokenKind::Eof => return Ok(None),
+                TokenKind::Newline => {
+                    self.next_tok(true)?;
+                    self.drain_heredocs()?;
+                }
+                _ => break,
+            }
         }
         let (mut list, mut is_async) = self.parse_list_item()?;
         loop {
@@ -279,7 +299,21 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
                 ));
             }
             if matches!(self.peek(true)?.kind, TokenKind::Newline | TokenKind::Eof) {
-                self.next_tok(true)?;
+                let tok = self.next_tok(true)?;
+                if tok.kind == TokenKind::Newline
+                    && !Self::Syntax::ZSH
+                    && self.input().is_in_alias()
+                {
+                    self.drain_heredocs()?;
+                    self.skip_newlines()?;
+                    if self.peek(true)?.kind != TokenKind::Eof {
+                        span = self.peek(true)?.span;
+                        let item;
+                        (item, is_async) = self.parse_list_item()?;
+                        list = self.alloc_list(list, ListOp::Seq, item, span);
+                        continue;
+                    }
+                }
                 break;
             }
             if !is_semi {
@@ -337,9 +371,12 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     /// Returns a [`Diagnostic`] if a command is missing or malformed.
     fn parse_compound_list(&mut self, stop: impl Fn(&Token) -> bool) -> Result<StmtId, Diagnostic> {
         if !Self::Syntax::ZSH {
-            self.skip_newlines()?;
+            self.skip_separators()?;
             let next = self.peek(true)?;
-            if stop(next) || next.kind == TokenKind::Eof {
+            if next.kind == TokenKind::Eof {
+                return Err(Diagnostic::at_end(next.span, "expected command"));
+            }
+            if stop(next) {
                 return Err(Diagnostic::new(next.span, "expected command"));
             }
         }
@@ -399,7 +436,14 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
             };
             let token = self.next_tok(true)?;
             self.skip_separators()?;
-            let next = self.parse_pipeline()?;
+            let next = self.parse_pipeline().map_err(|mut diag| {
+                if diag.kind == DiagnosticKind::Invalid
+                    && self.peek(true).is_ok_and(|t| t.kind == TokenKind::Eof)
+                {
+                    diag.kind = DiagnosticKind::AtEnd;
+                }
+                diag
+            })?;
             let span_of = |unit: &HirUnit, id| unit.stmt(id).map_or(token.span, |(_, span)| *span);
             let (start, end) = (span_of(self.unit(), list), span_of(self.unit(), next));
             let span = Span::new(start.source, start.start, end.end);

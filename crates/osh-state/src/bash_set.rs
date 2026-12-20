@@ -79,6 +79,7 @@ impl ShellState {
                 self.set_extra_option(name, on);
                 if name == "posix" {
                     let _ = self.set_bash_shopt("expand_aliases", on || self.interactive);
+                    self.syntax.posix_aliases = on;
                 }
             }
         }
@@ -120,6 +121,7 @@ impl ShellState {
     pub fn get_bash_option(&self, name: &str) -> Option<bool> {
         let option = SET_OPTIONS.iter().find(|option| option.name == name)?;
         Some(match option.backing {
+            Backing::Zsh("monitor") => self.extra_option("monitor", false),
             Backing::Zsh(zsh) => self.get_zsh_option(zsh).unwrap_or(false),
             Backing::Flag(default) => self.extra_option(option.name, default),
         })
@@ -129,11 +131,73 @@ impl ShellState {
     pub fn list_bash_options(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
         SET_OPTIONS.iter().map(|option| {
             let on = match option.backing {
+                Backing::Zsh("monitor") => self.extra_option("monitor", false),
                 Backing::Zsh(zsh) => self.get_zsh_option(zsh).unwrap_or(false),
                 Backing::Flag(default) => self.extra_option(option.name, default),
             };
             (option.name, on)
         })
+    }
+
+    /// Every `set -o` option name in Bash's canonical order.
+    pub fn list_bash_option_names() -> impl Iterator<Item = &'static str> {
+        SET_OPTIONS.iter().map(|option| option.name)
+    }
+
+    /// Reads the Bash history-file sync cursor stored across `history -a/-n/-r/-w`.
+    #[must_use]
+    pub fn bash_hist_cursor(&self) -> usize {
+        let mut val = 0usize;
+        for bit in 0..16 {
+            let key = format!("__bh_cur_{bit}");
+            if self.extra_option(&key, false) {
+                val |= 1 << bit;
+            }
+        }
+        val
+    }
+
+    /// Updates the Bash history-file sync cursor stored across `history -a/-n/-r/-w`.
+    pub fn set_bash_hist_cursor(&mut self, val: usize) {
+        for bit in 0..16 {
+            let key = format!("__bh_cur_{bit}");
+            self.set_extra_option(&key, ((val >> bit) & 1) != 0);
+        }
+    }
+
+    /// Enables Bash restricted mode (`-r`, `--restricted`, `rbash`).
+    pub fn set_bash_restricted(&mut self, on: bool) {
+        let _ = self.set_zsh_option("restricted", on);
+        let _ = self.set_bash_shopt("restricted_shell", on);
+        if on {
+            for name in [b"PATH".as_slice(), b"SHELL", b"ENV", b"BASH_ENV"] {
+                let sym = self.intern(name);
+                let mut found = false;
+                for frame in self.scopes.frames.iter_mut().rev() {
+                    if let Some(idx) = frame.find_slot(sym)
+                        && let crate::ScopeCell::Slot(ref mut slot) = frame.slots[idx]
+                    {
+                        slot.flags |= crate::VarFlags::READONLY;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    self.scopes.frames[0].put_slot(crate::VarSlot::new(
+                        sym,
+                        None,
+                        crate::VarFlags::READONLY,
+                    ));
+                }
+            }
+            self.scopes.bump_epoch_pub();
+        }
+    }
+
+    /// Marks the session as a Bash login shell (`--login`, `-l`, `-bash`).
+    pub fn set_bash_login(&mut self, on: bool) {
+        self.set_extra_option("login", on);
+        let _ = self.set_bash_shopt("login_shell", on);
     }
 }
 

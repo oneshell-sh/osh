@@ -24,9 +24,24 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     let ParamTarget::Named(sym) = param.target else {
         return Ok(None);
     };
-    let mode = ctx.state.policy.scope_mode;
-    let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
+    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+        && matches!(
+            ctx.state.interner.try_resolve(sym),
+            Some(b"BASHOPTS" | b"SHELLOPTS")
+        )
+    {
         return Ok(None);
+    }
+    let mode = ctx.state.policy.scope_mode;
+    let slot = match ctx.state.scopes.try_get(sym, mode) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(None),
+        Err(osh_state::StateError::NamerefCycle { .. })
+            if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
     };
     let is_array = slot.value.as_ref().is_some_and(Value::is_array);
     if !is_array && slot.flags.intersects(FORMAT_FLAGS) {
@@ -46,13 +61,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     if matches!(param.op, ParamOp::Length) && param.zsh_flags.is_none() {
         let len = match slot.value.as_ref() {
             None => 0,
-            Some(Value::Scalar(s)) => {
-                if active_str_indexing(ctx).is_utf8() {
-                    s.as_str().map_or_else(|_| s.len(), |t| t.chars().count())
-                } else {
-                    s.len()
-                }
-            }
+            Some(Value::Scalar(s)) => active_str_indexing(ctx).char_count(s.as_bytes()),
             Some(Value::DenseArray(v)) => v.len(),
             Some(Value::SparseArray(m)) => m.len(),
             Some(Value::AssocArray(m)) => m.len(),

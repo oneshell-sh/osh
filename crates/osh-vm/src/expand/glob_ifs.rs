@@ -1,9 +1,14 @@
 //! Tilde expansion, brace expansion, IFS field splitting, and pathname globbing helpers.
 
+mod bash_glob;
 mod brace;
 mod brace_stage;
 mod hist_subst;
 
+use bash_glob::{
+    compile_globignore, expand_bash_dirstack_tilde, finish_nomatch, has_glob_meta_field,
+    parse_bash_globsort,
+};
 pub(crate) use brace::expand_brace;
 pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
 
@@ -41,6 +46,11 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
         }),
         TildePrefix::OldPwd => lookup_scalar(b"OLDPWD").unwrap_or_else(|| SmallBytes::from("~-")),
         TildePrefix::User(user) => {
+            if ctx.state.policy.dialect == DialectId::Bash
+                && let Some(dir) = expand_bash_dirstack_tilde(ctx, user.as_bytes())
+            {
+                return dir;
+            }
             if lookup_scalar(b"USER").as_ref() == Some(user)
                 && let Some(home) = lookup_scalar(b"HOME")
             {
@@ -86,13 +96,32 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> SmallBytes {
-    ctx.state
+pub(super) struct IfsSpec {
+    pub(super) bytes: SmallBytes,
+    pub(super) utf8: bool,
+}
+
+impl IfsSpec {
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+}
+
+pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> IfsSpec {
+    let bytes = ctx
+        .state
         .interner
         .lookup(b"IFS")
         .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
-        .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '))
+        .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '));
+    let utf8 =
+        crate::expand::locale::active_str_indexing(ctx).is_utf8() && !bytes.as_bytes().is_ascii();
+    IfsSpec { bytes, utf8 }
 }
 
 /// What the text before the current position of a split was.
@@ -107,16 +136,16 @@ enum SplitState {
     AfterDelimiter,
 }
 
-pub(super) fn split_field_by_ifs(
-    field: Vec<Segment>,
-    ifs: &SmallBytes,
-    out: &mut Vec<Vec<Segment>>,
-) {
-    let ifs_bytes = ifs.as_bytes();
+pub(super) fn split_field_by_ifs(field: Vec<Segment>, ifs: &IfsSpec, out: &mut Vec<Vec<Segment>>) {
+    let ifs_bytes = ifs.bytes.as_bytes();
     if ifs_bytes.is_empty() || !field.iter().any(|s| s.split_eligible) {
         if !field.is_empty() {
             out.push(field);
         }
+        return;
+    }
+    if ifs.utf8 {
+        crate::expand::locale::split_field_by_ifs_utf8(field, ifs_bytes, out);
         return;
     }
 
@@ -165,6 +194,52 @@ pub(super) fn split_field_by_ifs(
     }
 }
 
+pub(super) fn split_fields_by_ifs(
+    fields: Vec<Vec<Segment>>,
+    ifs: &IfsSpec,
+    dialect: DialectId,
+    out: &mut Vec<Vec<Segment>>,
+) {
+    if dialect != DialectId::Bash || ifs.is_empty() || fields.len() <= 1 {
+        for field in fields {
+            split_field_by_ifs(field, ifs, out);
+        }
+        return;
+    }
+    let ifs_bytes = ifs.bytes.as_bytes();
+    let sep_len = if ifs.utf8 {
+        crate::expand::locale::decode_first_utf8_char(ifs_bytes).map_or(1, char::len_utf8)
+    } else {
+        1
+    };
+    let sep = ifs.bytes.slice(0..sep_len);
+    let mut pending: Option<Vec<Segment>> = None;
+    for field in fields {
+        if field.iter().any(|s| s.split_eligible) {
+            if let Some(mut acc) = pending.take() {
+                acc.push(Segment {
+                    bytes: sep.clone(),
+                    quoted: false,
+                    split_eligible: true,
+                    glob_eligible: false,
+                });
+                acc.extend(field);
+                pending = Some(acc);
+            } else {
+                pending = Some(field);
+            }
+        } else {
+            if let Some(acc) = pending.take() {
+                split_field_by_ifs(acc, ifs, out);
+            }
+            split_field_by_ifs(field, ifs, out);
+        }
+    }
+    if let Some(acc) = pending {
+        split_field_by_ifs(acc, ifs, out);
+    }
+}
+
 /// Tracks cross-word match state for Zsh `CSH_NULL_GLOB` across a command's argument list.
 #[derive(Copy, Clone, Default, Debug)]
 pub(super) struct CshNullGlobTracker {
@@ -192,8 +267,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     let can_glob = field
         .iter()
         .any(|s| s.glob_eligible && s.bytes.as_bytes().iter().any(|b| b"*?[^#@+!(<".contains(b)));
-    let has_meta =
-        !qualifiers.is_empty() || (can_glob && has_glob_meta(ctx.state, &field_pattern(field)));
+    let has_meta = !qualifiers.is_empty() || (can_glob && has_glob_meta_field(ctx.state, field));
 
     let bad_pat_opt = ctx.state.policy.dialect == DialectId::Zsh
         && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN);
@@ -241,8 +315,27 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         effective_quals.push(ZshGlobQualifier::NullGlob);
     }
 
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let globignore_raw = is_bash
+        .then(|| {
+            ctx.state
+                .interner
+                .lookup(b"GLOBIGNORE")
+                .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+                .and_then(|slot| slot.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '))
+        })
+        .flatten()
+        .filter(|b| !b.is_empty());
+    let globskipdots = !is_bash || ctx.state.get_bash_shopt("globskipdots").unwrap_or(true);
+    let bash_sort = if is_bash {
+        parse_bash_globsort(ctx.state)
+    } else {
+        None
+    };
+
     let opts = GlobFsOpts {
-        dotglob: ctx.state.policy.glob_dot,
+        dotglob: ctx.state.policy.glob_dot || globignore_raw.is_some(),
         recursion: match (ctx.state.policy.dialect, ctx.state.policy.glob_star) {
             (DialectId::Zsh, true) => Recursion::Prefix,
             (DialectId::Zsh, false) => Recursion::BeforeSlash,
@@ -256,7 +349,14 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         multibyte: crate::expand::locale::active_str_indexing(ctx).is_utf8(),
         bare_glob_qual: bare_qual,
         mark_dirs: ctx.state.extra_option("markdirs", false),
+        bash_mode: is_bash,
+        include_dot_entries: is_bash && globignore_raw.is_none() && !globskipdots,
+        bash_sort,
     };
+    let ignore_pats = globignore_raw
+        .as_ref()
+        .map(|raw| compile_globignore(raw.as_bytes(), opts.pattern, opts.multibyte))
+        .unwrap_or_default();
 
     let state = &mut *ctx.state;
     let host = &mut *ctx.host;
@@ -296,6 +396,19 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match res {
         Ok(mut matches) => {
+            if !ignore_pats.is_empty() {
+                matches.retain(|m| !ignore_pats.iter().any(|p| p.is_match(m.as_bytes())));
+                if matches.is_empty() {
+                    return finish_nomatch(
+                        ctx.state.policy.dialect,
+                        ctx.state.policy.glob_nomatch,
+                        csh_tracker,
+                        field,
+                        &pat_buf,
+                        out,
+                    );
+                }
+            }
             if let Some(ref mods) = hist_subst_mods {
                 matches = hist_subst::apply_hist_subst_glob_mods(ctx, matches, mods)?;
             }
@@ -308,25 +421,14 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             out.extend(matches);
             Ok(())
         }
-        Err(err) if err.context() == "nomatch" => {
-            if let Some(tr) = csh_tracker
-                && tr.active
-            {
-                tr.any_nomatch = true;
-                return Ok(());
-            }
-            match ctx.state.policy.glob_nomatch {
-                NoMatchPolicy::KeepLiteral => {
-                    out.push(concat_segments_literal(field));
-                    Ok(())
-                }
-                NoMatchPolicy::NullGlob => Ok(()),
-                NoMatchPolicy::Error => Err(VmError::Runtime(format!(
-                    "no matches found: {}",
-                    String::from_utf8_lossy(&pat_buf)
-                ))),
-            }
-        }
+        Err(err) if err.context() == "nomatch" => finish_nomatch(
+            ctx.state.policy.dialect,
+            ctx.state.policy.glob_nomatch,
+            csh_tracker,
+            field,
+            &pat_buf,
+            out,
+        ),
         Err(err) if err.context() == "bad_qual_attr" => {
             let ch = u8::try_from(err.errno()).unwrap_or(b'?') as char;
             Err(VmError::Runtime(format!("unknown file attribute: {ch}")))

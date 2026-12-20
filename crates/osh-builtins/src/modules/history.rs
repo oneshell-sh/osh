@@ -17,6 +17,9 @@ pub(crate) fn builtin_history<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == osh_core::DialectId::Bash {
+        return super::bash_history::builtin_history_bash(args, state, world);
+    }
     run_fc(args, true, state, world, host)
 }
 
@@ -27,6 +30,9 @@ pub(crate) fn builtin_fc<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == osh_core::DialectId::Bash {
+        return super::bash_fc::builtin_fc_bash(args, state, world, host);
+    }
     run_fc(args, false, state, world, host)
 }
 

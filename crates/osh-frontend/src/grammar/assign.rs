@@ -70,7 +70,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         let target = self.parse_assign_target(&text, span)?;
         self.input().skip(1);
         let outer = std::mem::replace(&mut self.input().in_array_items, true);
-        let items = self.parse_array_items();
+        let items = self.parse_array_items(span);
         self.input().in_array_items = outer;
         Ok(Some(Assignment {
             scope,
@@ -142,7 +142,13 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         debug_assert!(!self.has_peeked(), "the token after the word has been read");
         let has_arrays =
             Self::Syntax::ZSH || self.word_ctx().view.options.dialect != DialectId::Posix;
-        has_arrays && self.input().peek_raw() == Some(b'(')
+        if !has_arrays || self.input().peek_raw() != Some(b'(') {
+            return false;
+        }
+        if Self::Syntax::ZSH {
+            return true;
+        }
+        self.input().is_complete_array_literal_ahead()
     }
 
     /// Parses the name and the subscript of an assignment whose word is at `span`.
@@ -176,7 +182,10 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     /// # Errors
     ///
     /// Returns a [`Diagnostic`] if an item is malformed or the `)` is missing.
-    fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
+    fn parse_array_items(
+        &mut self,
+        open_span: Span,
+    ) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
         let mut items = SmallVec::new();
         loop {
             self.skip_newlines()?;
@@ -193,8 +202,11 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 _ => {
                     let bad = self.peek(false)?;
                     let message = "expected array element or ')' in array literal";
+                    if bad.kind == TokenKind::Eof {
+                        return Err(Diagnostic::unclosed(open_span, b')', message));
+                    }
                     return Err(Diagnostic {
-                        discards_line: bad.kind != TokenKind::Eof,
+                        discards_line: true,
                         ..unexpected::<Self::Syntax>(bad, message)
                     });
                 }

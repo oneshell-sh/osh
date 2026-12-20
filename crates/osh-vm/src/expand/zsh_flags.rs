@@ -122,7 +122,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     flags: &ZshFlags,
     flag_ctx: ZshFlagContext,
 ) -> Result<ZshFlagsOutcome, VmError> {
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     if matches!(val, ParamVal::Unset) {
         val = ParamVal::Scalar(SmallBytes::empty());
     }
@@ -247,7 +247,7 @@ fn split_elements<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ParamVal,
     flags: &ZshFlags,
     flag_ctx: ZshFlagContext,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
     let Some(text) = &flags.split else {
         return Ok(if flag_ctx.split_on_ifs {
@@ -272,7 +272,7 @@ fn apply_quote_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     quote: QuoteFlag,
     strict: bool,
     flag_ctx: ZshFlagContext,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
     let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
     let rc_quotes = ctx.state.syntax.rc_quotes;
@@ -302,7 +302,7 @@ fn apply_quote_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn abbreviate_and_quote_dir(
     state: &ShellState,
     s: SmallBytes,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> SmallBytes {
     let Some((name, rest)) = abbreviate_dir(state, s.as_bytes()) else {
         return zsh_quote_backslash(s.as_bytes(), false, indexing);
@@ -388,7 +388,7 @@ fn split_on_bytes(
     input: &[u8],
     sep: &[u8],
     keep_empty: bool,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Vec<SmallBytes> {
     if sep.is_empty() {
         if indexing.is_utf8()

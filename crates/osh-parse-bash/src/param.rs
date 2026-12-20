@@ -2,9 +2,9 @@
 
 use osh_core::{DialectId, SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_frontend::scan::is_valid_ident;
+use osh_frontend::scan::{is_ident_cont, is_valid_ident};
 use osh_frontend::word::{bad_subst_param, is_param_start, parse_param_name, parse_param_op};
-use osh_hir::{BashTransform, ParamExpand, ParamOp, ParamTarget, Subscript};
+use osh_hir::{ArithId, ArithText, BashTransform, ParamExpand, ParamOp, ParamTarget, Subscript};
 
 use crate::arith::{parse_arith_deferred, parse_arith_expr};
 use crate::word::{SCAN, WordCtx, parse_word_no_glob};
@@ -20,7 +20,12 @@ pub(crate) fn parse_braced_param(
 ) -> Result<ParamExpand, Diagnostic> {
     let mut param = parse_param_body(body, in_double, span, ctx)?;
     if let ParamOp::BadSubst(message) = &mut param.op {
-        *message = SmallBytes::from([b"${", body, b"}: bad substitution"].concat());
+        let shown = if ctx.view.options.dialect != DialectId::Posix {
+            expand_ansi_c_in_bad_subst(body)
+        } else {
+            body.to_vec()
+        };
+        *message = SmallBytes::from([b"${", shown.as_slice(), b"}: bad substitution"].concat());
     }
     Ok(param)
 }
@@ -83,13 +88,47 @@ fn parse_param_body(
         }
     }
 
-    if !body.get(pos).is_some_and(|&b| is_param_start(b)) {
-        return Ok(bad_subst_param(
-            SmallBytes::from_slice(b"bad substitution"),
-            ctx.interner,
-        ));
-    }
-    let mut target = parse_param_name(body, &mut pos, span, ctx)?;
+    let mut target = if is_bash && body.get(pos..pos + 2) == Some(b"$'") {
+        let mut candidate = Vec::new();
+        let mut end = pos;
+        let mut valid_scan = true;
+        while end < body.len() {
+            if body.get(end..end + 2) == Some(b"$'") {
+                let Some((bytes, next)) = decode_ansi_c_literal(body, end) else {
+                    valid_scan = false;
+                    break;
+                };
+                candidate.extend_from_slice(&bytes);
+                end = next;
+            } else if is_ident_cont(body[end]) {
+                candidate.push(body[end]);
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let next_is_op_or_end = end == body.len()
+            || matches!(
+                body[end],
+                b'[' | b':' | b'#' | b'%' | b'/' | b'^' | b',' | b'-' | b'=' | b'?' | b'+'
+            );
+        if !valid_scan || !next_is_op_or_end || !is_valid_ident(&candidate) {
+            return Ok(bad_subst_param(
+                SmallBytes::from_slice(b"bad substitution"),
+                ctx.interner,
+            ));
+        }
+        pos = end;
+        ParamTarget::Named(ctx.interner.intern(&candidate))
+    } else {
+        if !body.get(pos).is_some_and(|&b| is_param_start(b)) {
+            return Ok(bad_subst_param(
+                SmallBytes::from_slice(b"bad substitution"),
+                ctx.interner,
+            ));
+        }
+        parse_param_name(body, &mut pos, span, ctx)?
+    };
     let mut subscript: Option<Subscript> = None;
 
     if pos < body.len() && body[pos] == b'[' && matches!(target, ParamTarget::Named(_)) {
@@ -223,13 +262,134 @@ fn try_parse_bash_colon_slice(
         return Ok(None);
     }
     let (offset, length) = SCAN.split_slice(after);
+    let offset_id = parse_arith_deferred(offset, span, ctx)?;
+    record_slice_arith_text(offset_id, offset, ctx.unit);
+    let length_id = match length {
+        Some(length) => {
+            let id = parse_arith_deferred(length, span, ctx)?;
+            record_slice_arith_text(id, length, ctx.unit);
+            Some(id)
+        }
+        None => None,
+    };
     Ok(Some(ParamOp::Slice {
-        offset: parse_arith_deferred(offset, span, ctx)?,
-        length: match length {
-            Some(length) => Some(parse_arith_deferred(length, span, ctx)?),
-            None => None,
-        },
+        offset: offset_id,
+        length: length_id,
     }))
+}
+
+fn record_slice_arith_text(id: ArithId, raw: &[u8], unit: &mut osh_hir::HirUnit) {
+    if let Err(at) = unit.arith_texts.binary_search_by_key(&id, |t| t.id) {
+        unit.arith_texts.insert(
+            at,
+            ArithText {
+                id,
+                text: SmallBytes::from_slice(raw),
+                token: 0,
+            },
+        );
+    }
+}
+
+fn expand_ansi_c_in_bad_subst(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if body.get(i..i + 2) == Some(b"$'")
+            && let Some((decoded, next)) = decode_ansi_c_literal(body, i)
+        {
+            out.push(b'\'');
+            out.extend_from_slice(&decoded);
+            out.push(b'\'');
+            i = next;
+        } else {
+            out.push(body[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn decode_ansi_c_literal(raw: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if raw.get(start..start + 2) != Some(b"$'") {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start + 2;
+    while i < raw.len() {
+        match raw[i] {
+            b'\'' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let &esc = raw.get(i)?;
+                i += 1;
+                match esc {
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'e' | b'E' => out.push(0x1b),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'v' => out.push(0x0b),
+                    b'\\' | b'\'' | b'"' | b'?' => out.push(esc),
+                    b'0'..=b'7' => {
+                        let mut val = u32::from(esc - b'0');
+                        for _ in 0..2 {
+                            if let Some(&d @ b'0'..=b'7') = raw.get(i) {
+                                val = val * 8 + u32::from(d - b'0');
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if val == 0 {
+                            break;
+                        }
+                        out.push((val & 0xff) as u8);
+                    }
+                    b'x' => {
+                        let mut val = 0u8;
+                        let mut count = 0;
+                        while count < 2 {
+                            let Some(&d) = raw.get(i) else { break };
+                            let Some(digit) = (d as char).to_digit(16) else {
+                                break;
+                            };
+                            val = val * 16 + digit as u8;
+                            i += 1;
+                            count += 1;
+                        }
+                        if count == 0 {
+                            out.extend_from_slice(b"\\x");
+                        } else if val == 0 {
+                            break;
+                        } else {
+                            out.push(val);
+                        }
+                    }
+                    b'c' => {
+                        let &ch = raw.get(i)?;
+                        i += 1;
+                        let ctrl = if ch == b'?' { 0x7f } else { ch & 0x1f };
+                        if ctrl == 0 {
+                            break;
+                        }
+                        out.push(ctrl);
+                    }
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 fn parse_bash_at_transform(rest: &[u8]) -> Option<BashTransform> {

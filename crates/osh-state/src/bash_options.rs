@@ -319,6 +319,11 @@ impl ShellState {
         self.get_shopt_raw("xpg_echo", false)
     }
 
+    /// Every `shopt` option name in sorted order.
+    pub fn list_bash_shopt_names() -> impl Iterator<Item = &'static str> {
+        BASH_SHOPT_SPECS.iter().map(|spec| spec.name)
+    }
+
     /// Queries the current boolean state of a Bash `shopt` option, or `None` if unknown.
     #[must_use]
     pub fn get_bash_shopt(&self, name: &str) -> Option<bool> {

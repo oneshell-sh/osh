@@ -201,6 +201,31 @@ fn expand_assoc_items<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Ok(AssocInitDelta::Keyed(ops));
     }
+    if ctx.state.policy.dialect == DialectId::Bash {
+        let mut raw = Vec::with_capacity(items.len());
+        for item in items {
+            if let ArrayInitItem::Value(w) = item {
+                raw.push(expand_word_scalar(ctx, unit, *w)?);
+            }
+        }
+        let mut flat = Vec::with_capacity(raw.len() + 1);
+        let mut iter = raw.into_iter();
+        while let Some(k) = iter.next() {
+            let v = iter.next().unwrap_or_default();
+            if k.is_empty() {
+                crate::vm::diag::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    br#""": bad array subscript"#,
+                );
+                continue;
+            }
+            flat.push(k);
+            flat.push(v);
+        }
+        return Ok(AssocInitDelta::Pairs(flat));
+    }
     let mut flat = Vec::with_capacity(items.len());
     for item in items {
         if let ArrayInitItem::Value(w) = item {
@@ -308,11 +333,35 @@ fn expand_indexed_items<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ArrayInitItem::Keyed { key, value, append } => {
                 let k_str = expand_word_scalar(ctx, unit, *key)?;
+                let val = expand_word_scalar(ctx, unit, *value)?;
+                if ctx.state.policy.dialect == DialectId::Bash {
+                    if k_str.is_empty() {
+                        return Err(VmError::Runtime(format!(
+                            "[]={}: bad array subscript",
+                            String::from_utf8_lossy(val.as_bytes())
+                        )));
+                    }
+                    if matches!(k_str.as_bytes(), b"*" | b"@") {
+                        return Err(VmError::Runtime(format!(
+                            "[{}]={}: cannot assign to non-numeric index",
+                            String::from_utf8_lossy(k_str.as_bytes()),
+                            String::from_utf8_lossy(val.as_bytes())
+                        )));
+                    }
+                    if ctx.state.get_bash_shopt("array_expand_once") == Some(true)
+                        && (k_str.as_bytes().windows(2).any(|w| w == b"$(")
+                            || k_str.as_bytes().contains(&b'`'))
+                    {
+                        let tok = String::from_utf8_lossy(k_str.as_bytes());
+                        return Err(VmError::Arith(format!(
+                            "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
+                        )));
+                    }
+                }
                 let idx = coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0)?.to_int();
                 if !ctx.state.policy.sparse_arrays {
                     check_dense_subscript(idx)?;
                 }
-                let val = expand_word_scalar(ctx, unit, *value)?;
                 ops.push(IndexedInitOp::Keyed {
                     idx,
                     val,

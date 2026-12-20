@@ -90,14 +90,19 @@ impl Search<'_> {
             if KEYWORDS.binary_search(&name).is_ok() {
                 found.push(Meaning::Keyword);
             }
+            let builtin_ok = is_builtin_for_dialect(name, state.policy.dialect)
+                && !state.disabled_builtins.contains(name);
+            let posix_special =
+                builtin_ok && is_posix(state) && SPECIAL_BUILTINS.binary_search(&name).is_ok();
+            if posix_special {
+                found.push(Meaning::Builtin);
+            }
             if !self.no_functions
                 && let Some(entry) = symbol.and_then(|s| state.functions.get(s))
             {
                 found.push(Meaning::Function(entry));
             }
-            if is_builtin_for_dialect(name, state.policy.dialect)
-                && !state.disabled_builtins.contains(name)
-            {
+            if builtin_ok && !posix_special {
                 found.push(Meaning::Builtin);
             }
         }

@@ -1,36 +1,206 @@
 //! `unset 'name[subscript]'`.
 
-use osh_core::{DialectId, Symbol};
+use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value, resolve_sparse_index};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_state::{ShellState, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use std::sync::Arc;
 
-use super::opts::report_unset_err;
-use crate::util::{eval_arith_int_arg, write_builtin_stderr};
+use crate::util::{eval_arith_int_arg, write_builtin_stderr, write_shell_stderr};
+
+fn expand_bash_unset_subscript<W: OsWorld>(
+    key: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<SmallBytes, VmError> {
+    let mut out = Vec::with_capacity(key.len());
+    let mut i = 0usize;
+    let mut unquoted_start = 0usize;
+    let mut in_dq = false;
+    while i < key.len() {
+        let b = key[i];
+        if b == b'\\' && i + 1 < key.len() {
+            if !in_dq {
+                if unquoted_start < i {
+                    let seg = host.expand_text(
+                        state,
+                        world,
+                        SmallBytes::from_slice(&key[unquoted_start..i]),
+                    )?;
+                    out.extend_from_slice(seg.as_bytes());
+                }
+                out.push(key[i + 1]);
+                i += 2;
+                unquoted_start = i;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            if unquoted_start < i {
+                let seg = host.expand_text(
+                    state,
+                    world,
+                    SmallBytes::from_slice(&key[unquoted_start..i]),
+                )?;
+                out.extend_from_slice(seg.as_bytes());
+            }
+            in_dq = !in_dq;
+            i += 1;
+            unquoted_start = i;
+            continue;
+        }
+        if b == b'\'' && !in_dq {
+            if unquoted_start < i {
+                let seg = host.expand_text(
+                    state,
+                    world,
+                    SmallBytes::from_slice(&key[unquoted_start..i]),
+                )?;
+                out.extend_from_slice(seg.as_bytes());
+            }
+            i += 1;
+            let sq_start = i;
+            while i < key.len() && key[i] != b'\'' {
+                i += 1;
+            }
+            out.extend_from_slice(&key[sq_start..i]);
+            if i < key.len() {
+                i += 1;
+            }
+            unquoted_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if unquoted_start < key.len() {
+        let seg = host.expand_text(state, world, SmallBytes::from_slice(&key[unquoted_start..]))?;
+        out.extend_from_slice(seg.as_bytes());
+    }
+    Ok(SmallBytes::from(out))
+}
+
+fn bash_compat_level(state: &ShellState) -> u32 {
+    let Some(sym) = state.interner.lookup(b"BASH_COMPAT") else {
+        return 53;
+    };
+    let Some(val) = state
+        .scopes
+        .get(sym, state.policy.scope_mode)
+        .and_then(|s| s.value.as_ref())
+    else {
+        return 53;
+    };
+    let raw = val.to_scalar_bytes(b' ');
+    let s = std::str::from_utf8(raw.as_bytes().trim_ascii()).unwrap_or("");
+    if s.is_empty() {
+        return 53;
+    }
+    if let Some((maj, min)) = s.split_once('.')
+        && let (Ok(a), Ok(b)) = (maj.parse::<u32>(), min.parse::<u32>())
+    {
+        return a * 10 + b;
+    }
+    s.parse::<u32>().unwrap_or(53)
+}
 
 /// Runs `unset 'name[key]'`. Returns `false` if it fails, and reports it.
 pub(super) fn unset_array_element<W: OsWorld>(
     sym: Symbol,
     key: &[u8],
+    from_nameref: bool,
+    no_reexpand: bool,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    if state.policy.dialect == DialectId::Bash && matches!(key, b"@" | b"*") {
-        return unset_whole(sym, state, world);
+    let is_bash = state.policy.dialect == DialectId::Bash;
+    if is_bash {
+        match state.interner.try_resolve(sym) {
+            Some(b"BASH_ALIASES") => {
+                if let Some(ksym) = state.interner.lookup(key) {
+                    state.aliases_mut().remove_normal(ksym);
+                }
+                return Ok(true);
+            }
+            Some(b"BASH_CMDS") => {
+                if let Some(ksym) = state.interner.lookup(key) {
+                    state.path_cache.remove(&ksym);
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
     }
-    let Some(mut val) = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone())
+    let Some((is_readonly, mut val)) =
+        state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .and_then(|s| {
+                let v = s.value.clone().or_else(|| {
+                    (is_bash && s.flags.contains(VarFlags::ARRAY))
+                        .then(|| Value::SparseArray(Box::default()))
+                })?;
+                Some((s.flags.contains(VarFlags::READONLY), v))
+            })
     else {
         return Ok(true);
     };
+    if is_bash && matches!(key, b"@" | b"*") && !matches!(val, Value::AssocArray(_)) {
+        if is_readonly {
+            report_unset_err(
+                state,
+                world,
+                "unset",
+                &osh_state::StateError::ReadonlyVariable { name: sym },
+            );
+            return Ok(false);
+        }
+        if bash_compat_level(state) <= 51 {
+            return unset_whole(sym, state, world);
+        }
+        match &mut val {
+            Value::SparseArray(map) => {
+                map.clear();
+                let policy = state.policy.clone();
+                let _ = state
+                    .scopes
+                    .set_var(sym, val, AssignScope::Default, &policy);
+                return Ok(true);
+            }
+            Value::DenseArray(elems) => {
+                elems.clear();
+                let policy = state.policy.clone();
+                let _ = state
+                    .scopes
+                    .set_var(sym, val, AssignScope::Default, &policy);
+                return Ok(true);
+            }
+            _ => return unset_whole(sym, state, world),
+        }
+    }
     let changed = match &mut val {
         Value::AssocArray(map) => {
-            Arc::make_mut(map).remove(key);
+            let expanded;
+            let eff_key = if is_bash
+                && !no_reexpand
+                && !state.get_bash_shopt("assoc_expand_once").unwrap_or(false)
+                && (key.contains(&b'$')
+                    || key.contains(&b'`')
+                    || key.contains(&b'\\')
+                    || key.contains(&b'"')
+                    || key.contains(&b'\''))
+            {
+                expanded = expand_bash_unset_subscript(key, state, world, host)?;
+                expanded.as_bytes()
+            } else {
+                key
+            };
+            Arc::make_mut(map).remove(eff_key);
             true
         }
         Value::SparseArray(_) | Value::DenseArray(_) => {
@@ -50,6 +220,9 @@ pub(super) fn unset_array_element<W: OsWorld>(
         _ if state.policy.dialect == DialectId::Bash => {
             if eval_arith_int_arg(key, state, world, host)? == 0 {
                 return unset_whole(sym, state, world);
+            }
+            if from_nameref {
+                return Ok(true);
             }
             let name = String::from_utf8_lossy(state.interner.resolve_small(sym).as_bytes());
             let message = format!("{name}: not an array variable");
@@ -71,6 +244,56 @@ pub(super) fn unset_array_element<W: OsWorld>(
     Ok(true)
 }
 
+/// Resolves nameref chain for `unset 'n[0]'` -> `unset 'v[0]'`.
+pub(super) fn resolve_unset_array_sym(state: &ShellState, sym: Symbol) -> Symbol {
+    if state.policy.dialect != DialectId::Bash {
+        return sym;
+    }
+    let mut cur = sym;
+    for _ in 0..=osh_state::MAX_NAMEREF_HOPS {
+        if let Some((_, _, target, None, _)) = state
+            .scopes
+            .lookup_nameref_cell(cur, state.policy.scope_mode)
+            && !state.scopes.is_empty_nameref_target(target)
+        {
+            cur = target;
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+pub(super) fn report_unset_err<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    cmd_name: &str,
+    err: &osh_state::StateError,
+) {
+    if state.policy.dialect == DialectId::Bash
+        && let osh_state::StateError::ReadonlyVariable { name } = err
+    {
+        let vname = state
+            .interner
+            .try_resolve(*name)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!("{vname}: cannot unset: readonly variable"),
+        );
+        return;
+    }
+    let msg = state.describe_error(err);
+    if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
+        write_shell_stderr(state, world, &msg);
+    } else {
+        write_builtin_stderr(state, world, cmd_name, &msg);
+    }
+}
+
 fn unset_whole<W: OsWorld>(
     sym: Symbol,
     state: &mut ShellState,
@@ -84,5 +307,156 @@ fn unset_whole<W: OsWorld>(
         report_unset_err(state, world, "unset", &err);
         return Ok(false);
     }
+    if state.policy.dialect == DialectId::Bash
+        && state.interner.try_resolve(sym) == Some(b"IGNOREEOF")
+    {
+        state.set_bash_option("ignoreeof", false);
+    }
     Ok(true)
+}
+
+/// Handles Zsh `zsh/parameter` special read-only or unloadable module parameters in `unset`.
+/// Returns `Some(true)` if handled as read-only error, `Some(false)` if unset normally/cleared,
+/// or `None` if `raw` is not an active `zsh/parameter` parameter.
+pub(super) fn check_zsh_param_module_unset<W: OsWorld>(
+    raw: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Option<bool> {
+    if !state.modules.is_loaded(b"zsh/parameter") || !state.modules.is_param_feature_enabled(raw) {
+        return None;
+    }
+    if matches!(
+        raw,
+        b"builtins"
+            | b"reswords"
+            | b"dis_reswords"
+            | b"patchars"
+            | b"dis_patchars"
+            | b"funcstack"
+            | b"functrace"
+            | b"funcfiletrace"
+            | b"funcsourcetrace"
+            | b"parameters"
+            | b"modules"
+            | b"history"
+            | b"historywords"
+            | b"jobtexts"
+            | b"jobdirs"
+            | b"jobstates"
+            | b"userdirs"
+    ) {
+        crate::util::write_shell_stderr(
+            state,
+            world,
+            &state.message(osh_state::Message::Readonly {
+                name: &String::from_utf8_lossy(raw),
+            }),
+        );
+        return Some(true);
+    }
+    if matches!(
+        raw,
+        b"options"
+            | b"aliases"
+            | b"galiases"
+            | b"saliases"
+            | b"dis_aliases"
+            | b"dis_galiases"
+            | b"dis_saliases"
+            | b"functions"
+            | b"dis_functions"
+            | b"functions_source"
+            | b"commands"
+            | b"nameddirs"
+            | b"usergroups"
+    ) {
+        let mut cur = crate::zmodload_features::current_enabled_features(state, b"zsh/parameter")
+            .unwrap_or_default();
+        cur.retain(|f| {
+            !(f.kind == osh_state::ModuleFeatureKind::Param && f.name.as_bytes() == raw)
+        });
+        state
+            .modules
+            .features
+            .set_enabled_features(osh_core::SmallBytes::from("zsh/parameter"), cur);
+    }
+    None
+}
+
+pub(super) fn unset_func_arg<W: OsWorld>(
+    cmd_name: &str,
+    raw: &[u8],
+    pattern_mode: bool,
+    opts: PatternOpts,
+    strict_unfunc: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> bool {
+    if pattern_mode {
+        let pat = compile_pattern_bytes(raw, opts);
+        let collect_syms = |iter: &mut dyn Iterator<Item = Symbol>| -> Vec<Symbol> {
+            iter.filter(|&sym| {
+                state
+                    .interner
+                    .try_resolve(sym)
+                    .is_some_and(|n| pat.is_match(n))
+            })
+            .collect()
+        };
+        let matching = collect_syms(&mut state.functions.iter().map(|(&s, _)| s));
+        let auto_matching = collect_syms(&mut state.autoloads.iter().map(|(&s, _)| s));
+        let empty = matching.is_empty() && auto_matching.is_empty();
+        for sym in matching {
+            state.functions_mut().remove(sym);
+            state.unrecord_trap_fn(sym);
+        }
+        for sym in auto_matching {
+            state.autoloads.remove(sym);
+        }
+        return !(empty && strict_unfunc);
+    }
+    if raw == b"TRAPEXIT"
+        && state.in_function()
+        && !state.hot_opt(osh_state::HotOptions::POSIX_TRAPS)
+    {
+        state.func_exit_trap = None;
+        return true;
+    }
+    let mut existed = false;
+    if let Some(sym) = state.interner.lookup(raw) {
+        if state.policy.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!(
+                    "{}: cannot unset: readonly function",
+                    String::from_utf8_lossy(raw)
+                ),
+            );
+            return false;
+        }
+        if state.functions_mut().remove(sym).is_some() {
+            existed = true;
+        }
+        state.scopes.remove_exported_bash_func(sym);
+        if state.autoloads.remove(sym).is_some() {
+            existed = true;
+        }
+        state.unrecord_trap_fn(sym);
+    }
+    if !existed && strict_unfunc {
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!(
+                "no such hash table element: {}",
+                String::from_utf8_lossy(raw)
+            ),
+        );
+        return false;
+    }
+    true
 }

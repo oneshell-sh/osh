@@ -1,8 +1,11 @@
 //! Pipeline, subshell, background job, command substitution, and process substitution engine.
 
+#[path = "funsub.rs"]
+mod funsub;
 #[path = "jobs.rs"]
 mod jobs;
 
+use funsub::{exec_function_subst, exec_funsub_reply};
 pub(crate) use jobs::{FgJobControl, exec_async};
 pub use jobs::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
@@ -11,11 +14,11 @@ pub use jobs::{
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, Pid, Signal, SmallBytes};
-use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId, format_zsh_stmt};
+use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RedirId, Stmt, StmtId, format_zsh_stmt};
 use osh_sys::{ForkOutcome, OsWorld, WaitOpts, WaitStatus};
 
 use crate::error::{ControlFlow, VmError};
-use crate::redir::{SavedFdFrame, is_enosys};
+use crate::redir::{SavedFdFrame, apply_redirs, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
@@ -63,8 +66,9 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
             );
         }
-        let statuses = if let Some(sts) =
-            try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
+        let statuses = if !ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+            && let Some(sts) =
+                try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
         {
             sts
         } else {
@@ -141,10 +145,64 @@ fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
             ExitStatus::FAILURE
         }
     };
-    if run_exit_traps {
+    if run_exit_traps && ctx.state.should_run_subshell_exit_trap() {
         st = crate::vm::traps::run_subshell_exit_traps(ctx.state, ctx.world, ctx.host, st);
     }
     ctx.world.exit_subshell(st);
+}
+
+/// Executes a forked pipeline stage without double-forking when the stage is `Stmt::Subshell`.
+pub(super) fn exec_pipeline_stage_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stage_id: StmtId,
+) -> Result<ExitStatus, VmError> {
+    if let Some((Stmt::Subshell { body, redirs }, _)) = unit.stmt(stage_id) {
+        if redirs.is_empty() {
+            return ctx.exec_substatement_in_current_shell(unit, *body);
+        }
+        return exec_with_stage_redirs(ctx, unit, *body, redirs);
+    }
+    ctx.exec_substatement_in_current_shell(unit, stage_id)
+}
+
+fn exec_with_stage_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+    redirs: &[RedirId],
+) -> Result<ExitStatus, VmError> {
+    ctx.vm
+        .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
+    let redir_res = apply_redirs(ctx, unit, redirs);
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
+    let mut saved = match redir_res {
+        Ok(s) => s,
+        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            return Err(err);
+        }
+        Err(err) => {
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            crate::vm::diag::write_diag_stderr(
+                ctx.state,
+                ctx.world,
+                None,
+                err.to_string().as_bytes(),
+            );
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
+    saved.extend_proc_subs(psubs);
+    let run_res = ctx.exec_substatement_in_current_shell(unit, body);
+    let restore_res = saved.restore(ctx.state, ctx.world);
+    ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+    let st = run_res?;
+    restore_res?;
+    Ok(st)
 }
 
 fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -187,8 +245,11 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 close_opt_pipes(ctx.world, pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
+                if i > 0 {
+                    ctx.state.stdin_from_pipeline = true;
+                }
                 enter_child(ctx.state, unit, stages[i]);
-                let res = ctx.exec_substatement_in_current_shell(unit, stages[i]);
+                let res = exec_pipeline_stage_stmt(ctx, unit, stages[i]);
                 finish_child_and_exit(ctx, res, true, false);
             }
             Ok(ForkOutcome::Parent { child }) => {
@@ -293,11 +354,16 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
 
         let is_last_parent = i + 1 == n && ctx.state.policy.lastpipe;
+        let saved_pipe_stdin = ctx.state.stdin_from_pipeline;
+        if i > 0 {
+            ctx.state.stdin_from_pipeline = true;
+        }
         let stage_res = if is_last_parent {
             ctx.exec_substatement_in_current_shell(unit, stage_id)
         } else {
             ctx.exec_substatement_isolated(unit, stage_id)
         };
+        ctx.state.stdin_from_pipeline = saved_pipe_stdin;
         let _ = saved.restore(ctx.state, ctx.world);
         if i > 0
             && let Some(r) = pipes[i - 1].0.take()
@@ -410,34 +476,7 @@ fn bind_child_pipe_end<W: OsWorld>(world: &mut W, keep: Fd, drop_fd: Fd, dst: Fd
     }
 }
 
-/// Runs the body of `${ …; }`, which Bash treats like that of a function: it can have local
-/// variables and `return`.
-fn exec_function_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    body: StmtId,
-) -> Result<ExitStatus, VmError> {
-    let dialect = ctx.state.policy.dialect;
-    if dialect != DialectId::Bash {
-        return ctx.exec_substatement_in_current_shell(unit, body);
-    }
-    let name = ctx.state.enclosing_function();
-    let name = name.unwrap_or_else(|| ctx.state.intern(b"main"));
-    let positional = ctx.state.scopes.positional_params().to_vec();
-    let script_name = ctx.state.script_name.clone();
-    ctx.state.push_function_frame(name, dialect, positional);
-    ctx.state.script_name = script_name;
-    let result = ctx.exec_substatement_in_current_shell(unit, body);
-    let positional = ctx.state.scopes.positional_params().to_vec();
-    let _ = ctx.state.pop_function_frame();
-    ctx.state.scopes.set_positional_params(positional);
-    match result {
-        Err(VmError::Control(ControlFlow::Return(status))) => Ok(status),
-        result => result,
-    }
-}
-
-/// Captures command substitution `$(...)` / `` `...` `` / `${| ... }` output, stripping trailing `\n`.
+/// Captures command substitution `$(...)` / `` `...` `` / `${ ... }` / `${| ... }` output.
 pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -453,6 +492,11 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let saved_tail = (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec);
     (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
     let res = (|| -> Result<SmallBytes, VmError> {
+        if mode == CmdSubstMode::FunsubReply {
+            let (reply, status) = exec_funsub_reply(ctx, unit, body)?;
+            ctx.state.last_status = status;
+            return Ok(reply);
+        }
         if mode == CmdSubstMode::NoFork {
             let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
             let (raw, run_res) =
@@ -460,8 +504,14 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.last_status = run_res?;
             return Ok(strip_trailing_newlines(raw));
         }
-        let reparse_src = cmd_subst_needs_alias_reparse(unit, body, ctx.state)
-            .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
+        let reparse_src = (ctx.state.policy.dialect == DialectId::Zsh
+            && cmd_subst_needs_alias_reparse(unit, body, ctx.state))
+        .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
+        if reparse_src.is_none()
+            && let Some(out) = crate::redir::try_exec_bash_read_subst(ctx, unit, body)?
+        {
+            return Ok(out);
+        }
         if reparse_src.is_none()
             && let Some(fast) = try_exec_cmd_subst_fast(ctx, unit, body)?
         {

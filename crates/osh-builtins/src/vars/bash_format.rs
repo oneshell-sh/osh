@@ -2,7 +2,7 @@
 //! associative arrays, and namerefs).
 
 use osh_core::{BashQuoter, SmallBytes, Symbol, split_subscript};
-use osh_state::{ShellState, Value, VarFlags, VarSlot, bash_attribute_letters};
+use osh_state::{CaseMap, ShellState, Value, VarFlags, VarSlot, bash_attribute_letters};
 
 use crate::util::is_valid_ident;
 
@@ -55,7 +55,7 @@ pub(super) fn format_bash_assignment(
     out.push(b'=');
     match value {
         Value::DenseArray(_) | Value::SparseArray(_) | Value::AssocArray(_) => {
-            format_bash_declare_rhs(quoter, value, out);
+            format_bash_declare_rhs(quoter, value, osh_state::ASSOC_HASH_BUCKETS, out);
         }
         Value::Scalar(_) | Value::Integer(_) | Value::Float(_) => {
             let text = value.to_scalar_bytes(b' ');
@@ -73,20 +73,60 @@ pub(super) fn format_bash_declare_p_slot(
     quoter: BashQuoter,
     name: &[u8],
     slot: &VarSlot,
+    posix_cmd: Option<&str>,
     out: &mut Vec<u8>,
 ) {
-    let letters = bash_attribute_letters(slot);
-    out.extend_from_slice(b"declare -");
-    if letters.is_empty() {
-        out.push(b'-');
-    } else {
-        out.extend_from_slice(&letters);
+    format_bash_declare_p_slot_buckets(
+        quoter,
+        name,
+        slot,
+        posix_cmd,
+        osh_state::ASSOC_HASH_BUCKETS,
+        out,
+    );
+}
+
+/// Formats a Bash `declare -p` line for a `VarSlot` using an explicit initial assoc bucket count.
+pub(super) fn format_bash_declare_p_slot_buckets(
+    quoter: BashQuoter,
+    name: &[u8],
+    slot: &VarSlot,
+    posix_cmd: Option<&str>,
+    initial_buckets: usize,
+    out: &mut Vec<u8>,
+) {
+    let mut letters = bash_attribute_letters(slot);
+    match posix_cmd {
+        Some("readonly") => {
+            letters.retain(|&b| b != b'r');
+            out.extend_from_slice(b"readonly");
+            if !letters.is_empty() {
+                out.extend_from_slice(b" -");
+                out.extend_from_slice(&letters);
+            }
+        }
+        Some("export") => {
+            letters.retain(|&b| b != b'x');
+            out.extend_from_slice(b"export");
+            if !letters.is_empty() {
+                out.extend_from_slice(b" -");
+                out.extend_from_slice(&letters);
+            }
+        }
+        _ => {
+            out.extend_from_slice(b"declare -");
+            if letters.is_empty() {
+                out.push(b'-');
+            } else {
+                out.extend_from_slice(&letters);
+            }
+        }
     }
     out.push(b' ');
     out.extend_from_slice(name);
     if let Some(ref val) = slot.value {
         out.push(b'=');
-        format_bash_declare_rhs(quoter, val, out);
+        format_bash_declare_rhs(quoter, val, initial_buckets, out);
     }
     out.push(b'\n');
 }
@@ -100,16 +140,32 @@ pub(super) fn format_bash_declare_p_nameref(
     flags: VarFlags,
     out: &mut Vec<u8>,
 ) {
-    out.extend_from_slice(b"declare -n");
-    if flags.contains(VarFlags::READONLY) {
-        out.push(b'r');
+    out.extend_from_slice(b"declare -");
+    if flags.contains(VarFlags::INTEGER) {
+        out.push(b'i');
     }
-    if flags.contains(VarFlags::EXPORT) {
-        out.push(b'x');
+    out.push(b'n');
+    for (flag, letter) in [
+        (VarFlags::READONLY, b'r'),
+        (VarFlags::TAGGED, b't'),
+        (VarFlags::EXPORT, b'x'),
+    ] {
+        if flags.contains(flag) {
+            out.push(letter);
+        }
+    }
+    if let Some(map) = CaseMap::of(flags, osh_core::DialectId::Bash) {
+        out.push(match map {
+            CaseMap::Capital => b'c',
+            CaseMap::Lower => b'l',
+            CaseMap::Upper => b'u',
+        });
     }
     out.push(b' ');
     out.extend_from_slice(name);
-    if let Some(target_bytes) = state.interner.try_resolve(target) {
+    if !state.scopes.is_empty_nameref_target(target)
+        && let Some(target_bytes) = state.interner.try_resolve(target)
+    {
         let mut full = target_bytes.to_vec();
         if let Some(sub) = subscript {
             full.push(b'[');
@@ -122,7 +178,12 @@ pub(super) fn format_bash_declare_p_nameref(
     out.push(b'\n');
 }
 
-fn format_bash_declare_rhs(quoter: BashQuoter, val: &Value, out: &mut Vec<u8>) {
+fn format_bash_declare_rhs(
+    quoter: BashQuoter,
+    val: &Value,
+    initial_buckets: usize,
+    out: &mut Vec<u8>,
+) {
     match val {
         Value::Scalar(s) => quoter.double(s.as_bytes(), out),
         Value::Integer(n) => quoter.double(n.to_string().as_bytes(), out),
@@ -151,9 +212,7 @@ fn format_bash_declare_rhs(quoter: BashQuoter, val: &Value, out: &mut Vec<u8>) {
         }
         Value::AssocArray(map) => {
             out.push(b'(');
-            let mut pairs: Vec<(&SmallBytes, &SmallBytes)> = map.iter().collect();
-            pairs.sort_unstable_by_key(|(k, _)| *k);
-            for (k, v) in pairs {
+            for (k, v) in osh_state::bash_hash::sorted_assoc_entries_buckets(map, initial_buckets) {
                 out.push(b'[');
                 let key = k.as_bytes();
                 if quoter.needs_quotes(key) || key == b"@" {

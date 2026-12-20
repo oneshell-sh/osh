@@ -21,7 +21,7 @@ pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
     target_sym: Option<Symbol>,
     whole_array: bool,
 ) -> ParamVal {
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     let quoter = ctx.state.bash_quoter();
     match op {
         BashTransform::Quote => {
@@ -29,7 +29,22 @@ pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         BashTransform::Escapes => val.map_strings(|s| decode_bash_ansi_escapes(s.as_bytes())),
         BashTransform::Prompt => {
-            val.map_strings(|s| expand_bash_prompt_escapes(ctx.state, ctx.world, s.as_bytes()))
+            let promptvars = ctx.state.get_bash_shopt("promptvars").unwrap_or(true);
+            let mut out =
+                val.map_strings(|s| expand_bash_prompt_escapes(ctx.state, ctx.world, s.as_bytes()));
+            if promptvars {
+                out = match out {
+                    ParamVal::Scalar(s) => {
+                        let expanded = ctx.host.expand_text(ctx.state, ctx.world, s);
+                        match expanded {
+                            Ok(res) => ParamVal::Scalar(res),
+                            Err(_) => ParamVal::Scalar(SmallBytes::empty()),
+                        }
+                    }
+                    other => other,
+                };
+            }
+            out
         }
         BashTransform::Upper => val.map_strings(|s| to_upper_bytes(s, indexing)),
         BashTransform::UpperFirst => val
@@ -185,15 +200,55 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     i += 2;
                 }
                 b'\\' => {
-                    out.push(b'\\');
+                    if state.get_bash_shopt("promptvars").unwrap_or(true)
+                        && input.get(i + 2) == Some(&b'\\')
+                        && input.get(i + 3) == Some(&b'$')
+                    {
+                        out.extend_from_slice(b"\\\\");
+                    } else {
+                        out.push(b'\\');
+                    }
                     i += 2;
                 }
-                b'[' | b']' => {
+                b'[' => {
+                    if state.get_bash_option("emacs") == Some(true)
+                        || state.get_bash_option("vi") == Some(true)
+                    {
+                        out.push(0x01);
+                    }
+                    i += 2;
+                }
+                b']' => {
+                    if state.get_bash_option("emacs") == Some(true)
+                        || state.get_bash_option("vi") == Some(true)
+                    {
+                        out.push(0x02);
+                    }
                     i += 2;
                 }
                 b'$' => {
                     out.push(if world.euid() == 0 { b'#' } else { b'$' });
                     i += 2;
+                }
+                b'!' => {
+                    out.extend_from_slice((state.history.len() + 1).to_string().as_bytes());
+                    i += 2;
+                }
+                b'j' => {
+                    out.extend_from_slice(state.jobs.len().to_string().as_bytes());
+                    i += 2;
+                }
+                b'0'..=b'7' => {
+                    let mut v = 0u32;
+                    let mut n = 0usize;
+                    let mut pos = i + 1;
+                    while n < 3 && pos < input.len() && matches!(input[pos], b'0'..=b'7') {
+                        v = (v << 3) | u32::from(input[pos] - b'0');
+                        pos += 1;
+                        n += 1;
+                    }
+                    out.push((v & 0xff) as u8);
+                    i = pos;
                 }
                 b'h' => {
                     let host = world.hostname();
@@ -206,17 +261,23 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     i += 2;
                 }
                 b's' => {
-                    let arg0 = state.arg0.as_bytes();
-                    let base = arg0.rsplit(|&b| b == b'/').next().unwrap_or(b"bash");
+                    let arg0_os = std::env::args_os().next();
+                    let fallback = state.arg0.as_bytes();
+                    let name_bytes = arg0_os
+                        .as_deref()
+                        .map(|s| s.as_encoded_bytes())
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or(fallback);
+                    let base = name_bytes.rsplit(|&b| b == b'/').next().unwrap_or(b"bash");
                     out.extend_from_slice(base);
                     i += 2;
                 }
                 b'v' => {
-                    out.extend_from_slice(b"5.2");
+                    out.extend_from_slice(b"5.3");
                     i += 2;
                 }
                 b'V' => {
-                    out.extend_from_slice(b"5.2.0");
+                    out.extend_from_slice(b"5.3.0");
                     i += 2;
                 }
                 b'w' | b'W' => {
@@ -224,11 +285,32 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                         .getcwd()
                         .map(|c| c.as_bytes().to_vec())
                         .unwrap_or_else(|_| b"/".to_vec());
+                    let home = state
+                        .interner
+                        .lookup(b"HOME")
+                        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+                        .and_then(|slot| slot.value.as_ref())
+                        .map(|v| v.to_scalar_bytes(b' '))
+                        .unwrap_or_default();
+                    let home_b = home.as_bytes();
+                    let display = if !home_b.is_empty() && home_b != b"/" && cwd == home_b {
+                        b"~".to_vec()
+                    } else if !home_b.is_empty()
+                        && home_b != b"/"
+                        && cwd.starts_with(home_b)
+                        && cwd.get(home_b.len()) == Some(&b'/')
+                    {
+                        let mut buf = b"~".to_vec();
+                        buf.extend_from_slice(&cwd[home_b.len()..]);
+                        buf
+                    } else {
+                        cwd
+                    };
                     if input[i + 1] == b'W' {
-                        let base = cwd.rsplit(|&b| b == b'/').next().unwrap_or(b"/");
+                        let base = display.rsplit(|&b| b == b'/').next().unwrap_or(b"/");
                         out.extend_from_slice(if base.is_empty() { b"/" } else { base });
                     } else {
-                        out.extend_from_slice(&cwd);
+                        out.extend_from_slice(&display);
                     }
                     i += 2;
                 }
@@ -246,6 +328,14 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     out.push(input[i + 1]);
                     i += 2;
                 }
+            }
+        } else if input[i] == b'!' && state.get_bash_option("posix") == Some(true) {
+            if input.get(i + 1) == Some(&b'!') {
+                out.push(b'!');
+                i += 2;
+            } else {
+                out.extend_from_slice((state.history.len() + 1).to_string().as_bytes());
+                i += 1;
             }
         } else {
             out.push(input[i]);
@@ -294,6 +384,15 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
     has_array_sub: bool,
 ) -> SmallBytes {
     let Some(raw_sym) = target_sym else {
+        if let ParamVal::Array(elems) = val {
+            let quoter = ctx.state.bash_quoter();
+            let mut out = b"set --".to_vec();
+            for elem in elems {
+                out.push(b' ');
+                quoter.value(elem.as_bytes(), &mut out);
+            }
+            return SmallBytes::from(out);
+        }
         return SmallBytes::empty();
     };
     let sym = resolve_nameref_final_sym(ctx, raw_sym);
@@ -310,6 +409,9 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     out.extend_from_slice(name);
     if matches!(val, ParamVal::Unset) {
+        if attrs.is_empty() {
+            return SmallBytes::empty();
+        }
         return SmallBytes::from(out);
     }
     out.push(b'=');
@@ -340,16 +442,16 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ParamVal::Assoc(pairs) => {
                 out.push(b'(');
-                for (idx, (k, v)) in pairs.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(b' ');
-                    }
+                for (k, v) in pairs {
                     out.push(b'[');
-                    out.extend_from_slice(k.as_bytes());
+                    let key = k.as_bytes();
+                    if quoter.needs_quotes(key) || key == b"@" {
+                        quoter.double(key, &mut out);
+                    } else {
+                        out.extend_from_slice(key);
+                    }
                     out.extend_from_slice(b"]=");
                     quoter.double(v.as_bytes(), &mut out);
-                }
-                if !pairs.is_empty() {
                     out.push(b' ');
                 }
                 out.push(b')');
@@ -401,8 +503,15 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let mut parts: Vec<SmallBytes> = Vec::new();
     let is_assoc = matches!(val, ParamVal::Assoc(_));
+    let is_pos_params = target_sym.is_none();
     match val {
         ParamVal::Array(elems) => {
+            if is_pos_params {
+                for v in elems {
+                    parts.push(quoted(v.as_bytes(), |text, out| quoter.value(text, out)));
+                }
+                return ParamVal::Array(parts);
+            }
             for (i, v) in elems.into_iter().enumerate() {
                 parts.push(SmallBytes::from(i.to_string()));
                 parts.push(if separate_fields {
@@ -414,7 +523,17 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamVal::Assoc(pairs) => {
             for (k, v) in pairs {
-                parts.push(k);
+                let key_out = if separate_fields {
+                    k
+                } else {
+                    let kb = k.as_bytes();
+                    if quoter.needs_quotes(kb) || kb == b"@" || kb.is_empty() {
+                        quoted(kb, |text, out| quoter.double(text, out))
+                    } else {
+                        k
+                    }
+                };
+                parts.push(key_out);
                 parts.push(if separate_fields {
                     v
                 } else {
@@ -423,11 +542,8 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         ParamVal::Scalar(s) => {
-            parts.push(if separate_fields {
-                s
-            } else {
-                quoted(s.as_bytes(), |text, out| quoter.value(text, out))
-            });
+            let _ = separate_fields;
+            parts.push(quoted(s.as_bytes(), |text, out| quoter.value(text, out)));
         }
         ParamVal::Unset => return ParamVal::Unset,
     }
@@ -441,5 +557,45 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
             joined = SmallBytes::from(buf);
         }
         ParamVal::Scalar(joined)
+    }
+}
+
+/// Emits Bash's circular/max-depth nameref warning and returns global fallback (or `Unset`).
+pub(crate) fn resolve_bash_nameref_cycle_expand<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: Symbol,
+) -> ParamVal {
+    let (is_circular, fallback) = ctx
+        .state
+        .scopes
+        .resolve_bash_nameref_cycle_fallback(name, ctx.state.policy.scope_mode);
+    let vname = ctx
+        .state
+        .interner
+        .try_resolve(name)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let msg = if is_circular {
+        format!("warning: {vname}: circular name reference")
+    } else {
+        format!(
+            "warning: {vname}: maximum nameref depth ({}) exceeded",
+            osh_state::MAX_NAMEREF_HOPS
+        )
+    };
+    crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+    let Some(slot) = fallback else {
+        return ParamVal::Unset;
+    };
+    match slot.value.as_ref() {
+        None => ParamVal::Unset,
+        Some(Value::Scalar(s)) => ParamVal::Scalar(s.clone()),
+        Some(Value::Integer(n)) => ParamVal::Scalar(SmallBytes::from(n.to_string())),
+        Some(Value::Float(f)) => ParamVal::Scalar(SmallBytes::from(f.to_string())),
+        Some(Value::DenseArray(elems)) => ParamVal::Array(elems.clone()),
+        Some(Value::SparseArray(map)) => ParamVal::Array(map.values().cloned().collect()),
+        Some(Value::AssocArray(map)) => {
+            ParamVal::Assoc(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
     }
 }

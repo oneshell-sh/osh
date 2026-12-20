@@ -2,6 +2,7 @@
 
 pub(crate) mod bash_ops;
 pub(crate) mod bash_params;
+mod bash_word;
 mod dyn_dir;
 pub(crate) mod exists;
 mod glob_ifs;
@@ -23,8 +24,15 @@ pub use prompt::{expand_prompt, expand_prompt_with_host};
 
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
-use osh_pattern::escape_pattern_bytes;
 use osh_sys::OsWorld;
+
+pub(crate) use bash_word::{
+    AtomFragment, append_fragment_scalar, combine_atoms, combine_fragments,
+};
+use bash_word::{
+    append_fragment_pattern, append_fragment_pattern_sep, is_unquoted_bash_array_ref,
+    split_fragment_with_ifs, starts_with_assign_literal,
+};
 
 use crate::arith::eval_arith;
 use crate::error::VmError;
@@ -32,7 +40,7 @@ use crate::expand::glob_ifs::{
     CshNullGlobTracker, concat_segments_literal, expand_brace, expand_field_glob,
     expand_parts_with_braces, expand_tilde, field_has_assign_eq, has_glob_meta,
     parts_have_brace_syntax, read_ifs, render_glob_part, render_zsh_qualifiers_literal,
-    split_field_by_ifs,
+    split_field_by_ifs, split_fields_by_ifs,
 };
 use crate::expand::param::{expand_param, expand_param_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -109,6 +117,10 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     argv.clear();
     argv.reserve(args.len());
+    let mut unset_cmd_pos: Option<usize> = None;
+    let mut unset_no_reexpand: Vec<usize> = Vec::new();
+    let mut arr_cmd_pos: Option<usize> = None;
+    let mut unquoted_arr_refs: Vec<usize> = Vec::new();
     for &word_id in args {
         if argv.is_empty() && dialect == DialectId::Zsh {
             if is_unquoted_literal(unit, word_id, b"noglob") {
@@ -127,6 +139,21 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             GlobMode::Normal
         };
+        let word_parts = unit.word(word_id).map(|(w, _)| w.parts.as_slice());
+        let is_unquoted_arr_ref = unset_cmd_pos.is_some()
+            && dialect == DialectId::Bash
+            && word_parts.is_some_and(is_unquoted_bash_array_ref);
+        let has_unquoted_lbracket = arr_cmd_pos.is_some()
+            && dialect == DialectId::Bash
+            && word_parts.is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        WordPart::Literal { bytes, quoted: false } if bytes.as_bytes().contains(&b'[')
+                    )
+                })
+            });
+        let prev_len = argv.len();
         expand_word_fields_with_glob_tracked(
             ctx,
             unit,
@@ -135,10 +162,35 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
             Some(&mut csh_tracker),
             argv,
         )?;
+        if is_unquoted_arr_ref
+            && argv.len() == prev_len + 1
+            && let Some(pos) = unset_cmd_pos
+        {
+            unset_no_reexpand.push(prev_len - pos - 1);
+        }
+        if has_unquoted_lbracket
+            && argv.len() == prev_len + 1
+            && let Some(pos) = arr_cmd_pos
+        {
+            unquoted_arr_refs.push(prev_len - pos - 1);
+        }
+        if dialect == DialectId::Bash
+            && let Some(last) = argv.last()
+            && (argv.len() == 1
+                || (argv.len() == 2 && matches!(argv[0].as_bytes(), b"builtin" | b"command")))
+        {
+            if unset_cmd_pos.is_none() && last.as_bytes() == b"unset" {
+                unset_cmd_pos = Some(argv.len() - 1);
+            } else if arr_cmd_pos.is_none() && matches!(last.as_bytes(), b"read" | b"printf") {
+                arr_cmd_pos = Some(argv.len() - 1);
+            }
+        }
         if was_empty_check(argv, was_empty, dialect, ctx.state) {
             decl_suppress_assign_glob = true;
         }
     }
+    ctx.state.scopes.bash_unset_no_reexpand = unset_no_reexpand;
+    ctx.state.scopes.bash_unquoted_array_refs = unquoted_arr_refs;
     if csh_tracker.active && csh_tracker.any_nomatch && !csh_tracker.any_match {
         return Err(VmError::Runtime("no match".to_owned()));
     }
@@ -186,6 +238,14 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_mode
         };
 
+    if glob_mode == GlobMode::SuppressOnAssign
+        && ctx.state.policy.dialect == DialectId::Bash
+        && starts_with_assign_literal(&word.parts)
+    {
+        out.push(bash_ops::expand_bash_word_scalar(ctx, unit, word_id)?);
+        return Ok(());
+    }
+
     if try_fast_word_into(ctx, unit, word, effective_glob, out)? {
         return Ok(());
     }
@@ -225,33 +285,79 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             }]));
         }
     }
+    let mut after_split: Vec<Vec<Segment>> = Vec::new();
+    let ksh_typeset_no_split = ctx.state.syntax.ksh_typeset
+        && (glob_mode == GlobMode::SuppressOnAssign
+            || ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST));
     let has_brace =
         !ctx.state.syntax.ignore_braces && parts_have_brace_syntax(&word.parts[part_start..]);
-    let combined = if has_brace {
-        expand_parts_with_braces(
+    if has_brace {
+        let combined = expand_parts_with_braces(
             ctx,
             unit,
             fragments,
             &word.parts[part_start..],
             &mut qualifiers,
-        )?
+        )?;
+        let ifs = read_ifs(ctx);
+        after_split.reserve(combined.len());
+        for mut field in combined {
+            dyn_dir::try_apply_bash_assign_arg_tildes(ctx, &mut field);
+            if ksh_typeset_no_split && field_has_assign_eq(&field) {
+                after_split.push(field);
+            } else {
+                split_field_by_ifs(field, &ifs, &mut after_split);
+            }
+        }
     } else {
+        let mut part_ifs: Vec<glob_ifs::IfsSpec> =
+            Vec::with_capacity(word.parts[part_start..].len());
+        let mut ifs_changed = false;
         for part in &word.parts[part_start..] {
+            let ifs_here = read_ifs(ctx);
+            if let Some(first) = part_ifs.first()
+                && (ifs_here.bytes.as_bytes() != first.bytes.as_bytes()
+                    || ifs_here.utf8 != first.utf8)
+            {
+                ifs_changed = true;
+            }
+            part_ifs.push(ifs_here);
             fragments.push(expand_part(ctx, unit, part, false, &mut qualifiers)?);
         }
-        combine_fragments(fragments)
-    };
-    let ifs = read_ifs(ctx);
-    let ksh_typeset_no_split = ctx.state.syntax.ksh_typeset
-        && (glob_mode == GlobMode::SuppressOnAssign
-            || ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST));
-    let mut after_split: Vec<Vec<Segment>> = Vec::with_capacity(combined.len());
-    for mut field in combined {
-        dyn_dir::try_apply_bash_assign_arg_tildes(ctx, &mut field);
-        if ksh_typeset_no_split && field_has_assign_eq(&field) {
-            after_split.push(field);
+        if !ifs_changed {
+            let mut combined = combine_fragments(fragments);
+            let ifs = read_ifs(ctx);
+            for field in &mut combined {
+                dyn_dir::try_apply_bash_assign_arg_tildes(ctx, field);
+            }
+            if ksh_typeset_no_split {
+                after_split.reserve(combined.len());
+                for field in combined {
+                    if field_has_assign_eq(&field) {
+                        after_split.push(field);
+                    } else {
+                        split_field_by_ifs(field, &ifs, &mut after_split);
+                    }
+                }
+            } else {
+                split_fields_by_ifs(combined, &ifs, ctx.state.policy.dialect, &mut after_split);
+            }
         } else {
-            split_field_by_ifs(field, &ifs, &mut after_split);
+            let leading_frags = fragments.len().saturating_sub(part_ifs.len());
+            let mut split_frags = Vec::with_capacity(fragments.len());
+            for (idx, frag) in fragments.into_iter().enumerate() {
+                let ifs = if idx < leading_frags {
+                    &part_ifs[0]
+                } else {
+                    &part_ifs[idx - leading_frags]
+                };
+                split_frags.push(split_fragment_with_ifs(frag, ifs));
+            }
+            let combined = combine_fragments(split_frags);
+            for mut field in combined {
+                dyn_dir::try_apply_bash_assign_arg_tildes(ctx, &mut field);
+                after_split.push(field);
+            }
         }
     }
 
@@ -311,11 +417,16 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let sep = param::slice_ops::first_ifs_sep(ctx);
+    let splice_sep = if ctx.state.policy.dialect != DialectId::Zsh {
+        b" "
+    } else {
+        sep.as_bytes()
+    };
     let mut qualifiers = Vec::new();
     let mut buf = Vec::new();
     for part in &word.parts {
         let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-        append_fragment_scalar(&frag, sep, &mut buf);
+        append_fragment_scalar(&frag, splice_sep, &mut buf);
     }
     Ok(SmallBytes::from(buf))
 }
@@ -335,11 +446,27 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
+    let ifs_sep = if ctx.state.policy.dialect == DialectId::Bash {
+        Some(crate::expand::param::slice_ops::first_ifs_sep(ctx))
+    } else {
+        None
+    };
     let mut qualifiers = Vec::new();
     let mut out = Vec::new();
     for part in &word.parts {
         let frag = expand_part(ctx, unit, part, false, &mut qualifiers)?;
-        append_fragment_pattern(&frag, &mut out);
+        let sep: &[u8] = match &ifs_sep {
+            Some(s)
+                if !matches!(
+                    part,
+                    WordPart::Param(p) if crate::expand::param::keeps_elements_in_dquotes(unit, p)
+                ) =>
+            {
+                s.as_bytes()
+            }
+            _ => b" ",
+        };
+        append_fragment_pattern_sep(&frag, sep, &mut out);
     }
     Ok(SmallBytes::from(out))
 }
@@ -351,11 +478,19 @@ fn was_empty_check(
     dialect: DialectId,
     state: &osh_state::ShellState,
 ) -> bool {
-    was_empty
-        && !argv.is_empty()
-        && (dialect == DialectId::Zsh || state.syntax.ksh_typeset)
-        && crate::vm::exec::is_zsh_decl_builtin(argv[0].as_bytes())
-        && !state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+    if !was_empty || argv.is_empty() || state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN) {
+        return false;
+    }
+    let cmd = argv[0].as_bytes();
+    if dialect == DialectId::Bash {
+        matches!(
+            cmd,
+            b"export" | b"typeset" | b"local" | b"declare" | b"readonly"
+        )
+    } else {
+        (dialect == DialectId::Zsh || state.syntax.ksh_typeset)
+            && crate::vm::exec::is_zsh_decl_builtin(cmd)
+    }
 }
 
 #[inline]
@@ -479,15 +614,37 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                     glob_eligible: false,
                 }]));
             }
+            let is_bash_dq = ctx.state.policy.dialect != DialectId::Zsh;
             let mut sub_frags = Vec::with_capacity(inner.len());
             for sub in inner {
-                sub_frags.push(expand_part(ctx, unit, sub, true, qualifiers)?);
+                let mut frag = expand_part(ctx, unit, sub, true, qualifiers)?;
+                if is_bash_dq
+                    && match sub {
+                        WordPart::CmdSubst { .. } => true,
+                        WordPart::Param(p) => matches!(p.op, osh_hir::ParamOp::None),
+                        _ => false,
+                    }
+                    && let WordFragment::Single(ref mut segs) = frag
+                    && segs.iter().all(|s| s.bytes.is_empty())
+                {
+                    segs.clear();
+                }
+                sub_frags.push(frag);
             }
             let fields = combine_fragments(sub_frags);
-            if fields.len() == 1 {
-                Ok(WordFragment::Single(
-                    fields.into_iter().next().unwrap_or_default(),
-                ))
+            if is_bash_dq && fields.is_empty() {
+                Ok(WordFragment::Splice(Vec::new()))
+            } else if fields.len() == 1 {
+                let mut segs = fields.into_iter().next().unwrap_or_default();
+                if is_bash_dq && segs.is_empty() {
+                    segs.push(Segment {
+                        bytes: SmallBytes::empty(),
+                        quoted: true,
+                        split_eligible: false,
+                        glob_eligible: false,
+                    });
+                }
+                Ok(WordFragment::Single(segs))
             } else {
                 Ok(WordFragment::Splice(fields))
             }
@@ -503,18 +660,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         WordPart::Brace(brace) => expand_brace(ctx, unit, brace),
         WordPart::Param(p) => expand_param(ctx, unit, p, in_double_quotes),
-        WordPart::UnicodeEscape(ch) => {
-            if !ctx.state.is_utf8_locale() {
-                return Err(VmError::Runtime("character not in range".to_owned()));
-            }
-            let mut buf = [0u8; 4];
-            Ok(WordFragment::Single(vec![Segment {
-                bytes: SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()),
-                quoted: true,
-                split_eligible: false,
-                glob_eligible: false,
-            }]))
-        }
+        WordPart::UnicodeEscape(ch) => locale::expand_unicode_escape(ctx, *ch),
         WordPart::Arith(arith_id) => {
             let v = eval_arith(ctx, unit, *arith_id)?;
             ctx.state.last_arith_val = match v {
@@ -569,179 +715,5 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                 glob_eligible: !in_double_quotes,
             }]))
         }
-    }
-}
-
-/// Generic fragment representation shared by Stage-A segment and deferred-brace combination.
-pub(crate) enum AtomFragment<T> {
-    Single(Vec<T>),
-    Splice(Vec<Vec<T>>),
-    Cartesian {
-        items: Vec<Vec<T>>,
-        empty_annihilates: bool,
-    },
-}
-
-/// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics.
-#[must_use]
-pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment>> {
-    let atom_frags = fragments
-        .into_iter()
-        .map(|f| match f {
-            WordFragment::Single(s) => AtomFragment::Single(s),
-            WordFragment::Splice(items) => AtomFragment::Splice(items),
-            WordFragment::Cartesian {
-                items,
-                empty_annihilates,
-            } => AtomFragment::Cartesian {
-                items,
-                empty_annihilates,
-            },
-        })
-        .collect();
-    combine_atoms(atom_frags)
-}
-
-/// Combines Stage-A fragments with Zsh splice + `RC_EXPAND_PARAM` semantics:
-/// leading splice elements finalize before later Cartesian products, while active Cartesian
-/// elements attach to the first element of a following splice before trailing elements emit.
-#[must_use]
-pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Vec<T>> {
-    let mut done: Vec<Vec<T>> = Vec::new();
-    let mut active: Vec<Vec<T>> = vec![Vec::new()];
-    let mut had_any_content = false;
-    let mut annihilated = false;
-
-    for frag in fragments {
-        match frag {
-            AtomFragment::Single(segs) => {
-                if !segs.is_empty() {
-                    had_any_content = true;
-                }
-                if !annihilated {
-                    if active.is_empty() {
-                        if !segs.is_empty() {
-                            active.push(segs);
-                        }
-                    } else {
-                        for word in &mut active {
-                            word.extend(segs.iter().cloned());
-                        }
-                    }
-                }
-            }
-            AtomFragment::Splice(items) => {
-                if items.is_empty() {
-                    if !had_any_content
-                        && done.is_empty()
-                        && active.len() == 1
-                        && active[0].is_empty()
-                    {
-                        active.clear();
-                    }
-                } else {
-                    had_any_content = true;
-                    if !annihilated {
-                        if active.is_empty() {
-                            active.push(items[0].clone());
-                        } else {
-                            for word in &mut active {
-                                word.extend(items[0].iter().cloned());
-                            }
-                        }
-                    }
-                    if items.len() > 1 {
-                        done.append(&mut active);
-                        for extra in &items[1..items.len() - 1] {
-                            done.push(extra.clone());
-                        }
-                        active.push(items[items.len() - 1].clone());
-                        annihilated = false;
-                    }
-                }
-            }
-            AtomFragment::Cartesian {
-                items,
-                empty_annihilates,
-            } => {
-                if items.is_empty() {
-                    if empty_annihilates {
-                        active.clear();
-                        annihilated = true;
-                    }
-                } else {
-                    had_any_content = true;
-                    if !annihilated {
-                        if active.is_empty() {
-                            active = items;
-                        } else {
-                            let mut next = Vec::with_capacity(active.len() * items.len());
-                            for base in &active {
-                                for item in &items {
-                                    let mut merged = Vec::with_capacity(base.len() + item.len());
-                                    merged.extend(base.iter().cloned());
-                                    merged.extend(item.iter().cloned());
-                                    next.push(merged);
-                                }
-                            }
-                            active = next;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    done.extend(active);
-    done
-}
-
-pub(super) fn append_fragment_scalar(frag: &WordFragment, sep: Option<u8>, buf: &mut Vec<u8>) {
-    match frag {
-        WordFragment::Single(segs) => {
-            for s in segs {
-                buf.extend_from_slice(s.bytes.as_bytes());
-            }
-        }
-        WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => {
-            for (idx, segs) in items.iter().enumerate() {
-                if idx > 0
-                    && let Some(b) = sep
-                {
-                    buf.push(b);
-                }
-                for s in segs {
-                    buf.extend_from_slice(s.bytes.as_bytes());
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn append_fragment_pattern(frag: &WordFragment, buf: &mut Vec<u8>) {
-    match frag {
-        WordFragment::Single(segs) => {
-            for s in segs {
-                emit_pattern_segment(s, buf);
-            }
-        }
-        WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => {
-            for (idx, segs) in items.iter().enumerate() {
-                if idx > 0 {
-                    buf.push(b' ');
-                }
-                for s in segs {
-                    emit_pattern_segment(s, buf);
-                }
-            }
-        }
-    }
-}
-
-fn emit_pattern_segment(s: &Segment, buf: &mut Vec<u8>) {
-    if !s.glob_eligible {
-        escape_pattern_bytes(s.bytes.as_bytes(), buf);
-    } else {
-        buf.extend_from_slice(s.bytes.as_bytes());
     }
 }

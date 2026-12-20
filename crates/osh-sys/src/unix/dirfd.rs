@@ -155,6 +155,7 @@ pub(super) fn stat_to_meta(st: &libc::stat) -> FileMeta {
         uid: st.st_uid,
         gid: st.st_gid,
         atime_sec: tty::time_to_i64(st.st_atime),
+        atime_nsec: nsec_to_i64(st.st_atime_nsec),
         mtime_sec: tty::time_to_i64(st.st_mtime),
         mtime_nsec: nsec_to_i64(st.st_mtime_nsec),
         ctime_sec: tty::time_to_i64(st.st_ctime),

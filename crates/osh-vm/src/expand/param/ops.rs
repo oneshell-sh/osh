@@ -1,5 +1,7 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(w)`/`(W)`).
 
+use std::sync::Arc;
+
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId};
 use osh_state::ShellState;
@@ -62,6 +64,31 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     word: WordId,
     param: &ParamExpand,
 ) -> Result<ParamVal, VmError> {
+    if place.sym.is_none() && ctx.state.policy.dialect != DialectId::Zsh {
+        let label = match &param.target {
+            osh_hir::ParamTarget::Positional(n) => format!("${n}"),
+            osh_hir::ParamTarget::Special(sp) => format!(
+                "${}",
+                match sp {
+                    osh_hir::SpecialParam::AllAt => "@",
+                    osh_hir::SpecialParam::AllStar => "*",
+                    osh_hir::SpecialParam::ArgCount => "#",
+                    osh_hir::SpecialParam::Status => "?",
+                    osh_hir::SpecialParam::Pid => "$",
+                    osh_hir::SpecialParam::LastBgPid => "!",
+                    osh_hir::SpecialParam::Flags => "-",
+                    osh_hir::SpecialParam::Arg0 => "0",
+                    osh_hir::SpecialParam::LastArg => "_",
+                }
+            ),
+            _ => String::new(),
+        };
+        if !label.is_empty() {
+            return Err(VmError::Runtime(format!(
+                "{label}: cannot assign in this way"
+            )));
+        }
+    }
     if colon_null.is_some_and(|null| !is_missing(&val, null)) {
         return Ok(val);
     }
@@ -78,11 +105,107 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Ok(ParamVal::Array(elems));
     }
-    let fallback = expand_word_scalar(ctx, unit, word)?;
+    let fallback = crate::expand::bash_ops::expand_bash_word_scalar(ctx, unit, word)?;
     if let Some(sym) = place.sym {
-        if let Some(sub) = &param.subscript
-            && assign_element(ctx, place.unit, sym, sub, fallback.clone())?
+        let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+        if let Some(sub) = &param.subscript {
+            let eff_val = if is_bash {
+                let flags = crate::store_attr::StoreAttr::flags_of(ctx.state, sym);
+                let attr = crate::store_attr::StoreAttr::of_elements(flags, DialectId::Bash);
+                attr.element(fallback, |raw| {
+                    crate::arith::coerce_scalar_to_arith(ctx, raw, 0)
+                })?
+            } else {
+                fallback
+            };
+            let is_assoc_wildcard = is_bash
+                && matches!(sub, Subscript::At | Subscript::Star)
+                && ctx
+                    .state
+                    .scopes
+                    .try_get(sym, ctx.state.policy.scope_mode)?
+                    .is_some_and(|s| {
+                        matches!(s.value, Some(Value::AssocArray(_)))
+                            || s.flags.contains(osh_state::VarFlags::ASSOC)
+                    });
+            if is_assoc_wildcard {
+                let key = osh_core::SmallBytes::from("@");
+                let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+                let mut map = slot
+                    .and_then(|s| s.value.as_ref())
+                    .map_or_else(rustc_hash::FxHashMap::default, Value::to_assoc);
+                map.insert(key, eff_val.clone());
+                ctx.state.scopes.set_var(
+                    sym,
+                    Value::AssocArray(Arc::new(map)),
+                    AssignScope::Default,
+                    &ctx.state.policy,
+                )?;
+                return Ok(ParamVal::Scalar(eff_val));
+            }
+            if assign_element(ctx, place.unit, sym, sub, eff_val.clone())? {
+                return Ok(ParamVal::Scalar(eff_val));
+            }
+            store_text(sym, eff_val.clone(), ctx.state, ctx.world, ctx.host)?;
+            return Ok(resolve_named(ctx, sym)?.val);
+        }
+        if is_bash
+            && let Some((nr_fi, _, target, None, nr_flags)) = ctx
+                .state
+                .scopes
+                .lookup_nameref_cell(sym, ctx.state.policy.scope_mode)
+            && ctx.state.scopes.is_empty_nameref_target(target)
         {
+            let vname = ctx
+                .state
+                .interner
+                .try_resolve(sym)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if nr_flags.contains(osh_state::VarFlags::READONLY) {
+                return Err(VmError::Runtime(format!("{vname}: readonly variable")));
+            }
+            let rhs = fallback.as_bytes();
+            if !crate::vm::assign::sparse::is_valid_bash_nameref_rhs(rhs) {
+                let rstr = String::from_utf8_lossy(rhs);
+                return Err(VmError::Runtime(format!(
+                    "`{rstr}': not a valid identifier"
+                )));
+            }
+            let self_ref = rhs == vname.as_bytes()
+                || rhs
+                    .iter()
+                    .position(|&b| b == b'[')
+                    .is_some_and(|o| &rhs[..o] == vname.as_bytes());
+            if self_ref {
+                if !ctx.state.in_function() {
+                    return Err(VmError::Runtime(format!(
+                        "{vname}: nameref variable self references not allowed"
+                    )));
+                }
+                let msg = format!("warning: {vname}: circular name reference");
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            }
+            if let Some(open) = rhs.iter().position(|&b| b == b'[') {
+                let nt = ctx.state.intern(&rhs[..open]);
+                let sub = SmallBytes::from_slice(&rhs[open + 1..rhs.len() - 1]);
+                ctx.state.scopes.update_nameref_cell(
+                    nr_fi,
+                    sym,
+                    Some((nt, Some(sub))),
+                    osh_state::VarFlags::empty(),
+                    osh_state::VarFlags::empty(),
+                );
+            } else {
+                let nt = ctx.state.intern(rhs);
+                ctx.state.scopes.update_nameref_cell(
+                    nr_fi,
+                    sym,
+                    Some((nt, None)),
+                    osh_state::VarFlags::empty(),
+                    osh_state::VarFlags::empty(),
+                );
+            }
             return Ok(ParamVal::Scalar(fallback));
         }
         store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
@@ -396,7 +519,15 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.policy.dialect != DialectId::Bash {
         return Ok(is_unset);
     }
-    let selects_all = matches!(param.subscript, Some(Subscript::At | Subscript::Star));
+    let is_at_nameref = matches!(param.target, osh_hir::ParamTarget::Named(named) if ctx
+        .state
+        .scopes
+        .resolve_nameref_subscript(named, ctx.state.policy.scope_mode)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, sub)| matches!(sub.as_bytes(), b"@" | b"*")));
+    let selects_all =
+        matches!(param.subscript, Some(Subscript::At | Subscript::Star)) || is_at_nameref;
     if param.op != ParamOp::Length {
         return Ok(is_unset && !selects_all);
     }

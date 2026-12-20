@@ -86,12 +86,13 @@ impl LaunchError {
     ) -> ExitStatus {
         let dialect = state.policy.dialect;
         let is_zsh = dialect == DialectId::Zsh;
+        let command_buf;
         let command = if is_zsh {
-            format_zsh_visible_bytes(state, command)
+            command_buf = format_zsh_visible_bytes(state, command);
+            String::from_utf8_lossy(&command_buf)
         } else {
-            command.to_vec()
+            state.bash_quoter().ansi_c_if_unprintable(command)
         };
-        let command = String::from_utf8_lossy(&command);
         let mut prefix = None;
         let text = match &self {
             Self::CommandNotFound if is_zsh => format!("command not found: {command}"),
@@ -113,14 +114,31 @@ impl LaunchError {
                 }
             }
             Self::System(error) if error.is_exec_format() && !is_zsh => {
+                if builtin == Some("exec") {
+                    prefix = builtin;
+                }
                 format!("{command}: cannot execute binary file: {}", error.reason())
+            }
+            Self::System(error) if !is_zsh && builtin == Some("exec") => {
+                prefix = builtin;
+                format!("{command}: cannot execute: {}", error.reason())
             }
             Self::System(error) => state.message(Message::System {
                 subject: &command,
                 reason: &error.reason(),
             }),
         };
-        write_diag_stderr(state, world, prefix, text.as_bytes());
+        if !is_zsh && matches!(self, Self::BadInterpreter(_)) {
+            let label = state.sh_diag_label();
+            let mut line = Vec::with_capacity(label.len() + 2 + text.len() + 1);
+            line.extend_from_slice(label);
+            line.extend_from_slice(b": ");
+            line.extend_from_slice(text.as_bytes());
+            line.push(b'\n');
+            let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &line);
+        } else {
+            write_diag_stderr(state, world, prefix, text.as_bytes());
+        }
         self.status(dialect)
     }
 }

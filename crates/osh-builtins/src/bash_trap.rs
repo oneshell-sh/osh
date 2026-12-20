@@ -97,11 +97,18 @@ fn list_traps<W: OsWorld>(
         probe_all_startup_signals_ignored(state, world);
         triggers.extend(state.traps.iter().map(|(&trigger, _)| trigger));
         triggers.sort_unstable_by_key(|trigger| match trigger {
-            TrapTrigger::Exit => (0, 0),
-            TrapTrigger::Signal(signal) => (1, signal.0),
-            TrapTrigger::Debug => (2, 0),
-            TrapTrigger::Err | TrapTrigger::Zerr => (3, 0),
-            TrapTrigger::Return => (4, 0),
+            TrapTrigger::Exit => (0, 0, 0),
+            TrapTrigger::Signal(signal) => (
+                1,
+                i32::from(matches!(
+                    *signal,
+                    osh_core::Signal::USR1 | osh_core::Signal::USR2
+                )),
+                signal.0,
+            ),
+            TrapTrigger::Debug => (2, 0, 0),
+            TrapTrigger::Err | TrapTrigger::Zerr => (3, 0, 0),
+            TrapTrigger::Return => (4, 0, 0),
         });
     }
     for spec in specs {

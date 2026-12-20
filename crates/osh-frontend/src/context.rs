@@ -168,6 +168,33 @@ pub enum DiagnosticKind {
     Unclosed(u8),
 }
 
+/// Extra Bash diagnostic formatting context populated by frontends.
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
+pub enum DiagnosticDetail {
+    /// Standard `syntax error near unexpected token` / `unexpected EOF` formatting.
+    #[default]
+    None,
+    /// Unclosed compound construct (``from `<keyword>' command on line N``).
+    OpenCommand {
+        keyword: &'static str,
+        open_offset: u32,
+    },
+    /// Syntax error inside `$(...)` (`while looking for matching `)'`).
+    WhileLookingFor(u8),
+    /// `for (( ... ))` with fewer than 3 clauses.
+    ArithForRequired,
+    /// `for (( ... ))` with more than 3 clauses.
+    ArithForSemiUnexpected,
+    /// More than 16 pending here-documents on one command.
+    HereDocLimit,
+    /// Bash `[[ ... ]]` conditional syntax error.
+    Cond {
+        message: String,
+        near: Option<SmallBytes>,
+        open_offset: Option<u32>,
+    },
+}
+
 /// Syntax diagnostic produced by a shell frontend parser.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct Diagnostic {
@@ -176,6 +203,8 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Bash only gives up the line with this error and goes on after it.
     pub discards_line: bool,
+    /// Extra Bash-specific diagnostic context.
+    pub detail: DiagnosticDetail,
 }
 
 impl Diagnostic {
@@ -188,6 +217,7 @@ impl Diagnostic {
             message: message.into(),
             kind: DiagnosticKind::Invalid,
             discards_line: false,
+            detail: DiagnosticDetail::None,
         }
     }
 
@@ -207,6 +237,13 @@ impl Diagnostic {
             kind: DiagnosticKind::AtEnd,
             ..Self::new(span, message)
         }
+    }
+
+    /// Attaches Bash-specific formatting detail to this diagnostic.
+    #[must_use]
+    pub fn with_detail(mut self, detail: DiagnosticDetail) -> Self {
+        self.detail = detail;
+        self
     }
 
     /// Tells an error at the end of `source` from one that more text cannot mend.

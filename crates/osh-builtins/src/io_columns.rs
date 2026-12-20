@@ -2,6 +2,7 @@
 
 use osh_core::SmallBytes;
 use osh_state::ShellState;
+use osh_sys::CtypeLocale;
 
 /// Formats `entries` into `cols` columns, either column-major (`across == false`)
 /// or row-major (`across == true`), matching Zsh `print -C` padding semantics.
@@ -74,20 +75,24 @@ pub(crate) fn get_ifs(state: &ShellState) -> SmallBytes {
     }
 }
 
-fn is_ifs_ws(b: u8, ifs: &[u8]) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n') && ifs.contains(&b)
+fn is_ifs_ws_byte(b: u8, bash_ws: bool) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n') || (bash_ws && matches!(b, b'\r' | 0x0b | 0x0c))
+}
+
+fn is_ifs_ws(b: u8, ifs: &[u8], bash_ws: bool) -> bool {
+    is_ifs_ws_byte(b, bash_ws) && ifs.contains(&b)
 }
 
 pub(crate) fn trim_ifs_ws<'a>(mut s: &'a [u8], ifs: &[u8]) -> &'a [u8] {
     while let Some(&first) = s.first() {
-        if is_ifs_ws(first, ifs) {
+        if is_ifs_ws(first, ifs, false) {
             s = &s[1..];
         } else {
             break;
         }
     }
     while let Some(&last) = s.last() {
-        if is_ifs_ws(last, ifs) {
+        if is_ifs_ws(last, ifs, false) {
             s = &s[..s.len() - 1];
         } else {
             break;
@@ -96,34 +101,88 @@ pub(crate) fn trim_ifs_ws<'a>(mut s: &'a [u8], ifs: &[u8]) -> &'a [u8] {
     s
 }
 
-fn next_ifs_match(slice: &[u8], ifs: &[u8], utf8: bool) -> Option<(usize, bool)> {
-    let &first = slice.first()?;
-    if !utf8 {
-        if ifs.contains(&first) {
-            return Some((1, is_ifs_ws(first, ifs)));
+fn trim_ifs_ws_opts<'a>(
+    s: &'a [u8],
+    ifs: &[u8],
+    bash_ws: bool,
+    escaped: &[bool],
+    base: usize,
+) -> &'a [u8] {
+    let mut start = 0usize;
+    while start < s.len() {
+        let is_esc = escaped.get(base + start).copied().unwrap_or(false);
+        if !is_esc && is_ifs_ws(s[start], ifs, bash_ws) {
+            start += 1;
+        } else {
+            break;
         }
-        return None;
     }
-    let ch = std::str::from_utf8(slice)
-        .ok()
-        .and_then(|s| s.chars().next());
-    if let Some(c) = ch
-        && let Ok(ifs_str) = std::str::from_utf8(ifs)
-    {
-        if ifs_str.contains(c) {
-            let ws = matches!(c, ' ' | '\t' | '\n');
-            return Some((c.len_utf8(), ws));
+    let mut end = s.len();
+    while end > start {
+        let is_esc = escaped.get(base + end - 1).copied().unwrap_or(false);
+        if !is_esc && is_ifs_ws(s[end - 1], ifs, bash_ws) {
+            end -= 1;
+        } else {
+            break;
         }
-        return None;
     }
-    if ifs.contains(&first) {
-        Some((1, is_ifs_ws(first, ifs)))
-    } else {
-        None
-    }
+    &s[start..end]
 }
 
-pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes, utf8: bool) -> Vec<SmallBytes> {
+fn next_ifs_match(
+    slice: &[u8],
+    ifs: &[u8],
+    locale: &CtypeLocale,
+    bash_ws: bool,
+) -> Option<(usize, bool)> {
+    let &first = slice.first()?;
+    if locale.is_single_byte() {
+        if ifs.contains(&first) {
+            return Some((1, is_ifs_ws(first, ifs, bash_ws)));
+        }
+        return None;
+    }
+    if locale.is_utf8() {
+        let ch = std::str::from_utf8(slice)
+            .ok()
+            .and_then(|s| s.chars().next());
+        if let Some(c) = ch
+            && let Ok(ifs_str) = std::str::from_utf8(ifs)
+        {
+            if ifs_str.contains(c) {
+                let ws = matches!(c, ' ' | '\t' | '\n')
+                    || (bash_ws && matches!(c, '\r' | '\x0b' | '\x0c'));
+                return Some((c.len_utf8(), ws));
+            }
+            return None;
+        }
+        return if ifs.contains(&first) {
+            Some((1, is_ifs_ws(first, ifs, bash_ws)))
+        } else {
+            None
+        };
+    }
+    let clen = locale.char_len(slice);
+    let ch = &slice[..clen];
+    let mut j = 0;
+    while j < ifs.len() {
+        let ilen = locale.char_len(&ifs[j..]);
+        if &ifs[j..j + ilen] == ch {
+            let ws = clen == 1 && is_ifs_ws_byte(first, bash_ws);
+            return Some((clen, ws));
+        }
+        j += ilen;
+    }
+    None
+}
+
+pub(crate) fn split_ifs_all_escaped(
+    line: &[u8],
+    ifs: &SmallBytes,
+    locale: &CtypeLocale,
+    bash_ws: bool,
+    escaped: &[bool],
+) -> Vec<SmallBytes> {
     let ifs_b = ifs.as_bytes();
     if ifs_b.is_empty() {
         return if line.is_empty() {
@@ -132,10 +191,13 @@ pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes, utf8: bool) -> Vec<Sm
             vec![SmallBytes::from_slice(line)]
         };
     }
+    let is_esc = |idx: usize| escaped.get(idx).copied().unwrap_or(false);
     let mut fields = Vec::new();
     let mut i = 0;
     while i < line.len() {
-        if let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, utf8) {
+        if !is_esc(i)
+            && let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, locale, bash_ws)
+        {
             i += len;
         } else {
             break;
@@ -143,20 +205,18 @@ pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes, utf8: bool) -> Vec<Sm
     }
     while i < line.len() {
         let start = i;
-        while i < line.len() && next_ifs_match(&line[i..], ifs_b, utf8).is_none() {
-            i += if utf8 {
-                std::str::from_utf8(&line[i..])
-                    .ok()
-                    .and_then(|s| s.chars().next())
-                    .map_or(1, char::len_utf8)
-            } else {
-                1
-            };
+        while i < line.len()
+            && (is_esc(i) || next_ifs_match(&line[i..], ifs_b, locale, bash_ws).is_none())
+        {
+            i += locale.char_len(&line[i..]).max(1);
         }
         fields.push(SmallBytes::from_slice(&line[start..i]));
         let mut saw_non_ws = false;
         while i < line.len() {
-            let Some((len, ws)) = next_ifs_match(&line[i..], ifs_b, utf8) else {
+            if is_esc(i) {
+                break;
+            }
+            let Some((len, ws)) = next_ifs_match(&line[i..], ifs_b, locale, bash_ws) else {
                 break;
             };
             if !ws {
@@ -175,33 +235,41 @@ pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes, utf8: bool) -> Vec<Sm
 ///
 /// Bash drops the delimiter after the last field when the rest is one field (`lone_rest`), so
 /// `a:b:` gives `a` and `b`, but `a:b:c:` gives `a` and `b:c:`. Zsh keeps it.
-pub(crate) fn split_ifs_n(
+pub(crate) fn split_ifs_n_escaped(
     line: &[u8],
     ifs: &SmallBytes,
     n: usize,
-    utf8: bool,
+    locale: &CtypeLocale,
     lone_rest: bool,
+    escaped: &[bool],
 ) -> Vec<SmallBytes> {
     let ifs_b = ifs.as_bytes();
     if ifs_b.is_empty() {
         return vec![SmallBytes::from_slice(line)];
     }
+    let bash_ws = lone_rest;
+    let is_esc = |idx: usize| escaped.get(idx).copied().unwrap_or(false);
     let mut fields = Vec::with_capacity(n);
     let mut i = 0;
-    while let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, utf8) {
+    while i < line.len()
+        && !is_esc(i)
+        && let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, locale, bash_ws)
+    {
         i += len;
     }
     while fields.len() + 1 < n && i < line.len() {
-        let (field, next) = next_ifs_field(line, i, ifs_b, utf8);
+        let (field, next) = next_ifs_field(line, i, ifs_b, locale, bash_ws, escaped);
         fields.push(SmallBytes::from_slice(field));
         i = next;
     }
     if i < line.len() {
-        let (field, next) = next_ifs_field(line, i, ifs_b, utf8);
+        let (field, next) = next_ifs_field(line, i, ifs_b, locale, bash_ws, escaped);
         let rest = if lone_rest && next == line.len() {
             field
+        } else if lone_rest {
+            trim_ifs_ws_opts(&line[i..], ifs_b, bash_ws, &[], 0)
         } else {
-            trim_ifs_ws(&line[i..], ifs_b)
+            trim_ifs_ws_opts(&line[i..], ifs_b, bash_ws, escaped, i)
         };
         fields.push(SmallBytes::from_slice(rest));
     }
@@ -209,21 +277,27 @@ pub(crate) fn split_ifs_n(
 }
 
 /// The field of `line` at `start`, and where the one after its delimiter begins.
-fn next_ifs_field<'a>(line: &'a [u8], start: usize, ifs: &[u8], utf8: bool) -> (&'a [u8], usize) {
+fn next_ifs_field<'a>(
+    line: &'a [u8],
+    start: usize,
+    ifs: &[u8],
+    locale: &CtypeLocale,
+    bash_ws: bool,
+    escaped: &[bool],
+) -> (&'a [u8], usize) {
+    let is_esc = |idx: usize| escaped.get(idx).copied().unwrap_or(false);
     let mut i = start;
-    while i < line.len() && next_ifs_match(&line[i..], ifs, utf8).is_none() {
-        i += if utf8 {
-            std::str::from_utf8(&line[i..])
-                .ok()
-                .and_then(|s| s.chars().next())
-                .map_or(1, char::len_utf8)
-        } else {
-            1
-        };
+    while i < line.len()
+        && (is_esc(i) || next_ifs_match(&line[i..], ifs, locale, bash_ws).is_none())
+    {
+        i += locale.char_len(&line[i..]).max(1);
     }
     let field = &line[start..i];
     let mut saw_delimiter = false;
-    while let Some((len, space)) = next_ifs_match(&line[i..], ifs, utf8) {
+    while i < line.len()
+        && !is_esc(i)
+        && let Some((len, space)) = next_ifs_match(&line[i..], ifs, locale, bash_ws)
+    {
         if !space {
             if saw_delimiter {
                 break;

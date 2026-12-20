@@ -3,12 +3,9 @@
 use std::collections::VecDeque;
 
 use crate::compiled::GlobNode;
-use crate::matcher::engine::{SingleBytePred, is_utf8_boundary, match_node_span};
+use crate::matcher::engine::match_node_span;
+use crate::matcher::linear::{MatchFlags, SingleBytePred, at_period_dot, is_utf8_boundary};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "exact repetition match passes node, bounds, full text span, nocase, and multibyte"
-)]
 pub(super) fn match_repeat_exact(
     inner: &GlobNode,
     min: u8,
@@ -16,11 +13,10 @@ pub(super) fn match_repeat_exact(
     full_text: &[u8],
     start: usize,
     end: usize,
-    nocase: bool,
-    multibyte: bool,
+    flags: MatchFlags,
 ) -> bool {
     let text = &full_text[start..end];
-    if let Some(pred) = SingleBytePred::from_node(inner, multibyte) {
+    if let Some(pred) = SingleBytePred::from_node(inner, flags.multibyte) {
         if text.len() < usize::from(min) {
             return false;
         }
@@ -29,16 +25,18 @@ pub(super) fn match_repeat_exact(
         {
             return false;
         }
-        return text.iter().all(|&b| pred.matches(b, nocase));
+        let is_wildcard = !matches!(pred, SingleBytePred::Byte(_));
+        return (0..text.len()).all(|off| {
+            (!is_wildcard
+                || (!at_period_dot(full_text, start + off, flags)
+                    && !(flags.pathname && text[off] == b'/')))
+                && pred.matches(text[off], flags.nocase)
+        });
     }
-    let valid = repeat_reachable_ends(inner, min, max, full_text, start, end, nocase, multibyte);
+    let valid = repeat_reachable_ends(inner, min, max, full_text, start, end, flags);
     valid[text.len()]
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bounded repetition reachability threads inner node, count bounds, full text span, nocase, and multibyte"
-)]
 pub(super) fn repeat_reachable_ends(
     inner: &GlobNode,
     min: u8,
@@ -46,9 +44,9 @@ pub(super) fn repeat_reachable_ends(
     full_text: &[u8],
     start: usize,
     end: usize,
-    nocase: bool,
-    multibyte: bool,
+    flags: MatchFlags,
 ) -> Vec<bool> {
+    let multibyte = flags.multibyte;
     let rem = end - start;
     let mut valid = vec![false; rem + 1];
     let min_u = usize::from(min);
@@ -67,7 +65,7 @@ pub(super) fn repeat_reachable_ends(
         }
         for (offset, slot) in valid.iter_mut().enumerate() {
             if (!multibyte || is_utf8_boundary(full_text, start + offset))
-                && match_node_span(inner, full_text, start, start + offset, nocase, multibyte)
+                && match_node_span(inner, full_text, start, start + offset, flags)
             {
                 *slot = true;
             }
@@ -77,7 +75,7 @@ pub(super) fn repeat_reachable_ends(
 
     // Fast unbounded closure (`min <= 1`, `max == None`): single BFS without step tracking.
     if max.is_none() && min_u <= 1 {
-        if min_u == 0 || match_node_span(inner, full_text, start, start, nocase, multibyte) {
+        if min_u == 0 || match_node_span(inner, full_text, start, start, flags) {
             valid[0] = true;
         }
         let mut visited = vec![false; rem + 1];
@@ -88,7 +86,7 @@ pub(super) fn repeat_reachable_ends(
             for next in (p + 1)..=rem {
                 if (!multibyte || is_utf8_boundary(full_text, start + next))
                     && !visited[next]
-                    && match_node_span(inner, full_text, start + p, start + next, nocase, multibyte)
+                    && match_node_span(inner, full_text, start + p, start + next, flags)
                 {
                     visited[next] = true;
                     valid[next] = true;
@@ -106,12 +104,12 @@ pub(super) fn repeat_reachable_ends(
         if multibyte && !is_utf8_boundary(full_text, start + p) {
             continue;
         }
-        if match_node_span(inner, full_text, start + p, start + p, nocase, multibyte) {
+        if match_node_span(inner, full_text, start + p, start + p, flags) {
             eps[p] = true;
         }
         for next in (p + 1)..=rem {
             if (!multibyte || is_utf8_boundary(full_text, start + next))
-                && match_node_span(inner, full_text, start + p, start + next, nocase, multibyte)
+                && match_node_span(inner, full_text, start + p, start + next, flags)
             {
                 edges[p].push(next);
             }

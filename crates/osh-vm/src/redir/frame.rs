@@ -41,6 +41,7 @@ pub struct SavedFdFrame {
     entries: SmallVec<[SavedFdEntry; 4]>,
     proc_subs: SmallVec<[ProcSubEntry; 2]>,
     multio_children: SmallVec<[Pid; 2]>,
+    var_alloc_fds: SmallVec<[Fd; 2]>,
 }
 
 #[cfg(debug_assertions)]
@@ -48,7 +49,7 @@ impl Drop for SavedFdFrame {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             debug_assert!(
-                self.entries.is_empty(),
+                self.entries.is_empty() && self.var_alloc_fds.is_empty(),
                 "SavedFdFrame dropped with {} unfinalized entries: {:?}",
                 self.entries.len(),
                 self.entries
@@ -68,7 +69,10 @@ impl SavedFdFrame {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.proc_subs.is_empty() && self.multio_children.is_empty()
+        self.entries.is_empty()
+            && self.proc_subs.is_empty()
+            && self.multio_children.is_empty()
+            && self.var_alloc_fds.is_empty()
     }
 
     /// Returns the [`TraceSink`] corresponding to the original binding of `target` (typically
@@ -100,6 +104,10 @@ impl SavedFdFrame {
 
     pub(super) fn push_multio_child(&mut self, pid: Pid) {
         self.multio_children.push(pid);
+    }
+
+    pub(super) fn push_var_alloc_fd(&mut self, fd: Fd) {
+        self.var_alloc_fds.push(fd);
     }
 
     /// Relocates any private descriptor occupying `target`, reserves `target` in
@@ -241,6 +249,9 @@ impl SavedFdFrame {
                 }
             }
         }
+        for fd in self.var_alloc_fds.drain(..) {
+            let _ = world.close_fd(fd);
+        }
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -277,6 +288,7 @@ impl SavedFdFrame {
             }
         }
         self.multio_children.clear();
+        self.var_alloc_fds.clear();
     }
 }
 

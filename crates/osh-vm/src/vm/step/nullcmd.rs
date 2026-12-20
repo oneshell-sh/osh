@@ -7,7 +7,7 @@ use osh_sys::{OsWorld, write_all_fd};
 use crate::arith::pure_builtin_head;
 use crate::error::VmError;
 use crate::expand::expand_word_fields;
-use crate::redir::apply_redirs;
+use crate::redir::apply_redirs_unrestored;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
@@ -110,19 +110,21 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         ctx.vm
             .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
-        let redir_res = apply_redirs(ctx, unit, redirs);
+        let redir_res = apply_redirs_unrestored(ctx, unit, redirs);
         let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
         let mut saved = match redir_res {
             Ok(s) => s,
-            Err(err) => {
-                ctx.vm
-                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            Err(boxed) => {
+                let (err, partial) = *boxed;
                 crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,
                     err.to_string().as_bytes(),
                 );
+                let _ = partial.restore(ctx.state, ctx.world);
+                ctx.vm
+                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(Some(ExitStatus::FAILURE));
             }
@@ -182,19 +184,21 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.vm
         .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
-    let redir_res = apply_redirs(ctx, unit, redirs);
+    let redir_res = apply_redirs_unrestored(ctx, unit, redirs);
     let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
     let mut saved = match redir_res {
         Ok(s) => s,
-        Err(err) => {
-            ctx.vm
-                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+        Err(boxed) => {
+            let (err, partial) = *boxed;
             crate::vm::diag::write_diag_stderr(
                 ctx.state,
                 ctx.world,
                 None,
                 err.to_string().as_bytes(),
             );
+            let _ = partial.restore(ctx.state, ctx.world);
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }
@@ -403,14 +407,26 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(n) = raw_levels
                 && n <= 0
             {
+                if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                    let msg = format!("{n}: loop count out of range");
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        Some(kw),
+                        msg.as_bytes(),
+                    );
+                    ctx.state.last_status = ExitStatus::FAILURE;
+                    return Ok(crate::error::ControlFlow::Break(u32::MAX));
+                }
                 let msg = format!("argument is not positive: {n}");
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, Some(kw), msg.as_bytes());
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
-            if !frames.iter().any(|f| !f.loop_stack.is_empty())
-                && frames.first().is_some_and(|f| f.pushed_eval_context)
-            {
+            let at_top_level = frames.first().is_some_and(|f| f.pushed_eval_context)
+                || (ctx.state.eval_context.len() == 1
+                    && ctx.state.eval_context[0].as_bytes() == b"file");
+            if !frames.iter().any(|f| !f.loop_stack.is_empty()) && at_top_level {
                 if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -420,6 +436,16 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     );
                     ctx.state.last_status = ExitStatus::FAILURE;
                     return Err(VmError::Exit(ExitStatus::FAILURE));
+                }
+                if ctx.state.policy.dialect == osh_core::DialectId::Bash
+                    && !ctx.state.extra_option("posix", false)
+                {
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        Some(kw),
+                        b"only meaningful in a `for', `while', or `until' loop",
+                    );
                 }
                 ctx.state.last_status = ExitStatus::SUCCESS;
                 return Ok(crate::error::ControlFlow::Normal);
@@ -432,4 +458,43 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
     }
+}
+
+/// If a Bash `break`/`continue` has no enclosing loop at top level, emits Bash's diagnostic
+/// and returns `Ok(ControlFlow::Normal)`.
+pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
+    frames: &[crate::vm::CallFrame],
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    flow: crate::error::ControlFlow,
+) -> Option<crate::error::ControlFlow> {
+    if state.policy.dialect != osh_core::DialectId::Bash
+        || !matches!(
+            flow,
+            crate::error::ControlFlow::Break(_) | crate::error::ControlFlow::Continue(_)
+        )
+        || frames.iter().any(|f| !f.loop_stack.is_empty())
+    {
+        return None;
+    }
+    let at_top_level = frames.first().is_some_and(|f| f.pushed_eval_context)
+        || (state.eval_context.len() == 1 && state.eval_context[0].as_bytes() == b"file");
+    if !at_top_level {
+        return None;
+    }
+    let kw = if matches!(flow, crate::error::ControlFlow::Break(_)) {
+        "break"
+    } else {
+        "continue"
+    };
+    if !state.extra_option("posix", false) {
+        crate::vm::diag::write_diag_stderr(
+            state,
+            world,
+            Some(kw),
+            b"only meaningful in a `for', `while', or `until' loop",
+        );
+    }
+    state.last_status = ExitStatus::SUCCESS;
+    Some(crate::error::ControlFlow::Normal)
 }

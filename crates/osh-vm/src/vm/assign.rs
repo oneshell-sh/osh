@@ -2,8 +2,10 @@
 
 mod append;
 pub(crate) mod array_init;
+mod bash_array_init;
 pub(super) mod bash_special;
 pub(crate) mod slice;
+pub(crate) mod sparse;
 pub(crate) mod special;
 mod subscript;
 
@@ -23,13 +25,14 @@ use crate::vm::assign::append::{
     append_value_fallback, apply_array_append_assign, try_append_scalar_in_place,
 };
 use crate::vm::assign::array_init::eval_array_init_fresh;
+use crate::vm::assign::sparse::{apply_nameref_subscript_write, try_assign_uninit_bash_nameref};
 use crate::vm::assign::special::{
     AssignOutcome, alias_table_kind, apply_alias_table_assign, apply_functions_table_assign,
     apply_options_table_assign, check_uid_assign, ensure_special_tied_on_assign,
     is_restricted_param, maybe_warn_nested_var,
 };
+use crate::vm::assign::subscript::apply_subscript_assignment;
 pub(crate) use crate::vm::assign::subscript::assign_element;
-use crate::vm::assign::subscript::{apply_nameref_subscript_write, apply_subscript_assignment};
 use crate::vm::{ExecCtx, xtrace};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -91,7 +94,13 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let plain = StoreAttr::Plain;
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
-            let msg = format!("{}: restricted", String::from_utf8_lossy(name));
+            let msg = if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                ctx.state.message(Message::Readonly {
+                    name: &String::from_utf8_lossy(name),
+                })
+            } else {
+                format!("{}: restricted", String::from_utf8_lossy(name))
+            };
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }
@@ -113,7 +122,15 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             return Ok(AssignOutcome::Ok);
         }
-        if name == b"BASH_ARGV0" {
+        if name == b"RANDOM" {
+            let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
+            let rhs_bytes = val.to_scalar_bytes(b' ');
+            bash_special::seed_bash_random(ctx.state, rhs_bytes.as_bytes());
+            return Ok(AssignOutcome::Ok);
+        }
+        if name == b"POSIXLY_CORRECT" {
+            ctx.state.set_bash_option("posix", true);
+        } else if name == b"BASH_ARGV0" {
             let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             let rhs_bytes = val.to_scalar_bytes(b' ');
             let next = if assign.append {
@@ -202,22 +219,33 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(AssignOutcome::Ok);
     }
 
-    if let Some((target_sym, sub_bytes)) = ctx
+    if let Some(outcome) = try_assign_uninit_bash_nameref(ctx, unit, assign, sym, scope)? {
+        return Ok(outcome);
+    }
+
+    let sub_nr = match ctx
         .state
         .scopes
         .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
-        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
     {
-        apply_nameref_subscript_write(
+        Ok(res) => res,
+        Err(osh_state::StateError::NamerefCycle { .. })
+            if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+        {
+            None
+        }
+        Err(e) => return Err(VmError::Runtime(ctx.state.describe_error(&e))),
+    };
+    if let Some((target_sym, sub_bytes)) = sub_nr {
+        return apply_nameref_subscript_write(
             ctx,
             unit,
             assign,
+            sym,
             target_sym,
             sub_bytes.as_bytes(),
             scope,
-            env_prefix,
-        )?;
-        return Ok(AssignOutcome::Ok);
+        );
     }
 
     // Inspect existing slot metadata without cloning `VarSlot` or its container `Value`.
@@ -227,8 +255,19 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         existing_is_readonly,
         existing_is_assoc,
         existing_flags,
+        existing_slot_name,
     ) = {
-        let existing = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+        let existing = match ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode) {
+            Ok(slot) => slot,
+            Err(osh_state::StateError::NamerefCycle { .. })
+                if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+            {
+                return crate::vm::assign::sparse::handle_bash_nameref_cycle_assign(
+                    ctx, unit, assign, sym, plain,
+                );
+            }
+            Err(e) => return Err(e.into()),
+        };
         match existing {
             Some(slot) => (
                 slot.flags.contains(VarFlags::PRIVATE)
@@ -238,6 +277,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 matches!(slot.value, Some(Value::AssocArray(_)))
                     || (slot.value.is_none() && slot.flags.contains(VarFlags::ASSOC)),
                 slot.flags,
+                Some(slot.name),
             ),
             None => {
                 let hidden_priv =
@@ -253,7 +293,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                             })
                         })
                     };
-                (false, hidden_priv, false, false, VarFlags::empty())
+                (false, hidden_priv, false, false, VarFlags::empty(), None)
             }
         }
     };
@@ -301,6 +341,26 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             tied_name,
             path_kind,
         );
+    }
+
+    if !assign.append
+        && !env_prefix
+        && !existing_is_readonly
+        && dialect == osh_core::DialectId::Bash
+        && let AssignRhs::Array(items) = &assign.rhs
+    {
+        let outcome = crate::vm::assign::bash_array_init::apply_bash_array_init_fresh(
+            ctx,
+            unit,
+            sym,
+            items,
+            scope,
+            assign.scope,
+            existing_is_assoc,
+            attr,
+        )?;
+        sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+        return Ok(outcome);
     }
 
     let (mut val, mut clear_numeric) = eval_fresh_rhs(
@@ -355,7 +415,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if existing_is_readonly {
-        let var_name = resolve_var_name_lossy(ctx, sym);
+        let var_name = resolve_var_name_lossy(ctx, existing_slot_name.unwrap_or(sym));
         let msg = ctx.state.message(Message::Readonly { name: &var_name });
         if ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR) {
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
@@ -386,6 +446,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     }
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+    bash_special::sync_bash_ignoreeof(ctx.state, sym, env_prefix);
     Ok(AssignOutcome::Ok)
 }
 
@@ -566,7 +627,7 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let val = attr.scalar(raw_word, |text| coerce_scalar_to_arith(ctx, text, 0))?;
                 return Ok((val, false));
             }
-            let raw = expand_word_scalar(ctx, unit, *word_id)?;
+            let raw = crate::expand::bash_ops::expand_bash_word_scalar(ctx, unit, *word_id)?;
             xtrace::record_scalar(ctx, raw.as_bytes());
             let val = attr.scalar(raw, |text| {
                 let number = coerce_scalar_to_arith(ctx, text, 0)?;
@@ -615,6 +676,8 @@ pub(super) fn is_special_assign_name(name: &[u8]) -> bool {
                 | b"mailpath"
                 | b"MODULE_PATH"
                 | b"module_path"
+                | b"RANDOM"
+                | b"POSIXLY_CORRECT"
         )
 }
 

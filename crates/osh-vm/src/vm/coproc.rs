@@ -6,9 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, is_valid_ident};
+use osh_core::{DialectId, ExitStatus, Fd, Pgid, SmallBytes, is_valid_ident};
+use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
-use osh_state::{Message, PrivateFdKind, Value};
+use osh_state::{Message, PrivateFdKind, Value, VarFlags};
 use osh_sys::{ForkOutcome, OsWorld};
 
 use crate::error::{ControlFlow, VmError};
@@ -44,37 +45,53 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(ExitStatus::FAILURE);
     }
-    let (to_child_r, raw_to_child_w) = pipe_above_stdio(ctx.world)?;
-    let (raw_from_child_r, from_child_w) = match pipe_above_stdio(ctx.world) {
+    let bash_syms = if is_bash {
+        match resolve_bash_coproc_syms(ctx.state, name) {
+            Ok(pair) => Some(pair),
+            Err(msg) => {
+                write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                ctx.state.last_status = ExitStatus::FAILURE;
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
+    } else {
+        None
+    };
+    let (raw_from_child_r, raw_from_child_w) = pipe_above_stdio(ctx.world)?;
+    let (raw_to_child_r, raw_to_child_w) = match pipe_above_stdio(ctx.world) {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = ctx.world.close_fd(to_child_r);
-            let _ = ctx.world.close_fd(raw_to_child_w);
+            let _ = ctx.world.close_fd(raw_from_child_r);
+            let _ = ctx.world.close_fd(raw_from_child_w);
             return Err(err);
         }
     };
-    let (to_child_w, from_child_r) = if is_bash {
-        (raw_to_child_w, raw_from_child_r)
+    let (from_child_r, from_child_w, to_child_r, to_child_w) = if is_bash {
+        let fr = move_fd_down_from_63(ctx.state, ctx.world, raw_from_child_r);
+        let fw = move_fd_down_from_63(ctx.state, ctx.world, raw_from_child_w);
+        let tr = move_fd_down_from_63(ctx.state, ctx.world, raw_to_child_r);
+        let tw = move_fd_down_from_63(ctx.state, ctx.world, raw_to_child_w);
+        (fr, fw, tr, tw)
     } else {
         let w = match lift_to_protected_slot(ctx.state, ctx.world, raw_to_child_w) {
             Ok(fd) => fd,
             Err(err) => {
-                let _ = ctx.world.close_fd(to_child_r);
+                let _ = ctx.world.close_fd(raw_to_child_r);
                 let _ = ctx.world.close_fd(raw_from_child_r);
-                let _ = ctx.world.close_fd(from_child_w);
+                let _ = ctx.world.close_fd(raw_from_child_w);
                 return Err(err);
             }
         };
         let r = match lift_to_protected_slot(ctx.state, ctx.world, raw_from_child_r) {
             Ok(fd) => fd,
             Err(err) => {
-                let _ = ctx.world.close_fd(to_child_r);
+                let _ = ctx.world.close_fd(raw_to_child_r);
                 let _ = ctx.world.close_fd(w);
-                let _ = ctx.world.close_fd(from_child_w);
+                let _ = ctx.world.close_fd(raw_from_child_w);
                 return Err(err);
             }
         };
-        (w, r)
+        (r, raw_from_child_w, raw_to_child_r, w)
     };
 
     match ctx.world.fork_subshell() {
@@ -113,31 +130,80 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(to_child_r);
             let _ = ctx.world.close_fd(from_child_w);
             if is_bash {
-                let arr_sym = name.unwrap_or_else(|| ctx.state.intern(b"COPROC"));
-                let mut map = BTreeMap::new();
-                map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
-                map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
-                let policy = ctx.state.policy.clone();
-                let _ = ctx.state.scopes.set_var(
-                    arr_sym,
-                    Value::SparseArray(Box::new(map)),
-                    AssignScope::Global,
-                    &policy,
-                );
+                let (arr_sym, pid_base_sym) = bash_syms.unwrap_or_else(|| {
+                    let s = ctx.state.intern(b"COPROC");
+                    (s, s)
+                });
                 let mut pid_name = ctx
                     .state
                     .interner
-                    .try_resolve(arr_sym)
+                    .try_resolve(pid_base_sym)
                     .unwrap_or(b"COPROC")
                     .to_vec();
                 pid_name.extend_from_slice(b"_PID");
                 let pid_sym = ctx.state.intern(&pid_name);
-                let _ = ctx.state.scopes.set_var(
+                let mut map = BTreeMap::new();
+                map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
+                map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
+                let policy = ctx.state.policy.clone();
+                if let Some((nr_fi, _, target, None, _)) = ctx
+                    .state
+                    .scopes
+                    .lookup_nameref_cell(arr_sym, policy.scope_mode)
+                    && ctx.state.scopes.is_empty_nameref_target(target)
+                {
+                    let vname = String::from_utf8_lossy(ctx.state.interner.resolve(pid_base_sym))
+                        .into_owned();
+                    let warn = format!("warning: {vname}: removing nameref attribute");
+                    write_diag_stderr(ctx.state, ctx.world, None, warn.as_bytes());
+                    ctx.state.scopes.remove_nameref_attr(
+                        nr_fi,
+                        arr_sym,
+                        None,
+                        VarFlags::empty(),
+                        VarFlags::empty(),
+                    );
+                }
+                if let Err(err) = ctx.state.scopes.set_var(
+                    arr_sym,
+                    Value::SparseArray(Box::new(map)),
+                    AssignScope::Default,
+                    &policy,
+                ) {
+                    let msg = ctx.state.describe_error(&err);
+                    write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                } else if let Err(err) = ctx.state.scopes.set_var(
                     pid_sym,
                     Value::Scalar(SmallBytes::from(child.0.to_string())),
                     AssignScope::Global,
                     &policy,
+                ) {
+                    let msg = ctx.state.describe_error(&err);
+                    write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                }
+                let cmd_text = SmallBytes::from(format_bash_command(
+                    unit,
+                    CommandPart::Whole(stmt),
+                    &ctx.state.interner,
+                ));
+                let cwd = ctx.world.getcwd().map_or_else(
+                    |_| SmallBytes::from("."),
+                    |c| SmallBytes::from_slice(c.as_bytes()),
                 );
+                let id = ctx.state.jobs.insert_with_context(
+                    Pgid(child.0),
+                    vec![child],
+                    cmd_text,
+                    true,
+                    cwd,
+                    ctx.state.subshell_depth == 0,
+                );
+                ctx.state
+                    .jobs
+                    .set_job_control(id, ctx.state.hot_opt(osh_state::HotOptions::MONITOR));
+                ctx.state
+                    .jobs
+                    .push_bash_coproc(arr_sym, pid_sym, child, from_child_r, to_child_w);
             } else {
                 // Both endpoints were placed in unreserved protected slots before `fork_subshell()`,
                 // so post-fork registration is purely in-memory and infallible.
@@ -178,4 +244,59 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(VmError::Sys(err))
         }
     }
+}
+
+fn resolve_bash_coproc_syms(
+    state: &mut osh_state::ShellState,
+    name: Option<osh_core::Symbol>,
+) -> Result<(osh_core::Symbol, osh_core::Symbol), String> {
+    let Some(sym) = name else {
+        let s = state.intern(b"COPROC");
+        return Ok((s, s));
+    };
+    let (target_sym, sub_opt, is_empty, _) = state
+        .scopes
+        .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+        .map_err(|e| state.describe_error(&e))?;
+    if let Some(sub) = sub_opt {
+        let base = state.interner.resolve(target_sym);
+        let text = format!(
+            "{}[{}]",
+            String::from_utf8_lossy(base),
+            String::from_utf8_lossy(sub.as_bytes())
+        );
+        return Err(state.message(Message::NotIdentifier { text: &text }));
+    }
+    if is_empty {
+        return Ok((target_sym, sym));
+    }
+    let target_bytes = state.interner.resolve(target_sym);
+    if !is_valid_ident(target_bytes) {
+        let text = String::from_utf8_lossy(target_bytes).into_owned();
+        return Err(state.message(Message::NotIdentifier { text: &text }));
+    }
+    Ok((target_sym, sym))
+}
+
+/// Allocates a Bash coprocess pipe descriptor downward from `63` (matching GNU Bash's
+/// `BASH_FD` high-FD convention) with `FD_CLOEXEC` set, falling back to `raw` if all
+/// slots `3..=63` are busy.
+fn move_fd_down_from_63<W: OsWorld>(state: &osh_state::ShellState, world: &mut W, raw: Fd) -> Fd {
+    for raw_num in (3..=63).rev() {
+        let Ok(cand) = Fd::new(raw_num) else {
+            continue;
+        };
+        if state.private_fds.contains_fd(cand)
+            || state.private_fds.is_reserved(cand)
+            || world.fstat_fd(cand).is_ok()
+        {
+            continue;
+        }
+        if world.dup2(raw, cand).is_ok() {
+            let _ = world.set_cloexec(cand, true);
+            let _ = world.close_fd(raw);
+            return cand;
+        }
+    }
+    raw
 }

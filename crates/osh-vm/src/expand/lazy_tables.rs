@@ -661,7 +661,11 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
         SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(shell_pid(ctx).0.to_string())),
         SpecialParam::LastBgPid => match ctx.state.last_bg_pid {
             Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
-            None if ctx.state.policy.dialect != DialectId::Zsh => ParamVal::Unset,
+            None if ctx.state.policy.dialect != DialectId::Zsh
+                || ctx.state.emulation == osh_state::EmulationMode::Sh =>
+            {
+                ParamVal::Unset
+            }
             None => ParamVal::Scalar(SmallBytes::empty()),
         },
         SpecialParam::Flags => ParamVal::Scalar(format_shell_flags(ctx.state)),

@@ -169,13 +169,24 @@ impl<'view> ShellInput<'_, 'view, '_> {
     /// Returns the file descriptor before a redirection operator, and its length.
     fn redir_prefix_ahead(&self) -> Option<(RedirPrefix, usize)> {
         let in_braces = self.has_extensions() && self.peek_raw() == Some(b'{');
-        let text: Vec<u8> = (usize::from(in_braces)..)
+        let mut text: Vec<u8> = (usize::from(in_braces)..)
             .map_while(|i| self.peek_raw_n(i))
             .take_while(|&b| {
                 b.is_ascii_digit() || (in_braces && (b == b'_' || b.is_ascii_alphabetic()))
             })
             .collect();
-        let len = text.len() + 2 * usize::from(in_braces);
+        let mut len = text.len() + 2 * usize::from(in_braces);
+        if in_braces
+            && !self.is_zsh()
+            && is_valid_ident(&text)
+            && self.peek_raw_n(1 + text.len()) == Some(b'[')
+            && let Some(sub_len) = self.brace_subscript_len(1 + text.len())
+        {
+            for _ in 0..sub_len {
+                text.push(self.peek_raw_n(1 + text.len())?);
+            }
+            len = 1 + text.len() + 1;
+        }
         if text.is_empty() || (in_braces && self.peek_raw_n(len - 1) != Some(b'}')) {
             return None;
         }
@@ -188,6 +199,7 @@ impl<'view> ShellInput<'_, 'view, '_> {
         if !matches!(self.peek_raw_n(op_pos), Some(b'<' | b'>'))
             || self.is_process_subst_at(op_pos)
             || self.is_numeric_range_at(op_pos)
+            || (!self.is_zsh() && self.crosses_alias_end(op_pos))
         {
             return None;
         }
@@ -196,9 +208,60 @@ impl<'view> ShellInput<'_, 'view, '_> {
             return Some((RedirPrefix::Fd(Fd::new(fd).ok()?), op_pos));
         }
         // In Zsh `{1}<&-` closes the file descriptor that is in `$1`.
-        let is_name =
-            is_valid_ident(&text) || (self.is_zsh() && text.iter().all(u8::is_ascii_digit));
+        let is_subscript = text.contains(&b'[');
+        let is_name = is_valid_ident(&text)
+            || is_subscript
+            || (self.is_zsh() && text.iter().all(u8::is_ascii_digit));
         is_name.then(|| (RedirPrefix::Var(SmallBytes::from(text)), op_pos))
+    }
+
+    fn brace_subscript_len(&self, start: usize) -> Option<usize> {
+        let mut i = start + 1;
+        let mut depth = 1usize;
+        while let Some(b) = self.peek_raw_n(i) {
+            match b {
+                b'\\' => {
+                    self.peek_raw_n(i + 1)?;
+                    i += 2;
+                }
+                b'\'' => {
+                    i += 1;
+                    while let Some(c) = self.peek_raw_n(i) {
+                        i += 1;
+                        if c == b'\'' {
+                            break;
+                        }
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while let Some(c) = self.peek_raw_n(i) {
+                        if c == b'\\' {
+                            self.peek_raw_n(i + 1)?;
+                            i += 2;
+                        } else if c == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        return (i > start + 2).then_some(i - start);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        None
     }
 
     /// Returns `true` if a redirection follows the blanks here.
@@ -220,27 +283,42 @@ impl<'view> ShellInput<'_, 'view, '_> {
     pub fn read_heredoc(&mut self, heredoc: &PendingHereDoc) -> (SmallBytes, Span) {
         let start = self.cursor.pos();
         let mut body = Vec::new();
-        'lines: while !self.cursor.is_eof() {
+        loop {
+            self.pop_exhausted_frames();
+            if self.peek_raw().is_none() {
+                break;
+            }
             let line_start = body.len();
             let body_end = self.cursor.pos();
             let mut strips_tabs = heredoc.strip_tabs;
-            while let Some(line) = self.cursor.read_line() {
-                let tabs = line.iter().take_while(|&&b| b == b'\t').count();
-                let has_newline = self.cursor.bytes()[..self.cursor.pos()].ends_with(b"\n");
-                body.extend_from_slice(&line[if strips_tabs { tabs } else { 0 }..]);
-                strips_tabs = false;
-                let escapes = line.iter().rev().take_while(|&&b| b == b'\\').count();
-                if heredoc.quoted || !has_newline || escapes % 2 == 0 {
-                    if body[line_start..] == *heredoc.delimiter.as_bytes() {
-                        body.truncate(line_start);
-                        return (SmallBytes::from(body), self.cursor.span(start, body_end));
+            let mut has_newline = false;
+            while let Some(b) = self.bump_raw() {
+                if b == b'\n' {
+                    let escapes = body[line_start..]
+                        .iter()
+                        .rev()
+                        .take_while(|&&c| c == b'\\')
+                        .count();
+                    if heredoc.quoted || escapes % 2 == 0 {
+                        has_newline = true;
+                        break;
                     }
-                    if has_newline || !self.is_zsh() {
-                        body.push(b'\n');
-                    }
-                    continue 'lines;
+                    body.pop();
+                    strips_tabs = false;
+                    continue;
                 }
-                body.pop();
+                if strips_tabs && b == b'\t' {
+                    continue;
+                }
+                strips_tabs = false;
+                body.push(b);
+            }
+            if body[line_start..] == *heredoc.delimiter.as_bytes() {
+                body.truncate(line_start);
+                return (SmallBytes::from(body), self.cursor.span(start, body_end));
+            }
+            if has_newline || !self.is_zsh() {
+                body.push(b'\n');
             }
         }
         self.cursor

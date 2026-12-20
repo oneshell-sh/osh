@@ -1,13 +1,12 @@
 //! Scalar pattern subscript matching (`$str[(i)pat]`, `[(I)pat]`, `[(r)pat]`, `[(R)pat]`),
 //! pattern-bounded range slices (`$str[(r)p1,(R)p2]`), and index/slice helpers.
 
-use osh_core::{ArrayBase, SmallBytes};
-use osh_hir::{HirUnit, WordPart, ZshGlobQualifier};
+use osh_core::{ArrayBase, DialectId, SmallBytes};
+use osh_hir::{HirUnit, Subscript, WordId, WordPart, ZshGlobQualifier};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::expand::locale::utf8_char_boundaries;
 use crate::expand::param::slice_ops::StrIndexing;
 use crate::expand::subscript::{ParsedSubFlags, SubFlagMode};
 use crate::expand::zsh_flags::ParamVal;
@@ -42,13 +41,9 @@ pub(super) fn find_scalar_pattern_span(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Option<(usize, usize)> {
-    let bounds: Vec<usize> = if indexing.is_utf8() {
-        utf8_char_boundaries(bytes)
-    } else {
-        (0..=bytes.len()).collect()
-    };
+    let bounds = indexing.char_boundaries(bytes);
     let char_len = bounds.len() - 1;
     let target = count.max(1);
 
@@ -142,15 +137,11 @@ pub(super) fn apply_scalar_pattern_sub(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
     ksh_zero: bool,
 ) -> ParamVal {
     let bytes = s.as_bytes();
-    let bounds: Vec<usize> = if indexing.is_utf8() {
-        utf8_char_boundaries(bytes)
-    } else {
-        (0..=bytes.len()).collect()
-    };
+    let bounds = indexing.char_boundaries(bytes);
     let char_len = bounds.len() - 1;
     let offset = usize::from(base == ArrayBase::OneBased);
     let forward = matches!(
@@ -304,7 +295,7 @@ pub(super) fn append_subscript_pattern_part<W: OsWorld, B: BuiltinDispatcher<W>>
     match part {
         WordPart::Param(_) | WordPart::CmdSubst { .. } | WordPart::Arith(_) => {
             let frag = expand_part(ctx, unit, part, false, quals)?;
-            append_fragment_scalar(&frag, Some(b' '), out);
+            append_fragment_scalar(&frag, b" ", out);
         }
         WordPart::Literal {
             bytes,
@@ -315,7 +306,7 @@ pub(super) fn append_subscript_pattern_part<W: OsWorld, B: BuiltinDispatcher<W>>
         WordPart::DoubleQuoted(_) => {
             let frag = expand_part(ctx, unit, part, false, quals)?;
             let mut raw = Vec::new();
-            append_fragment_scalar(&frag, Some(b' '), &mut raw);
+            append_fragment_scalar(&frag, b" ", &mut raw);
             escape_pattern_bytes(&raw, out);
         }
         other => {
@@ -330,7 +321,7 @@ pub(crate) fn index_param_val(
     val: ParamVal,
     idx: i64,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> ParamVal {
     match val {
         ParamVal::Unset => ParamVal::Unset,
@@ -341,16 +332,12 @@ pub(crate) fn index_param_val(
             } else {
                 ParamVal::Scalar(SmallBytes::empty())
             };
-            if indexing.is_utf8()
-                && let Ok(text) = s.as_str()
-            {
-                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                let Some(pos) = resolve_pos(idx, offsets.len(), base) else {
+            if let Some(offsets) = indexing.char_offsets(s.as_bytes()) {
+                let char_len = offsets.len() - 1;
+                let Some(pos) = resolve_pos(idx, char_len, base) else {
                     return outside;
                 };
-                let b_start = offsets[pos];
-                let b_end = offsets.get(pos + 1).copied().unwrap_or(text.len());
-                return ParamVal::Scalar(s.slice(b_start..b_end));
+                return ParamVal::Scalar(s.slice(offsets[pos]..offsets[pos + 1]));
             }
             resolve_pos(idx, s.len(), base)
                 .and_then(|pos| s.try_slice(pos..pos + 1))
@@ -395,16 +382,13 @@ pub(crate) fn slice_param_val(
     start: i64,
     end: Option<i64>,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> ParamVal {
     match val {
         ParamVal::Unset => ParamVal::Unset,
         ParamVal::Scalar(s) => {
-            if indexing.is_utf8()
-                && let Ok(text) = s.as_str()
-            {
-                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                let len = offsets.len();
+            if let Some(offsets) = indexing.char_offsets(s.as_bytes()) {
+                let len = offsets.len() - 1;
                 if len == 0 {
                     return ParamVal::Scalar(SmallBytes::empty());
                 }
@@ -414,9 +398,7 @@ pub(crate) fn slice_param_val(
                     None => len,
                 };
                 if sp < ep && ep <= len {
-                    let b_start = offsets[sp];
-                    let b_end = if ep >= len { text.len() } else { offsets[ep] };
-                    return ParamVal::Scalar(s.slice(b_start..b_end));
+                    return ParamVal::Scalar(s.slice(offsets[sp]..offsets[ep]));
                 }
                 return ParamVal::Scalar(SmallBytes::empty());
             }
@@ -534,4 +516,83 @@ pub(super) fn split_scalar_sub_words<W: OsWorld, B: BuiltinDispatcher<W>>(
         .filter(|piece| !piece.is_empty())
         .map(SmallBytes::from_slice)
         .collect()
+}
+
+/// Expands a leading unquoted `~` / `~/...` in a Bash associative-array subscript key.
+pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: Option<WordId>,
+    raw_source: Option<&[u8]>,
+    expanded: SmallBytes,
+) -> SmallBytes {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return expanded;
+    }
+    let unquoted_tilde = if let Some(src) = raw_source {
+        src.starts_with(b"~")
+    } else if let Some(wid) = word_id {
+        let written = unit.written_text(wid);
+        if !written.is_empty() {
+            written.starts_with(b"~")
+        } else {
+            unit.word(wid).is_some_and(|(w, _)| match w.parts.first() {
+                Some(WordPart::Tilde(_)) => true,
+                Some(WordPart::Literal {
+                    bytes,
+                    quoted: false,
+                }) => bytes.as_bytes().starts_with(b"~"),
+                _ => false,
+            })
+        }
+    } else {
+        false
+    };
+    if !unquoted_tilde {
+        return expanded;
+    }
+    let raw = expanded.as_bytes();
+    let prefix_end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
+    if prefix_end == 1
+        && let Some(home) = ctx
+            .state
+            .interner
+            .lookup(b"HOME")
+            .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '))
+    {
+        let mut out = home.as_bytes().to_vec();
+        out.extend_from_slice(&raw[1..]);
+        return SmallBytes::from(out);
+    }
+    expanded
+}
+
+/// Returns `true` when `sub` is an unquoted subscript (e.g. `$unset`) rather than `""`/`''`.
+pub(crate) fn is_unquoted_subscript(unit: &HirUnit, sub: &Subscript) -> bool {
+    let check_word = |wid: WordId| -> bool {
+        let written = unit.written_text(wid);
+        if !written.is_empty() {
+            return !written.contains(&b'"') && !written.contains(&b'\'');
+        }
+        unit.word(wid).is_some_and(|(w, _)| {
+            w.parts.iter().all(|p| match p {
+                WordPart::DoubleQuoted(_) => false,
+                WordPart::Literal { quoted, .. } => !*quoted,
+                _ => true,
+            })
+        })
+    };
+    match sub {
+        Subscript::Key(w)
+        | Subscript::IndexOrKey { key: w, .. }
+        | Subscript::Slice {
+            raw_key: Some(w), ..
+        } => check_word(*w),
+        Subscript::Index(a) => unit.arith_text(*a).is_some_and(|s| {
+            !s.text.as_bytes().contains(&b'"') && !s.text.as_bytes().contains(&b'\'')
+        }),
+        _ => false,
+    }
 }

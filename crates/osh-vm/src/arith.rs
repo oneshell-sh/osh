@@ -1,5 +1,7 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
+mod bash_dynamic;
+mod bash_dynamic_str;
 mod element;
 pub(crate) mod mathfunc;
 mod ops;
@@ -30,6 +32,23 @@ use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+
+/// Expands `word_id` as an arithmetic operand word (preserving Bash associative-array
+/// subscripts such as `assoc[$key]` across single-pass expansion) and evaluates it,
+/// returning `(expanded_display_bytes, arith_result)`.
+pub(crate) fn expand_arith_string<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<(SmallBytes, Result<ArithVal, VmError>), VmError> {
+    if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+        bash_dynamic::expand_and_eval_bash_arith_word(ctx, unit, word_id)
+    } else {
+        let text = expand_word_scalar(ctx, unit, word_id)?;
+        let res = coerce_scalar_to_arith(ctx, text.as_bytes(), 0);
+        Ok((text, res))
+    }
+}
 
 /// Evaluated numeric value inside a shell arithmetic expression.
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -196,8 +215,12 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             coerce_scalar_to_arith(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::Dynamic(word_id) => {
-            let expanded = expand_word_scalar(ctx, unit, *word_id)?;
-            str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
+            if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                bash_dynamic::eval_bash_arith_dynamic(ctx, unit, *word_id)
+            } else {
+                let expanded = expand_word_scalar(ctx, unit, *word_id)?;
+                str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
+            }
         }
         ArithExpr::LeadingZeroInt(raw) => {
             let val = str_eval::eval_leading_zero_int(

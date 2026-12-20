@@ -55,13 +55,20 @@ fn split_recursive(
     }
 }
 
+fn has_odd_trailing_backslash(raw: &[u8]) -> bool {
+    raw.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+}
+
 pub(super) fn split_path_segments(
     core: &[u8],
     recursion: Recursion,
     pat_opts: PatternOpts,
     multibyte: bool,
-) -> Vec<PathSeg> {
+    bash_mode: bool,
+    dotglob: bool,
+) -> (Vec<PathSeg>, bool) {
     let mut segs: Vec<PathSeg> = Vec::new();
+    let mut collapsed_globstar = false;
     let mut components = core.split(|&b| b == b'/').peekable();
     while let Some(mut raw) = components.next() {
         if raw.is_empty() {
@@ -78,6 +85,7 @@ pub(super) fn split_path_segments(
         if let Some((follow, name)) = split_recursive(raw, components.peek().is_some(), recursion) {
             if let Some(PathSeg::GlobStar { follow_symlinks }) = segs.last_mut() {
                 *follow_symlinks |= follow;
+                collapsed_globstar = true;
             } else {
                 segs.push(PathSeg::GlobStar {
                     follow_symlinks: follow,
@@ -86,11 +94,18 @@ pub(super) fn split_path_segments(
             let Some(name) = name else { continue };
             raw = name;
         }
-        let compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
+        let mut compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
+        if bash_mode && !dotglob {
+            compiled = compiled.with_period(true);
+        }
         if !pat_opts.nocase
             && let Pattern::Literal(lit) = compiled
         {
-            segs.push(PathSeg::Literal(lit.as_bytes().to_vec()));
+            let mut bytes = lit.as_bytes().to_vec();
+            if bash_mode && has_odd_trailing_backslash(raw) && bytes.last() == Some(&b'\\') {
+                bytes.pop();
+            }
+            segs.push(PathSeg::Literal(bytes));
         } else {
             segs.push(PathSeg::Pattern {
                 compiled,
@@ -98,5 +113,5 @@ pub(super) fn split_path_segments(
             });
         }
     }
-    segs
+    (segs, collapsed_globstar)
 }

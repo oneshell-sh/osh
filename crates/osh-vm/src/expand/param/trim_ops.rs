@@ -8,13 +8,13 @@ use osh_sys::OsWorld;
 
 use crate::arith::eval_arith;
 use crate::error::VmError;
+use crate::expand::expand_word_scalar;
 use crate::expand::param::backref::{
     has_backref_or_match_flag, record_trim_captures, replace_with_backrefs,
 };
 use crate::expand::param::ops::try_literal_trim_pattern;
-use crate::expand::param::slice_ops::{active_str_indexing, normalize_replace_anchors};
+use crate::expand::param::slice_ops::active_str_indexing;
 use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
-use crate::expand::{expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -59,8 +59,9 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }));
     }
-    let pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
+    let pat_bytes = crate::expand::bash_ops::expand_bash_trim_pattern(ctx, unit, pattern)?;
     let indexing = active_str_indexing(ctx);
+    let utf8_pat = indexing.is_utf8() && std::str::from_utf8(pat_bytes.as_bytes()).is_ok();
     let (set_b, set_m) = if ext_glob {
         has_backref_or_match_flag(pat_bytes.as_bytes())
     } else {
@@ -73,7 +74,7 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
         },
     )
-    .with_multibyte(indexing.is_utf8());
+    .with_multibyte(utf8_pat);
     if special_trim || set_b || set_m {
         return apply_substring_trim_op(
             ctx,
@@ -130,19 +131,20 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
     let ext_glob = ctx.state.syntax.extended_glob || flags.extended_glob;
-    let literal_pat =
-        (!ctx.state.policy.glob_nocase && !flags.substring && flags.match_index.is_none())
-            .then(|| try_literal_trim_pattern(unit, pattern, ext_glob, ctx.state.syntax.ksh_glob))
-            .flatten()
-            .filter(|lit| !lit.is_empty() && !lit.starts_with(b"#") && !lit.starts_with(b"%"));
+    let is_bash = ctx.state.policy.dialect == osh_core::DialectId::Bash;
+    let nocase = ctx.state.policy.glob_nocase || (is_bash && ctx.state.bash_nocasematch());
+    let literal_pat = (!nocase && !flags.substring && flags.match_index.is_none())
+        .then(|| try_literal_trim_pattern(unit, pattern, ext_glob, ctx.state.syntax.ksh_glob))
+        .flatten()
+        .filter(|lit| !lit.is_empty() && !lit.starts_with(b"#") && !lit.starts_with(b"%"));
     if let Some(lit) = literal_pat {
-        let patsub_amp = ctx.state.policy.dialect == osh_core::DialectId::Bash
+        let patsub_amp = is_bash
             && ctx
                 .state
                 .get_bash_shopt("patsub_replacement")
                 .unwrap_or(true);
         if !patsub_amp {
-            let rep_bytes = expand_word_scalar(ctx, unit, replacement)?;
+            let rep_bytes = expand_bash_replace_scalar(ctx, unit, replacement)?;
             return Ok(apply_literal_replace(val, lit, rep_bytes.as_bytes(), mode));
         }
         let tmpl = build_bash_replace_template(ctx, unit, replacement)?;
@@ -160,7 +162,7 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             lit,
             PatternOpts {
                 extended_glob: ext_glob,
-                ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
+                ..PatternOpts::of(&ctx.state.syntax, nocase)
             },
         )
         .with_multibyte(active_str_indexing(ctx).is_utf8());
@@ -170,25 +172,25 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }));
     }
-    let raw_pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
-    let (eff_mode, pat_slice) = normalize_replace_anchors(mode, raw_pat_bytes.as_bytes());
+    let raw_pat_bytes = crate::expand::bash_ops::expand_bash_trim_pattern(ctx, unit, pattern)?;
+    let (eff_mode, pat_slice) = if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+        crate::expand::bash_ops::normalize_replace_anchors(mode, raw_pat_bytes.as_bytes())
+    } else {
+        (mode, raw_pat_bytes.as_bytes())
+    };
+    if is_bash && pat_slice.is_empty() && matches!(eff_mode, ReplaceMode::First | ReplaceMode::All)
+    {
+        return Ok(val);
+    }
     let (has_b, has_m) = if ext_glob {
         has_backref_or_match_flag(pat_slice)
     } else {
         (false, false)
     };
     if has_b || has_m {
-        return replace_with_backrefs(
-            ctx,
-            unit,
-            val,
-            pat_slice,
-            replacement,
-            eff_mode,
-            ctx.state.policy.glob_nocase,
-        );
+        return replace_with_backrefs(ctx, unit, val, pat_slice, replacement, eff_mode, nocase);
     }
-    let patsub_amp = ctx.state.policy.dialect == osh_core::DialectId::Bash
+    let patsub_amp = is_bash
         && ctx
             .state
             .get_bash_shopt("patsub_replacement")
@@ -201,13 +203,13 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rep_bytes = if rep_template.is_some() {
         SmallBytes::empty()
     } else {
-        expand_word_scalar(ctx, unit, replacement)?
+        expand_bash_replace_scalar(ctx, unit, replacement)?
     };
     let pat = compile_pattern_bytes(
         pat_slice,
         PatternOpts {
             extended_glob: ext_glob,
-            ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
+            ..PatternOpts::of(&ctx.state.syntax, nocase)
         },
     )
     .with_multibyte(active_str_indexing(ctx).is_utf8());
@@ -373,6 +375,49 @@ fn push_bash_rep_unescaped(raw: &[u8], out: &mut Vec<BashRepChunk>) {
     }
 }
 
+fn expand_bash_replace_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    lit: &[u8],
+) -> Option<Vec<u8>> {
+    if ctx.state.policy.dialect != osh_core::DialectId::Bash || !lit.starts_with(b"~") {
+        return None;
+    }
+    let slash_or_end = lit.iter().position(|&b| b == b'/').unwrap_or(lit.len());
+    if slash_or_end == 1 {
+        let home = ctx
+            .state
+            .interner
+            .lookup(b"HOME")
+            .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '))?;
+        let mut out = home.as_bytes().to_vec();
+        out.extend_from_slice(&lit[1..]);
+        return Some(out);
+    }
+    None
+}
+
+fn expand_bash_replace_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<SmallBytes, VmError> {
+    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+        && let Some((w, _)) = unit.word(word_id)
+        && let [
+            osh_hir::WordPart::Literal {
+                bytes,
+                quoted: false,
+            },
+        ] = w.parts.as_slice()
+        && let Some(expanded) = expand_bash_replace_tilde(ctx, bytes.as_bytes())
+    {
+        return Ok(SmallBytes::from(expanded));
+    }
+    expand_word_scalar(ctx, unit, word_id)
+}
+
 fn build_bash_replace_template<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -385,11 +430,15 @@ fn build_bash_replace_template<W: OsWorld, B: BuiltinDispatcher<W>>(
         .clone();
     let mut chunks = Vec::new();
     let mut quals = Vec::new();
-    for part in &word.parts {
+    for (idx, part) in word.parts.iter().enumerate() {
         match part {
             osh_hir::WordPart::Literal { bytes, quoted } => {
                 if *quoted {
                     chunks.push(BashRepChunk::Literal(bytes.as_bytes().to_vec()));
+                } else if idx == 0
+                    && let Some(expanded) = expand_bash_replace_tilde(ctx, bytes.as_bytes())
+                {
+                    push_bash_rep_unescaped(&expanded, &mut chunks);
                 } else {
                     push_bash_rep_unescaped(bytes.as_bytes(), &mut chunks);
                 }
@@ -398,14 +447,14 @@ fn build_bash_replace_template<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let mut buf = Vec::new();
                 for p in inner {
                     let frag = crate::expand::expand_part(ctx, unit, p, true, &mut quals)?;
-                    crate::expand::append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                    crate::expand::append_fragment_scalar(&frag, b" ", &mut buf);
                 }
                 chunks.push(BashRepChunk::Literal(buf));
             }
             other => {
                 let frag = crate::expand::expand_part(ctx, unit, other, false, &mut quals)?;
                 let mut buf = Vec::new();
-                crate::expand::append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                crate::expand::append_fragment_scalar(&frag, b" ", &mut buf);
                 push_bash_rep_unescaped(&buf, &mut chunks);
             }
         }

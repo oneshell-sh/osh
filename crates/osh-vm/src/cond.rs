@@ -2,10 +2,14 @@
 
 mod file_test;
 mod helpers;
+pub(crate) mod posix_ere;
 
 pub use file_test::{eval_file_binary, eval_file_unary};
 pub use helpers::is_nameref;
-use helpers::{example_infix_ex_enabled, pcre_cond_enabled};
+use helpers::{
+    cmp_arith_vals, eval_cond_v_with_bracket, example_infix_ex_enabled, expand_bash_cond_pattern,
+    has_literal_cond_bracket, pcre_cond_enabled,
+};
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
@@ -375,6 +379,11 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
     }
+    if op == b"-t" && ctx.state.policy.dialect == DialectId::Bash && !is_bash_int(raw) {
+        let msg = format!("[[: {}: integer expected", String::from_utf8_lossy(raw));
+        crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+        return Ok(CondOutcome::BadPattern);
+    }
     if let [b'-', letter] = *op
         && let Some(matched) = eval_file_unary(letter, raw, ctx.state, ctx.world)
     {
@@ -387,7 +396,13 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let matched = match op {
         b"-z" => raw.is_empty(),
         b"-n" => !raw.is_empty(),
-        b"-v" => crate::expand::var_ref::is_set(ctx, raw)?,
+        b"-v" => {
+            if has_literal_cond_bracket(unit, arg_id) {
+                eval_cond_v_with_bracket(ctx, raw)?
+            } else {
+                crate::expand::var_ref::is_set(ctx, raw)?
+            }
+        }
         b"-R" if ctx.state.policy.dialect == osh_core::DialectId::Bash => {
             is_nameref(ctx.state, raw)
         }
@@ -427,10 +442,29 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             CondOutcome::False
         }
     };
+    if ctx.state.policy.dialect == DialectId::Bash
+        && matches!(op, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
+    {
+        let (lhs_text, lhs_res) = crate::arith::expand_arith_string(ctx, unit, lhs_id)?;
+        let (rhs_text, rhs_res) = crate::arith::expand_arith_string(ctx, unit, rhs_id)?;
+        xtrace::cond_term(ctx, Some(lhs_text.as_bytes()), op, rhs_text.as_bytes());
+        let (a, b) = match lhs_res.and_then(|a| Ok((a, rhs_res?))) {
+            Ok(operands) => operands,
+            Err(err) => {
+                crate::vm::diag::report_arith_error(ctx.state, ctx.world, "[[", err)?;
+                return Ok(CondOutcome::False);
+            }
+        };
+        return Ok(to_outcome(cmp_arith_vals(op, a, b)));
+    }
     let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
-            let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
+            let pat_bytes = if ctx.state.policy.dialect == DialectId::Bash {
+                expand_bash_cond_pattern(ctx, unit, rhs_id)?
+            } else {
+                expand_word_pattern(ctx, unit, rhs_id)?
+            };
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, pat_bytes.as_bytes());
             let pb = pat_bytes.as_bytes();
             let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
@@ -473,7 +507,10 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.disabled_patterns.iter().map(SmallBytes::as_bytes),
                 )
             };
-            let flags = osh_pattern::PatternCompileFlags { disabled_mask };
+            let flags = osh_pattern::PatternCompileFlags {
+                disabled_mask,
+                ..osh_pattern::PatternCompileFlags::default()
+            };
             let needs_char_class_env = pb.windows(2).any(|w| w == b"[:");
             let env_ifs = needs_char_class_env
                 .then(|| {
@@ -514,11 +551,20 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 expand_word_scalar(ctx, unit, rhs_id)?
             };
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, regex_word.as_bytes());
-            Ok(to_outcome(eval_regex_match(
-                ctx,
-                lhs.as_bytes(),
-                regex_word.as_bytes(),
-            )?))
+            match eval_regex_match(ctx, lhs.as_bytes(), regex_word.as_bytes()) {
+                Ok(matched) => Ok(to_outcome(matched)),
+                Err(VmError::Runtime(msg)) if ctx.state.policy.dialect == DialectId::Bash => {
+                    let formatted = format!("[[: {msg}");
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        None,
+                        formatted.as_bytes(),
+                    );
+                    Ok(CondOutcome::BadPattern)
+                }
+                Err(err) => Err(err),
+            }
         }
         b"<" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
@@ -545,34 +591,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return Ok(CondOutcome::False);
                 }
             };
-            let cmp = if matches!(a, crate::arith::ArithVal::Float(_))
-                || matches!(b, crate::arith::ArithVal::Float(_))
-            {
-                let af = a.to_float();
-                let bf = b.to_float();
-                match op {
-                    b"-eq" => af == bf,
-                    b"-ne" => af != bf,
-                    b"-lt" => af < bf,
-                    b"-le" => af <= bf,
-                    b"-gt" => af > bf,
-                    b"-ge" => af >= bf,
-                    _ => unreachable!(),
-                }
-            } else {
-                let ai = a.to_int();
-                let bi = b.to_int();
-                match op {
-                    b"-eq" => ai == bi,
-                    b"-ne" => ai != bi,
-                    b"-lt" => ai < bi,
-                    b"-le" => ai <= bi,
-                    b"-gt" => ai > bi,
-                    b"-ge" => ai >= bi,
-                    _ => unreachable!(),
-                }
-            };
-            Ok(to_outcome(cmp))
+            Ok(to_outcome(cmp_arith_vals(op, a, b)))
         }
         b"-ef" | b"-nt" | b"-ot" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
@@ -704,4 +723,18 @@ fn has_misplaced_count_flag(pat: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn is_bash_int(raw: &[u8]) -> bool {
+    let trimmed = raw.trim_ascii();
+    let digits = trimmed
+        .strip_prefix(b"+")
+        .or_else(|| trimmed.strip_prefix(b"-"))
+        .unwrap_or(trimmed);
+    !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(trimmed)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some()
 }

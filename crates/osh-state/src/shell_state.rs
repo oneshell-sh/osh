@@ -14,7 +14,7 @@ use crate::emulation::{EmulationMode, StickyEmulation};
 use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
-use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
+use crate::scope::{FuncExitTrap, ScopeCell, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
     AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
     ZshHookTable,
@@ -113,6 +113,7 @@ pub struct ShellState {
     pub noerrreturn: u32,
     pub zerr_already_fired: bool,
     pub trap_run: crate::TrapRun,
+    pub inherited_bash_exit_epoch: Option<u64>,
     pub func_exit_trap: Option<FuncExitTrap>,
     pub active_trap_fns: Vec<Symbol>,
     pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
@@ -125,6 +126,7 @@ pub struct ShellState {
     pub active_sticky: Option<Box<StickyEmulation>>,
     pub prompt_cmdstack: Vec<&'static str>,
     pub suppress_next_xtrace: bool,
+    pub stdin_from_pipeline: bool,
     pub has_tty: Option<bool>,
     pub seconds_start: Instant,
     pub private_fds: PrivateFdTable,
@@ -207,6 +209,7 @@ impl ShellState {
             noerrreturn: 0,
             zerr_already_fired: false,
             trap_run: crate::TrapRun::default(),
+            inherited_bash_exit_epoch: None,
             func_exit_trap: None,
             active_trap_fns: Vec::new(),
             math_funcs: FxHashMap::default(),
@@ -219,6 +222,7 @@ impl ShellState {
             active_sticky: None,
             prompt_cmdstack: Vec::new(),
             suppress_next_xtrace: false,
+            stdin_from_pipeline: false,
             has_tty: None,
             seconds_start: Instant::now(),
             private_fds: PrivateFdTable::new(),
@@ -466,8 +470,25 @@ impl ShellState {
                     None => self.disabled_patterns.clear(),
                 }
             }
+            let prev_ignoreeof =
+                self.policy.dialect == DialectId::Bash && self.extra_option("ignoreeof", false);
             if restore_options {
                 self.restore_options(saved_options.clone());
+                if self.policy.dialect == DialectId::Bash
+                    && !prev_ignoreeof
+                    && self.extra_option("ignoreeof", false)
+                {
+                    let sym = self.intern_str("IGNOREEOF");
+                    if self.scopes.get(sym, self.policy.scope_mode).is_none() {
+                        let policy = Arc::clone(&self.policy);
+                        let _ = self.scopes.set_var(
+                            sym,
+                            Value::Scalar(SmallBytes::from("10")),
+                            AssignScope::Default,
+                            &policy,
+                        );
+                    }
+                }
             }
             if restore_traps {
                 let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);
@@ -576,11 +597,17 @@ impl ShellState {
 
     /// Resets inherited `EXIT` traps when entering a child subshell, pipeline stage, or `$(...)`.
     pub fn reset_subshell_exit_traps(&mut self) {
-        self.traps.remove(TrapTrigger::Exit);
         if self.policy.dialect == DialectId::Bash {
             self.take_uninherited_traps(false);
             self.traps
                 .remove(TrapTrigger::Signal(osh_core::Signal::CHLD));
+            self.inherited_bash_exit_epoch = self
+                .traps
+                .get(TrapTrigger::Exit)
+                .map(|_| self.traps.epoch());
+        } else {
+            self.traps.remove(TrapTrigger::Exit);
+            self.inherited_bash_exit_epoch = None;
         }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();
@@ -588,6 +615,35 @@ impl ShellState {
             self.functions_mut().remove(sym);
             self.unrecord_trap_fn(sym);
         }
+    }
+
+    /// Unbinds a Bash coproc's `<name>_PID` variable directly without following namerefs or
+    /// checking readonly status (matching GNU Bash `coproc_unsetvars` `makunbound`).
+    pub fn unset_bash_coproc_pid_var(&mut self, pid_sym: Symbol) {
+        let Some((frame, slot)) = self
+            .scopes
+            .find_cell_in_visible_frames(pid_sym, self.policy.scope_mode)
+        else {
+            return;
+        };
+        if matches!(
+            self.scopes.frames[frame].slots[slot],
+            ScopeCell::UnsetShadow
+        ) {
+            return;
+        }
+        self.scopes.frames[frame].ensure_index();
+        self.scopes.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+        self.scopes.bump_epoch_pub();
+        self.scopes.mark_export_change(frame);
+    }
+
+    /// Returns `true` if a subshell may execute `EXIT` traps on exit (`false` when Bash
+    /// inherited the parent's `EXIT` trap without modifying any trap in the subshell).
+    #[inline]
+    #[must_use]
+    pub fn should_run_subshell_exit_trap(&self) -> bool {
+        self.inherited_bash_exit_epoch != Some(self.traps.epoch())
     }
 
     /// Lazily ties `PATH`/`path` and `FPATH`/`fpath` and populates `fpath` from standard

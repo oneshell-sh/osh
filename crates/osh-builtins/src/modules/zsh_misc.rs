@@ -9,9 +9,7 @@ use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{
-    is_valid_ident, parse_int_arg, single_quote_bytes, write_all_fd, write_builtin_stderr,
-};
+use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `functions [-UzkutTm+] [name ...]`
 pub(crate) fn builtin_functions<W: OsWorld>(
@@ -198,7 +196,7 @@ pub(crate) fn builtin_disable<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    toggle_disabled("disable", args, true, state, world)
+    crate::bash_enable::zsh_toggle_disabled("disable", args, true, state, world)
 }
 
 /// `enable [-afmrp] [name ...]`
@@ -206,125 +204,12 @@ pub(crate) fn builtin_enable<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    toggle_disabled("enable", args, false, state, world)
-}
-
-fn toggle_disabled<W: OsWorld>(
-    cmd_name: &str,
-    args: &[SmallBytes],
-    mut disable: bool,
-    state: &mut ShellState,
-    world: &mut W,
-) -> Result<ExitStatus, VmError> {
-    let is_bash_enable = cmd_name == "enable" && state.policy.dialect == osh_core::DialectId::Bash;
-    let mut reswords = false;
-    let mut patterns = false;
-    let mut show_all = false;
-    let mut special_only = false;
-    let mut fp = FlagParser::new(args);
-    while let Some((_, c)) = fp.next_flag() {
-        match c {
-            b'n' if is_bash_enable => disable = true,
-            b'a' if is_bash_enable => show_all = true,
-            b's' if is_bash_enable => special_only = true,
-            b'r' if !is_bash_enable => reswords = true,
-            b'p' if !is_bash_enable => patterns = true,
-            b'p' if is_bash_enable => {}
-            b'a' | b'f' | b'm' | b's' => {}
-            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
-        }
+    if state.policy.dialect == DialectId::Bash {
+        return crate::bash_enable::builtin_bash_enable(args, state, world, host);
     }
-    let rest = fp.rest();
-    if is_bash_enable && rest.is_empty() {
-        let mut out = Vec::new();
-        for name in
-            crate::registry::BuiltinRegistry::builtin_names_for_dialect(osh_core::DialectId::Bash)
-        {
-            if special_only && !crate::registry::BuiltinRegistry::is_special(name) {
-                continue;
-            }
-            let is_dis = state.disabled_builtins.contains(name);
-            if show_all || is_dis == disable {
-                out.extend_from_slice(if is_dis { b"enable -n " } else { b"enable " });
-                out.extend_from_slice(name);
-                out.push(b'\n');
-            }
-        }
-        write_all_fd(world, Fd::STDOUT, &out)?;
-        return Ok(ExitStatus::SUCCESS);
-    }
-    if rest.is_empty() {
-        if patterns {
-            if !state.disabled_patterns.is_empty() {
-                let mut pats: Vec<&[u8]> = state
-                    .disabled_patterns
-                    .iter()
-                    .map(SmallBytes::as_bytes)
-                    .collect();
-                pats.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-                let mut out = Vec::new();
-                for (i, p) in pats.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b' ');
-                    }
-                    out.extend_from_slice(&single_quote_bytes(p));
-                }
-                out.push(b'\n');
-                write_all_fd(world, Fd::STDOUT, &out)?;
-            }
-            return Ok(ExitStatus::SUCCESS);
-        }
-        let mut names: Vec<&[u8]> = if reswords {
-            state
-                .disabled_reswords
-                .iter()
-                .map(SmallBytes::as_bytes)
-                .collect()
-        } else {
-            state
-                .disabled_builtins
-                .iter()
-                .map(SmallBytes::as_bytes)
-                .collect()
-        };
-        names.sort_unstable();
-        let mut out = Vec::new();
-        for n in names {
-            out.extend_from_slice(n);
-            out.push(b'\n');
-        }
-        write_all_fd(world, Fd::STDOUT, &out)?;
-        return Ok(ExitStatus::SUCCESS);
-    }
-
-    if patterns {
-        for name in rest {
-            if disable {
-                state.disabled_patterns.insert(name.clone());
-            } else {
-                state.disabled_patterns.remove(name.as_bytes());
-            }
-        }
-    } else if reswords {
-        for name in rest {
-            if disable {
-                state.disabled_reswords.insert(name.clone());
-            } else {
-                state.disabled_reswords.remove(name.as_bytes());
-            }
-        }
-    } else {
-        for name in rest {
-            if disable {
-                state.disabled_builtins.insert(name.clone());
-            } else {
-                state.disabled_builtins.remove(name.as_bytes());
-            }
-        }
-    }
-    Ok(ExitStatus::SUCCESS)
+    crate::bash_enable::zsh_toggle_disabled("enable", args, false, state, world)
 }
 
 /// `times`
@@ -358,6 +243,9 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return super::bash_jobs::bash_disown(args, state, world);
+    }
     let mut all = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
@@ -412,6 +300,9 @@ pub(crate) fn builtin_bg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return super::bash_jobs::bash_bg(args, state, world);
+    }
     if args.is_empty() {
         let Some(id) = resolve_job_or_err("bg", None, state, world) else {
             return Ok(ExitStatus::FAILURE);
@@ -479,6 +370,9 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return super::bash_jobs::bash_fg(args, state, world);
+    }
     let Some(id) = resolve_job_or_err("fg", args.first().map(SmallBytes::as_bytes), state, world)
     else {
         return Ok(ExitStatus::FAILURE);

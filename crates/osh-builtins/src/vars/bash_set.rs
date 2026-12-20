@@ -1,13 +1,82 @@
 //! `set` in the Bash dialect.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::{Message, ShellState};
+use osh_hir::AssignScope;
+use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
 use crate::flags::FlagParser;
 use crate::usage::report_usage;
 use crate::util::{write_all_fd, write_builtin_stderr};
+
+fn mark_restricted_readonly(state: &mut ShellState) {
+    for name in [b"PATH".as_slice(), b"SHELL", b"ENV", b"BASH_ENV"] {
+        let sym = state.intern(name);
+        if let Some((fi, si)) = super::apply::find_slot_location(state, sym, false)
+            && let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si]
+        {
+            slot.flags |= VarFlags::READONLY;
+        } else {
+            state.scopes.frames[super::apply::GLOBAL_FRAME_IDX].put_slot(VarSlot::new(
+                sym,
+                None,
+                VarFlags::READONLY,
+            ));
+        }
+    }
+}
+
+pub(super) fn live_bash_opt_var_value(state: &ShellState, name: &[u8]) -> SmallBytes {
+    let joined: String = if name == b"BASHOPTS" {
+        state
+            .list_bash_shopts()
+            .into_iter()
+            .filter_map(|(n, on)| on.then_some(n))
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        state
+            .list_bash_options()
+            .filter_map(|(n, on)| on.then_some(n))
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    SmallBytes::from(joined)
+}
+
+pub(super) fn refresh_exported_bash_opt_var(state: &mut ShellState, name: &[u8]) {
+    let Some(sym) = state.interner.lookup(name) else {
+        return;
+    };
+    let Some((fi, si)) = super::apply::find_slot_location(state, sym, false) else {
+        return;
+    };
+    let joined = live_bash_opt_var_value(state, name);
+    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
+        slot.value = Some(Value::Scalar(joined));
+        if slot.flags.contains(VarFlags::EXPORT) {
+            state.scopes.mark_export_change(fi);
+        }
+    }
+}
+
+fn sync_ignoreeof_var(state: &mut ShellState, on: bool) {
+    let sym = state.intern(b"IGNOREEOF");
+    if on {
+        let policy = state.policy.clone();
+        let _ = state.scopes.set_var(
+            sym,
+            Value::Scalar(SmallBytes::from("10")),
+            AssignScope::Default,
+            &policy,
+        );
+    } else {
+        let _ = state
+            .scopes
+            .unset_var_bash(sym, state.policy.scope_mode, true);
+    }
+}
 
 /// `set [-letters] [-o option] [--] [arg ...]`
 pub(super) fn builtin_bash_set<W: OsWorld>(
@@ -30,7 +99,7 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
         };
         let on = !is_plus;
         if letter == b'o' {
-            match flags.take_arg() {
+            match flags.take_raw_if(|arg| !arg.starts_with(b"-") && !arg.starts_with(b"+")) {
                 None => print_options(state, world, on)?,
                 Some(name) => {
                     let name = String::from_utf8_lossy(name);
@@ -40,8 +109,14 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
                         write_builtin_stderr(state, world, "set", &message);
                         return Ok(ExitStatus(2));
                     }
+                    if name == "ignoreeof" {
+                        sync_ignoreeof_var(state, on);
+                    }
                 }
             }
+        } else if letter == b'r' && on {
+            state.set_bash_restricted(true);
+            mark_restricted_readonly(state);
         } else if let Some(name) = ShellState::bash_option_for_letter(letter) {
             super::opts::ensure_tty_probed_for_monitor(state, world, name);
             state.set_bash_option(name, on);
@@ -52,6 +127,7 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
             return Ok(report_usage("set", state, world));
         }
     };
+    refresh_exported_bash_opt_var(state, b"SHELLOPTS");
     if set_positional {
         state.scopes.set_positional_params(flags.rest().to_vec());
     }

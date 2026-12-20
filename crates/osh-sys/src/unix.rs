@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 mod clone_spawn;
 mod dirfd;
+pub mod dl;
 mod environ;
 mod fork_exec;
 mod spawn;

@@ -129,12 +129,28 @@ fn decode(
             b'"' => out.push(b'"'),
             b'?' => out.push(b'?'),
             b'x' => {
-                let start = i;
-                let val = read_hex_digits(raw, &mut i, 2);
-                if i == start && !zsh {
-                    out.extend_from_slice(b"\\x");
-                } else {
+                if !zsh && raw.get(i) == Some(&b'{') {
+                    i += 1;
+                    let mut val = 0u32;
+                    while let Some(&d) = raw.get(i) {
+                        let Some(digit) = hex_digit_val(d) else {
+                            break;
+                        };
+                        val = ((val << 4) | digit) & 0xff;
+                        i += 1;
+                    }
+                    if raw.get(i) == Some(&b'}') {
+                        i += 1;
+                    }
                     out.push(val as u8);
+                } else {
+                    let start = i;
+                    let val = read_hex_digits(raw, &mut i, 2);
+                    if i == start && !zsh {
+                        out.extend_from_slice(b"\\x");
+                    } else {
+                        out.push(val as u8);
+                    }
                 }
             }
             b'u' | b'U' => {
@@ -142,13 +158,30 @@ fn decode(
                 let start = i;
                 let code = read_hex_digits(raw, &mut i, max_d);
                 if !zsh {
-                    if i > start
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-                    } else {
+                    if i == start {
                         out.extend_from_slice(&[b'\\', esc]);
                         i = start;
+                        continue;
+                    }
+                    if code <= 0x7f {
+                        out.push(code as u8);
+                    } else if let Some(ch) = char::from_u32(code) {
+                        if !truncated_nul {
+                            if stop_at_nul && let Some(nul) = out.iter().position(|&c| c == 0) {
+                                out.truncate(nul);
+                                truncated_nul = true;
+                            } else {
+                                if !out.is_empty() {
+                                    segs.push(AnsiCSegment::Bytes(SmallBytes::from(
+                                        std::mem::take(&mut out),
+                                    )));
+                                }
+                                segs.push(AnsiCSegment::Unicode(ch));
+                                deferred = true;
+                            }
+                        }
+                    } else {
+                        encode_u32_utf8(code, &mut out);
                     }
                     continue;
                 }
@@ -198,12 +231,19 @@ fn decode(
             }
             b'c' => {
                 if let Some(&ctrl) = raw.get(i) {
-                    out.push(if ctrl == b'?' && !zsh {
-                        0x7f
+                    if !zsh && ctrl == b'\'' {
+                        out.extend_from_slice(b"\\c");
+                    } else if !zsh && ctrl == b'\\' && raw.get(i + 1) == Some(&b'\\') {
+                        out.push(ctrl & 0x1f);
+                        i += 2;
                     } else {
-                        ctrl & 0x1f
-                    });
-                    i += 1;
+                        out.push(if ctrl == b'?' && !zsh {
+                            0x7f
+                        } else {
+                            ctrl & 0x1f
+                        });
+                        i += 1;
+                    }
                 }
             }
             b'0'..=b'7' => {
@@ -282,17 +322,54 @@ fn decode_meta_escaped_byte(raw: &[u8], i: &mut usize) -> Result<u8, Diagnostic>
     })
 }
 
+fn hex_digit_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a') + 10),
+        b'A'..=b'F' => Some(u32::from(b - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn encode_u32_utf8(wc: u32, out: &mut Vec<u8>) {
+    if wc < 0x80 {
+        out.push(wc as u8);
+    } else if wc < 0x800 {
+        out.push(((wc >> 6) | 0xc0) as u8);
+        out.push(((wc & 0x3f) | 0x80) as u8);
+    } else if wc < 0x1_0000 {
+        out.push(((wc >> 12) | 0xe0) as u8);
+        out.push((((wc >> 6) & 0x3f) | 0x80) as u8);
+        out.push(((wc & 0x3f) | 0x80) as u8);
+    } else if wc < 0x20_0000 {
+        out.push(((wc >> 18) | 0xf0) as u8);
+        out.push((((wc >> 12) & 0x3f) | 0x80) as u8);
+        out.push((((wc >> 6) & 0x3f) | 0x80) as u8);
+        out.push(((wc & 0x3f) | 0x80) as u8);
+    } else if wc < 0x0400_0000 {
+        out.push(((wc >> 24) | 0xf8) as u8);
+        out.push((((wc >> 18) & 0x3f) | 0x80) as u8);
+        out.push((((wc >> 12) & 0x3f) | 0x80) as u8);
+        out.push((((wc >> 6) & 0x3f) | 0x80) as u8);
+        out.push(((wc & 0x3f) | 0x80) as u8);
+    } else if wc < 0x8000_0000 {
+        out.push(((wc >> 30) | 0xfc) as u8);
+        out.push((((wc >> 24) & 0x3f) | 0x80) as u8);
+        out.push((((wc >> 18) & 0x3f) | 0x80) as u8);
+        out.push((((wc >> 12) & 0x3f) | 0x80) as u8);
+        out.push((((wc >> 6) & 0x3f) | 0x80) as u8);
+        out.push(((wc & 0x3f) | 0x80) as u8);
+    }
+}
+
 fn read_hex_digits(raw: &[u8], pos: &mut usize, max_digits: usize) -> u32 {
     let mut val = 0u32;
     for _ in 0..max_digits {
         let Some(&b) = raw.get(*pos) else {
             break;
         };
-        let digit = match b {
-            b'0'..=b'9' => u32::from(b - b'0'),
-            b'a'..=b'f' => u32::from(b - b'a') + 10,
-            b'A'..=b'F' => u32::from(b - b'A') + 10,
-            _ => break,
+        let Some(digit) = hex_digit_val(b) else {
+            break;
         };
         val = (val << 4) | digit;
         *pos += 1;

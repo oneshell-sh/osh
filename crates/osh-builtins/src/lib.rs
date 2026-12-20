@@ -38,7 +38,9 @@
 
 pub mod bash;
 mod bash_complete;
+mod bash_enable;
 mod bash_ext;
+mod bash_help;
 mod bash_lookup;
 mod bash_trap;
 mod comp;
@@ -50,6 +52,7 @@ pub mod modules;
 mod printf;
 #[path = "modules/private.rs"]
 mod private;
+mod read_stream;
 pub mod registry;
 mod signals;
 pub mod system;
@@ -76,6 +79,7 @@ mod tests_zmodload;
 #[cfg(test)]
 mod tests_zsh;
 
+pub use bash_enable::bash_strmatch;
 pub use registry::{BuiltinFn, BuiltinRegistry};
 
 #[cfg(test)]

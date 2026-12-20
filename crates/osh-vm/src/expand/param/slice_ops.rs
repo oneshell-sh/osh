@@ -12,7 +12,7 @@ use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
 use crate::expand::lazy_params::resolve_arg0;
 pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing};
-use crate::expand::param::label::{param_label, subscript_source, warn_bad_subscript};
+use crate::expand::param::label::{subscript_source, warn_bad_subscript};
 use crate::expand::subscript::{
     ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val,
     normalize_ksh_zero_idx, resolve_pos, slice_param_val, try_apply_pattern_subscript,
@@ -22,25 +22,31 @@ use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expan
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-/// Returns the first byte of `$IFS` for joining (`"$*"`, `"${arr[@]}"` -> scalar, etc.):
-/// - `IFS` unset -> `Some(b' ')`
-/// - `IFS=""` (set and empty) -> `None` (join with empty separator `b""`)
-/// - `IFS` non-empty -> `Some(first_byte)`
+/// Returns the first character (or byte) of `$IFS` for joining (`"$*"`, `"${arr[@]}"` -> scalar):
+/// - `IFS` unset -> `" "`
+/// - `IFS=""` (set and empty) -> `""`
+/// - `IFS` non-empty -> first UTF-8 character (or byte) of `$IFS`
 pub(crate) fn first_ifs_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
-) -> Option<u8> {
+) -> SmallBytes {
     let Some(slot) = ctx
         .state
         .interner
         .lookup(b"IFS")
         .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
     else {
-        return Some(b' ');
+        return SmallBytes::from(" ");
     };
     let Some(val) = slot.value.as_ref() else {
-        return Some(b' ');
+        return SmallBytes::from(" ");
     };
-    val.to_scalar_bytes(b' ').as_bytes().first().copied()
+    let scalar = val.to_scalar_bytes(b' ');
+    let bytes = scalar.as_bytes();
+    if bytes.is_empty() {
+        return SmallBytes::empty();
+    }
+    let len = active_str_indexing(ctx).first_char_len(bytes);
+    scalar.slice(0..len)
 }
 
 /// Applies IFS word splitting to a nested parameter expansion result (Zsh Rule 9).
@@ -132,9 +138,33 @@ fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let mut quals = Vec::new();
     let mut frags = Vec::with_capacity(word.parts.len());
+    let join_unquoted_at = !in_double_quotes
+        && ctx.state.policy.dialect == DialectId::Bash
+        && !read_ifs(ctx).is_empty();
     for part in &word.parts {
         let part_dquotes = in_double_quotes && split_override != Some(true);
         let mut frag = expand_part(ctx, unit, part, part_dquotes, &mut quals)?;
+        if join_unquoted_at
+            && let osh_hir::WordPart::Param(p) = part
+            && crate::expand::param::preserves_array_in_dquotes(unit, p)
+            && let WordFragment::Splice(items) = frag
+        {
+            let mut joined = Vec::new();
+            for (i, segs) in items.iter().enumerate() {
+                if i > 0 {
+                    joined.push(b' ');
+                }
+                for s in segs {
+                    joined.extend_from_slice(s.bytes.as_bytes());
+                }
+            }
+            frag = WordFragment::Single(vec![Segment {
+                bytes: SmallBytes::from(joined),
+                quoted: false,
+                split_eligible: true,
+                glob_eligible: false,
+            }]);
+        }
         adjust_fallback_fragment(
             &mut frag,
             in_double_quotes,
@@ -155,6 +185,14 @@ fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         }]));
     }
     let fields = combine_fragments(frags);
+    if fields.is_empty() && in_double_quotes {
+        return Ok(WordFragment::Single(vec![Segment {
+            bytes: SmallBytes::empty(),
+            quoted: true,
+            split_eligible: false,
+            glob_eligible: false,
+        }]));
+    }
     if fields.len() == 1 {
         Ok(WordFragment::Single(
             fields.into_iter().next().unwrap_or_default(),
@@ -240,10 +278,8 @@ pub(crate) fn join_with_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     val: &ParamVal,
 ) -> SmallBytes {
-    match first_ifs_sep(ctx) {
-        Some(b) => val.to_scalar(&[b]),
-        None => val.to_scalar(b""),
-    }
+    let sep = first_ifs_sep(ctx);
+    val.to_scalar(sep.as_bytes())
 }
 
 /// Evaluates `${var:offset[:length]}`.
@@ -266,7 +302,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(sparse_sym) =
         crate::expand::bash_ops::sparse_array_slice_target_sym(ctx, param)
     {
-        let (offset, length) = eval_colon_slice_args(ctx, unit, param)?;
+        let (offset, length, _) = crate::expand::bash_ops::eval_colon_slice_args(ctx, unit, param)?;
         return crate::expand::bash_ops::slice_sparse_offset_len(ctx, sparse_sym, offset, length);
     } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
         && param.subscript.is_none()
@@ -280,107 +316,24 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
         val = crate::expand::bash_ops::decay_bare_zero_based_array(ctx, target_sym, val);
     }
 
-    let (offset, length) = eval_colon_slice_args(ctx, unit, param)?;
+    let (offset, length, len_raw) =
+        crate::expand::bash_ops::eval_colon_slice_args(ctx, unit, param)?;
+    if ctx.state.policy.dialect == DialectId::Bash
+        && let Some(neg) = length.filter(|&l| l < 0)
+        && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
+    {
+        return Err(crate::expand::bash_ops::neg_slice_len_error(
+            unit,
+            param,
+            neg,
+            len_raw.as_deref(),
+        ));
+    }
     let indexing = active_str_indexing(ctx);
-    slice_offset_len(val, offset, length, indexing)
+    slice_offset_len(val, offset, length, &indexing)
 }
 
 pub(super) type ParamTypeMeta = (osh_state::Value, osh_state::VarFlags, bool);
-
-/// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.
-pub(super) fn normalize_replace_anchors(
-    mode: osh_hir::ReplaceMode,
-    pat: &[u8],
-) -> (osh_hir::ReplaceMode, &[u8]) {
-    match mode {
-        osh_hir::ReplaceMode::All => {
-            if let Some(rest) = pat.strip_prefix(b"#%") {
-                (osh_hir::ReplaceMode::Whole, rest)
-            } else if let Some(rest) = pat.strip_prefix(b"#") {
-                (osh_hir::ReplaceMode::Prefix, rest)
-            } else if let Some(rest) = pat.strip_prefix(b"%") {
-                (osh_hir::ReplaceMode::Suffix, rest)
-            } else {
-                (mode, pat)
-            }
-        }
-        osh_hir::ReplaceMode::Prefix => {
-            if let Some(rest) = pat.strip_prefix(b"%") {
-                (osh_hir::ReplaceMode::Whole, rest)
-            } else {
-                (mode, pat)
-            }
-        }
-        _ => (mode, pat),
-    }
-}
-
-fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    param: &ParamExpand,
-) -> Result<(i64, Option<i64>), VmError> {
-    match &param.op {
-        ParamOp::Slice { offset, length } => {
-            let mut eval = |id| match eval_arith(ctx, unit, id) {
-                Ok(val) => Ok(val.to_int()),
-                Err(VmError::Arith(msg)) if ctx.state.policy.dialect != DialectId::Zsh => {
-                    let label = param_label(ctx.state, unit, None, param).unwrap_or_default();
-                    Err(VmError::Arith(format!("{label}: {msg}")))
-                }
-                Err(err) => Err(err),
-            };
-            let off = eval(*offset)?;
-            Ok((off, length.map(eval).transpose()?))
-        }
-        ParamOp::SliceText(wid) => {
-            let raw = expand_word_scalar(ctx, unit, *wid)?;
-            let bytes = raw.as_bytes();
-            let (off_bytes, len_opt) = split_slice_colon(bytes);
-            let off_trim = trim_ascii_ws(off_bytes);
-            let off = if off_trim.is_empty() {
-                0
-            } else {
-                coerce_scalar_to_arith(ctx, off_trim, 0)?.to_int()
-            };
-            let len = match len_opt {
-                None => None,
-                Some(lb) => {
-                    if lb.is_empty() {
-                        return Err(VmError::Runtime("unrecognized modifier".to_owned()));
-                    }
-                    let lt = trim_ascii_ws(lb);
-                    if lt.is_empty() {
-                        Some(0)
-                    } else {
-                        Some(coerce_scalar_to_arith(ctx, lt, 0)?.to_int())
-                    }
-                }
-            };
-            Ok((off, len))
-        }
-        _ => Ok((0, None)),
-    }
-}
-
-fn split_slice_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b':' if depth == 0 => return (&bytes[..i], Some(&bytes[i + 1..])),
-            _ => {}
-        }
-        i += 1;
-    }
-    (bytes, None)
-}
-
-fn trim_ascii_ws(b: &[u8]) -> &[u8] {
-    b.trim_ascii()
-}
 
 fn resolve_offset_bounds(
     total_len: usize,
@@ -413,27 +366,18 @@ fn slice_offset_len(
     val: ParamVal,
     offset: i64,
     length: Option<i64>,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
     match val {
         ParamVal::Unset => Ok(ParamVal::Unset),
         ParamVal::Scalar(s) => {
-            if indexing.is_utf8()
-                && let Ok(text) = s.as_str()
-            {
-                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                let char_len = offsets.len();
+            if let Some(offsets) = indexing.char_offsets(s.as_bytes()) {
+                let char_len = offsets.len() - 1;
                 let (start, end) = resolve_offset_bounds(char_len, offset, length)?;
                 if start >= end {
                     return Ok(ParamVal::Scalar(SmallBytes::empty()));
                 }
-                let b_start = offsets[start];
-                let b_end = if end >= char_len {
-                    text.len()
-                } else {
-                    offsets[end]
-                };
-                return Ok(ParamVal::Scalar(s.slice(b_start..b_end)));
+                return Ok(ParamVal::Scalar(s.slice(offsets[start]..offsets[end])));
             }
             let len = s.len();
             let (start, end) = resolve_offset_bounds(len, offset, length)?;
@@ -508,7 +452,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                         base,
                         ksh_zero,
                     );
-                    Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                    Ok(index_param_val(other, idx, base, &active_str_indexing(ctx)))
                 }
             }
         }
@@ -520,7 +464,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             other => {
                 let idx =
                     normalize_ksh_zero_idx(eval_arith(ctx, unit, *a)?.to_int(), base, ksh_zero);
-                Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                Ok(index_param_val(other, idx, base, &active_str_indexing(ctx)))
             }
         },
         Subscript::IndexOrKey { arith, key } => match val {
@@ -531,7 +475,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             other => {
                 let idx =
                     normalize_ksh_zero_idx(eval_arith(ctx, unit, *arith)?.to_int(), base, ksh_zero);
-                Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                Ok(index_param_val(other, idx, base, &active_str_indexing(ctx)))
             }
         },
         Subscript::Slice {
@@ -560,7 +504,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 s_idx,
                 e_idx,
                 base,
-                active_str_indexing(ctx),
+                &active_str_indexing(ctx),
             ))
         }
         Subscript::Fish(indices) => {
@@ -670,6 +614,16 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
             | Subscript::Slice { raw_key: None, .. }
             | Subscript::Fish(_) => return Ok(None),
         };
+        if is_bash && key.is_empty() && crate::expand::subscript::is_unquoted_subscript(unit, sub) {
+            if matches!(param.op, ParamOp::Length) {
+                let source = subscript_source(ctx.state, unit, sub);
+                let source = String::from_utf8_lossy(source.as_bytes());
+                return Err(VmError::Runtime(format!("[{source}]: bad array subscript")));
+            }
+            let name = ctx.state.interner.resolve_small(sym).clone();
+            warn_bad_subscript(ctx.state, ctx.world, name.as_bytes());
+            return Ok(Some(ParamVal::Unset));
+        }
         let mode = ctx.state.policy.scope_mode;
         let found = match ctx.state.scopes.try_get(sym, mode)? {
             Some(slot) => match slot.value.as_ref() {

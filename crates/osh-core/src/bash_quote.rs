@@ -103,6 +103,19 @@ impl BashQuoter {
         out.push(b'"');
     }
 
+    /// Quotes `text` as `$'...'` only when it contains non-printable bytes or invalid UTF-8
+    /// (for Bash diagnostic messages such as `command not found` and `cd`).
+    #[must_use]
+    pub fn ansi_c_if_unprintable(self, text: &[u8]) -> std::borrow::Cow<'_, str> {
+        if self.is_printable(text) {
+            String::from_utf8_lossy(text)
+        } else {
+            let mut out = Vec::with_capacity(text.len() + 8);
+            self.ansi_c(text, &mut out);
+            std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+        }
+    }
+
     /// Quotes a word as `set -x` does, only if a shell would not read it back as it is.
     pub fn word(self, text: &[u8], out: &mut Vec<u8>) {
         if text.is_empty() {

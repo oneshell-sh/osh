@@ -16,10 +16,10 @@ use crate::tables::{FunctionEntry, TrapTable};
 use crate::value::{Value, VarFlags};
 
 /// Maximum nameref redirection depth before rejecting as a cycle.
-pub const MAX_NAMEREF_HOPS: usize = 16;
+pub const MAX_NAMEREF_HOPS: usize = 8;
 
 /// Index of the shell-global scope frame.
-pub(crate) const GLOBAL_FRAME_IDX: usize = 0;
+pub const GLOBAL_FRAME_IDX: usize = 0;
 
 /// Errors produced by variable, scope, and shell-option operations.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -197,6 +197,23 @@ pub struct ScopeStack {
     pub(crate) has_sub_namerefs: bool,
     /// Cached `OPTIND` symbol so writes/unsets clear that frame's `getopts_cursor`.
     pub(crate) optind_sym: Option<Symbol>,
+    /// Cached empty symbol used as placeholder target for uninitialized namerefs (`declare -n r`).
+    pub empty_nameref_sym: Option<Symbol>,
+    /// Bash 5.3 Park-Miller LCRNG state for `$RANDOM`.
+    pub bash_rng: crate::bash_hash::BashRandom,
+    /// Ephemeral associative-array keys referenced by `__oshk_<idx>` during Bash dynamic
+    /// arithmetic evaluation.
+    pub bash_arith_keys: Vec<SmallBytes>,
+    /// Exported Bash functions (`export -f`) emitted as `BASH_FUNC_<name>%%=<body>`.
+    pub bash_exported_funcs: Vec<(Symbol, SmallBytes)>,
+    /// Readonly Bash functions (`readonly -f` / `declare -rf`).
+    pub bash_readonly_funcs: Vec<Symbol>,
+    /// Argument indices (relative to `unset`) with unquoted outer brackets `ident[...]`.
+    pub bash_unset_no_reexpand: Vec<usize>,
+    /// Argument indices (relative to `read`/`printf`) with an unquoted literal `[` in source.
+    pub bash_unquoted_array_refs: Vec<usize>,
+    /// Bash associative arrays converted from scalars (use `DEFAULT_HASH_BUCKETS = 128`).
+    pub bash_assoc_default_buckets: Vec<Symbol>,
 }
 
 impl Default for ScopeStack {
@@ -221,6 +238,14 @@ impl ScopeStack {
             has_private_vars: false,
             has_sub_namerefs: false,
             optind_sym: None,
+            empty_nameref_sym: None,
+            bash_rng: crate::bash_hash::BashRandom::new(),
+            bash_arith_keys: Vec::new(),
+            bash_exported_funcs: Vec::new(),
+            bash_readonly_funcs: Vec::new(),
+            bash_unset_no_reexpand: Vec::new(),
+            bash_unquoted_array_refs: Vec::new(),
+            bash_assoc_default_buckets: Vec::new(),
         }
     }
 
@@ -292,17 +317,15 @@ impl ScopeStack {
         if self.frames.len() <= GLOBAL_FRAME_IDX + 1 {
             return None;
         }
-        let popped = self.frames.pop();
-        if let Some(ref frame) = popped {
-            if matches!(frame.kind, ScopeKind::Function { .. }) {
-                self.func_frame_depth = self.func_frame_depth.saturating_sub(1);
-            }
-            self.bump_epoch();
-            if frame.touched_export {
-                self.invalidate_env_cache();
-            }
+        let popped = self.frames.pop()?;
+        if matches!(popped.kind, ScopeKind::Function { .. }) {
+            self.func_frame_depth = self.func_frame_depth.saturating_sub(1);
         }
-        popped
+        self.bump_epoch();
+        if popped.touched_export {
+            self.invalidate_env_cache();
+        }
+        Some(popped)
     }
 
     /// Looks up a variable according to `mode`, following up to [`MAX_NAMEREF_HOPS`] namerefs.
@@ -485,17 +508,9 @@ impl ScopeStack {
             return Ok(());
         }
 
-        self.write_slot_in_frame(
-            frame_idx,
-            existing_slot,
-            VarSlot {
-                name,
-                value: next_val,
-                flags: merged_flags,
-                tied_peer,
-                justify_width,
-            },
-        );
+        let mut slot = VarSlot::new(name, next_val, merged_flags);
+        (slot.tied_peer, slot.justify_width) = (tied_peer, justify_width);
+        self.write_slot_in_frame(frame_idx, existing_slot, slot);
         Ok(())
     }
 
@@ -505,20 +520,18 @@ impl ScopeStack {
     }
 
     /// Unsets `name` in the nearest visible scope, rejecting `readonly` variables.
-    ///
-    /// Marks the slot as [`ScopeCell::UnsetShadow`] and increments `scope_epoch`.
     pub fn unset_var(&mut self, name: Symbol, mode: ScopeLookupMode) -> Result<bool, StateError> {
         let (resolved, hit) = self.resolve_symbol(name, mode)?;
         let LookupHit::Slot { frame, slot } = hit else {
             return Ok(false);
         };
-        let (is_readonly, tied_peer) = match &self.frames[frame].slots[slot] {
-            ScopeCell::Slot(var_slot) => (
-                var_slot.flags.contains(VarFlags::READONLY),
-                var_slot.tied_peer,
-            ),
-            _ => return Ok(false),
+        let ScopeCell::Slot(var_slot) = &self.frames[frame].slots[slot] else {
+            return Ok(false);
         };
+        let (is_readonly, tied_peer) = (
+            var_slot.flags.contains(VarFlags::READONLY),
+            var_slot.tied_peer,
+        );
         if is_readonly {
             return Err(StateError::ReadonlyVariable { name: resolved });
         }
@@ -543,26 +556,23 @@ impl ScopeStack {
         Ok(true)
     }
 
-    /// Returns the active positional parameters (`$1`, `$2`, ...) for the innermost function
-    /// frame, or the top-level script arguments when outside any function.
+    /// Returns the active positional parameters (`$1`, `$2`, ...) for the innermost function/top frame.
     #[must_use]
     pub fn positional_params(&self) -> &[SmallBytes] {
-        for frame in self.frames.iter().rev() {
-            if let ScopeKind::Function { ref positional, .. } = frame.kind {
-                return positional.as_slice();
-            }
-        }
-        &self.global_positional
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|f| match &f.kind {
+                ScopeKind::Function { positional, .. } => Some(positional.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&self.global_positional)
     }
 
-    /// Replaces the active positional parameters (`set -- ...`) in the innermost function
-    /// frame, or the top-level script arguments when outside any function.
+    /// Replaces the active positional parameters (`set -- ...`) in the innermost function/top frame.
     pub fn set_positional_params(&mut self, params: Vec<SmallBytes>) {
         for frame in self.frames.iter_mut().rev() {
-            if let ScopeKind::Function {
-                ref mut positional, ..
-            } = frame.kind
-            {
+            if let ScopeKind::Function { positional, .. } = &mut frame.kind {
                 *positional = params;
                 return;
             }
@@ -644,7 +654,7 @@ impl ScopeStack {
         }
     }
 
-    pub(crate) fn bump_epoch_pub(&mut self) {
+    pub fn bump_epoch_pub(&mut self) {
         self.bump_epoch();
     }
 
@@ -659,17 +669,27 @@ impl ScopeStack {
         mode: ScopeLookupMode,
     ) -> Result<(Symbol, usize, Option<usize>), StateError> {
         Ok(match scope {
-            AssignScope::Local => {
-                let frame = self.local_target_frame_idx();
-                (name, frame, self.frames[frame].find_slot(name))
-            }
-            AssignScope::Global => {
-                let frame = GLOBAL_FRAME_IDX;
+            AssignScope::Local | AssignScope::Global => {
+                let is_global = scope == AssignScope::Global;
+                let frame = if is_global {
+                    GLOBAL_FRAME_IDX
+                } else {
+                    self.local_target_frame_idx()
+                };
+                if let Some(slot) = self.frames[frame].find_slot(name)
+                    && let ScopeCell::Nameref { target, .. } = self.frames[frame].slots[slot]
+                    && !self.is_empty_nameref_target(target)
+                    && let Ok((resolved, _, false, _)) =
+                        self.resolve_nameref_for_declare(name, mode, !is_global, is_global)
+                {
+                    return Ok((resolved, frame, self.frames[frame].find_slot(resolved)));
+                }
                 (name, frame, self.frames[frame].find_slot(name))
             }
             AssignScope::EnvPrefix => {
+                let resolved = self.resolve_nameref_for_tempenv(name, mode);
                 let frame = self.env_prefix_target_frame_idx();
-                (name, frame, self.frames[frame].find_slot(name))
+                (resolved, frame, self.frames[frame].find_slot(resolved))
             }
             _ => {
                 let (resolved, hit) = self.resolve_symbol(name, mode)?;
@@ -708,40 +728,22 @@ impl ScopeStack {
         }
         self.resolve_symbol_slow(name, mode)
     }
+}
 
-    fn resolve_symbol_slow(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Result<(Symbol, LookupHit), StateError> {
-        let mut current = name;
-        for hops in 0..=MAX_NAMEREF_HOPS {
-            match self.find_cell_in_visible_frames(current, mode) {
-                Some((frame, slot)) => match &self.frames[frame].slots[slot] {
-                    ScopeCell::Slot(_) => {
-                        return Ok((current, LookupHit::Slot { frame, slot }));
-                    }
-                    ScopeCell::UnsetShadow => {
-                        return Ok((current, LookupHit::UnsetShadow { frame, slot }));
-                    }
-                    ScopeCell::Nameref {
-                        subscript: Some(_), ..
-                    } => {
-                        return Ok((current, LookupHit::Missing));
-                    }
-                    ScopeCell::Nameref { target, .. } => {
-                        if hops == MAX_NAMEREF_HOPS {
-                            return Err(StateError::NamerefCycle { name, hops });
-                        }
-                        current = *target;
-                    }
-                },
-                None => return Ok((current, LookupHit::Missing)),
-            }
-        }
-        Err(StateError::NamerefCycle {
-            name,
-            hops: MAX_NAMEREF_HOPS,
-        })
+impl crate::ShellState {
+    /// Returns `true` and removes `arg_idx` if that Bash `read`/`printf` arg had unquoted `[`.
+    pub fn take_bash_unquoted_array_ref(&mut self, arg_idx: usize) -> bool {
+        let refs = &mut self.scopes.bash_unquoted_array_refs;
+        let Some(pos) = refs.iter().position(|&i| i == arg_idx) else {
+            return false;
+        };
+        refs.swap_remove(pos);
+        true
+    }
+
+    /// Checks whether Bash `read`/`printf` argument `arg_idx` had an unquoted literal `[`.
+    #[must_use]
+    pub fn is_bash_unquoted_array_ref(&self, arg_idx: usize) -> bool {
+        self.scopes.bash_unquoted_array_refs.contains(&arg_idx)
     }
 }

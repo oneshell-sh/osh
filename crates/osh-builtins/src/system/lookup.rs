@@ -48,6 +48,13 @@ pub(crate) fn builtin_command<W: OsWorld>(
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
+    if use_default_path
+        && state.policy.dialect == DialectId::Bash
+        && state.hot_opt(osh_state::HotOptions::RESTRICTED)
+    {
+        write_builtin_stderr(state, world, "command", "-p: restricted");
+        return Ok(ExitStatus::FAILURE);
+    }
 
     let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 
@@ -78,7 +85,15 @@ pub(crate) fn builtin_command<W: OsWorld>(
                 host,
             );
         }
-        return dispatch_builtin(cmd, &rest[1..], state, world, host);
+        return match dispatch_builtin(cmd, &rest[1..], state, world, host) {
+            Err(VmError::Exit(st) | VmError::Aborted(st))
+                if cmd != b"exit" && state.policy.dialect != DialectId::Zsh =>
+            {
+                state.last_status = st;
+                Ok(st)
+            }
+            other => other,
+        };
     }
     spawn_external_direct(rest, path_override, state, world)
 }
@@ -160,6 +175,15 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let args = if state.policy.dialect == DialectId::Bash {
+        let mut fp = FlagParser::new(args);
+        if let Some((_, c)) = fp.next_flag() {
+            return Ok(fp.bad_option(state, world, "builtin", c));
+        }
+        fp.rest()
+    } else {
+        args
+    };
     let Some(name) = args.first() else {
         return Ok(ExitStatus::SUCCESS);
     };
@@ -173,15 +197,13 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
         || !crate::zmodload_features::is_catalog_builtin_enabled(state, name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
     {
-        write_builtin_stderr(
-            state,
-            world,
-            "builtin",
-            &format!(
-                "no such builtin: {}",
-                String::from_utf8_lossy(name.as_bytes())
-            ),
-        );
+        let s = String::from_utf8_lossy(name.as_bytes());
+        let msg = if state.policy.dialect == DialectId::Bash {
+            format!("{s}: not a shell builtin")
+        } else {
+            format!("no such builtin: {s}")
+        };
+        write_builtin_stderr(state, world, "builtin", &msg);
         return Ok(ExitStatus::FAILURE);
     }
     dispatch_builtin(name.as_bytes(), &args[1..], state, world, host)
@@ -235,6 +257,17 @@ fn spawn_external_direct<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
+    if cmd.contains(&b'/')
+        && state.policy.dialect == DialectId::Bash
+        && state.hot_opt(osh_state::HotOptions::RESTRICTED)
+    {
+        let text = format!(
+            "{}: restricted: cannot specify `/' in command names",
+            String::from_utf8_lossy(cmd)
+        );
+        crate::util::write_shell_stderr(state, world, &text);
+        return Ok(ExitStatus::FAILURE);
+    }
     let program = if cmd.contains(&b'/') {
         NulFreeBytes::new(cmd).ok()
     } else {

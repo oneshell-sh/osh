@@ -146,7 +146,10 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.arg0 = prev;
         }
         if let Some(old) = prev_positional {
-            state.scopes.set_positional_params(old);
+            let after = state.scopes.positional_params();
+            if after == args || (after.len() < args.len() && args.ends_with(after)) {
+                state.scopes.set_positional_params(old);
+            }
         }
         self.eval_depth -= 1;
         let out = match res {

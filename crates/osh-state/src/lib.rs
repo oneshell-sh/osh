@@ -42,6 +42,7 @@
 //! ```
 
 pub mod bash_complete;
+pub mod bash_hash;
 pub mod bash_options;
 pub mod bash_params;
 mod bash_set;
@@ -82,6 +83,10 @@ mod tests_zsh;
 pub use bash_complete::{
     BASH_COMPOPT_NAMES, BashCompletionSpec, BashCompletions, is_valid_compopt,
 };
+pub use bash_hash::{
+    ALIAS_HASH_BUCKETS, ASSOC_HASH_BUCKETS, BashRandom, DEFAULT_HASH_BUCKETS,
+    FILENAME_HASH_BUCKETS, hash_string, sort_assoc_pairs_bash, sorted_assoc_entries,
+};
 pub use diag::Message;
 pub use emulation::{EmulationMode, StickyEmulation};
 pub use epoch_set::{EpochSet, JitProtectorKey};
@@ -91,8 +96,8 @@ pub use option_snapshot::OptionSnapshot;
 pub use osh_core::strip_nul_bytes;
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{
-    FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
-    VarSlot,
+    FuncExitTrap, GLOBAL_FRAME_IDX, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack,
+    StateError, VarSlot,
 };
 pub use scope_ops::InPlaceOutcome;
 pub use shell_state::{

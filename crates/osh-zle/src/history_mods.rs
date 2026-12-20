@@ -332,3 +332,105 @@ fn mod_realpath(word: &[u8], cwd: &Path) -> Vec<u8> {
         resolved.to_string_lossy().into_owned().into_bytes()
     }
 }
+
+/// Splits a history command into quote-, substitution-, and redirection-aware shell words
+/// for `!$`, `!*`, `!^`, and `:N`.
+pub(crate) fn split_history_words(cmd: &[u8]) -> Vec<&[u8]> {
+    let mut words = Vec::new();
+    let mut i = 0usize;
+    while i < cmd.len() {
+        while i < cmd.len() && matches!(cmd[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i >= cmd.len() {
+            break;
+        }
+        let start = i;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut paren_depth = 0usize;
+        while i < cmd.len() {
+            let b = cmd[i];
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && i + 1 < cmd.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' && !in_double {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if !in_double {
+                if paren_depth > 0 {
+                    if b == b'(' {
+                        paren_depth += 1;
+                    } else if b == b')' {
+                        paren_depth -= 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(b, b'$' | b'<' | b'>' | b'+' | b'*' | b'?' | b'@' | b'!')
+                    && cmd.get(i + 1) == Some(&b'(')
+                {
+                    paren_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                if matches!(b, b'<' | b'>') || (b == b'&' && cmd.get(i + 1) == Some(&b'>')) {
+                    if i > start && !cmd[start..i].iter().all(u8::is_ascii_digit) {
+                        break;
+                    }
+                    let op = b;
+                    i += 1;
+                    if op == b'&' && cmd.get(i) == Some(&b'>') {
+                        i += 1;
+                        if cmd.get(i) == Some(&b'>') {
+                            i += 1;
+                        }
+                    } else if cmd.get(i) == Some(&op) {
+                        i += 1;
+                        if (op == b'<' && matches!(cmd.get(i), Some(&b'<') | Some(&b'-')))
+                            || (op == b'>' && cmd.get(i) == Some(&b'&'))
+                        {
+                            i += 1;
+                        }
+                    } else if (op == b'>' && matches!(cmd.get(i), Some(&b'|') | Some(&b'&')))
+                        || (op == b'<' && matches!(cmd.get(i), Some(&b'>') | Some(&b'&')))
+                    {
+                        let dup = cmd.get(i) == Some(&b'&');
+                        i += 1;
+                        if dup {
+                            if cmd.get(i) == Some(&b'-') {
+                                i += 1;
+                            } else {
+                                while i < cmd.len() && cmd[i].is_ascii_digit() {
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        words.push(&cmd[start..i]);
+    }
+    words
+}
