@@ -625,7 +625,7 @@ fn osr_overflow_and_signal_deopt_preserve_slots_and_assoc_writes() {
 
     let mut state2 = ShellState::new(DialectId::Zsh, false);
     state2.traps.set(
-        TrapTrigger::Signal(Signal(10)),
+        TrapTrigger::Signal(Signal::USR1),
         TrapAction::Run {
             source: SmallBytes::from("sig"),
             dialect: DialectId::Zsh,
@@ -648,7 +648,7 @@ fn osr_overflow_and_signal_deopt_preserve_slots_and_assoc_writes() {
     });
 
     let mut w2 = MockWorld::new();
-    w2.inject_signal(Signal(10));
+    w2.inject_signal(Signal::USR1);
     let mut trap_host = TrapHost(Vec::new());
     let mut vm2 = ShellVm::new_lazy_jit(true);
     let st2 = vm2

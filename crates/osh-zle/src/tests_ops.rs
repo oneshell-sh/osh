@@ -360,7 +360,7 @@ fn zle_consumes_sigwinch_while_preserving_non_zle_pending_signals() {
     let mut world = mock_tty(b"hello\r");
     world.set_term_size(Fd::STDERR, 112, 34);
 
-    let sigusr1 = Signal(10);
+    let sigusr1 = Signal::USR1;
     let sigwinch = Signal(28);
     world.inject_signal(sigusr1);
     world.inject_signal(sigwinch);

@@ -21,10 +21,6 @@ const ERRNO_EIO: i32 = 5;
 const ZPTY_SYNC_OK: u8 = 0;
 const ZPTY_SYNC_ERR: u8 = 1;
 const ZPTY_CHILD_SETUP_EXIT: ExitStatus = ExitStatus(127);
-const SIG_HUP: Signal = Signal(1);
-const SIG_INT: Signal = Signal(2);
-const SIG_QUIT: Signal = Signal(3);
-const SIG_TERM: Signal = Signal(15);
 
 #[derive(Default)]
 struct ZptyFlags {
@@ -237,7 +233,7 @@ fn zpty_spawn<W: OsWorld>(
                 let _ = world.close_fd(slave_fd);
                 world.exit_subshell(ZPTY_CHILD_SETUP_EXIT);
             }
-            for sig in [SIG_HUP, SIG_INT, SIG_QUIT, SIG_TERM] {
+            for sig in [Signal::HUP, Signal::INT, Signal::QUIT, Signal::TERM] {
                 let _ = world.set_signal_disposition(sig, SigDisp::Default);
             }
             if write_all_fd(world, sync_w, &[ZPTY_SYNC_OK]).is_err() {

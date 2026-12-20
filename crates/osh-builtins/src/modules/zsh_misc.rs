@@ -391,11 +391,6 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     Ok(status)
 }
 
-#[cfg(target_os = "linux")]
-const SIG_CONT: Signal = Signal(18);
-#[cfg(not(target_os = "linux"))]
-const SIG_CONT: Signal = Signal(19);
-
 /// RAII guard restoring the shell's foreground process group on every exit path of `fg`.
 struct FgPgrpGuard<'w, W: OsWorld> {
     world: &'w mut W,
@@ -471,7 +466,7 @@ fn resume_bg_job<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     }
-    let _ = world.send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
+    let _ = world.send_signal(KillTarget::Pgid(entry.pgid), Signal::CONT);
     state.jobs.update_state(id, JobState::Running);
     emit_job_continued(state, id, entry.command.as_bytes(), world);
     Ok(ExitStatus::SUCCESS)
@@ -528,7 +523,7 @@ pub(crate) fn builtin_fg<W: OsWorld>(
         }
         let _ = guard
             .world
-            .send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
+            .send_signal(KillTarget::Pgid(entry.pgid), Signal::CONT);
         state.jobs.update_state(id, JobState::Running);
 
         let wait_opts = WaitOpts {

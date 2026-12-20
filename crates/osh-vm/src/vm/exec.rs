@@ -21,26 +21,23 @@ use crate::vm::diag::write_diag_stderr;
 use crate::vm::external::spawn_external_command;
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
 
-const SIG_INT: Signal = Signal(2);
-const SIG_QUIT: Signal = Signal(3);
-#[cfg(target_os = "linux")]
-const SIG_TSTP: Signal = Signal(20);
-#[cfg(not(target_os = "linux"))]
-const SIG_TSTP: Signal = Signal(18);
-const SIG_TTIN: Signal = Signal(21);
-const SIG_TTOU: Signal = Signal(22);
-
 /// Returns signals to reset to `SIG_DFL` in spawned external children.
 ///
-/// Interactive shells ignore job-control signals (`SIGQUIT`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`)
-/// and catch `SIGINT` for the shell itself, while POSIX requires external children to inherit
+/// Interactive shells ignore job-control signals (`Signal::QUIT`, `Signal::TSTP`, `Signal::TTIN`, `Signal::TTOU`)
+/// and catch `Signal::INT` for the shell itself, while POSIX requires external children to inherit
 /// `SIG_DFL` unless the user explicitly installed `trap '' SIG` (`TrapAction::Ignore`).
 pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
     if !state.interactive {
         return SignalSet::EMPTY;
     }
     let mut set = SignalSet::EMPTY;
-    for sig in [SIG_INT, SIG_QUIT, SIG_TSTP, SIG_TTIN, SIG_TTOU] {
+    for sig in [
+        Signal::INT,
+        Signal::QUIT,
+        Signal::TSTP,
+        Signal::TTIN,
+        Signal::TTOU,
+    ] {
         if !matches!(
             state.traps.get(TrapTrigger::Signal(sig)),
             Some(TrapAction::Ignore)

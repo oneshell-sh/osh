@@ -364,49 +364,15 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
 /// Recognizes Zsh `TRAP<NAME>` function names and maps them to [`TrapTrigger`].
 pub(super) fn parse_trap_fn_trigger(name: &[u8]) -> Option<TrapTrigger> {
     let suffix = name.strip_prefix(b"TRAP")?;
-    if suffix.is_empty() {
-        return None;
-    }
     match suffix {
         b"EXIT" => Some(TrapTrigger::Exit),
         b"ZERR" => Some(TrapTrigger::Zerr),
         b"ERR" => Some(TrapTrigger::Err),
         b"DEBUG" => Some(TrapTrigger::Debug),
         b"RETURN" => Some(TrapTrigger::Return),
-        b"HUP" => Some(TrapTrigger::Signal(Signal(1))),
-        b"INT" => Some(TrapTrigger::Signal(Signal(2))),
-        b"QUIT" => Some(TrapTrigger::Signal(Signal(3))),
-        b"ABRT" => Some(TrapTrigger::Signal(Signal(6))),
-        b"ALRM" => Some(TrapTrigger::Signal(Signal(14))),
-        b"TERM" => Some(TrapTrigger::Signal(Signal(15))),
-        b"USR1" => Some(TrapTrigger::Signal(Signal(10))),
-        b"USR2" => Some(TrapTrigger::Signal(Signal(12))),
-        b"WINCH" => Some(TrapTrigger::Signal(Signal(28))),
-        b"CHLD" => Some(TrapTrigger::Signal(Signal(17))),
-        b"PIPE" => Some(TrapTrigger::Signal(Signal(13))),
-        _ => None,
+        _ => Signal::from_name(suffix).map(TrapTrigger::Signal),
     }
 }
-
-/// Maps a signal number back to its canonical Zsh `TRAP<NAME>` function name.
-pub(super) const fn trap_fn_name_for_signal(sig: Signal) -> Option<&'static [u8]> {
-    match sig.0 {
-        1 => Some(b"TRAPHUP"),
-        2 => Some(b"TRAPINT"),
-        3 => Some(b"TRAPQUIT"),
-        6 => Some(b"TRAPABRT"),
-        10 => Some(b"TRAPUSR1"),
-        12 => Some(b"TRAPUSR2"),
-        13 => Some(b"TRAPPIPE"),
-        14 => Some(b"TRAPALRM"),
-        15 => Some(b"TRAPTERM"),
-        17 => Some(b"TRAPCHLD"),
-        28 => Some(b"TRAPWINCH"),
-        _ => None,
-    }
-}
-
-const SIG_CHLD: Signal = Signal(17);
 
 /// The numbers that Zsh gives to the traps which are not signals.
 pub const SIG_EXIT: Signal = Signal(0);
@@ -491,7 +457,7 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
     let saved_status = ctx.state.last_status;
     let mut interrupt_unhandled = false;
     for sig in pending {
-        let runs = if sig == SIG_CHLD {
+        let runs = if sig == Signal::CHLD {
             let jobs = reap_completed_bg_jobs(ctx.state, ctx.world);
             // Bash runs the trap for foreground children as well as completed background jobs.
             if ctx.state.policy.dialect != DialectId::Zsh {
@@ -511,14 +477,15 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
             if let Some(TrapAction::Run { source, dialect }) = action {
                 let trigger = TrapTrigger::Signal(sig);
                 run_trap_text(ctx.state, ctx.world, ctx.host, trigger, dialect, &source)?;
-            } else if let Some(fn_name) = trap_fn_name_for_signal(sig)
-                && let Some(sym) = ctx.state.interner.lookup(fn_name)
-                && ctx.state.functions.contains(sym)
-            {
-                let _ =
-                    ctx.host
-                        .call_function(ctx.state, ctx.world, fn_name, &[signal_arg(sig)])?;
-            } else if sig == Signal(2)
+            } else if let Some(sym) = ctx.state.trap_fn(sig) {
+                let fn_name = ctx.state.interner.resolve_small(sym).clone();
+                let _ = ctx.host.call_function(
+                    ctx.state,
+                    ctx.world,
+                    fn_name.as_bytes(),
+                    &[signal_arg(sig)],
+                )?;
+            } else if sig == Signal::INT
                 && ctx.state.interactive
                 && !matches!(action, Some(TrapAction::Ignore))
             {

@@ -12,7 +12,6 @@ use crate::signals::{
 use crate::usage::report_usage;
 use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
 
-const SIGTERM: Signal = Signal(15);
 /// Why the options of `kill` make no sense. The text is the operand or the option.
 enum BadOption {
     /// A lone `-`.
@@ -78,7 +77,7 @@ fn parse_options(args: &[SmallBytes], is_zsh: bool) -> Result<(Signal, &[SmallBy
         .first()
         .and_then(|arg| arg.as_bytes().strip_prefix(b"-"))
     else {
-        return Ok((SIGTERM, args));
+        return Ok((Signal::TERM, args));
     };
     let option = String::from_utf8_lossy(option);
     let argument = args
@@ -94,7 +93,7 @@ fn parse_options(args: &[SmallBytes], is_zsh: bool) -> Result<(Signal, &[SmallBy
     };
     let (signal, used) = match option.as_ref() {
         "" if is_zsh => return Err(BadOption::MissingName),
-        "-" => return Ok((SIGTERM, &args[1..])),
+        "-" => return Ok((Signal::TERM, &args[1..])),
         "s" => {
             let spec = argument.ok_or(BadOption::MissingArgument("-s"))?;
             (parse(&spec)?, 2)

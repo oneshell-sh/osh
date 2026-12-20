@@ -2,16 +2,14 @@
 
 use osh_core::{DialectId, Signal};
 
-const SIGIO: Signal = Signal(29);
-const SIGRTMIN: i32 = 34;
-const SIGRTMAX: i32 = 64;
-
-/// Names by signal number, starting from 1.
-const NAMES: [&str; 31] = [
-    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
-    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
-    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
-];
+/// Real-time signals. macOS has none.
+const REAL_TIME: std::ops::Range<i32> = if cfg!(target_os = "macos") {
+    32..32
+} else {
+    34..65
+};
+const SIGRTMIN: i32 = REAL_TIME.start;
+const SIGRTMAX: i32 = REAL_TIME.end - 1;
 
 /// Parses a signal number, or a name with or without `SIG`.
 #[must_use]
@@ -21,12 +19,10 @@ pub(crate) fn parse_signal(spec: &str) -> Option<Signal> {
     }
     let upper = spec.to_ascii_uppercase();
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);
-    let number = match name {
-        "IOT" => 6,
-        "CLD" => 17,
-        "POLL" => SIGIO.0,
-        "RTMIN" => SIGRTMIN,
-        "RTMAX" => SIGRTMAX,
+    let real_time = |number| REAL_TIME.contains(&number).then_some(Signal(number));
+    match name {
+        "RTMIN" => real_time(SIGRTMIN),
+        "RTMAX" => real_time(SIGRTMAX),
         _ if name.starts_with("RTM") => {
             let number = if let Some(offset) = name.strip_prefix("RTMIN+") {
                 SIGRTMIN + offset.parse::<u8>().map(i32::from).ok()?
@@ -34,25 +30,24 @@ pub(crate) fn parse_signal(spec: &str) -> Option<Signal> {
                 let offset = name.strip_prefix("RTMAX-")?;
                 SIGRTMAX - offset.parse::<u8>().map(i32::from).ok()?
             };
-            (SIGRTMIN..=SIGRTMAX).contains(&number).then_some(number)?
+            real_time(number)
         }
-        _ => 1 + NAMES.iter().position(|&known| known == name)? as i32,
-    };
-    Some(Signal(number))
+        _ => Signal::from_name(name.as_bytes()),
+    }
 }
 
 /// The name of `signal` without `SIG`. Real-time signals are named from the nearer end of their
 /// range.
 #[must_use]
 pub(crate) fn signal_name(signal: Signal, dialect: DialectId) -> Option<String> {
-    if signal == SIGIO && dialect == DialectId::Zsh {
+    if signal == Signal::IO && dialect == DialectId::Zsh && cfg!(target_os = "linux") {
         return Some("POLL".to_owned());
     }
-    if let Some(name) = usize::try_from(signal.0 - 1)
-        .ok()
-        .and_then(|index| NAMES.get(index))
-    {
-        return Some((*name).to_owned());
+    if let Some(name) = signal.name() {
+        return Some(name.to_owned());
+    }
+    if !REAL_TIME.contains(&signal.0) {
+        return None;
     }
     let (above_min, below_max) = (signal.0 - SIGRTMIN, SIGRTMAX - signal.0);
     match (above_min, below_max) {
