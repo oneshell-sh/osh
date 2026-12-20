@@ -3,7 +3,7 @@
 use osh_core::{DialectId, SmallBytes};
 use osh_state::{HotOptions, ShellState};
 
-use crate::expand::locale::{decode_first_utf8_char, is_utf8_locale_state};
+use crate::expand::locale::decode_first_utf8_char;
 
 struct Screen {
     columns: usize,
@@ -23,7 +23,7 @@ pub(super) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Ve
     let screen = Screen {
         columns: dimension(b"COLUMNS").unwrap_or(80),
         lines: dimension(b"LINES").unwrap_or(24),
-        utf8: state.hot_opt(HotOptions::MULTIBYTE) && is_utf8_locale_state(state),
+        utf8: state.hot_opt(HotOptions::MULTIBYTE) && state.is_utf8_locale(),
     };
     if state.policy.dialect == DialectId::Zsh {
         zsh_menu(&screen, items)

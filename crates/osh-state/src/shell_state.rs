@@ -124,7 +124,7 @@ pub struct ShellState {
     pub eval_context: Vec<SmallBytes>,
     pub coproc_fds: Option<(Option<PrivateFdHandle>, Option<PrivateFdHandle>)>,
     pub zpty_table: BTreeMap<SmallBytes, ZptyEntry>,
-    pub call_trace: Vec<(SmallBytes, u32)>,
+    pub call_trace: Vec<CallSite>,
     pub active_sticky: Option<Box<StickyEmulation>>,
     pub prompt_cmdstack: Vec<&'static str>,
     pub suppress_next_xtrace: bool,
@@ -138,6 +138,18 @@ impl Default for ShellState {
     fn default() -> Self {
         Self::new(DialectId::Zsh, false)
     }
+}
+
+/// Where a function was called or a file was sourced.
+#[derive(Clone, Debug)]
+pub struct CallSite {
+    /// How Zsh names the place.
+    pub caller: SmallBytes,
+    pub line: u32,
+    /// The function, or `None` for a file.
+    pub callee: Option<Symbol>,
+    /// The file that contains the place.
+    pub file: Option<SmallBytes>,
 }
 
 impl ShellState {
@@ -665,11 +677,16 @@ impl ShellState {
             .map_or(0, |v| {
                 crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
             });
-        self.scopes
-            .seed_global_special_int(shlvl_sym, i64::from(cur_shlvl.saturating_add(1)));
+        let shlvl = i64::from(cur_shlvl.saturating_add(1));
         let policy = Arc::clone(&self.policy);
         let mode = policy.scope_mode;
         let is_zsh = policy.dialect == DialectId::Zsh;
+        if is_zsh {
+            self.scopes.seed_global_special_int(shlvl_sym, shlvl);
+        } else {
+            let shlvl = Value::Scalar(SmallBytes::from(shlvl.to_string()));
+            self.seed("SHLVL", shlvl, crate::VarFlags::EXPORT);
+        }
         let params: &[(&str, &str)] = if is_zsh {
             &[("NULLCMD", "cat"), ("READNULLCMD", "more")]
         } else {

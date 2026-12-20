@@ -10,7 +10,7 @@ use osh_state::ShellState;
 use crate::expand::zsh_flags::ParamVal;
 
 /// Returns the current history event number (`$HISTCMD`).
-pub(super) fn current_event(state: &ShellState) -> u64 {
+pub(in crate::expand) fn current_event(state: &ShellState) -> u64 {
     let last = state.history.last_id();
     if state.zle_active { last + 1 } else { last }
 }

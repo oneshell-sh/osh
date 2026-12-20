@@ -424,12 +424,6 @@ impl ParamEval<'_> {
             )?;
             let mut val = resolved.val;
             let target_sym = resolved.sym;
-            if matches!(val, ParamVal::Unset)
-                && let Some(sym) = target_sym
-                && let Some(sp) = bash_ops::try_resolve_bash_special(ctx, sym)
-            {
-                val = sp;
-            }
 
             if flags.type_name {
                 val = describe_type(resolved.type_meta);

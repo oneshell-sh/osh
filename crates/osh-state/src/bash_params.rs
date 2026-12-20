@@ -1,0 +1,178 @@
+//! The parameters that Bash and `sh` set when they start.
+//!
+//! Parameters whose value changes on its own are not here. `osh-vm` makes them when they are read.
+
+use osh_core::{BashQuoter, DialectId, SmallBytes};
+
+use crate::scope::{GLOBAL_FRAME_IDX, ScopeCell, VarSlot};
+use crate::shell_state::{CommandSource, ShellState};
+use crate::value::{Value, VarFlags};
+
+const READONLY_INT: VarFlags = VarFlags::READONLY.union(VarFlags::INTEGER);
+
+/// What the parameters say about the process and the computer.
+#[derive(Debug, Clone)]
+pub struct HostFacts {
+    /// The path of the program.
+    pub shell: SmallBytes,
+    pub hostname: SmallBytes,
+    pub uid: u32,
+    pub euid: u32,
+    pub ppid: i32,
+}
+
+/// The value of `$MACHTYPE`.
+#[must_use]
+pub fn machine_type() -> String {
+    let arch = std::env::consts::ARCH;
+    match std::env::consts::OS {
+        "linux" => format!("{arch}-pc-linux-gnu"),
+        "macos" => format!("{arch}-apple-darwin"),
+        os => format!("{arch}-unknown-{os}"),
+    }
+}
+
+/// The value of `$OSTYPE`.
+#[must_use]
+pub const fn os_type() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux-gnu"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// Returns `true` if `locale` is one with UTF-8.
+fn names_utf8(locale: &SmallBytes) -> bool {
+    let name = locale.as_bytes().to_ascii_lowercase();
+    name.windows(4).any(|part| part == b"utf8") || name.windows(5).any(|part| part == b"utf-8")
+}
+
+/// Returns the shell that the user `uid` logs in with.
+fn login_shell(uid: u32) -> SmallBytes {
+    let uid = uid.to_string();
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let shell = users.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.get(2) == Some(&uid.as_str())).then(|| fields.get(6).copied())?
+    });
+    SmallBytes::from(shell.filter(|path| !path.is_empty()).unwrap_or("/bin/sh"))
+}
+
+/// The stack of calls as Bash has it, from the innermost one on.
+#[derive(Debug, Default)]
+pub struct BashCalls {
+    /// `$FUNCNAME`, which only exists in a function.
+    pub names: Vec<SmallBytes>,
+    /// `$BASH_LINENO`: where each of the names was called.
+    pub lines: Vec<u32>,
+    /// `$BASH_SOURCE`: the file of each of the names.
+    pub files: Vec<SmallBytes>,
+}
+
+impl ShellState {
+    /// Returns the calls that run, above a script `main` if one runs.
+    #[must_use]
+    pub fn bash_calls(&self) -> BashCalls {
+        let is_script = self.command_source == CommandSource::File;
+        let sites = self.call_trace.iter().rev();
+        let mut calls = BashCalls::default();
+        let files =
+            std::iter::once(&self.current_source_file).chain(sites.clone().map(|s| &s.file));
+        let count = sites.len() + usize::from(is_script);
+        let unknown = if self.command_source == CommandSource::Argument {
+            &self.arg0
+        } else {
+            &SmallBytes::empty()
+        };
+        calls.files = files
+            .take(count)
+            .map(|file| file.as_ref().filter(|file| !file.is_empty()))
+            .map(|file| file.unwrap_or(unknown).clone())
+            .collect();
+        for site in sites {
+            let name = site.callee.and_then(|name| self.interner.try_resolve(name));
+            calls
+                .names
+                .push(name.map_or_else(|| SmallBytes::from("source"), SmallBytes::from_slice));
+            calls.lines.push(site.line);
+        }
+        if is_script {
+            calls.names.push(SmallBytes::from("main"));
+            calls.lines.push(0);
+        }
+        calls
+    }
+
+    /// Sets the parameters that Bash and `sh` start with, after the environment was read.
+    pub fn init_bash_params(&mut self, host: &HostFacts) {
+        let scalar = |text: &str| Value::Scalar(SmallBytes::from(text));
+        let int = |number: i64| Value::Integer(number);
+        if self.policy.dialect == DialectId::Bash {
+            self.seed("BASH", Value::Scalar(host.shell.clone()), VarFlags::empty());
+            self.seed("BASH_VERSION", scalar("5.2.0(1)-osh"), VarFlags::empty());
+            let machine = machine_type();
+            let version = ["5", "2", "0", "1", "osh", &machine].map(SmallBytes::from);
+            let version = Value::DenseArray(version.to_vec());
+            self.seed("BASH_VERSINFO", version, VarFlags::READONLY);
+        }
+        self.seed("IFS", scalar(" \t\n"), VarFlags::empty());
+        self.seed("OPTIND", int(1), VarFlags::INTEGER);
+        self.seed("PPID", int(i64::from(host.ppid)), READONLY_INT);
+        self.seed("UID", int(i64::from(host.uid)), READONLY_INT);
+        self.seed("EUID", int(i64::from(host.euid)), READONLY_INT);
+        self.seed_if_unset("OPTERR", || scalar("1"));
+        self.seed_if_unset("HOSTNAME", || Value::Scalar(host.hostname.clone()));
+        self.seed_if_unset("HOSTTYPE", || scalar(std::env::consts::ARCH));
+        self.seed_if_unset("MACHTYPE", || scalar(&machine_type()));
+        self.seed_if_unset("OSTYPE", || scalar(os_type()));
+        self.seed_if_unset("SHELL", || Value::Scalar(login_shell(host.uid)));
+        self.seed_if_unset("TERM", || scalar("dumb"));
+    }
+
+    /// Returns how Bash quotes text in the current locale.
+    #[must_use]
+    pub fn bash_quoter(&self) -> BashQuoter {
+        BashQuoter {
+            utf8: self.locale().is_some_and(|name| names_utf8(&name)),
+        }
+    }
+
+    /// Returns `true` unless the locale is one without UTF-8. Without a locale, text is UTF-8.
+    #[must_use]
+    pub fn is_utf8_locale(&self) -> bool {
+        self.locale().is_none_or(|name| names_utf8(&name))
+    }
+
+    /// Returns the first of `LC_ALL`, `LC_CTYPE` and `LANG` with a value.
+    fn locale(&self) -> Option<SmallBytes> {
+        let names = [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"];
+        names.iter().find_map(|name| {
+            let symbol = self.interner.lookup(name)?;
+            let slot = self.scopes.get(symbol, self.policy.scope_mode)?;
+            let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
+            (!text.is_empty()).then_some(text)
+        })
+    }
+
+    pub(crate) fn seed(&mut self, name: &str, value: Value, flags: VarFlags) {
+        let name = self.intern_str(name);
+        let slot = ScopeCell::Slot(VarSlot::new(name, Some(value), flags));
+        let frame = &mut self.scopes.frames[GLOBAL_FRAME_IDX];
+        if let Some(index) = frame.find_slot(name) {
+            frame.slots[index] = slot;
+        } else if let ScopeCell::Slot(slot) = slot {
+            frame.push_slot(slot);
+        }
+        self.scopes.mark_export_change(GLOBAL_FRAME_IDX);
+    }
+
+    fn seed_if_unset(&mut self, name: &str, value: impl FnOnce() -> Value) {
+        let symbol = self.intern_str(name);
+        if self.scopes.get(symbol, self.policy.scope_mode).is_none() {
+            self.seed(name, value(), VarFlags::empty());
+        }
+    }
+}

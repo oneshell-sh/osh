@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_state::bash_params::HostFacts;
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
@@ -27,6 +28,20 @@ pub struct ShellSession<W: OsWorld> {
     pub(crate) host: SessionHost,
     raw_argv0: SmallBytes,
     exit_requested: bool,
+}
+
+fn init_params<W: OsWorld>(state: &mut ShellState, world: &W) {
+    state.init_defaults();
+    if state.policy.dialect != DialectId::Zsh {
+        let program = std::env::current_exe().unwrap_or_default();
+        state.init_bash_params(&HostFacts {
+            shell: SmallBytes::from_slice(program.as_os_str().as_encoded_bytes()),
+            hostname: world.hostname(),
+            uid: world.uid(),
+            euid: world.euid(),
+            ppid: world.ppid().0,
+        });
+    }
 }
 
 impl<W: OsWorld> ShellSession<W> {
@@ -57,7 +72,7 @@ impl<W: OsWorld> ShellSession<W> {
         pairs: &[(SmallBytes, SmallBytes)],
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
-        state.init_defaults();
+        init_params(&mut state, &world);
         state.shell_pid = Some(world.pid());
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
@@ -70,6 +85,12 @@ impl<W: OsWorld> ShellSession<W> {
             raw_argv0: SmallBytes::from("osh"),
             exit_requested: false,
         }
+    }
+
+    /// Seeds the parameters and aliases that the dialect starts with, after the environment was
+    /// read.
+    pub fn init_params(&mut self) {
+        init_params(&mut self.state, &self.world);
     }
 
     /// Records the original process `argv[0]` before script-name substitution.

@@ -99,6 +99,7 @@ fn main() {
         || std::fs::File::open("/dev/tty").is_ok();
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
+    let is_zsh = session_dialect == osh_core::DialectId::Zsh;
     {
         let env_count = os_environ_count();
         session.state.import_env_bulk(env_count, |insert| {
@@ -119,10 +120,9 @@ fn main() {
                 }
                 if kb == b"OLDPWD" {
                     saw_oldpwd = true;
-                    if let Some(ref pwd) = verified_pwd {
-                        insert(kb, pwd);
-                    } else {
-                        insert(kb, vb);
+                    match verified_pwd {
+                        Some(ref pwd) if is_zsh => insert(kb, pwd),
+                        _ => insert(kb, vb),
                     }
                     return;
                 }
@@ -131,11 +131,14 @@ fn main() {
             if !saw_pwd && let Some(ref pwd) = verified_pwd {
                 insert(b"PWD", pwd);
             }
-            if !saw_oldpwd && let Some(ref pwd) = verified_pwd {
+            if is_zsh
+                && !saw_oldpwd
+                && let Some(ref pwd) = verified_pwd
+            {
                 insert(b"OLDPWD", pwd);
             }
         });
-        session.state.init_defaults();
+        session.init_params();
         if interactive {
             session.init_interactive_signals();
         }

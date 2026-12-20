@@ -95,21 +95,7 @@ pub(crate) fn write_builtin_stderr<W: OsWorld>(
 /// `LANG`) is UTF-8 rather than `C`/`POSIX`.
 #[must_use]
 pub(crate) fn is_utf8_locale(state: &ShellState) -> bool {
-    if !state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
-        return false;
-    }
-    for var in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
-        if let Some(val) = get_var_scalar(state, var)
-            && !val.is_empty()
-        {
-            let lower = String::from_utf8_lossy(val.as_bytes()).to_ascii_lowercase();
-            if lower == "c" || lower == "posix" {
-                return false;
-            }
-            return lower.contains("utf-8") || lower.contains("utf8");
-        }
-    }
-    true
+    state.hot_opt(osh_state::HotOptions::MULTIBYTE) && state.is_utf8_locale()
 }
 
 /// Parses a signed decimal or prefixed (`0x`, `0`, `base#num`) integer from bytes.
@@ -371,7 +357,9 @@ fn scan_path_execs<W: OsWorld>(
     let path_bytes = match path_override {
         Some(p) => p,
         None => {
-            path_owned = get_var_scalar(state, b"path")
+            path_owned = (state.policy.dialect == DialectId::Zsh)
+                .then(|| get_var_scalar(state, b"path"))
+                .flatten()
                 .or_else(|| get_var_scalar(state, b"PATH"))
                 .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
             path_owned.as_bytes()

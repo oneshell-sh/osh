@@ -46,5 +46,5 @@ macro_rules! scripts {
     };
 }
 
-scripts!(bash: functions, lookup, nested_lines);
+scripts!(bash: functions, lookup, nested_lines, params);
 scripts!(zsh: functions);

@@ -7,12 +7,14 @@ pub(super) mod history;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
+use osh_state::bash_params::os_type;
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{CaseMap, ModuleState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::eval_assoc_key;
 use crate::error::VmError;
+use crate::expand::bash_params::resolve_bash_param;
 use crate::expand::lazy_langinfo::{
     build_commands_assoc, build_langinfo_assoc, lookup_langinfo_entry,
 };
@@ -21,10 +23,10 @@ use crate::expand::lazy_tables::{
     TraceMode, ZSH_RESWORDS, build_alias_assoc, build_colon_array, build_fpath_array,
     build_fpath_scalar, build_funcstack, build_functions_assoc, build_functrace,
     build_jobdirs_assoc, build_jobstates_assoc, build_jobtexts_assoc, build_modules_assoc,
-    build_parameters_assoc, default_ostype, default_vendor, format_autoload_body,
-    format_widget_kind, is_lazy_assoc_table, is_locally_shadowed, lazy_special_type_meta,
-    lookup_job_assoc_entry, lookup_scope_scalar, lookup_scope_scalar_sep,
-    resolve_single_parameter_type, resolve_special, sorted_assoc,
+    build_parameters_assoc, default_vendor, format_autoload_body, format_widget_kind,
+    is_lazy_assoc_table, is_locally_shadowed, lazy_special_type_meta, lookup_job_assoc_entry,
+    lookup_scope_scalar, lookup_scope_scalar_sep, resolve_single_parameter_type, resolve_special,
+    sorted_assoc,
 };
 use crate::expand::param::slice_ops::{join_with_ifs, split_param_val_by_ifs};
 use crate::expand::param::{eval_param_value, preserves_array_in_dquotes};
@@ -224,6 +226,10 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let name = ctx.state.interner.resolve_small(sym).clone();
     let name_bytes = name.as_bytes();
+    if ctx.state.policy.dialect != DialectId::Zsh {
+        let val = resolve_bash_param(ctx, name_bytes);
+        return Ok(ResolvedTarget::plain(val, Some(sym)));
+    }
     match try_autoload_module_feature(ctx, ModuleFeatureKind::Param, name_bytes)? {
         ModAutoloadOutcome::Failed => return Err(VmError::Exit(ExitStatus::FAILURE)),
         ModAutoloadOutcome::Loaded if ctx.state.scopes.try_get(sym, mode)?.is_some() => {
@@ -261,7 +267,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             SmallBytes::from("osh")
         }),
-        b"OSTYPE" => ParamVal::Scalar(SmallBytes::from(default_ostype())),
+        b"OSTYPE" => ParamVal::Scalar(SmallBytes::from(os_type())),
         b"MACHTYPE" | b"CPUTYPE" => ParamVal::Scalar(SmallBytes::from(std::env::consts::ARCH)),
         b"VENDOR" => ParamVal::Scalar(SmallBytes::from(default_vendor())),
         b"HOST" => ParamVal::Scalar(ctx.world.hostname()),

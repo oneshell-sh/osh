@@ -72,6 +72,7 @@ fn run_osh_dialect(
                 .unwrap_or_else(|| SmallBytes::from("/usr/bin:/bin"));
             let pairs = vec![(SmallBytes::from("PATH"), path_env)];
             let mut state = ShellState::from_env_pairs_with(dialect, false, &pairs);
+            state.command_source = osh_state::CommandSource::Argument;
             state.arg0 = SmallBytes::from(if dialect == DialectId::Posix {
                 "sh"
             } else {
@@ -613,11 +614,8 @@ fn diff_posix_strict_mode_and_sh_parity() {
 
 #[test]
 fn bash_special_version_and_argv0_symlink_dispatch() {
-    let (out, _, code) = run_osh_dialect(
-        DialectId::Bash,
-        r#"echo "$BASH_VERSION|${BASH_VERSINFO[0]}|${BASH_VERSINFO[1]}""#,
-        None,
-    );
+    let script = r#"echo "$BASH_VERSION|${BASH_VERSINFO[0]}|${BASH_VERSINFO[1]}""#;
+    let (out, _, code) = run_ref_shell(OSH_BIN, &["--dialect=bash", "-fc", script], None);
     assert_eq!(code, 0);
     assert_eq!(out, b"5.2.0(1)-osh|5|2\n");
 

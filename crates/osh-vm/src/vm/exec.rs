@@ -471,10 +471,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             let prev_xtrace_fd = trace_outside_redirs(ctx.state, &saved_redirs);
             let pushed_source_trace = matches!(cmd_name, b"." | b"source");
             if pushed_source_trace {
-                let caller_label = crate::vm::sticky::current_caller_label(ctx.state);
-                ctx.state
-                    .call_trace
-                    .push((caller_label, ctx.state.current_lineno));
+                crate::vm::sticky::push_call_site(ctx.state, None);
             }
             let res =
                 ctx.builtins

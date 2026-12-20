@@ -5,7 +5,6 @@ use osh_hir::{BraceExpr, HirUnit};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::expand::param::slice_ops::locale_is_utf8;
 use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -136,7 +135,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             if !ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE)
                 && let Some((b0, b1, step)) = try_parse_byte_brace_seq(expanded.as_bytes())
             {
-                let utf8_loc = env_locale_is_utf8(ctx);
+                let utf8_loc = ctx.state.is_utf8_locale();
                 expand_byte_seq(b0, b1, step, utf8_loc, &mut items)?;
                 return Ok(WordFragment::Cartesian {
                     items,
@@ -357,19 +356,4 @@ fn format_zsh_nicebyte(b: u8, utf8_loc: bool) -> SmallBytes {
         0xa0..=0xfe => SmallBytes::from_slice(&[b'\\', b'M', b'-', b & 0x7f]),
         0xff => SmallBytes::from_slice(b"\\M-^?"),
     }
-}
-
-fn env_locale_is_utf8<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> bool {
-    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
-        if let Some(sym) = ctx.state.interner.lookup(name)
-            && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-            && let Some(ref val) = slot.value
-        {
-            let s = val.to_scalar_bytes(b' ');
-            if !s.is_empty() {
-                return locale_is_utf8(s.as_bytes());
-            }
-        }
-    }
-    true
 }

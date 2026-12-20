@@ -190,10 +190,7 @@ impl ShellVm {
                                 ((func_name.0 as usize) < state.interner.len())
                                     .then(|| state.interner.resolve_small(func_name).clone())
                             });
-                            state.call_trace.push((
-                                crate::vm::sticky::current_caller_label(state),
-                                state.current_lineno,
-                            ));
+                            crate::vm::sticky::push_call_site(state, Some(func_name));
                             state
                                 .eval_context
                                 .push(osh_core::SmallBytes::from("shfunc"));

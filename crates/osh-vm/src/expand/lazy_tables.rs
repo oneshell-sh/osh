@@ -296,7 +296,7 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .call_trace
                 .iter()
                 .rev()
-                .map(|(label, line)| fmt_line(label.as_bytes(), *line))
+                .map(|site| fmt_line(site.caller.as_bytes(), site.line))
                 .collect(),
         );
     }
@@ -310,7 +310,8 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
     if mode == TraceMode::File && !ctx.state.call_trace.is_empty() {
         let mut out = Vec::with_capacity(ctx.state.call_trace.len());
         let mut prev_resolved: Option<(SmallBytes, u32)> = None;
-        for (label, call_line) in &ctx.state.call_trace {
+        for site in &ctx.state.call_trace {
+            let (label, call_line) = (&site.caller, site.line);
             let (file, abs_line) = if label.as_bytes() == b"(eval)" {
                 if let Some((ref outer_file, outer_line)) = prev_resolved {
                     (
@@ -318,7 +319,7 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
                         outer_line.saturating_add(call_line.saturating_sub(1)),
                     )
                 } else {
-                    (fallback_file.clone(), *call_line)
+                    (fallback_file.clone(), call_line)
                 }
             } else if let Some(sym) = ctx.state.interner.lookup(label.as_bytes())
                 && let Some(entry) = ctx.state.functions.get(sym)
@@ -327,9 +328,9 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .source_file
                     .clone()
                     .unwrap_or_else(|| fallback_file.clone());
-                (file, entry.source_line.saturating_add(*call_line))
+                (file, entry.source_line.saturating_add(call_line))
             } else {
-                (label.clone(), *call_line)
+                (label.clone(), call_line)
             };
             prev_resolved = Some((file.clone(), abs_line));
             out.push(fmt_line(file.as_bytes(), abs_line));
@@ -474,21 +475,6 @@ pub(super) fn lookup_scope_scalar_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sym = ctx.state.interner.lookup(name)?;
     let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(sep))
-}
-
-pub(super) fn default_ostype() -> &'static str {
-    #[cfg(target_os = "linux")]
-    {
-        "linux-gnu"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "darwin"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        std::env::consts::OS
-    }
 }
 
 pub(super) fn default_vendor() -> &'static str {

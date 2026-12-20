@@ -497,7 +497,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             && !opts
                 .add_flags
                 .intersects(VarFlags::INTEGER | VarFlags::FLOAT)
-            && matches!(special_tied_peer(name_b), Some((_, false)));
+            && matches!(special_tied_peer(state, name_b), Some((_, false)));
 
         let new_flags = opts.applied_to(old_flags);
         if val_opt.is_some()

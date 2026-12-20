@@ -64,6 +64,7 @@ fn run_osh_bash(script: &str, cwd: Option<&Path>) -> (Vec<u8>, Vec<u8>, i32) {
                 .unwrap_or_else(|| SmallBytes::from("/usr/bin:/bin"));
             let pairs = vec![(SmallBytes::from("PATH"), path_env)];
             let mut state = ShellState::from_env_pairs_with(DialectId::Bash, false, &pairs);
+            state.command_source = osh_state::CommandSource::Argument;
             state.arg0 = SmallBytes::from("bash");
             let mut vm = ShellVm::new_lazy_jit(false);
             vm.set_runtime_parser(|_| osh_parse_bash::RUNTIME_PARSER);

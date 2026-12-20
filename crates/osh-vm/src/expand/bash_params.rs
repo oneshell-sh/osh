@@ -1,0 +1,108 @@
+//! The parameters of Bash and `sh` whose value changes on its own.
+//!
+//! The others are plain variables, which `ShellState::init_bash_params` sets.
+
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+
+use osh_core::{DialectId, SmallBytes};
+use osh_sys::OsWorld;
+
+use crate::expand::lazy_params::history;
+use crate::expand::lazy_tables::{build_alias_assoc, resolve_arg0, sorted_assoc};
+use crate::expand::zsh_flags::ParamVal;
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+
+fn scalar(value: impl ToString) -> ParamVal {
+    ParamVal::Scalar(SmallBytes::from(value.to_string()))
+}
+
+/// Returns the names of the options that are on, as `$BASHOPTS` and `$SHELLOPTS` have them.
+fn option_names(options: impl IntoIterator<Item = (&'static str, bool)>) -> ParamVal {
+    let mut names: Vec<_> = options
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+    names.sort_unstable();
+    scalar(names.join(":"))
+}
+
+/// An array that does not exist as long as it is empty.
+fn array_or_unset(elements: Vec<SmallBytes>) -> ParamVal {
+    if elements.is_empty() {
+        ParamVal::Unset
+    } else {
+        ParamVal::Array(elements)
+    }
+}
+
+/// Returns the value of `name`, for which there is no variable.
+pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: &[u8],
+) -> ParamVal {
+    match name {
+        b"LINENO" => return scalar(ctx.state.current_lineno),
+        b"RANDOM" => return scalar(ctx.vm.next_random()),
+        b"SECONDS" => return scalar(ctx.state.elapsed_seconds_f64() as i64),
+        _ if ctx.state.policy.dialect != DialectId::Bash || !name.iter().all(is_name_byte) => {
+            return ParamVal::Unset;
+        }
+        _ => {}
+    }
+    let state = &*ctx.state;
+    match name {
+        b"BASHPID" => scalar(ctx.world.pid().0),
+        b"BASH_SUBSHELL" => scalar(state.subshell_depth),
+        b"BASH_ARGV0" => ParamVal::Scalar(resolve_arg0(ctx)),
+        b"BASHOPTS" => option_names(state.list_bash_shopts()),
+        b"SHELLOPTS" => option_names(state.list_bash_options()),
+        b"HISTCMD" => scalar(history::current_event(state)),
+        b"EPOCHSECONDS" => scalar(ctx.world.realtime_now().0),
+        b"EPOCHREALTIME" => {
+            let (seconds, nanos) = ctx.world.realtime_now();
+            scalar(format!("{seconds}.{:06}", nanos / 1000))
+        }
+        b"SRANDOM" => scalar(RandomState::new().build_hasher().finish() as u32),
+        b"GROUPS" => {
+            let groups = ctx.world.groups();
+            let text = |group: &u32| SmallBytes::from(group.to_string());
+            ParamVal::Array(groups.iter().map(text).collect())
+        }
+        b"DIRSTACK" => {
+            let current = ctx.world.getcwd();
+            let current = current.map(|dir| SmallBytes::from_slice(dir.as_bytes()));
+            ParamVal::Array(
+                current
+                    .into_iter()
+                    .chain(state.dir_stack.iter().cloned())
+                    .collect(),
+            )
+        }
+        b"BASH_ALIASES" => build_alias_assoc(&state.interner, &state.aliases.normal),
+        b"BASH_CMDS" => sorted_assoc(state.path_cache.iter().filter_map(|(&name, path)| {
+            let name = SmallBytes::from_slice(state.interner.try_resolve(name)?);
+            Some((name, SmallBytes::from_slice(path.as_bytes())))
+        })),
+        b"PIPESTATUS" => {
+            let statuses = if state.pipestatus.is_empty() {
+                std::slice::from_ref(&state.last_status)
+            } else {
+                &state.pipestatus
+            };
+            let text = |status: &osh_core::ExitStatus| SmallBytes::from(status.code().to_string());
+            ParamVal::Array(statuses.iter().map(text).collect())
+        }
+        b"FUNCNAME" if state.in_function() => ParamVal::Array(state.bash_calls().names),
+        b"BASH_LINENO" => {
+            let text = |line: &u32| SmallBytes::from(line.to_string());
+            array_or_unset(state.bash_calls().lines.iter().map(text).collect())
+        }
+        b"BASH_SOURCE" => array_or_unset(state.bash_calls().files),
+        _ => ParamVal::Unset,
+    }
+}
+
+const fn is_name_byte(b: &u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'
+}

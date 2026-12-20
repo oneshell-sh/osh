@@ -377,7 +377,7 @@ pub(super) fn format_var_assign_only(
 fn visible_tied_peer(state: &ShellState, name: &[u8], slot: &VarSlot) -> Option<(Symbol, u8)> {
     let (peer_sym, sep) = slot.tied_peer?;
     if super::tied::is_posix_sh_startup_emulation(state)
-        && let Some((expected_peer, true)) = super::tied::special_tied_peer(name)
+        && let Some((expected_peer, true)) = super::tied::special_tied_peer(state, name)
         && state.interner.try_resolve(peer_sym) == Some(expected_peer)
     {
         return None;

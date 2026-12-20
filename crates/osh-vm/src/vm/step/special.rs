@@ -729,12 +729,9 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
         prev
     });
     let anon_last_arg = expanded_args.last().cloned().unwrap_or_default();
-    state.call_trace.push((
-        crate::vm::sticky::current_caller_label(state),
-        state.current_lineno,
-    ));
-    state.eval_context.push(SmallBytes::from("shfunc"));
     let anon_sym = state.intern_str("(anon)");
+    crate::vm::sticky::push_call_site(state, Some(anon_sym));
+    state.eval_context.push(SmallBytes::from("shfunc"));
     state.push_function_frame(anon_sym, unit.dialect, expanded_args);
     let mut saved_redirs = SavedFdFrame::new();
     saved_redirs.extend_proc_subs(psubs);

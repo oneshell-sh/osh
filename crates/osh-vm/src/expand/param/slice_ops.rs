@@ -4,14 +4,14 @@ use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
 use osh_state::{HotOptions, Value, VarFlags};
 
-use crate::expand::bash_ops::try_resolve_bash_special;
+use crate::expand::bash_params::resolve_bash_param;
 use osh_sys::OsWorld;
 
 use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
 use crate::expand::lazy_params::resolve_arg0;
-pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing, locale_is_utf8};
+pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing};
 use crate::expand::param::label::{param_label, subscript_source, warn_bad_subscript};
 use crate::expand::subscript::{
     ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val,
@@ -642,7 +642,13 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
             _ if is_bash => Container::Text,
             _ => return Ok(None),
         },
-        None if is_bash && try_resolve_bash_special(ctx, sym).is_none() => Container::Text,
+        None if is_bash => {
+            let name = ctx.state.interner.resolve_small(sym).clone();
+            if !matches!(resolve_bash_param(ctx, name.as_bytes()), ParamVal::Unset) {
+                return Ok(None);
+            }
+            Container::Text
+        }
         None => return Ok(None),
     };
     if container == Container::Assoc {

@@ -1,6 +1,5 @@
 //! Bash 5.x runtime parameter expansion operators, transformations (`@Q`/`@E`/`@P`/`@U`/`@u`/`@L`/`@a`/`@A`),
-//! `${!prefix*}`/`${!prefix@}`, pattern-filtered case modification, subscripted indirect expansion,
-//! and Bash special variables (`BASH_VERSION`, `PIPESTATUS`, `FUNCNAME`, `BASH_SOURCE`).
+//! `${!prefix*}`/`${!prefix@}`, pattern-filtered case modification and subscripted indirect expansion.
 
 pub(crate) mod transform;
 
@@ -9,7 +8,7 @@ pub(crate) use transform::apply_bash_transform;
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{CaseMode, HirUnit, WordId};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ScopeKind};
+use osh_state::ScopeCell;
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -19,99 +18,6 @@ use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing, lookup_a
 use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-
-/// Resolves Bash-specific dynamic variables when not shadowed in `ScopeStack`.
-pub(crate) fn try_resolve_bash_special<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    sym: Symbol,
-) -> Option<ParamVal> {
-    if ctx.state.policy.dialect != DialectId::Bash {
-        return None;
-    }
-    let name = ctx.state.interner.try_resolve(sym)?;
-    match name {
-        b"BASH_VERSION" => Some(ParamVal::Scalar(SmallBytes::from("5.2.0(1)-osh"))),
-        b"BASH_VERSINFO" => Some(ParamVal::Array(vec![
-            SmallBytes::from("5"),
-            SmallBytes::from("2"),
-            SmallBytes::from("0"),
-            SmallBytes::from("1"),
-            SmallBytes::from("osh"),
-            SmallBytes::from(std::env::consts::ARCH),
-        ])),
-        b"BASHPID" => Some(ParamVal::Scalar(SmallBytes::from(
-            ctx.world.pid().0.to_string(),
-        ))),
-        b"BASH_SUBSHELL" => Some(ParamVal::Scalar(SmallBytes::from(
-            ctx.state.subshell_depth.to_string(),
-        ))),
-        b"PIPESTATUS" => {
-            let elems: Vec<SmallBytes> = if ctx.state.pipestatus.is_empty() {
-                vec![SmallBytes::from(ctx.state.last_status.code().to_string())]
-            } else {
-                ctx.state
-                    .pipestatus
-                    .iter()
-                    .map(|st| SmallBytes::from(st.code().to_string()))
-                    .collect()
-            };
-            Some(ParamVal::Array(elems))
-        }
-        b"FUNCNAME" => {
-            let mut names = Vec::new();
-            for frame in ctx.state.scopes.frames.iter().rev() {
-                if let ScopeKind::Function { name, .. } = frame.kind
-                    && let Some(bytes) = ctx.state.interner.try_resolve(name)
-                {
-                    names.push(SmallBytes::from_slice(bytes));
-                }
-            }
-            if names.is_empty() {
-                Some(ParamVal::Unset)
-            } else {
-                Some(ParamVal::Array(names))
-            }
-        }
-        b"BASH_LINENO" => {
-            if ctx.state.call_trace.is_empty() {
-                Some(ParamVal::Unset)
-            } else {
-                let lines: Vec<SmallBytes> = ctx
-                    .state
-                    .call_trace
-                    .iter()
-                    .rev()
-                    .map(|(_, ln)| SmallBytes::from(ln.to_string()))
-                    .collect();
-                Some(ParamVal::Array(lines))
-            }
-        }
-        b"BASH_SOURCE" => {
-            let mut sources = Vec::new();
-            for frame in ctx.state.scopes.frames.iter().rev() {
-                if let ScopeKind::Function { name, .. } = frame.kind {
-                    let src = ctx
-                        .state
-                        .functions
-                        .get(name)
-                        .and_then(|entry| entry.source_file.clone())
-                        .or_else(|| ctx.state.current_source_file.clone())
-                        .unwrap_or_default();
-                    sources.push(src);
-                }
-            }
-            if let Some(ref cur) = ctx.state.current_source_file {
-                sources.push(cur.clone());
-            }
-            if sources.is_empty() {
-                Some(ParamVal::Unset)
-            } else {
-                Some(ParamVal::Array(sources))
-            }
-        }
-        _ => None,
-    }
-}
 
 /// Returns the final nameref target string (`x` or `a[1]`) if `sym` is a Bash nameref.
 /// Follows nameref chains (up to 64 hops) matching GNU bash 5.3 `${!r}` even when unset.

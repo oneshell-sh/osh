@@ -529,6 +529,19 @@ impl OsWorld for UnixWorld {
         unsafe { libc::getegid() }
     }
 
+    fn groups(&self) -> Vec<u32> {
+        let own = self.gid();
+        let mut list = vec![own];
+        // SAFETY: With a size of 0, `getgroups` only returns how many groups there are.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut others = vec![0; usize::try_from(count).unwrap_or(0)];
+        // SAFETY: `others` has room for `count` groups.
+        let count = unsafe { libc::getgroups(count.max(0), others.as_mut_ptr()) };
+        others.truncate(usize::try_from(count).unwrap_or(0));
+        list.extend(others.into_iter().filter(|&group| group != own));
+        list
+    }
+
     fn cpu_times_split(&self) -> (CpuTimes, CpuTimes) {
         (
             tty::cpu_times(libc::RUSAGE_SELF),

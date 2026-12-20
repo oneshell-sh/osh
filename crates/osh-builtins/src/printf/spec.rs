@@ -381,10 +381,7 @@ fn lookup_var_numeric(name: &[u8], state: &ShellState) -> Option<Value> {
 
 /// Zsh `printf %q` quoting (only escapes `=` at byte 0; leaves `!` unescaped; formats
 /// non-ASCII bytes as `$'\ooo'` octal in C/POSIX locale or leaves valid printable UTF-8 intact).
-pub(super) fn quote_printf_q(raw: &[u8], utf8: bool, quote_empty: bool) -> Vec<u8> {
-    if raw.is_empty() && quote_empty {
-        return b"''".to_vec();
-    }
+pub(super) fn quote_printf_q(raw: &[u8], utf8: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + 4);
     let mut idx = 0usize;
     while idx < raw.len() {

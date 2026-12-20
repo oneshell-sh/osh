@@ -2,12 +2,13 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ScopeKind, ShellState, VarFlags};
+use osh_state::{ScopeCell, ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::registry::BuiltinRegistry;
+use crate::usage::report_usage;
 use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
 
 const BASH_KEYWORDS: &[&str] = &[
@@ -26,71 +27,40 @@ pub(crate) fn builtin_caller<W: OsWorld>(
     if let Some((_, flag)) = flags.next_flag() {
         return Ok(flags.bad_option(state, world, "caller", flag));
     }
-    if state.call_trace.is_empty() {
-        return Ok(ExitStatus::FAILURE);
-    }
-    if args.is_empty() {
-        let (_, lineno) = state.call_trace[state.call_trace.len() - 1];
-        let src = state
-            .current_source_file
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .map_or("NULL".to_owned(), |s| {
-                String::from_utf8_lossy(s.as_bytes()).into_owned()
-            });
-        let line = format!("{lineno} {src}\n");
-        write_all_fd(world, Fd::STDOUT, line.as_bytes())?;
-        return Ok(ExitStatus::SUCCESS);
-    }
-    let Some(expr_n) = parse_int_arg(args[0].as_bytes()) else {
-        write_builtin_stderr(
-            state,
-            world,
-            "caller",
-            &format!(
-                "{}: invalid number",
-                String::from_utf8_lossy(args[0].as_bytes())
-            ),
-        );
-        return Ok(ExitStatus(2));
+    let calls = state.bash_calls();
+    let file = |index: usize| {
+        calls
+            .files
+            .get(index)
+            .map_or(b"NULL".as_slice(), SmallBytes::as_bytes)
     };
-    if expr_n < 0 {
-        return Ok(ExitStatus::FAILURE);
+    let mut out = Vec::new();
+    if let Some(number) = flags.rest().first() {
+        let Some(index) = parse_int_arg(number.as_bytes()) else {
+            let number = String::from_utf8_lossy(number.as_bytes());
+            let message = format!("{number}: invalid number");
+            write_builtin_stderr(state, world, "caller", &message);
+            return Ok(report_usage("caller", state, world));
+        };
+        let Some((line, name)) = usize::try_from(index)
+            .ok()
+            .and_then(|index| Some((calls.lines.get(index)?, calls.names.get(index + 1)?)))
+        else {
+            return Ok(ExitStatus::FAILURE);
+        };
+        out.extend_from_slice(format!("{line} ").as_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(file(index as usize + 1));
+    } else {
+        let Some(line) = calls.lines.first() else {
+            return Ok(ExitStatus::FAILURE);
+        };
+        out.extend_from_slice(format!("{line} ").as_bytes());
+        out.extend_from_slice(file(1));
     }
-    let idx = expr_n as usize;
-    let funcnames: Vec<osh_core::Symbol> = state
-        .scopes
-        .frames
-        .iter()
-        .rev()
-        .filter_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => Some(name),
-            _ => None,
-        })
-        .collect();
-    if idx + 1 >= funcnames.len() || idx >= state.call_trace.len() {
-        return Ok(ExitStatus::FAILURE);
-    }
-    let lineno = state.call_trace[state.call_trace.len() - 1 - idx].1;
-    let caller_sym = funcnames[idx + 1];
-    let sub_name = state
-        .interner
-        .try_resolve(caller_sym)
-        .map_or("main".to_owned(), |b| {
-            String::from_utf8_lossy(b).into_owned()
-        });
-    let src_file = state
-        .functions
-        .get(caller_sym)
-        .and_then(|e| e.source_file.as_ref())
-        .or(state.current_source_file.as_ref())
-        .filter(|s| !s.is_empty())
-        .or_else(|| (!state.arg0.is_empty()).then_some(&state.arg0))
-        .map_or("main".to_owned(), |s| {
-            String::from_utf8_lossy(s.as_bytes()).into_owned()
-        });
-    let out = format!("{lineno} {sub_name} {src_file}\n");
-    write_all_fd(world, Fd::STDOUT, out.as_bytes())?;
+    out.push(b'\n');
+    write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
 }
 

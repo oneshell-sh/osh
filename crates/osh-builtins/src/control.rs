@@ -5,7 +5,7 @@ mod alias;
 pub(crate) use alias::{builtin_alias, builtin_unalias};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_state::{Message, ShellState};
+use osh_state::{CallSite, Message, ShellState};
 use osh_sys::{OsWorld, SysError};
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
@@ -189,7 +189,12 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     let prev_line_base = std::mem::replace(&mut state.text_line_base, line_base);
     if eval_lineno {
         let caller = eval_caller_label(state);
-        state.call_trace.push((caller, prev_lineno));
+        state.call_trace.push(CallSite {
+            caller,
+            line: prev_lineno,
+            callee: None,
+            file: None,
+        });
         state.current_lineno = 1;
     }
     state.eval_context.push(SmallBytes::from("eval"));

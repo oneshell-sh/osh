@@ -111,7 +111,9 @@ pub(crate) fn list_assignments<W: OsWorld>(
     let mut out = Vec::new();
     for (name, cell) in sorted_cells(state, &state.scopes.frames) {
         match cell {
-            ScopeCell::Slot(slot) => format_bash_assignment(name, slot.value.as_ref(), &mut out),
+            ScopeCell::Slot(slot) => {
+                format_bash_assignment(state.bash_quoter(), name, slot.value.as_ref(), &mut out)
+            }
             ScopeCell::Nameref { target, .. } => {
                 let target = state.interner.try_resolve(*target).unwrap_or_default();
                 out.extend_from_slice(name);
@@ -159,7 +161,7 @@ pub(super) fn print_declarations<W: OsWorld>(
 
 fn format_declaration(state: &ShellState, name: &[u8], cell: &ScopeCell, out: &mut Vec<u8>) {
     match cell {
-        ScopeCell::Slot(slot) => format_bash_declare_p_slot(name, slot, out),
+        ScopeCell::Slot(slot) => format_bash_declare_p_slot(state.bash_quoter(), name, slot, out),
         ScopeCell::Nameref {
             target,
             subscript,

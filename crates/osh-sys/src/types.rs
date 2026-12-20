@@ -632,6 +632,11 @@ pub trait OsWorld {
         0
     }
 
+    /// Returns the groups of the process, the real group first (`getgroups`).
+    fn groups(&self) -> Vec<u32> {
+        vec![self.gid()]
+    }
+
     /// The processor time that this process and the children it waited for have used.
     fn cpu_times(&self) -> CpuTimes {
         let (own, children) = self.cpu_times_split();

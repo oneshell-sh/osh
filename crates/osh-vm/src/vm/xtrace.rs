@@ -208,7 +208,7 @@ pub(crate) fn emit_argv<W: OsWorld>(
         if let Some((name, value)) = split_decl_assign(word.as_bytes()) {
             let mut body = name.to_vec();
             if !value.is_empty() {
-                bash::quote_word(value, &mut body);
+                state.bash_quoter().word(value, &mut body);
             }
             emit_line(state, world, host, &body);
         }
@@ -218,7 +218,7 @@ pub(crate) fn emit_argv<W: OsWorld>(
 /// Quotes a word of a command. The name in the operand of a Zsh declaration stays bare.
 pub(crate) fn quote_operand(state: &ShellState, word: &[u8], is_decl: bool, out: &mut Vec<u8>) {
     if !is_zsh(state) {
-        bash::quote_word(word, out);
+        state.bash_quoter().word(word, out);
     } else if is_decl && let Some((name, value)) = split_decl_assign(word) {
         out.extend_from_slice(name);
         quote_xtrace_word(value, out);
@@ -271,8 +271,7 @@ fn quote_xtrace_pattern(pat: &[u8], out: &mut Vec<u8>) {
 
 /// Formats raw bytes using Zsh `nicezputs` / `nicechar` visible escaping for error messages.
 pub(crate) fn format_zsh_visible_bytes(state: &ShellState, raw: &[u8]) -> Vec<u8> {
-    let utf8_locale =
-        state.hot_opt(HotOptions::MULTIBYTE) && crate::expand::locale::is_utf8_locale_state(state);
+    let utf8_locale = state.hot_opt(HotOptions::MULTIBYTE) && state.is_utf8_locale();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {

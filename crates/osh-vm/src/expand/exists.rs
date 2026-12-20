@@ -7,6 +7,7 @@ use osh_sys::OsWorld;
 
 use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
+use crate::expand::bash_params::resolve_bash_param;
 use crate::expand::expand_word_scalar;
 use crate::expand::lazy_params::{history, lookup_lazy_assoc_entry, resolve_target};
 use crate::expand::lazy_tables::{
@@ -40,6 +41,17 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
     }
 
+    if ctx.state.policy.dialect != DialectId::Zsh {
+        return match (resolve_bash_param(ctx, name), key) {
+            (ParamVal::Unset, _) => false,
+            (ParamVal::Array(elements), Some(key)) => {
+                check_indexed_exists(elements.len(), key, ctx.state.policy.array_base)
+            }
+            (ParamVal::Assoc(pairs), Some(key)) => pairs.iter().any(|(k, _)| k.as_bytes() == key),
+            (ParamVal::Scalar(_), Some(key)) => key == b"0",
+            (_, None) => true,
+        };
+    }
     let Some(spec) = lookup_lazy_spec(name) else {
         return false;
     };

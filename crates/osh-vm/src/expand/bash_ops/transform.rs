@@ -22,8 +22,11 @@ pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
     whole_array: bool,
 ) -> ParamVal {
     let indexing = active_str_indexing(ctx);
+    let quoter = ctx.state.bash_quoter();
     match op {
-        BashTransform::Quote => val.map_strings(|s| bash_quote_value(s.as_bytes())),
+        BashTransform::Quote => {
+            val.map_strings(|s| quoted(s.as_bytes(), |text, out| quoter.value(text, out)))
+        }
         BashTransform::Escapes => val.map_strings(|s| decode_bash_ansi_escapes(s.as_bytes())),
         BashTransform::Prompt => {
             val.map_strings(|s| expand_bash_prompt_escapes(ctx.state, ctx.world, s.as_bytes()))
@@ -39,47 +42,6 @@ pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
         BashTransform::QuotedPairs => format_bash_kv(ctx, val, target_sym, false),
         BashTransform::Pairs => format_bash_kv(ctx, val, target_sym, true),
     }
-}
-
-/// Bash `${var@Q}` quoting: `$'...'` when control bytes are present, else `'...'`.
-pub(crate) fn bash_quote_value(input: &[u8]) -> SmallBytes {
-    if input.is_empty() {
-        return SmallBytes::from_slice(b"''");
-    }
-    let needs_ansi = input.iter().any(|&b| b < 0x20 || b == 0x7f);
-    if needs_ansi {
-        let mut out = Vec::with_capacity(input.len() + 6);
-        out.extend_from_slice(b"$'");
-        for &b in input {
-            match b {
-                0x07 => out.extend_from_slice(b"\\a"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x1b => out.extend_from_slice(b"\\E"),
-                0x0c => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                0x0b => out.extend_from_slice(b"\\v"),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                b'\'' => out.extend_from_slice(b"\\'"),
-                0..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{b:02x}").as_bytes()),
-                _ => out.push(b),
-            }
-        }
-        out.push(b'\'');
-        return SmallBytes::from(out);
-    }
-    let mut out = Vec::with_capacity(input.len() + 2);
-    out.push(b'\'');
-    for &b in input {
-        if b == b'\'' {
-            out.extend_from_slice(b"'\\''");
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(b'\'');
-    SmallBytes::from(out)
 }
 
 fn decode_bash_ansi_escapes(input: &[u8]) -> SmallBytes {
@@ -339,6 +301,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
         return SmallBytes::empty();
     };
     let attrs = format_bash_attrs(ctx, Some(sym));
+    let quoter = ctx.state.bash_quoter();
     let mut out = Vec::new();
     if !attrs.is_empty() {
         out.extend_from_slice(b"declare -");
@@ -362,7 +325,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                             out.push(b' ');
                         }
                         out.extend_from_slice(format!("[{idx}]=").as_bytes());
-                        out.extend_from_slice(bash_double_quote_value(elem.as_bytes()).as_bytes());
+                        quoter.double(elem.as_bytes(), &mut out);
                     }
                 } else {
                     for (idx, elem) in elems.iter().enumerate() {
@@ -370,7 +333,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                             out.push(b' ');
                         }
                         out.extend_from_slice(format!("[{idx}]=").as_bytes());
-                        out.extend_from_slice(bash_double_quote_value(elem.as_bytes()).as_bytes());
+                        quoter.double(elem.as_bytes(), &mut out);
                     }
                 }
                 out.push(b')');
@@ -384,7 +347,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                     out.push(b'[');
                     out.extend_from_slice(k.as_bytes());
                     out.extend_from_slice(b"]=");
-                    out.extend_from_slice(bash_double_quote_value(v.as_bytes()).as_bytes());
+                    quoter.double(v.as_bytes(), &mut out);
                 }
                 if !pairs.is_empty() {
                     out.push(b' ');
@@ -392,30 +355,21 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                 out.push(b')');
             }
             ParamVal::Scalar(s) => {
-                out.extend_from_slice(bash_quote_value(s.as_bytes()).as_bytes());
+                quoter.value(s.as_bytes(), &mut out);
             }
             ParamVal::Unset => {}
         }
     } else {
         let s = val.to_scalar(b" ");
-        out.extend_from_slice(bash_quote_value(s.as_bytes()).as_bytes());
+        quoter.value(s.as_bytes(), &mut out);
     }
     SmallBytes::from(out)
 }
 
-fn bash_double_quote_value(input: &[u8]) -> SmallBytes {
-    if input.iter().any(|&b| b < 0x20 || b == 0x7f) {
-        return bash_quote_value(input);
-    }
-    let mut out = Vec::with_capacity(input.len() + 2);
-    out.push(b'"');
-    for &b in input {
-        if matches!(b, b'\\' | b'"' | b'$' | b'`') {
-            out.push(b'\\');
-        }
-        out.push(b);
-    }
-    out.push(b'"');
+/// Quotes `text` with one of the methods of [`BashQuoter`].
+fn quoted(text: &[u8], quote: impl FnOnce(&[u8], &mut Vec<u8>)) -> SmallBytes {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    quote(text, &mut out);
     SmallBytes::from(out)
 }
 
@@ -425,6 +379,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
     target_sym: Option<Symbol>,
     separate_fields: bool,
 ) -> ParamVal {
+    let quoter = ctx.state.bash_quoter();
     if let Some(sym) = target_sym
         && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
         && let Some(Value::SparseArray(map)) = slot.value.as_ref()
@@ -435,7 +390,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
             parts.push(if separate_fields {
                 v.clone()
             } else {
-                bash_double_quote_value(v.as_bytes())
+                quoted(v.as_bytes(), |text, out| quoter.double(text, out))
             });
         }
         return if separate_fields {
@@ -453,7 +408,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
                 parts.push(if separate_fields {
                     v
                 } else {
-                    bash_double_quote_value(v.as_bytes())
+                    quoted(v.as_bytes(), |text, out| quoter.double(text, out))
                 });
             }
         }
@@ -463,7 +418,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
                 parts.push(if separate_fields {
                     v
                 } else {
-                    bash_double_quote_value(v.as_bytes())
+                    quoted(v.as_bytes(), |text, out| quoter.double(text, out))
                 });
             }
         }
@@ -471,7 +426,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
             parts.push(if separate_fields {
                 s
             } else {
-                bash_quote_value(s.as_bytes())
+                quoted(s.as_bytes(), |text, out| quoter.value(text, out))
             });
         }
         ParamVal::Unset => return ParamVal::Unset,

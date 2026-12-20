@@ -1,6 +1,7 @@
 //! Attributed 2-stage word expander with zero-sentinel quoting and Zsh fast path.
 
 pub(crate) mod bash_ops;
+pub(crate) mod bash_params;
 mod dyn_dir;
 pub(crate) mod exists;
 mod glob_ifs;
@@ -483,7 +484,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         WordPart::Brace(brace) => expand_brace(ctx, unit, brace),
         WordPart::Param(p) => expand_param(ctx, unit, p, in_double_quotes),
         WordPart::UnicodeEscape(ch) => {
-            if !locale::is_utf8_locale_state(ctx.state) {
+            if !ctx.state.is_utf8_locale() {
                 return Err(VmError::Runtime("character not in range".to_owned()));
             }
             let mut buf = [0u8; 4];

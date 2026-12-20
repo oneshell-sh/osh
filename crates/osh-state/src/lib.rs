@@ -42,6 +42,7 @@
 //! ```
 
 pub mod bash_options;
+pub mod bash_params;
 mod bash_set;
 pub mod comp_state;
 mod diag;
@@ -82,7 +83,8 @@ pub use scope::{
 };
 pub use scope_ops::InPlaceOutcome;
 pub use shell_state::{
-    CommandSource, DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
+    CallSite, CommandSource, DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption,
+    resolve_option,
 };
 pub use tables::{
     AliasChangeKind, AliasTable, EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState,

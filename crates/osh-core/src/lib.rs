@@ -3,6 +3,7 @@
 //! Core zero-copy byte strings, branded primitive identifiers, instantiable symbol
 //! interning, and dialect semantic policies for `osh`.
 
+mod bash_quote;
 pub mod bytes;
 pub mod ids;
 mod int_constant;
@@ -10,6 +11,7 @@ mod nul_free;
 pub mod policy;
 mod var_name;
 
+pub use bash_quote::BashQuoter;
 pub use bytes::{SMALL_BYTES_INLINE_CAP, SmallBytes, strip_nul_bytes};
 pub use ids::{
     ExitStatus, Fd, Interner, InvalidFdError, JobId, Pgid, Pid, Signal, SourceId, Span, Symbol,

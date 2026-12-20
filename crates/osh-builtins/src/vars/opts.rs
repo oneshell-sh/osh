@@ -244,7 +244,7 @@ fn run_unset<W: OsWorld>(
                 report_unset_err(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
             }
-            if let Some((peer_name, _)) = super::tied::special_tied_peer(raw)
+            if let Some((peer_name, _)) = super::tied::special_tied_peer(state, raw)
                 && !super::tied::is_hidden_special(state, raw)
                 && !super::tied::is_hidden_special(state, peer_name)
                 && let Some(peer_sym) = state.interner.lookup(peer_name)

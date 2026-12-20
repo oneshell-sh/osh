@@ -3,7 +3,7 @@
 use osh_hir::{ArrayInitItem, AssignRhs, AssignTarget, Assignment, HirUnit, WordId};
 use osh_sys::OsWorld;
 
-use super::{bash, emit_line, is_xtrace_active, is_zsh, quote_xtrace_word, start_line, write_line};
+use super::{emit_line, is_xtrace_active, is_zsh, quote_xtrace_word, start_line, write_line};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -73,6 +73,7 @@ pub(crate) fn record_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     value: &[u8],
 ) {
     let zsh = is_zsh(ctx.state);
+    let quoter = ctx.state.bash_quoter();
     let Some(rhs) = &mut ctx.vm.xtrace.rhs else {
         return;
     };
@@ -80,7 +81,7 @@ pub(crate) fn record_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if zsh {
         quote_xtrace_word(value, &mut rhs.text);
     } else if !value.is_empty() {
-        bash::quote_word(value, &mut rhs.text);
+        quoter.word(value, &mut rhs.text);
     }
     if let Some(mut line) = rhs.target.take() {
         line.extend_from_slice(&rhs.text);
@@ -93,14 +94,17 @@ pub(crate) fn record_array<'a, W: OsWorld, B: BuiltinDispatcher<W>>(
     elements: impl Iterator<Item = Element<'a>>,
 ) {
     let zsh = is_zsh(ctx.state);
+    let quoter = ctx.state.bash_quoter();
     let Some(rhs) = &mut ctx.vm.xtrace.rhs else {
         return;
     };
     let rhs = &mut rhs.text;
-    let quote = if zsh {
-        quote_xtrace_word
-    } else {
-        bash::quote_single
+    let quote = |text: &[u8], out: &mut Vec<u8>| {
+        if zsh {
+            quote_xtrace_word(text, out);
+        } else {
+            quoter.single(text, out);
+        }
     };
     rhs.clear();
     rhs.push(b'(');

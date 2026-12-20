@@ -2,12 +2,23 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, SemanticsPolicy, SmallBytes, SyntaxOptions};
-use osh_state::{EmulationMode, HotOptions, ScopeKind, ShellState, StickyEmulation};
+use osh_core::{ArrayBase, DialectId, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions};
+use osh_state::{CallSite, EmulationMode, HotOptions, ScopeKind, ShellState, StickyEmulation};
 use rustc_hash::FxHashMap;
 
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
-pub(crate) fn current_caller_label(state: &ShellState) -> SmallBytes {
+/// Records that `callee` is called here, or that a file is sourced.
+pub(crate) fn push_call_site(state: &mut ShellState, callee: Option<Symbol>) {
+    let site = CallSite {
+        caller: current_caller_label(state),
+        line: state.current_lineno,
+        callee,
+        file: state.current_source_file.clone(),
+    };
+    state.call_trace.push(site);
+}
+
+fn current_caller_label(state: &ShellState) -> SmallBytes {
     if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {
         if last_ctx == b"eval" && state.hot_opt(HotOptions::EVAL_LINENO) {
             return SmallBytes::from("(eval)");

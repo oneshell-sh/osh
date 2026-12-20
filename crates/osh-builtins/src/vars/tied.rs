@@ -1,6 +1,6 @@
 //! Zsh `typeset -T` tied scalar/array declarations and special tied parameter rules.
 
-use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes};
+use osh_core::{DialectId, ExitStatus, ScopeLookupMode, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -22,9 +22,12 @@ pub(super) const SPECIAL_TIED_PAIRS: &[(&[u8], &[u8])] = &[
     (b"ZSH_EVAL_CONTEXT", b"zsh_eval_context"),
 ];
 
-/// Looks up whether `name` is one side of a built-in special tied pair.
+/// Looks up whether `name` is one side of a built-in special tied pair, which only Zsh has.
 /// Returns `(peer_name, is_scalar)`.
-pub(super) fn special_tied_peer(name: &[u8]) -> Option<(&'static [u8], bool)> {
+pub(super) fn special_tied_peer(state: &ShellState, name: &[u8]) -> Option<(&'static [u8], bool)> {
+    if state.policy.dialect != DialectId::Zsh {
+        return None;
+    }
     for &(scalar, array) in SPECIAL_TIED_PAIRS {
         if name == scalar {
             return Some((array, true));
@@ -63,7 +66,7 @@ pub(super) fn ensure_special_tied_initialized(state: &mut ShellState, name: &[u8
     if is_posix_sh_startup_emulation(state) {
         return false;
     }
-    let Some((peer_name, is_scalar)) = special_tied_peer(name) else {
+    let Some((peer_name, is_scalar)) = special_tied_peer(state, name) else {
         return false;
     };
     if is_hidden_special(state, name) || is_hidden_special(state, peer_name) {
@@ -135,10 +138,10 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
 
     let mut is_special_pair = false;
     if !opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
-        let scalar_special =
-            special_tied_peer(scalar_name).filter(|_| !is_hidden_special(state, scalar_name));
+        let scalar_special = special_tied_peer(state, scalar_name)
+            .filter(|_| !is_hidden_special(state, scalar_name));
         let array_special =
-            special_tied_peer(array_name).filter(|_| !is_hidden_special(state, array_name));
+            special_tied_peer(state, array_name).filter(|_| !is_hidden_special(state, array_name));
         if let Some((expected_arr, true)) = scalar_special
             && (array_name != expected_arr || is_hidden_special(state, array_name))
         {

@@ -12,9 +12,11 @@ use crate::arith::mathfunc::eval_math_func_with_raw;
 use crate::arith::store::NumberStore;
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
+use crate::expand::bash_params::resolve_bash_param;
 use crate::expand::exists::eval_lazy_exists;
 use crate::expand::param::ops::unset_error;
 use crate::expand::subscript::{expand_assoc_key_word, strip_exact_subscript_flag_bytes};
+use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -232,28 +234,8 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         .try_get(sym, mode)?
         .map(|s| (s.flags, s.value.as_ref().map(scalar_operand)));
     let Some((flags, value)) = slot else {
-        if let Some(name) = ctx.state.interner.try_resolve(sym) {
-            match name {
-                b"OPTIND" => return Ok(ArithVal::Int(1)),
-                b"SECONDS" => return Ok(ArithVal::Int(ctx.state.elapsed_seconds_f64() as i64)),
-                b"RANDOM" => return Ok(ArithVal::Int(i64::from(ctx.vm.next_random()))),
-                b"ZSH_SUBSHELL" => return Ok(ArithVal::Int(i64::from(ctx.state.subshell_depth))),
-                b"UID" => return Ok(ArithVal::Int(i64::from(ctx.world.uid()))),
-                b"EUID" => return Ok(ArithVal::Int(i64::from(ctx.world.euid()))),
-                b"GID" => return Ok(ArithVal::Int(i64::from(ctx.world.gid()))),
-                b"EGID" => return Ok(ArithVal::Int(i64::from(ctx.world.egid()))),
-                b"PPID" => return Ok(ArithVal::Int(i64::from(ctx.world.ppid().0))),
-                b"LINENO" => return Ok(ArithVal::Int(i64::from(ctx.state.current_lineno))),
-                b"EPOCHSECONDS" => {
-                    let (sec, _) = ctx.world.realtime_now();
-                    return Ok(ArithVal::Int(sec));
-                }
-                b"EPOCHREALTIME" => {
-                    let (sec, nsec) = ctx.world.realtime_now();
-                    return Ok(ArithVal::Float(sec as f64 + f64::from(nsec) / 1e9));
-                }
-                _ => {}
-            }
+        if let Some(value) = read_special_param(ctx, sym, depth)? {
+            return Ok(value);
         }
         check_nounset(ctx.state, sym, None)?;
         return Ok(ArithVal::Int(0));
@@ -285,8 +267,47 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+/// Reads a parameter that has no variable, if the shell makes its value.
+fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    sym: Symbol,
+    depth: u8,
+) -> Result<Option<ArithVal>, VmError> {
+    if ctx.state.policy.dialect != DialectId::Zsh {
+        let name = ctx.state.interner.resolve_small(sym).clone();
+        return match resolve_bash_param(ctx, name.as_bytes()) {
+            ParamVal::Scalar(text) => coerce_scalar_to_arith(ctx, text.as_bytes(), depth).map(Some),
+            ParamVal::Array(elements) => elements
+                .first()
+                .map(|text| coerce_scalar_to_arith(ctx, text.as_bytes(), depth))
+                .transpose(),
+            _ => Ok(None),
+        };
+    }
+    let Some(name) = ctx.state.interner.try_resolve(sym) else {
+        return Ok(None);
+    };
+    Ok(Some(ArithVal::Int(match name {
+        b"OPTIND" => 1,
+        b"SECONDS" => ctx.state.elapsed_seconds_f64() as i64,
+        b"RANDOM" => i64::from(ctx.vm.next_random()),
+        b"ZSH_SUBSHELL" => i64::from(ctx.state.subshell_depth),
+        b"UID" => i64::from(ctx.world.uid()),
+        b"EUID" => i64::from(ctx.world.euid()),
+        b"GID" => i64::from(ctx.world.gid()),
+        b"EGID" => i64::from(ctx.world.egid()),
+        b"PPID" => i64::from(ctx.world.ppid().0),
+        b"LINENO" => i64::from(ctx.state.current_lineno),
+        b"EPOCHSECONDS" => ctx.world.realtime_now().0,
+        b"EPOCHREALTIME" => {
+            let (sec, nsec) = ctx.world.realtime_now();
+            return Ok(Some(ArithVal::Float(sec as f64 + f64::from(nsec) / 1e9)));
+        }
+        _ => return Ok(None),
+    })))
+}
+
 /// Reports `sym` as unset under `set -u`. Zsh names the element that was read.
-#[inline]
 pub(super) fn check_nounset(
     state: &ShellState,
     sym: Symbol,
@@ -369,7 +390,7 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
             "bad math expression: illegal character".to_owned(),
         ));
     }
-    if crate::expand::locale::is_utf8_locale_state(ctx.state)
+    if ctx.state.is_utf8_locale()
         && let Some(ch) = crate::expand::locale::decode_first_utf8_char(raw)
     {
         return Ok(i64::from(ch as u32));

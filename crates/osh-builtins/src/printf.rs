@@ -376,8 +376,13 @@ fn format_arg<W: OsWorld>(
         }
         b'q' => {
             let utf8 = crate::util::is_utf8_locale(state);
-            let quote_empty = state.policy.dialect == osh_core::DialectId::Bash;
-            let quoted = quote_printf_q(raw, utf8, quote_empty);
+            let quoted = if state.policy.dialect == osh_core::DialectId::Bash {
+                let mut quoted = Vec::new();
+                state.bash_quoter().backslash(raw, &mut quoted);
+                quoted
+            } else {
+                quote_printf_q(raw, utf8)
+            };
             pad_bytes(&quoted, spec.width, spec.left, b' ', out);
         }
         b'c' => {

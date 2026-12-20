@@ -1,0 +1,94 @@
+file
+path [unset]
+value
+unset
+status [unset]
+value
+unset
+argv [unset]
+value
+unset
+fpath [unset]
+value
+unset
+HOST [unset]
+value
+unset
+GID [unset]
+value
+unset
+EGID [unset]
+value
+unset
+USERNAME [unset]
+value
+unset
+options [unset]
+value
+unset
+commands [unset]
+value
+unset
+aliases [unset]
+value
+unset
+functions [unset]
+value
+unset
+pipestatus [unset]
+value
+unset
+ZSH_VERSION [unset]
+value
+unset
+cdpath [unset]
+value
+unset
+TTY [unset]
+value
+unset
+VENDOR [unset]
+value
+unset
+ZSH_NAME [unset]
+value
+unset
+parameters [unset]
+value
+unset
+modules [unset]
+value
+unset
+history [unset]
+value
+unset
+funcstack [unset]
+value
+unset
+match [unset]
+value
+unset
+declare -i OPTIND="1"
+declare -- OPTERR="1"
+declare -- IFS=$' \t\n'
+declare -- PS4="+ "
+declare -x SHLVL="1"
+declare -- TERM="dumb"
+declare -- OSTYPE="linux-gnu"
+declare -ir PPID
+declare -ir UID
+declare -ir EUID
+declare -ar BASH_VERSINFO
+params.bash: line 11: UID: readonly variable
+[]
+1 2
+set
+unset
+s g e 1 braceexpand:hashall:interactive-comments
+a b
+f 2
+299
+$' \t\n' a\,b\ c \#x# x=\~ $'\001' it\'s '' \[a\]\{b\} \!=@%+ 
+$'a\001\177'
+declare -- v=$'a\001\177'
++ : $'a\001\177' 'a b' '#'

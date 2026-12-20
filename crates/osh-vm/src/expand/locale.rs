@@ -23,28 +23,6 @@ impl StrIndexing {
     }
 }
 
-/// Pure predicate checking whether a locale string (e.g. `C`, `POSIX`, `en_US.UTF-8`) uses UTF-8.
-#[must_use]
-pub(crate) fn locale_is_utf8(raw: &[u8]) -> bool {
-    if raw.eq_ignore_ascii_case(b"C") || raw.eq_ignore_ascii_case(b"POSIX") {
-        return false;
-    }
-    raw.windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"UTF-8") || w.eq_ignore_ascii_case(b"UTF8"))
-        || raw.windows(4).any(|w| w.eq_ignore_ascii_case(b"UTF8"))
-}
-
-/// Returns `true` when the active `LC_ALL` > `LC_CTYPE` > `LANG` locale in `state` is UTF-8.
-#[must_use]
-pub(crate) fn is_utf8_locale_state(state: &ShellState) -> bool {
-    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
-        if let Some(raw) = lookup_nonempty_locale_var(state, name) {
-            return locale_is_utf8(raw.as_bytes());
-        }
-    }
-    true
-}
-
 /// Returns [`StrIndexing::Utf8Chars`] when `MULTIBYTE` is enabled and the active locale
 /// (`LC_ALL` > `LC_CTYPE` > `LANG`) uses UTF-8; otherwise [`StrIndexing::Bytes`].
 pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -53,7 +31,7 @@ pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !ctx.state.hot_opt(HotOptions::MULTIBYTE) {
         return StrIndexing::Bytes;
     }
-    if is_utf8_locale_state(ctx.state) {
+    if ctx.state.is_utf8_locale() {
         StrIndexing::Utf8Chars
     } else {
         StrIndexing::Bytes

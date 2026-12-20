@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{Fd, SmallBytes, Symbol};
+use osh_core::{DialectId, Fd, SmallBytes, Symbol};
 use osh_hir::{HirUnit, WordId, WordPart};
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, check_dense_subscript};
 use osh_sys::{OsWorld, write_all_fd};
@@ -118,7 +118,7 @@ pub(crate) fn is_unshadowed_builtin_cmd(state: &ShellState) -> bool {
 /// Returns `true` when the Zsh `-` precommand modifier is active and unshadowed.
 #[inline]
 pub(crate) fn is_unshadowed_dash_precommand(state: &ShellState) -> bool {
-    state.policy.dialect == osh_core::DialectId::Zsh
+    state.policy.dialect == DialectId::Zsh
         && !state.disabled_builtins.contains(b"-".as_slice())
         && state
             .interner
@@ -321,7 +321,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
     val: &Value,
 ) -> bool {
     let is_euid = name == b"EUID";
-    if name != b"UID" && !is_euid {
+    if state.policy.dialect != DialectId::Zsh || (name != b"UID" && !is_euid) {
         return true;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -501,14 +501,14 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     val: &mut Value,
 ) {
     if name != b"IFS"
-        || state.policy.dialect != osh_core::DialectId::Zsh
+        || state.policy.dialect != DialectId::Zsh
         || !state.hot_opt(osh_state::HotOptions::MULTIBYTE)
     {
         return;
     }
     let scalar = val.to_scalar_bytes(b' ');
     let bytes = scalar.as_bytes();
-    let valid = if crate::expand::locale::is_utf8_locale_state(state) {
+    let valid = if state.is_utf8_locale() {
         std::str::from_utf8(bytes).is_ok()
     } else {
         bytes.iter().all(u8::is_ascii)
