@@ -414,6 +414,7 @@ pub(super) fn build_loop_mir(
     let mir = b.build_verified().ok()?;
     let mut slots = SlotLayout::new(footprint, vars, control, patterns);
     slots.total_local_slots += usize::from(has_iter) + usize::from(iter_len_slot.is_some());
+    slots.max_inline_depth = plan.max_inline_depth;
     let layout = LoopLayout {
         slots,
         iter_slot,

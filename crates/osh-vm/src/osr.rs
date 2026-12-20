@@ -9,6 +9,7 @@ mod array_access;
 mod counted;
 mod def_writes;
 mod expanded_text;
+mod feedback;
 mod func_jit;
 mod func_lower;
 mod inline_args;
@@ -30,12 +31,13 @@ mod state_bridge;
 mod visit;
 
 pub(crate) use func_jit::{CompiledJitFunc, try_fast_func_dispatch};
+pub(crate) use state_bridge::NativeFrame;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use osh_core::ExitStatus;
-use osh_jit_forge::JitExitCode;
+use osh_jit_forge::{JitExitCode, JitOptTier};
 use osh_mir::MirFuncId;
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -43,21 +45,18 @@ use osh_sys::OsWorld;
 use crate::bytecode::BytecodeChunk;
 use crate::error::VmError;
 use crate::osr::analyze::analyze_loop;
+use crate::osr::feedback::{
+    BailoutFeedback, MAX_FRUITLESS_BEFORE_BLACKLIST, MAX_FRUITLESS_BEFORE_RETRY,
+};
 use crate::osr::lower::{LoopLayout, build_loop_mir};
 use crate::osr::native::{CodeSettings, NativeCode};
-use crate::osr::state_bridge::{
-    NativeFrame, funcnest_allows_call, settings_allow_native, state_allows_layout,
-};
+use crate::osr::state_bridge::{funcnest_allows_call, settings_allow_native, state_allows_layout};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::poll_signal_traps;
 use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
 
 /// Number of loop backedges before attempting lazy Tier-2 Forge OSR compilation.
 pub const OSR_THRESHOLD: u32 = 32;
-
-/// Consecutive entries that may deoptimize without finishing an iteration before the loop stays
-/// in Tier-1, e.g. `(( s += a[i] ))` over an array of floats.
-const MAX_FRUITLESS_ENTRIES: u32 = 16;
 
 /// Sentinel loop ID used to key Whole-Function JIT entries inside `ShellVm::osr_cache`.
 pub(crate) const FUNC_CACHE_LOOP_ID: u32 = u32::MAX;
@@ -78,6 +77,12 @@ pub(crate) struct CompiledOsrLoop {
     exit_pc: u32,
     /// Entries that deoptimized before finishing one iteration since the last that did.
     fruitless_entries: AtomicU32,
+    /// Set once a feedback-guided retry has been attempted for this entry.
+    feedback_tried: AtomicBool,
+    /// Bailout feedback accumulated across the single allowed retry compile.
+    feedback: BailoutFeedback,
+    /// Total number of successful compilations performed for this loop entry (`<= 2`).
+    compile_count: u32,
 }
 
 /// Outcome of attempting an OSR execution at `Op::LoopBackedge`.
@@ -199,7 +204,14 @@ impl ShellVm {
         let compiled = match cached {
             Some(compiled) => compiled,
             None => {
-                let Some(compiled) = self.compile_osr_loop(chunk, loop_id, state, settings) else {
+                let Some(compiled) = self.compile_osr_loop(
+                    chunk,
+                    loop_id,
+                    state,
+                    settings,
+                    BailoutFeedback::default(),
+                    1,
+                ) else {
                     self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
                     return Ok(OsrBackedgeOutcome::NotRun);
                 };
@@ -259,12 +271,59 @@ impl ShellVm {
             | JitExitCode::DeoptIntOverflow
             | JitExitCode::DeoptRuntimeError => {
                 let fruitless = compiled.fruitless_entries.fetch_add(1, Ordering::Relaxed) + 1;
-                if fruitless >= MAX_FRUITLESS_ENTRIES {
+                if fruitless >= MAX_FRUITLESS_BEFORE_RETRY
+                    && !compiled.feedback_tried.swap(true, Ordering::Relaxed)
+                {
+                    if let Some(recompiled) = self.handle_loop_bailout(
+                        chunk,
+                        loop_id,
+                        state,
+                        settings,
+                        &compiled,
+                        outcome.exit,
+                        outcome.deopt_id,
+                    ) {
+                        self.osr_cache.insert(key, recompiled);
+                    }
+                } else if (compiled.feedback.deopted_once
+                    && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
+                    || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
+                {
                     self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
                 }
                 Ok(OsrBackedgeOutcome::DeoptResumeTier1)
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "feedback-guided loop retry needs chunk metadata, runtime state, and bailout details"
+    )]
+    fn handle_loop_bailout(
+        &mut self,
+        chunk: &BytecodeChunk,
+        loop_id: u32,
+        state: &ShellState,
+        settings: CodeSettings,
+        compiled: &CompiledOsrLoop,
+        exit: JitExitCode,
+        deopt_id: u32,
+    ) -> Option<OsrCacheEntry> {
+        if compiled.feedback.deopted_once {
+            return None;
+        }
+        let mut next_feedback = compiled.feedback.clone();
+        let has_inlining = !compiled.layout.inlined_funcs.is_empty();
+        // `lower.rs` only strip-mines infallible loops, so counted loops cannot emit overflow deopts.
+        let changed = next_feedback.record_bailout(exit, deopt_id, has_inlining, false, None);
+        if !changed {
+            return None;
+        }
+        next_feedback.mark_recompiled();
+        let next_count = compiled.compile_count.saturating_add(1);
+        self.compile_osr_loop(chunk, loop_id, state, settings, next_feedback, next_count)
+            .map(|recompiled| OsrCacheEntry::Compiled(Arc::new(recompiled)))
     }
 
     fn compile_osr_loop(
@@ -273,17 +332,30 @@ impl ShellVm {
         loop_id: u32,
         state: &ShellState,
         settings: CodeSettings,
+        feedback: BailoutFeedback,
+        compile_count: u32,
     ) -> Option<CompiledOsrLoop> {
         let meta = *chunk.loop_meta.get(loop_id as usize)?;
         let unit = &chunk.unit;
-        let plan = analyze_loop(unit, meta.stmt_id, state)?;
+        let plan = analyze_loop(unit, meta.stmt_id, state, &feedback)?;
         let (mir, layout) = build_loop_mir(unit, &plan, unit.dialect, settings.array_base)?;
-        let code = NativeCode::compile(self, MirFuncId(loop_id), mir, &layout.slots, settings)?;
+        let code = NativeCode::compile(
+            self,
+            MirFuncId(loop_id),
+            mir,
+            &layout.slots,
+            settings,
+            JitOptTier::FastOsr,
+        )?;
+        let feedback_tried = AtomicBool::new(feedback.deopted_once);
         Some(CompiledOsrLoop {
             code,
             layout,
             exit_pc: meta.exit_pc,
             fruitless_entries: AtomicU32::new(0),
+            feedback_tried,
+            feedback,
+            compile_count,
         })
     }
 }
@@ -302,7 +374,7 @@ fn loop_may_run(state: &ShellState, layout: &LoopLayout) -> bool {
         !state.xtrace_local
             && state.func_exit_trap.is_none()
             && inline_call::inlined_funcs_allow_osr(&layout.inlined_funcs, state)
-            && funcnest_allows_call(state, 1)
+            && funcnest_allows_call(state, usize::from(layout.slots.max_inline_depth.max(1)))
     };
     settings_allow_native(state)
         && !(state.functions.has_warn_nested() && warns_nested())
@@ -354,5 +426,258 @@ fn store_iterator(layout: &LoopLayout, iter_state: Option<&mut IterState>, frame
         Some(IterState::Repeat { remaining }) => *remaining = position as u64,
         Some(IterState::ForIn { idx, .. }) => *idx = position as usize,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use std::sync::Arc;
+
+    use osh_core::{DialectId, SmallBytes, SourceId, Span};
+    use osh_hir::{
+        ArithAssignOp, ArithBinOp, ArithExpr, HirUnit, LoopStmt, SimpleCmd, Stmt, WordExpr,
+        WordPart,
+    };
+    use osh_state::{FunctionEntry, ShellState};
+    use smallvec::smallvec;
+
+    use super::*;
+    use crate::bytecode::compile_hir;
+    use crate::osr::func_lower::DEOPT_FALLBACK_ID;
+
+    fn sp() -> Span {
+        Span::new(SourceId(0), 0, 1)
+    }
+
+    #[test]
+    fn non_actionable_loop_bailout_blacklists_without_recompile() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let i_sym = Arc::make_mut(&mut state.interner).intern(b"i");
+        let mut u = HirUnit::new(DialectId::Zsh);
+        let iv = u.alloc_arith(ArithExpr::Var(i_sym), sp());
+        let lim = u.alloc_arith(ArithExpr::Int(100), sp());
+        let cond = u.alloc_arith(
+            ArithExpr::Binary {
+                op: ArithBinOp::Lt,
+                lhs: iv,
+                rhs: lim,
+            },
+            sp(),
+        );
+        let one = u.alloc_arith(ArithExpr::Int(1), sp());
+        let inc = u.alloc_arith(
+            ArithExpr::Assign {
+                op: ArithAssignOp::AddAssign,
+                target: i_sym,
+                index: None,
+                value: one,
+            },
+            sp(),
+        );
+        let body = u.alloc_stmt(
+            Stmt::ArithCmd {
+                expr: inc,
+                redirs: smallvec![],
+            },
+            sp(),
+        );
+        let cond_stmt = u.alloc_stmt(
+            Stmt::ArithCmd {
+                expr: cond,
+                redirs: smallvec![],
+            },
+            sp(),
+        );
+        let lp = u.alloc_stmt(
+            Stmt::Loop(LoopStmt::While {
+                cond: cond_stmt,
+                body,
+                redirs: smallvec![],
+            }),
+            sp(),
+        );
+        u.set_root(lp);
+        let chunk = compile_hir(Arc::new(u)).expect("compile loop");
+        let mut vm = ShellVm::new_lazy_jit(true);
+        let settings = CodeSettings::of(&state);
+        let compiled = vm
+            .compile_osr_loop(&chunk, 0, &state, settings, BailoutFeedback::default(), 1)
+            .expect("loop compiles");
+        assert_eq!(compiled.compile_count, 1);
+
+        // At 2 fruitless deopts, non-actionable feedback returns `None` without recompiling or
+        // blacklisting immediately so transient mismatches < MAX_FRUITLESS_BEFORE_BLACKLIST recover.
+        let next = vm.handle_loop_bailout(
+            &chunk,
+            0,
+            &state,
+            settings,
+            &compiled,
+            JitExitCode::DeoptRuntimeError,
+            0,
+        );
+        assert!(next.is_none());
+        assert_eq!(compiled.compile_count, 1);
+        assert!(!compiled.feedback.deopted_once);
+
+        // Verify the blacklist threshold is MAX_FRUITLESS_BEFORE_BLACKLIST (16).
+        let should_blacklist = |fruitless: u32| {
+            (compiled.feedback.deopted_once && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
+                || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
+        };
+        assert!(!should_blacklist(MAX_FRUITLESS_BEFORE_RETRY));
+        assert!(!should_blacklist(MAX_FRUITLESS_BEFORE_BLACKLIST - 1));
+        assert!(should_blacklist(MAX_FRUITLESS_BEFORE_BLACKLIST));
+    }
+
+    #[test]
+    fn func_bailout_recompiles_once_with_no_inlining_then_blacklists() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let helper_sym = Arc::make_mut(&mut state.interner).intern(b"helper");
+        let outer_sym = Arc::make_mut(&mut state.interner).intern(b"outer");
+        let x_sym = Arc::make_mut(&mut state.interner).intern(b"x");
+
+        // helper() { (( x += 1 )); }
+        let mut hu = HirUnit::new(DialectId::Zsh);
+        let one = hu.alloc_arith(ArithExpr::Int(1), sp());
+        let h_inc = hu.alloc_arith(
+            ArithExpr::Assign {
+                op: ArithAssignOp::AddAssign,
+                target: x_sym,
+                index: None,
+                value: one,
+            },
+            sp(),
+        );
+        let h_root = hu.alloc_stmt(
+            Stmt::ArithCmd {
+                expr: h_inc,
+                redirs: smallvec![],
+            },
+            sp(),
+        );
+        hu.set_root(h_root);
+        let h_entry = FunctionEntry::new_loaded(
+            1,
+            helper_sym,
+            DialectId::Zsh,
+            Arc::new(hu),
+            h_root,
+            None,
+            sp(),
+            None,
+        );
+        Arc::make_mut(&mut state.functions).insert_entry(helper_sym, Arc::new(h_entry));
+
+        // outer() { if (( x < 0 )); then helper; else (( x += 2 )); fi; }
+        let mut ou = HirUnit::new(DialectId::Zsh);
+        let xv = ou.alloc_arith(ArithExpr::Var(x_sym), sp());
+        let zero = ou.alloc_arith(ArithExpr::Int(0), sp());
+        let cond_e = ou.alloc_arith(
+            ArithExpr::Binary {
+                op: ArithBinOp::Lt,
+                lhs: xv,
+                rhs: zero,
+            },
+            sp(),
+        );
+        let cond_s = ou.alloc_stmt(
+            Stmt::ArithCmd {
+                expr: cond_e,
+                redirs: smallvec![],
+            },
+            sp(),
+        );
+        let helper_w = ou.alloc_word(
+            WordExpr {
+                parts: smallvec![WordPart::Literal {
+                    bytes: SmallBytes::from_slice(b"helper"),
+                    quoted: false,
+                }],
+                concat_override: None,
+            },
+            sp(),
+        );
+        let call_s = ou.alloc_stmt(
+            Stmt::Simple(SimpleCmd {
+                assigns: smallvec![],
+                args: smallvec![helper_w],
+                redirs: smallvec![],
+            }),
+            sp(),
+        );
+        let two = ou.alloc_arith(ArithExpr::Int(2), sp());
+        let else_inc = ou.alloc_arith(
+            ArithExpr::Assign {
+                op: ArithAssignOp::AddAssign,
+                target: x_sym,
+                index: None,
+                value: two,
+            },
+            sp(),
+        );
+        let else_s = ou.alloc_stmt(
+            Stmt::ArithCmd {
+                expr: else_inc,
+                redirs: smallvec![],
+            },
+            sp(),
+        );
+        let o_root = ou.alloc_stmt(
+            Stmt::If {
+                branches: smallvec![(cond_s, call_s)],
+                else_body: Some(else_s),
+                redirs: smallvec![],
+            },
+            sp(),
+        );
+        ou.set_root(o_root);
+        let o_entry = FunctionEntry::new_loaded(
+            2,
+            outer_sym,
+            DialectId::Zsh,
+            Arc::new(ou),
+            o_root,
+            None,
+            sp(),
+            None,
+        );
+
+        let mut vm = ShellVm::new_lazy_jit(true);
+        let settings = CodeSettings::of(&state);
+        let compiled = vm
+            .compile_jit_function(&o_entry, &state, settings, BailoutFeedback::default(), 1)
+            .expect("outer compiles");
+        assert_eq!(compiled.compile_count, 1);
+        assert!(!compiled.layout.inlined_funcs.is_empty());
+
+        // First retry drops inlining while keeping the else branch native.
+        let retry = vm.handle_func_bailout(
+            &o_entry,
+            &state,
+            settings,
+            &compiled,
+            JitExitCode::DeoptScopeEpochChanged,
+            DEOPT_FALLBACK_ID,
+        );
+        let Some(OsrCacheEntry::CompiledFunc(recompiled)) = retry else {
+            panic!("expected feedback-guided recompile, got {retry:?}");
+        };
+        assert_eq!(recompiled.compile_count, 2);
+        assert!(recompiled.feedback.no_inlining);
+        assert!(recompiled.feedback.deopted_once);
+        assert!(recompiled.layout.inlined_funcs.is_empty());
+
+        // Second retry is strictly blocked (`None`), and caller blacklists once fruitless >= 2.
+        let final_retry = vm.handle_func_bailout(
+            &o_entry,
+            &state,
+            settings,
+            &recompiled,
+            JitExitCode::DeoptScopeEpochChanged,
+            DEOPT_FALLBACK_ID,
+        );
+        assert!(final_retry.is_none());
+        assert!(recompiled.feedback.deopted_once);
     }
 }

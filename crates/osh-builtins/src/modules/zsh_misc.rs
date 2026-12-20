@@ -294,18 +294,29 @@ fn toggle_disabled<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let target = if patterns {
-        &mut state.disabled_patterns
+    if patterns {
+        for name in rest {
+            if disable {
+                state.disabled_patterns.insert(name.clone());
+            } else {
+                state.disabled_patterns.remove(name.as_bytes());
+            }
+        }
     } else if reswords {
-        &mut state.disabled_reswords
+        for name in rest {
+            if disable {
+                state.disabled_reswords.insert(name.clone());
+            } else {
+                state.disabled_reswords.remove(name.as_bytes());
+            }
+        }
     } else {
-        &mut state.disabled_builtins
-    };
-    for name in rest {
-        if disable {
-            target.insert(name.clone());
-        } else {
-            target.remove(name.as_bytes());
+        for name in rest {
+            if disable {
+                state.disabled_builtins.insert(name.clone());
+            } else {
+                state.disabled_builtins.remove(name.as_bytes());
+            }
         }
     }
     Ok(ExitStatus::SUCCESS)

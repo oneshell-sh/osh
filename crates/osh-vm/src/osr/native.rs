@@ -56,6 +56,7 @@ impl NativeCode {
         mut mir: MirFunction,
         layout: &SlotLayout,
         settings: CodeSettings,
+        tier: JitOptTier,
     ) -> Option<Self> {
         let _stats = optimize_mir(&mut mir);
 
@@ -84,7 +85,7 @@ impl NativeCode {
 
         let entry = vm
             .ensure_jit_backend()?
-            .compile_function(id, &mir, JitOptTier::FastOsr)
+            .compile_function(id, &mir, tier)
             .ok()?;
         let base = mir.literals.len() + layout.footprint.bytes_vars.len();
         let patterns = std::mem::take(&mut mir.patterns)
@@ -103,6 +104,12 @@ impl NativeCode {
             patterns,
             match_patterns,
         })
+    }
+
+    /// Borrows compiled literals for building or refreshing a Whole-Function guard cache.
+    #[inline]
+    pub(super) fn literals(&self) -> &[SmallBytes] {
+        &self.literals
     }
 
     /// Loads the slots; see [`NativeFrame::load`].

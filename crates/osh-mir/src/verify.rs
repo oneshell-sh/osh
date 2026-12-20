@@ -21,10 +21,12 @@ pub fn verify_mir(func: &MirFunction) -> Result<(), MirVerifyError> {
     let def_pos = collect_definitions(func)?;
     verify_unwind_regions(func)?;
     let dom = Dominators::compute(func);
-    let ctx = VerifyCtx {
+    let mut referenced_deopts = vec![false; func.deopt_points.len()];
+    let mut ctx = VerifyCtx {
         func,
         def_pos: &def_pos,
         dom: &dom,
+        referenced_deopts: &mut referenced_deopts,
     };
 
     for (bi, block) in func.blocks.iter().enumerate() {
@@ -35,7 +37,10 @@ pub fn verify_mir(func: &MirFunction) -> Result<(), MirVerifyError> {
         ctx.verify_term(bb, &block.term)?;
     }
 
-    for deopt in &func.deopt_points {
+    for (di, deopt) in func.deopt_points.iter().enumerate() {
+        if ctx.referenced_deopts[di] {
+            continue;
+        }
         for &(_, val) in &deopt.live_mappings {
             ctx.check_defined(MirBlockId(0), val)?;
         }
@@ -115,6 +120,7 @@ struct VerifyCtx<'a> {
     func: &'a MirFunction,
     def_pos: &'a [Option<(MirBlockId, usize)>],
     dom: &'a Dominators,
+    referenced_deopts: &'a mut [bool],
 }
 
 impl VerifyCtx<'_> {
@@ -136,6 +142,20 @@ impl VerifyCtx<'_> {
         Ok((def_bb, pos, ty))
     }
 
+    fn dominates_use(
+        &self,
+        def_bb: MirBlockId,
+        def_pos: usize,
+        use_bb: MirBlockId,
+        use_pos: usize,
+    ) -> bool {
+        if def_bb == use_bb {
+            def_pos < use_pos
+        } else {
+            !self.dom.is_reachable(use_bb) || self.dom.dominates(def_bb, use_bb)
+        }
+    }
+
     fn check_use(
         &self,
         use_bb: MirBlockId,
@@ -143,11 +163,7 @@ impl VerifyCtx<'_> {
         val: MirVal,
     ) -> Result<MirTy, MirVerifyError> {
         let (def_bb, pos, ty) = self.check_defined(use_bb, val)?;
-        if (def_bb == use_bb && pos >= use_pos)
-            || (def_bb != use_bb
-                && self.dom.is_reachable(use_bb)
-                && !self.dom.dominates(def_bb, use_bb))
-        {
+        if !self.dominates_use(def_bb, pos, use_bb, use_pos) {
             return Err(MirVerifyError::DominanceViolation {
                 use_block: use_bb,
                 def_block: def_bb,
@@ -214,7 +230,7 @@ impl VerifyCtx<'_> {
     }
 
     fn check_deopt(
-        &self,
+        &mut self,
         block: MirBlockId,
         use_pos: usize,
         deopt: DeoptPointId,
@@ -226,14 +242,23 @@ impl VerifyCtx<'_> {
                 deopt_count: self.func.deopt_points.len(),
             });
         };
+        self.referenced_deopts[deopt.index()] = true;
         for &(_, val) in &point.live_mappings {
-            self.check_use(block, use_pos, val)?;
+            let (def_bb, def_pos, _) = self.check_defined(block, val)?;
+            if !self.dominates_use(def_bb, def_pos, block, use_pos) {
+                return Err(MirVerifyError::DeoptDominanceViolation {
+                    block,
+                    deopt,
+                    def_block: def_bb,
+                    val,
+                });
+            }
         }
         Ok(())
     }
 
     fn verify_inst(
-        &self,
+        &mut self,
         bb: MirBlockId,
         pos: usize,
         inst: &MirInst,

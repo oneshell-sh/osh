@@ -90,7 +90,7 @@ const H_ARR_COMMIT: usize = 14;
 const H_COUNT: usize = 15;
 
 pub(crate) struct Lowerer<'a, 'b> {
-    mir: &'a MirFunction,
+    pub(crate) mir: &'a MirFunction,
     helpers: &'a RuntimeHelpers,
     module: &'a mut Module,
     pub(crate) builder: FunctionBuilder<'b>,
@@ -124,18 +124,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             JitExecCtx::OFFSET_PENDING_SIGNALS_PTR,
         );
         let (mut uses_slices, mut uses_fast_pats) = (false, false);
-        for (inst, _) in mir.blocks.iter().flat_map(|b| &b.insts) {
-            match *inst {
-                MirInst::BytesLen { .. } => uses_slices = true,
-                MirInst::TrimFast { pat, .. }
-                    if matches!(
-                        mir.patterns.get(pat as usize),
-                        Some(CompiledPattern::Literal(lit)) if (1..=8).contains(&lit.len())
-                    ) =>
-                {
-                    (uses_slices, uses_fast_pats) = (true, true);
+        for block in &mir.blocks {
+            if matches!(block.term, MirTerm::SwitchBytes { .. }) {
+                uses_slices = true;
+            }
+            for (inst, _) in &block.insts {
+                match *inst {
+                    MirInst::BytesLen { .. } => uses_slices = true,
+                    MirInst::TrimFast { pat, .. }
+                        if matches!(
+                            mir.patterns.get(pat as usize),
+                            Some(CompiledPattern::Literal(lit)) if (1..=8).contains(&lit.len())
+                        ) =>
+                    {
+                        (uses_slices, uses_fast_pats) = (true, true);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let (slices_ptr, fast_pats_ptr) = if uses_slices {
@@ -199,7 +204,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.builder.finalize();
     }
 
-    fn forge_block(&self, bb: MirBlockId) -> Block {
+    pub(crate) fn forge_block(&self, bb: MirBlockId) -> Block {
         self.block_map[bb.index()].expect("reachable MIR block must have a mapped Forge block")
     }
 
@@ -219,7 +224,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.builder.store(MemFlags::default(), val, base, off);
     }
 
-    fn c64(&mut self, v: i64) -> Value {
+    pub(crate) fn c64(&mut self, v: i64) -> Value {
         self.builder.iconst(Type::I64, v)
     }
 
@@ -525,6 +530,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     fn lower_idiv(&mut self, dst: MirVal, lhs: MirVal, rhs: MirVal) {
         let lhs_val = self.val(lhs);
+        if let Some(d) = self.const_ints[rhs.index()] {
+            if d == 1 {
+                self.const_ints[dst.index()] = self.const_ints[lhs.index()];
+                self.def(dst, lhs_val);
+            } else {
+                let quotient = self.lower_idiv_const(lhs_val, d);
+                self.def(dst, quotient);
+            }
+            return;
+        }
         let rhs_val = self.val(rhs);
 
         // Guard divisor == 0 so x86-64 `idiv` never traps with SIGFPE.
@@ -541,7 +556,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.def(dst, quotient);
     }
 
-    fn emit_cold_guard(&mut self, fail_cond: Value, deopt_id: u32, exit_code: JitExitCode) {
+    pub(crate) fn emit_cold_guard(
+        &mut self,
+        fail_cond: Value,
+        deopt_id: u32,
+        exit_code: JitExitCode,
+    ) {
         let deopt_bb = self.builder.create_block();
         let cont_bb = self.builder.create_block();
         self.builder.set_cold(deopt_bb);
@@ -635,11 +655,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     .iconst(Type::I32, i64::from(JitExitCode::Completed as i32));
                 self.builder.ret(&[ok]);
             }
-            MirTerm::SwitchBytes { .. } => {
-                return Err(JitCompileError::UnsupportedTerminator {
-                    block: bb,
-                    term: "switch.bytes",
-                });
+            MirTerm::SwitchBytes {
+                scrutinee,
+                table,
+                default_bb,
+            } => {
+                self.lower_switch_bytes(bb, *scrutinee, *table, *default_bb)?;
             }
         }
         Ok(())

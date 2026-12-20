@@ -46,6 +46,7 @@ pub mod bash_params;
 mod bash_set;
 pub mod comp_state;
 mod diag;
+pub mod epoch_set;
 mod exec_tables;
 pub mod hot_options;
 mod jobs;
@@ -74,6 +75,7 @@ mod tests;
 mod tests_zsh;
 
 pub use diag::Message;
+pub use epoch_set::{EpochSet, JitProtectorKey};
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
 pub use osh_core::strip_nul_bytes;

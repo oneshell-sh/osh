@@ -10,6 +10,7 @@ use rustc_hash::FxHashSet;
 
 use crate::osr::analyze_helpers::unwrap_single_part;
 use crate::osr::expanded_text::element_index;
+use crate::osr::feedback::BailoutFeedback;
 use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::simple_cmd::prescan_test;
 
@@ -22,18 +23,29 @@ pub(super) struct VarHints {
     pub(super) bytes: FxHashSet<Symbol>,
     /// Assigned a number as text (`x=$((e))`, `x=${#y}`), which suits both representations.
     computed: FxHashSet<Symbol>,
+    /// Declared with `local`/`typeset`/`declare` inside this unit, so outer global hints do not apply.
+    pub(super) locals: FxHashSet<Symbol>,
 }
 
 impl VarHints {
     /// Collects the hints of `stmt_id`, so `a=$b` and `a=123` resolve the same way wherever they
     /// stand.
-    pub(super) fn of(unit: &HirUnit, state: &ShellState, stmt_id: StmtId) -> Self {
+    pub(super) fn of(
+        unit: &HirUnit,
+        state: &ShellState,
+        stmt_id: StmtId,
+        feedback: &BailoutFeedback,
+    ) -> Self {
         let mut hints = Self::default();
         prescan_stmt(unit, state, stmt_id, &mut hints);
         let computed = std::mem::take(&mut hints.computed);
         hints
             .ints
             .extend(computed.into_iter().filter(|s| !hints.bytes.contains(s)));
+        for &sym in &feedback.avoid_int_syms {
+            hints.ints.remove(&sym);
+            hints.bytes.insert(sym);
+        }
         hints
     }
 }
@@ -114,12 +126,15 @@ fn prescan_stmt(unit: &HirUnit, state: &ShellState, stmt_id: StmtId, hints: &mut
             match cmd.form(unit) {
                 SimpleForm::Test { expr, .. } => prescan_test(unit, &expr, hints),
                 SimpleForm::Declare {
-                    integer: true,
-                    operands,
-                    ..
+                    integer, operands, ..
                 } => {
                     for &word in operands {
-                        hints.ints.extend(declared_name(unit, state, word));
+                        if let Some(sym) = declared_name(unit, state, word) {
+                            hints.locals.insert(sym);
+                            if integer {
+                                hints.ints.insert(sym);
+                            }
+                        }
                     }
                 }
                 _ => {}

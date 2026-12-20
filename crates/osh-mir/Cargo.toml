@@ -12,3 +12,6 @@ workspace = true
 osh-core.workspace = true
 osh-hir.workspace = true
 smallvec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

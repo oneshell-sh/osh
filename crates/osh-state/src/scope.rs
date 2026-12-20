@@ -182,6 +182,7 @@ pub(crate) type RecycledFrameStorage = (Vec<ScopeCell>, Option<FxHashMap<Symbol,
 pub struct ScopeStack {
     pub frames: Vec<ScopeFrame>,
     scope_epoch: Box<u64>,
+    func_frame_depth: u32,
     global_positional: Vec<SmallBytes>,
     pub(crate) export_epoch: u64,
     pub(crate) cached_envp: Option<(u64, Arc<[NulFreeBytes]>)>,
@@ -209,6 +210,7 @@ impl ScopeStack {
         Self {
             frames: vec![ScopeFrame::new(ScopeKind::Global)],
             scope_epoch: Box::new(0),
+            func_frame_depth: 0,
             global_positional: Vec::new(),
             export_epoch: 0,
             cached_envp: None,
@@ -257,9 +259,19 @@ impl ScopeStack {
         &self.frames[GLOBAL_FRAME_IDX]
     }
 
+    /// Returns the number of active [`ScopeKind::Function`] frames in O(1).
+    #[inline]
+    #[must_use]
+    pub const fn func_frame_depth(&self) -> u32 {
+        self.func_frame_depth
+    }
+
     /// Pushes a new scope frame and increments `scope_epoch`.
     pub fn push_frame(&mut self, frame: ScopeFrame) {
         let non_empty = !frame.slots.is_empty();
+        if matches!(frame.kind, ScopeKind::Function { .. }) {
+            self.func_frame_depth = self.func_frame_depth.saturating_add(1);
+        }
         self.frames.push(frame);
         self.bump_epoch();
         if non_empty {
@@ -276,6 +288,9 @@ impl ScopeStack {
         }
         let popped = self.frames.pop();
         if let Some(ref frame) = popped {
+            if matches!(frame.kind, ScopeKind::Function { .. }) {
+                self.func_frame_depth = self.func_frame_depth.saturating_sub(1);
+            }
             self.bump_epoch();
             if frame.touched_export {
                 self.invalidate_env_cache();

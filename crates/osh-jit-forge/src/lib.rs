@@ -53,11 +53,16 @@
 
 pub mod abi;
 pub mod backend;
+mod div_magic;
 pub mod lower;
 mod lower_ext;
+mod lower_switch;
 mod osr_ops;
 pub mod osr_rt;
 pub mod slab;
+
+/// `true` when `osh-jit-forge` was compiled with the optional `opt-o2` (`forge-opt`) feature.
+pub const OPT_O2_ENABLED: bool = cfg!(feature = "opt-o2");
 
 pub use abi::{
     CompiledJitEntry, JitBackend, JitCompileError, JitExecCtx, JitExitCode, JitOptTier,
@@ -73,6 +78,11 @@ pub use osr_rt::{
     invoke_osr, invoke_osr_ext, is_fast_trim_pattern,
 };
 pub use slab::JitSlab;
+
+#[cfg(all(test, not(miri)))]
+mod abi_guard_tests;
+#[cfg(all(test, not(miri)))]
+mod determinism_tests;
 
 #[cfg(all(test, not(miri)))]
 mod tests {

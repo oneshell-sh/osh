@@ -4,9 +4,11 @@ use osh_core::Symbol;
 use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
 use osh_state::{ShellState, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::is_lazy_special_name;
 use crate::osr::def_writes::{DefWrites, loop_def_writes, stmt_def_writes};
+use crate::osr::feedback::BailoutFeedback;
 use crate::osr::plan::{
     ArithExists, ArrayVar, AssocVar, BytesOrigin, BytesVar, Footprint, FuncPlan, IntOrigin, IntVar,
     LoopKind, LoopPlan, NativeStmt,
@@ -30,6 +32,7 @@ pub(super) struct Analyzer<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) state: &'a ShellState,
     pub(super) target: Target,
+    pub(super) feedback: &'a BailoutFeedback,
     pub(super) hints: VarHints,
     pub(super) local_syms: FxHashSet<Symbol>,
     pub(super) int_index: FxHashMap<Symbol, usize>,
@@ -46,6 +49,10 @@ pub(super) struct Analyzer<'a> {
     pub(super) int_copies: Vec<(usize, usize, bool)>,
     pub(super) exists: ArithExists,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) inline_depth: u8,
+    pub(super) max_inline_depth: u8,
+    pub(super) inlined_stmts: usize,
+    pub(super) active_callees: SmallVec<[u64; 4]>,
     pub(super) has_arg_guard: bool,
     pub(super) has_loops: bool,
     pub(super) has_deopt_fallback: bool,
@@ -54,11 +61,20 @@ pub(super) struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(unit: &'a HirUnit, state: &'a ShellState, target: Target, hints: VarHints) -> Self {
+    fn new(
+        unit: &'a HirUnit,
+        state: &'a ShellState,
+        target: Target,
+        feedback: &'a BailoutFeedback,
+        hints: VarHints,
+        inline_depth: u8,
+        active_callees: SmallVec<[u64; 4]>,
+    ) -> Self {
         Self {
             unit,
             state,
             target,
+            feedback,
             hints,
             local_syms: FxHashSet::default(),
             int_index: FxHashMap::default(),
@@ -73,6 +89,10 @@ impl<'a> Analyzer<'a> {
             int_copies: Vec::new(),
             exists: ArithExists::default(),
             inlined_funcs: Vec::new(),
+            inline_depth,
+            max_inline_depth: 0,
+            inlined_stmts: 0,
+            active_callees,
             has_arg_guard: false,
             has_loops: false,
             has_deopt_fallback: false,
@@ -114,6 +134,7 @@ impl<'a> Analyzer<'a> {
 
     fn can_be_int(&self, sym: Symbol) -> bool {
         !self.is_forbidden_sym(sym)
+            && !self.feedback.is_avoid_int(sym)
             && !self.is_bytes_sym(sym)
             && !self.array_index.contains_key(&sym)
             && !self.assoc_index.contains_key(&sym)
@@ -347,17 +368,26 @@ pub(super) fn analyze_loop(
     unit: &HirUnit,
     stmt_id: StmtId,
     state: &ShellState,
+    feedback: &BailoutFeedback,
 ) -> Option<LoopPlan> {
     let (stmt, span) = unit.stmt(stmt_id)?;
     let Stmt::Loop(lp) = stmt else {
         return None;
     };
-    let hints = VarHints::of(unit, state, stmt_id);
+    let hints = VarHints::of(unit, state, stmt_id, feedback);
     if hints.ints.iter().any(|s| hints.bytes.contains(s)) {
         return None;
     }
 
-    let mut analyzer = Analyzer::new(unit, state, Target::Loop, hints);
+    let mut analyzer = Analyzer::new(
+        unit,
+        state,
+        Target::Loop,
+        feedback,
+        hints,
+        0,
+        SmallVec::new(),
+    );
     let (mut kind, body_id) = match lp {
         LoopStmt::While { cond, body, redirs } if redirs.is_empty() => {
             (LoopKind::While(analyzer.analyze_cond_stmt(*cond)?), *body)
@@ -413,6 +443,7 @@ pub(super) fn analyze_loop(
         footprint: analyzer.footprint,
         exists: analyzer.exists,
         inlined_funcs: analyzer.inlined_funcs,
+        max_inline_depth: analyzer.max_inline_depth,
         has_arg_guard: analyzer.has_arg_guard,
         span: *span,
     })
@@ -422,15 +453,45 @@ pub(super) fn analyze_loop(
 pub(super) fn analyze_function(
     unit: &HirUnit,
     root: StmtId,
+    entry_id: u64,
     state: &ShellState,
+    feedback: &BailoutFeedback,
+) -> Option<FuncPlan> {
+    let empty = FxHashSet::default();
+    let mut active_callees = SmallVec::new();
+    active_callees.push(entry_id);
+    analyze_function_with_int_hints(unit, root, state, feedback, &empty, 0, &active_callees)
+}
+
+/// Analyzes the body `root` of a shell function, inheriting non-conflicting global integer hints
+/// from an enclosing native loop or caller.
+pub(super) fn analyze_function_with_int_hints(
+    unit: &HirUnit,
+    root: StmtId,
+    state: &ShellState,
+    feedback: &BailoutFeedback,
+    outer_ints: &FxHashSet<Symbol>,
+    inline_depth: u8,
+    active_callees: &SmallVec<[u64; 4]>,
 ) -> Option<FuncPlan> {
     let (_, span) = unit.stmt(root)?;
-    let mut hints = VarHints::of(unit, state, root);
+    let mut hints = VarHints::of(unit, state, root, feedback);
+    hints.ints.extend(outer_ints.iter().copied().filter(|s| {
+        !feedback.is_avoid_int(*s) && !hints.bytes.contains(s) && !hints.locals.contains(s)
+    }));
     // Variables used both ways stay integers; their text is derived with `IntToStr`.
     let ints = &hints.ints;
     hints.bytes.retain(|s| !ints.contains(s));
 
-    let mut analyzer = Analyzer::new(unit, state, Target::Function, hints);
+    let mut analyzer = Analyzer::new(
+        unit,
+        state,
+        Target::Function,
+        feedback,
+        hints,
+        inline_depth,
+        active_callees.clone(),
+    );
     let body = analyzer.analyze_stmt(root)?;
     analyzer.resolve_text_reads()?;
     if !has_completing_path(&body) || !analyzer.can_undo() {
@@ -443,6 +504,8 @@ pub(super) fn analyze_function(
         body,
         footprint: analyzer.footprint,
         exists: analyzer.exists,
+        inlined_funcs: analyzer.inlined_funcs,
+        max_inline_depth: analyzer.max_inline_depth,
         has_loops: analyzer.has_loops,
         has_deopt_fallback: analyzer.has_deopt_fallback,
         span: *span,

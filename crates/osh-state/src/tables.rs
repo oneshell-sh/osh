@@ -247,10 +247,19 @@ pub enum TrapAction {
 }
 
 /// Per-shell (or `LOCAL_TRAPS` per-function) trap handler table.
-#[derive(Clone, Eq, PartialEq, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct TrapTable {
     traps: FxHashMap<TrapTrigger, TrapAction>,
+    epoch: u64,
 }
+
+impl PartialEq for TrapTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.traps == other.traps
+    }
+}
+
+impl Eq for TrapTable {}
 
 impl TrapTable {
     /// Creates an empty trap table.
@@ -259,9 +268,23 @@ impl TrapTable {
         Self::default()
     }
 
+    /// Returns the monotonic mutation epoch incremented whenever trap entries change.
+    #[inline]
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[inline]
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// Registers or replaces the action for `trigger`.
     pub fn set(&mut self, trigger: TrapTrigger, action: TrapAction) -> Option<TrapAction> {
-        self.traps.insert(trigger, action)
+        let prev = self.traps.insert(trigger, action);
+        self.bump_epoch();
+        prev
     }
 
     /// Looks up the registered action for `trigger`.
@@ -273,7 +296,11 @@ impl TrapTable {
 
     /// Removes the handler for `trigger`, reverting it to shell defaults.
     pub fn remove(&mut self, trigger: TrapTrigger) -> Option<TrapAction> {
-        self.traps.remove(&trigger)
+        let removed = self.traps.remove(&trigger);
+        if removed.is_some() {
+            self.bump_epoch();
+        }
+        removed
     }
 
     /// Takes out the traps that Bash functions and subshells do not inherit, unless `set -E` (for
@@ -289,13 +316,23 @@ impl TrapTable {
                 taken.traps.insert(trigger, action);
             }
         }
+        if !taken.is_empty() {
+            self.bump_epoch();
+        }
         taken
     }
 
     /// Puts back traps of [`Self::take_uninherited`], except where a new one has been set.
     pub fn restore_uninherited(&mut self, taken: Self) {
+        let mut changed = false;
         for (trigger, action) in taken.traps {
-            self.traps.entry(trigger).or_insert(action);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.traps.entry(trigger) {
+                e.insert(action);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_epoch();
         }
     }
 
@@ -320,7 +357,10 @@ impl TrapTable {
 
     /// Clears all registered traps.
     pub fn clear(&mut self) {
-        self.traps.clear();
+        if !self.traps.is_empty() {
+            self.traps.clear();
+            self.bump_epoch();
+        }
     }
 }
 

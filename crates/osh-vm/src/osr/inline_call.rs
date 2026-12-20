@@ -5,21 +5,33 @@ use std::sync::Arc;
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithBinOp, ArithExpr, ArithId, HirUnit, WordId};
 
-use crate::osr::analyze::{Analyzer, analyze_function};
+use rustc_hash::FxHashSet;
+
+use crate::osr::analyze::{Analyzer, analyze_function_with_int_hints};
 use crate::osr::inline_args::{analyze_call_args, lower_arg_guard};
 use crate::osr::layout::{VarIndex, VarTable};
 use crate::osr::lower_ctx::{LiveState, LowerCtx};
 use crate::osr::plan::{
-    BytesExpr, BytesOrigin, InlineArg, InlineCall, IntExpr, IntOrigin, MAX_SCRATCH, NativeStmt,
+    BytesExpr, BytesOrigin, InlineArg, InlineCall, IntExpr, IntOrigin, MAX_INLINE_DEPTH,
+    MAX_SCRATCH, NativeStmt,
 };
 
-/// Attempts to analyze a simple command `f arg1 ...` inside an OSR loop body as a monomorphic
-/// inlineable shell function call guarded by `(func_sym, entry.id)`.
+/// Maximum statement count allowed in a single inlined callee body.
+const MAX_INLINE_STMTS: usize = 48;
+
+/// Maximum cumulative statement count allowed across all inlined calls in one caller.
+const MAX_TOTAL_INLINE_STMTS: usize = 192;
+
+/// Attempts to analyze a simple command `f arg1 ...` inside an OSR loop or shell function as a
+/// monomorphic inlineable shell function call guarded by `(func_sym, entry.id)`.
 pub(super) fn try_analyze_inline_call(
     analyzer: &mut Analyzer<'_>,
     name: &[u8],
     call_args: &[WordId],
 ) -> Option<NativeStmt> {
+    if analyzer.feedback.no_inlining || analyzer.inline_depth >= MAX_INLINE_DEPTH {
+        return None;
+    }
     let func_sym = analyzer.state.interner.lookup(name)?;
     let entry = analyzer.state.functions.get(func_sym)?.clone();
 
@@ -28,14 +40,39 @@ pub(super) fn try_analyze_inline_call(
         || entry.sticky_emulation.is_some()
         || entry.warn_nested_var
         || entry.dialect != analyzer.state.policy.dialect
+        || analyzer.active_callees.contains(&entry.id)
     {
         return None;
     }
 
     let callee_hir = entry.try_hir().ok()?;
-    let callee_plan = analyze_function(callee_hir, entry.root, analyzer.state)?;
-    // Keep inlined loop callees leaf-like (no nested loops inside an inlined loop call).
+    let outer_ints: FxHashSet<Symbol> = analyzer
+        .hints
+        .ints
+        .iter()
+        .copied()
+        .chain(analyzer.int_index.keys().copied())
+        .filter(|sym| !analyzer.local_syms.contains(sym))
+        .collect();
+    let mut next_active = analyzer.active_callees.clone();
+    next_active.push(entry.id);
+    let callee_plan = analyze_function_with_int_hints(
+        callee_hir,
+        entry.root,
+        analyzer.state,
+        analyzer.feedback,
+        &outer_ints,
+        analyzer.inline_depth + 1,
+        &next_active,
+    )?;
+    // Keep inlined callees free of loops.
     if callee_plan.has_loops {
+        return None;
+    }
+    let callee_stmts = callee_plan.body.stmt_count();
+    if callee_stmts > MAX_INLINE_STMTS
+        || analyzer.inlined_stmts.saturating_add(callee_stmts) > MAX_TOTAL_INLINE_STMTS
+    {
         return None;
     }
 
@@ -45,7 +82,7 @@ pub(super) fn try_analyze_inline_call(
     }
 
     let args = analyze_call_args(analyzer, &callee_plan.footprint, call_args)?;
-    let arg_scratch = args.iter().map(arg_scratch_uses).sum::<usize>();
+    let arg_scratch = args.iter().map(InlineArg::scratch_uses).sum::<usize>();
     if arg_scratch + callee_plan.body.scratch_uses() > MAX_SCRATCH {
         return None;
     }
@@ -87,11 +124,11 @@ pub(super) fn try_analyze_inline_call(
                 let outer_idx = analyzer.use_bytes_var(sym, var.read_before_write, var.written)?;
                 bytes_map.push(Some(outer_idx));
             }
-            BytesOrigin::Local(sym) => {
+            BytesOrigin::Local(sym) | BytesOrigin::Lent(sym) => {
                 let outer_idx = analyzer.lend_bytes_slot(sym);
                 bytes_map.push(Some(outer_idx));
             }
-            BytesOrigin::Lent(_) | BytesOrigin::Positional(_) => bytes_map.push(None),
+            BytesOrigin::Positional(_) => bytes_map.push(None),
         }
     }
 
@@ -116,12 +153,18 @@ pub(super) fn try_analyze_inline_call(
     for &name in &callee.checked_builtins {
         analyzer.mark_builtin_checked(name);
     }
-    if !analyzer
+    analyzer.has_deopt_fallback |= callee_plan.has_deopt_fallback;
+    analyzer.inlined_stmts = analyzer.inlined_stmts.saturating_add(callee_stmts);
+    let call_depth = callee_plan.max_inline_depth.saturating_add(1);
+    analyzer.max_inline_depth = analyzer.max_inline_depth.max(call_depth);
+    for &(sym, id) in callee_plan
         .inlined_funcs
         .iter()
-        .any(|&(s, id)| s == func_sym && id == entry.id)
+        .chain(std::iter::once(&(func_sym, entry.id)))
     {
-        analyzer.inlined_funcs.push((func_sym, entry.id));
+        if !analyzer.inlined_funcs.contains(&(sym, id)) {
+            analyzer.inlined_funcs.push((sym, id));
+        }
     }
 
     Some(NativeStmt::InlineCall(Box::new(InlineCall {
@@ -297,14 +340,6 @@ pub(super) fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &BytesExpr) -> bo
         || expr.any_arith(unit, &mut |id| arith_may_have_effect(unit, id))
 }
 
-fn arg_scratch_uses(arg: &InlineArg) -> usize {
-    match arg {
-        InlineArg::PureUnused | InlineArg::Int { .. } => 0,
-        InlineArg::Bytes { expr, .. } | InlineArg::Both { bytes: expr, .. } => expr.scratch_uses(),
-    }
-}
-
-/// Returns `true` when the argument bytes are not held in a recycled scratch slot.
 fn arg_is_stable(arg: &InlineArg) -> bool {
     match arg {
         InlineArg::PureUnused | InlineArg::Int { .. } => true,

@@ -10,6 +10,7 @@ use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::comp_state::CompletionRuntime;
+use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
@@ -104,9 +105,9 @@ pub struct ShellState {
     pub compdefs: CompDefTable,
     pub history: HistoryStore,
     pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
-    pub disabled_builtins: FxHashSet<SmallBytes>,
+    pub disabled_builtins: EpochSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
-    pub disabled_patterns: FxHashSet<SmallBytes>,
+    pub disabled_patterns: EpochSet<SmallBytes>,
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
     pub xtrace_local: bool,
@@ -208,9 +209,9 @@ impl ShellState {
             compdefs: CompDefTable::new(),
             history: HistoryStore::new(),
             named_dirs: FxHashMap::default(),
-            disabled_builtins: FxHashSet::default(),
+            disabled_builtins: EpochSet::new(),
             disabled_reswords: FxHashSet::default(),
-            disabled_patterns: FxHashSet::default(),
+            disabled_patterns: EpochSet::new(),
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
             xtrace_local: false,
@@ -401,6 +402,13 @@ impl ShellState {
         self.scopes.allexport = opts.contains(HotOptions::ALL_EXPORT);
     }
 
+    /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.
+    #[inline]
+    #[must_use]
+    pub fn jit_protector_key(&self) -> JitProtectorKey {
+        crate::epoch_set::compute_jit_protector_key(self)
+    }
+
     /// Pushes a function scope frame, snapshotting options and traps for `LOCAL_OPTIONS`
     /// and `LOCAL_TRAPS` restoration on exit.
     pub fn push_function_frame(
@@ -413,8 +421,8 @@ impl ShellState {
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
         let saved_extra_options =
             (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
-        let saved_disabled_patterns =
-            (!self.disabled_patterns.is_empty()).then(|| Box::new(self.disabled_patterns.clone()));
+        let saved_disabled_patterns = (!self.disabled_patterns.is_empty())
+            .then(|| Box::new(self.disabled_patterns.clone_inner()));
         let fn_name = ((name.0 as usize) < self.interner.len())
             .then(|| self.interner.resolve_small(name).clone());
         let saved_script_name = if let Some(ref f) = fn_name {
@@ -501,7 +509,7 @@ impl ShellState {
                 && self.extra_option("localpatterns", false);
             if restore_patterns {
                 match saved_disabled_patterns.take() {
-                    Some(saved) => self.disabled_patterns = *saved,
+                    Some(saved) => self.disabled_patterns.replace_from(&saved),
                     None => self.disabled_patterns.clear(),
                 }
             }

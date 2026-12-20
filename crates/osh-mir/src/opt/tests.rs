@@ -1,4 +1,5 @@
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
+use proptest::{prop_assert_eq, prop_assert_ne};
 use smallvec::smallvec;
 
 use crate::{
@@ -228,8 +229,8 @@ fn guard_epoch_hoisted_out_of_pure_loop_and_preserved_after_impure_call() {
     b.jump(header, smallvec![zero]);
 
     b.switch_to_block(header);
-    b.safepoint(deopt, sp);
     b.guard_epoch(epoch, deopt, sp);
+    b.safepoint(deopt, sp);
     let cond = b.icmp(CmpOp::Lt, i_phi, limit, sp);
     b.branch(cond, body, smallvec![], exit, smallvec![]);
 
@@ -472,4 +473,219 @@ fn guard_epoch_preserved_after_store_dyn_var_and_eval_marks_dynamic_eval() {
         .count();
     assert_eq!(remaining_guards, 3);
     assert!(func.local_slots[0].escapes_to_dynamic);
+}
+
+#[test]
+fn verify_rejects_non_dominating_deopt_live_mapping() {
+    let sp = span();
+
+    // 1. Sibling block value referenced by a deopt point used in `else_bb`.
+    let mut b = MirBuilder::new(None, DialectId::Zsh);
+    let entry = b.create_block();
+    let then_bb = b.create_block();
+    let else_bb = b.create_block();
+
+    b.switch_to_block(entry);
+    let z = b.const_int(0, sp);
+    let cond = b.icmp(CmpOp::Eq, z, z, sp);
+    b.branch(cond, then_bb, smallvec![], else_bb, smallvec![]);
+
+    b.switch_to_block(then_bb);
+    let only_in_then = b.const_int(42, sp);
+    let st_then = b.int_to_status(only_in_then, sp);
+    b.ret(st_then);
+
+    let bad_deopt = b.add_deopt_point(DeoptPoint {
+        tier1_pc: 99,
+        live_mappings: smallvec![(0, only_in_then)],
+    });
+
+    b.switch_to_block(else_bb);
+    b.safepoint(bad_deopt, sp);
+    let st_else = b.int_to_status(z, sp);
+    b.ret(st_else);
+
+    let func = b.try_finish().expect("terminated");
+    assert_eq!(
+        verify_mir(&func),
+        Err(crate::MirVerifyError::DeoptDominanceViolation {
+            block: else_bb,
+            deopt: bad_deopt,
+            def_block: then_bb,
+            val: only_in_then,
+        })
+    );
+
+    // 2. Same-block value defined *after* the GuardEpoch referencing it.
+    let mut b2 = MirBuilder::new(None, DialectId::Zsh);
+    let bb0 = b2.create_block();
+    b2.switch_to_block(bb0);
+    let epoch = b2.const_int(1, sp);
+    let placeholder = b2.const_int(0, sp);
+    let later = b2.const_int(7, sp);
+    let fwd_deopt = b2.add_deopt_point(DeoptPoint {
+        tier1_pc: 5,
+        live_mappings: smallvec![(0, later)],
+    });
+    let mut f2 = {
+        b2.guard_epoch(epoch, fwd_deopt, sp);
+        let st = b2.int_to_status(placeholder, sp);
+        b2.ret(st);
+        b2.try_finish().expect("terminated")
+    };
+    // Swap `later` (index 2) after `guard_epoch` (index 3).
+    f2.blocks[0].insts.swap(2, 3);
+    assert_eq!(
+        verify_mir(&f2),
+        Err(crate::MirVerifyError::DeoptDominanceViolation {
+            block: bb0,
+            deopt: fwd_deopt,
+            def_block: bb0,
+            val: later,
+        })
+    );
+}
+
+fn tv_proptest_config() -> proptest::prelude::ProptestConfig {
+    proptest::prelude::ProptestConfig {
+        cases: if cfg!(miri) { 4 } else { 512 },
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    }
+}
+
+#[test]
+fn pure_sub_func_preserves_promoted_slots_while_impure_and_unknown_escape() {
+    let s = span();
+    let mut interner = Interner::new();
+    let sym_x = interner.intern_str("x");
+    let sym_pure = interner.intern_str("pure_helper");
+    let sym_imp = interner.intern_str("impure_helper");
+    let sym_miss = interner.intern_str("missing_helper");
+    let mk_sub = |name, dynamic_eval, mutates_process_state| {
+        let mut sb = MirBuilder::new(Some(name), DialectId::Zsh);
+        sb.set_effects(crate::EffectSummary {
+            dynamic_eval,
+            mutates_process_state,
+            ..crate::EffectSummary::default()
+        });
+        let bb = sb.create_block();
+        sb.switch_to_block(bb);
+        let z = sb.const_int(0, s);
+        let st = sb.int_to_status(z, s);
+        sb.ret(st);
+        sb.build_verified().expect("valid sub")
+    };
+    let mk_caller = |callee, subs| {
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        b.add_local(LocalSlotMeta {
+            name: sym_x,
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: true,
+        });
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let argv = b.word_build(0, MirTy::Fields, s);
+        let st = b.call_shell_func(callee, argv, s);
+        b.ret(st);
+        let mut f = b.build_verified().expect("valid caller");
+        f.sub_funcs = subs;
+        f
+    };
+
+    let mut f_pure = mk_caller(sym_pure, vec![mk_sub(sym_pure, false, false)]);
+    assert_eq!(optimize_mir(&mut f_pure).locals_promoted, 1);
+    assert!(!f_pure.local_slots[0].escapes_to_dynamic);
+
+    for f in &mut [
+        mk_caller(sym_imp, vec![mk_sub(sym_imp, true, false)]),
+        mk_caller(sym_imp, vec![mk_sub(sym_imp, false, true)]),
+        mk_caller(sym_miss, vec![mk_sub(sym_pure, false, false)]),
+        mk_caller(
+            sym_pure,
+            vec![
+                mk_sub(sym_pure, false, false),
+                mk_sub(sym_pure, false, true),
+            ],
+        ),
+    ] {
+        optimize_mir(f);
+        assert!(f.local_slots[0].escapes_to_dynamic);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(tv_proptest_config())]
+
+    #[test]
+    fn optimize_mir_preserves_reference_interpreter_semantics(
+        slot_count in 1usize..=3,
+        init_slots in proptest::collection::vec(-16i64..=16i64, 3),
+        use_loop in proptest::prelude::any::<bool>(),
+        loop_bound in 0i64..=5,
+        cmp_idx in 0u8..6,
+        invert_cond in proptest::prelude::any::<bool>(),
+        expected_epoch in -4i64..=4,
+        entry_ops in super::tv::rand_ops_strategy(),
+        body_ops in super::tv::rand_ops_strategy(),
+        alt_ops in super::tv::rand_ops_strategy(),
+    ) {
+        let before = super::tv::build_rand_mir(&super::tv::RandMirSpec {
+            slot_count,
+            use_loop,
+            loop_bound,
+            cmp_idx,
+            invert_cond,
+            expected_epoch,
+            entry_ops: &entry_ops,
+            body_ops: &body_ops,
+            alt_ops: &alt_ops,
+        });
+        prop_assert_eq!(verify_mir(&before), Ok(()));
+
+        let mut after = before.clone();
+        let _stats = optimize_mir(&mut after);
+        prop_assert_eq!(verify_mir(&after), Ok(()));
+
+        let base_slots = init_slots[..slot_count].to_vec();
+        let envs = [
+            // Normal execution: matching epoch, no pending signal.
+            super::tv::TvEnv {
+                slots: base_slots.clone(),
+                scope_epoch: expected_epoch,
+                pending_signals: 0,
+            },
+            // Scope epoch mismatch (without simultaneous signal).
+            super::tv::TvEnv {
+                slots: base_slots.clone(),
+                scope_epoch: expected_epoch.wrapping_add(1),
+                pending_signals: 0,
+            },
+            // Pending signal (with matching epoch).
+            super::tv::TvEnv {
+                slots: base_slots.clone(),
+                scope_epoch: expected_epoch,
+                pending_signals: 1,
+            },
+            // Simultaneous scope epoch mismatch and pending signal.
+            super::tv::TvEnv {
+                slots: base_slots,
+                scope_epoch: expected_epoch.wrapping_add(1),
+                pending_signals: 1,
+            },
+        ];
+
+        for env in &envs {
+            let out_before = super::tv::interp_mir(&before, env, 512)
+                .expect("reference interpreter accepts unoptimized MIR");
+            let out_after = super::tv::interp_mir(&after, env, 512)
+                .expect("reference interpreter accepts optimized MIR");
+            prop_assert_ne!(
+                &out_before,
+                &super::tv::TvOutcome::StepLimitExceeded,
+                "unoptimized program unexpectedly hit step limit"
+            );
+            prop_assert_eq!(out_before, out_after, "TV mismatch for env={:?}", env);
+        }
+    }
 }
