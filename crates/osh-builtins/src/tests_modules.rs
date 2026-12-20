@@ -272,7 +272,9 @@ fn fc_history_functions_getopts_disable_and_job_builtins() {
     let jid = state
         .jobs
         .insert(Pgid(55), vec![Pid(55)], SmallBytes::from("sleep 1"), true);
-    state.jobs.update_state(jid, JobState::Stopped(Signal(20)));
+    state
+        .jobs
+        .update_state(jid, JobState::Stopped(Signal::TSTP));
     assert_eq!(
         run(&mut reg, b"bg", &["%1"], &mut state, &mut world),
         ExitStatus::SUCCESS

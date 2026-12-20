@@ -538,6 +538,29 @@ impl ShellState {
         }
     }
 
+    /// Makes `$pipestatus` hold just the status of the last command.
+    pub fn record_single_pipestatus(&mut self) {
+        self.pipestatus.clear();
+        self.pipestatus.push(self.last_status);
+    }
+
+    /// The `TRAP*` function that traps `signal`, under any name of the signal.
+    #[must_use]
+    pub fn trap_fn(&self, signal: osh_core::Signal) -> Option<Symbol> {
+        signal.names().find_map(|name| {
+            let sym = self.interner.lookup(format!("TRAP{name}").as_bytes())?;
+            self.functions.contains(sym).then_some(sym)
+        })
+    }
+
+    /// Removes the function that traps `signal`.
+    pub fn remove_trap_fn(&mut self, signal: osh_core::Signal) {
+        if let Some(sym) = self.trap_fn(signal) {
+            self.functions_mut().remove(sym);
+            self.unrecord_trap_fn(sym);
+        }
+    }
+
     /// Takes out the traps that a Bash function or subshell does not inherit. `declare -ft` makes
     /// a function inherit those of `set -T`.
     pub fn take_uninherited_traps(&mut self, is_traced: bool) -> TrapTable {
@@ -556,7 +579,8 @@ impl ShellState {
         self.traps.remove(TrapTrigger::Exit);
         if self.policy.dialect == DialectId::Bash {
             self.take_uninherited_traps(false);
-            self.traps.remove(TrapTrigger::Signal(osh_core::Signal(17)));
+            self.traps
+                .remove(TrapTrigger::Signal(osh_core::Signal::CHLD));
         }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();

@@ -4,6 +4,7 @@
 mod clone_spawn;
 mod dirfd;
 mod environ;
+mod fork_exec;
 mod spawn;
 mod stack;
 mod tty;

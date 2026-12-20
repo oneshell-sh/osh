@@ -173,8 +173,8 @@ mod tests {
 
         // 1. Fast path (`posix_spawn`): `/bin/true`
         let true_spec = SpawnSpec {
-            program: nfb("/bin/true"),
-            argv: vec![nfb("/bin/true")],
+            program: nfb("/usr/bin/true"),
+            argv: vec![nfb("/usr/bin/true")],
             envp: Vec::new(),
             cwd: None,
             fd_actions: Vec::new(),
@@ -225,7 +225,7 @@ mod tests {
             program: nfb("/bin/pwd"),
             argv: vec![nfb("/bin/pwd")],
             envp: Vec::new(),
-            cwd: Some(nfb("/tmp")),
+            cwd: Some(nfb("/usr")),
             fd_actions: vec![
                 FdAction::Dup2 {
                     from: wfd,
@@ -246,7 +246,7 @@ mod tests {
             .wait_pid(pid, WaitOpts::default())
             .expect("wait /bin/pwd");
         assert_eq!(status, WaitStatus::Exited(ExitStatus::SUCCESS));
-        assert_eq!(out, b"/tmp\n");
+        assert_eq!(out, b"/usr\n");
     }
 
     #[cfg(unix)]

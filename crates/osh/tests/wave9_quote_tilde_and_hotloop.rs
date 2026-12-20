@@ -144,7 +144,7 @@ echo "single=${PIPESTATUS[*]}"
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "c=3 ps=0\npipe=1 0\nsingle=1 0\nexec_ok\n"
+        "c=3 ps=1\npipe=1 0\nsingle=0\nexec_ok\n"
     );
 
     let zsh_out = run_osh(&["--dialect=zsh", "-c", "--", "- /bin/sh -c 'echo $0'"]);

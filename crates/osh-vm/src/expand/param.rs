@@ -442,9 +442,7 @@ impl ParamEval<'_> {
 
             if !skip_sub_for_op_keys
                 && param.subscript.is_none()
-                && (!matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
-                    || (ctx.state.policy.dialect == DialectId::Bash
-                        && matches!(param.op, ParamOp::Length)))
+                && !matches!(param.op, ParamOp::Keys { .. })
                 && matches!(param.target, ParamTarget::Named(_))
                 && ctx.state.policy.array_base == ArrayBase::ZeroBased
             {

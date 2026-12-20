@@ -231,6 +231,7 @@ impl ShellVm {
                         None => st,
                     };
                     state.last_status = effective_st;
+                    state.record_single_pipestatus();
                     if was_fn
                         && state.policy.dialect == osh_core::DialectId::Zsh
                         && !effective_st.is_success()
@@ -404,6 +405,7 @@ impl ShellVm {
             if state.policy.dialect != osh_core::DialectId::Zsh {
                 // The call fails on its own, after the command in the function.
                 state.zerr_already_fired = false;
+                state.record_single_pipestatus();
             }
             let _ = state.pop_function_frame();
             state.traps.restore_uninherited(frame.uninherited_traps);

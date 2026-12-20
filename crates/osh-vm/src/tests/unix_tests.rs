@@ -45,7 +45,7 @@ fn unix_external_spawn_path_cache_and_redir_restore() {
 
     // /bin/true && echo hello-unix > out_path
     let mut unit = HirUnit::new(DialectId::Zsh);
-    let s_true = simple_words(&mut unit, &["/bin/true"]);
+    let s_true = simple_words(&mut unit, &["/usr/bin/true"]);
     let w_echo = lit_word(&mut unit, "echo");
     let w_arg = lit_word(&mut unit, "hello-unix");
     let w_out = lit_word(&mut unit, out_path);
@@ -627,8 +627,8 @@ fn unix_cmd_subst_pipeline_fallback_parity_and_zero_fd_leak() {
 
     // 3. Negated pipeline (`! /bin/false | /bin/false`) -> falls back cleanly, status negated to 0.
     let mut u3 = HirUnit::new(DialectId::Zsh);
-    let n0 = simple_words(&mut u3, &["/bin/false"]);
-    let n1 = simple_words(&mut u3, &["/bin/false"]);
+    let n0 = simple_words(&mut u3, &["/usr/bin/false"]);
+    let n1 = simple_words(&mut u3, &["/usr/bin/false"]);
     let p3 = mk_pipe(&mut u3, &[n0, n1], &[false, false], true);
     assert_eq!(
         run_cmd_subst_pipeline(&mut state, &mut u3, p3),

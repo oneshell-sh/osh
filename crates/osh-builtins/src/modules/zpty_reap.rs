@@ -8,12 +8,10 @@ use osh_sys::{KillTarget, OsWorld, SysError, WaitOpts, WaitStatus};
 
 use crate::util::single_quote_bytes;
 
-const SIG_HUP: Signal = Signal(1);
-const SIG_KILL: Signal = Signal(9);
 const WAITPID_EINTR_MAX_RETRIES: usize = 16;
-/// 1 + 2 + 5 + 20 * 10 ms = 208 ms grace window after `SIGHUP` before `SIGKILL`.
+/// 1 + 2 + 5 + 20 * 10 ms = 208 ms grace window after `Signal::HUP` before `Signal::KILL`.
 const SIGHUP_POLL_STEPS: usize = 23;
-/// Bounded post-`SIGKILL` reap window (~478 ms max) so `zpty -d` never hangs indefinitely.
+/// Bounded post-`Signal::KILL` reap window (~478 ms max) so `zpty -d` never hangs indefinitely.
 const SIGKILL_POLL_STEPS: usize = 50;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -54,11 +52,11 @@ pub(super) fn terminate_and_reap_pid<W: OsWorld>(
     {
         return;
     }
-    send_pty_signal(world, pgid, pid, SIG_HUP);
+    send_pty_signal(world, pgid, pid, Signal::HUP);
     if wait_reap_bounded(world, pid, reaped, exit_status, SIGHUP_POLL_STEPS) {
         return;
     }
-    send_pty_signal(world, pgid, pid, SIG_KILL);
+    send_pty_signal(world, pgid, pid, Signal::KILL);
     let _ = wait_reap_bounded(world, pid, reaped, exit_status, SIGKILL_POLL_STEPS);
 }
 

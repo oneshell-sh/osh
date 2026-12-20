@@ -10,19 +10,7 @@ use crate::histfile::HistFileTracker;
 use crate::session::ShellSession;
 use crate::zle_host::SessionZleHost;
 
-/// Standard POSIX signal numbers used by interactive shells.
-const SIG_INT: Signal = Signal(2);
-const SIG_QUIT: Signal = Signal(3);
-const SIG_CHLD: Signal = Signal(17);
-#[cfg(target_os = "linux")]
-const SIG_TSTP: Signal = Signal(20);
-#[cfg(not(target_os = "linux"))]
-const SIG_TSTP: Signal = Signal(18);
-const SIG_TTIN: Signal = Signal(21);
-const SIG_TTOU: Signal = Signal(22);
-const SIG_WINCH: Signal = Signal(28);
-
-/// Exit status recorded when the interactive line editor is interrupted by `Ctrl-C`/`SIGINT`.
+/// Exit status recorded when the interactive line editor is interrupted by `Ctrl-C`/`Signal::INT`.
 const EXIT_INTERRUPTED: ExitStatus = ExitStatus(130);
 
 impl<W: OsWorld> ShellSession<W> {
@@ -33,8 +21,8 @@ impl<W: OsWorld> ShellSession<W> {
         sync_terminal_size_impl(&mut self.state, &self.world, true);
     }
 
-    /// Installs interactive shell signal dispositions (`SIGINT`/`SIGCHLD`/`SIGWINCH` caught,
-    /// `SIGQUIT`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` ignored) before sourcing startup rc files so
+    /// Installs interactive shell signal dispositions (`Signal::INT`/`Signal::CHLD`/`Signal::WINCH` caught,
+    /// `Signal::QUIT`/`Signal::TSTP`/`Signal::TTIN`/`Signal::TTOU` ignored) before sourcing startup rc files so
     /// foreground jobs launched during `.zshrc` can always reclaim the controlling TTY.
     pub fn init_interactive_signals(&mut self) {
         install_interactive_signals(&self.state, &mut self.world);
@@ -158,25 +146,21 @@ impl<W: OsWorld> ShellSession<W> {
 }
 
 pub(crate) fn install_interactive_signals<W: OsWorld>(state: &ShellState, world: &mut W) {
-    let defaults: [(Signal, SigDisp, &[u8]); 7] = [
-        (SIG_INT, SigDisp::Catch, b"TRAPINT"),
-        (SIG_QUIT, SigDisp::Ignore, b"TRAPQUIT"),
-        (SIG_CHLD, SigDisp::Catch, b"TRAPCHLD"),
-        (SIG_TSTP, SigDisp::Ignore, b"TRAPTSTP"),
-        (SIG_TTIN, SigDisp::Ignore, b"TRAPTTIN"),
-        (SIG_TTOU, SigDisp::Ignore, b"TRAPTTOU"),
-        (SIG_WINCH, SigDisp::Catch, b"TRAPWINCH"),
+    let defaults: [(Signal, SigDisp); 7] = [
+        (Signal::INT, SigDisp::Catch),
+        (Signal::QUIT, SigDisp::Ignore),
+        (Signal::CHLD, SigDisp::Catch),
+        (Signal::TSTP, SigDisp::Ignore),
+        (Signal::TTIN, SigDisp::Ignore),
+        (Signal::TTOU, SigDisp::Ignore),
+        (Signal::WINCH, SigDisp::Catch),
     ];
-    for (sig, default_disp, trap_fn) in defaults {
-        let has_trap_fn = state
-            .interner
-            .lookup(trap_fn)
-            .is_some_and(|sym| state.functions.contains(sym));
+    for (sig, default_disp) in defaults {
         let disp = match state.traps.get(osh_state::TrapTrigger::Signal(sig)) {
             Some(osh_state::TrapAction::Ignore) => SigDisp::Ignore,
             Some(osh_state::TrapAction::Run { .. }) => SigDisp::Catch,
             Some(osh_state::TrapAction::Default) | None => {
-                if has_trap_fn {
+                if state.trap_fn(sig).is_some() {
                     SigDisp::Catch
                 } else {
                     default_disp
@@ -222,7 +206,7 @@ fn restore_interactive_tty<W: OsWorld>(
         let _ = world.raw_mode_restore(Fd::STDIN, saved);
     }
     let _ = world.take_pending_signals_masked(SignalSet::from_raw(
-        (1u64 << (SIG_INT.0 as u32)) | (1u64 << (SIG_WINCH.0 as u32)),
+        (1u64 << (Signal::INT.0 as u32)) | (1u64 << (Signal::WINCH.0 as u32)),
     ));
     sync_terminal_size(state, world);
 }
@@ -413,7 +397,7 @@ compdef _my_deploy deploy
         );
         sess.state
             .jobs
-            .update_state(j2, JobState::Stopped(Signal(20)));
+            .update_state(j2, JobState::Stopped(Signal::TSTP));
 
         // `jobs -r` lists only running job [1]; `jobs -s` lists only suspended job [2];
         // `jobs -p` prints PGIDs only.
@@ -486,7 +470,7 @@ compdef _my_deploy deploy
         world.set_tty(Fd::STDIN, "/dev/pts/0");
         world.set_tty(Fd::STDERR, "/dev/pts/0");
         world.set_stdin(b"echo ok\r\x03\x04");
-        let sigusr1 = Signal(10);
+        let sigusr1 = Signal::USR1;
         world.inject_signal(sigusr1);
 
         let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
@@ -498,7 +482,7 @@ compdef _my_deploy deploy
         );
         assert!(
             sess.world.take_pending_signals().contains(sigusr1),
-            "interactive loop must not swallow non-SIGINT/SIGWINCH pending signals"
+            "interactive loop must not swallow non-Signal::INT/Signal::WINCH pending signals"
         );
     }
 

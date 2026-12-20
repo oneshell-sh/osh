@@ -528,6 +528,12 @@ impl Compiler<'_> {
             self.current_line = ln;
         }
         let res = self.compile_stmt_inner(id, stmt);
+        // In Bash these leave what their last command recorded.
+        if self.unit.dialect == osh_core::DialectId::Zsh
+            && matches!(stmt, Stmt::If { .. } | Stmt::Loop(_) | Stmt::Case { .. })
+        {
+            self.emit(Op::RecordSinglePipeStatus);
+        }
         self.current_line = prev_line;
         res
     }

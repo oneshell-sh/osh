@@ -40,6 +40,7 @@ pub mod arith;
 pub mod bytecode;
 pub mod cond;
 mod cond_regex;
+mod cwd;
 pub mod error;
 pub mod expand;
 pub mod osr;
@@ -63,6 +64,7 @@ pub use bytecode::{
     compile_hir_with_id,
 };
 pub use cond::{eval_cond, eval_file_binary, eval_file_unary, is_nameref};
+pub use cwd::logical_cwd;
 pub use error::{ControlFlow, VmError};
 pub use expand::param::label::name_element;
 pub use expand::{

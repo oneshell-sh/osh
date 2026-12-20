@@ -530,7 +530,7 @@ fn alias_fingerprint_func_job_hook_and_module_tables() {
         sh.jobs
             .update_state(j1, JobState::Done(ExitStatus::SUCCESS))
     );
-    assert!(sh.jobs.update_state(j2, JobState::Stopped(Signal(20))));
+    assert!(sh.jobs.update_state(j2, JobState::Stopped(Signal::TSTP)));
     let reaped = sh.jobs.reap_done();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].id, j1);

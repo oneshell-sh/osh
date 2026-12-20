@@ -168,8 +168,8 @@ sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
 
-    let output = Command::new("timeout")
-        .args(["15s", "python3", "-c", py_driver, OSH_BIN])
+    let output = Command::new("python3")
+        .args(["-c", py_driver, OSH_BIN])
         .arg(&zdotdir)
         .arg(&fifo_path)
         .output()

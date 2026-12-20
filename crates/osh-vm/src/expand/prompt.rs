@@ -4,6 +4,7 @@ use osh_core::SmallBytes;
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
 
+use crate::cwd::logical_cwd;
 use crate::expand::prompt_date::emit_prompt_date;
 use crate::traits::EvalHost;
 
@@ -30,7 +31,7 @@ pub fn expand_prompt_with_host<W: OsWorld>(
     let dyn_pwd = if input.contains(&b'%')
         && (input.contains(&b'~') || input.contains(&b'c') || input.contains(&b'.'))
     {
-        let cwd = resolve_cwd(state, world);
+        let cwd = logical_cwd(state, world);
         crate::expand::dyn_dir::contract_dynamic_named_dir(state, world, host, cwd.as_bytes())
     } else {
         None
@@ -101,7 +102,7 @@ fn expand_prompt_into(
                 append_host_components(host.as_bytes(), count, out);
             }
             b'd' | b'/' => {
-                let cwd = resolve_cwd(state, world);
+                let cwd = logical_cwd(state, world);
                 append_path_components(cwd.as_bytes(), num, out);
             }
             b'~' => {
@@ -127,7 +128,7 @@ fn expand_prompt_into(
                 append_path_components(bytes, Some(num.unwrap_or(1)), out);
             }
             b'C' => {
-                let cwd = resolve_cwd(state, world);
+                let cwd = logical_cwd(state, world);
                 append_path_components(cwd.as_bytes(), Some(num.unwrap_or(1)), out);
             }
             b'?' => out.extend_from_slice(state.last_status.code().to_string().as_bytes()),
@@ -474,7 +475,7 @@ fn eval_ternary_cond(
         }
         b'_' => usize::try_from(n).is_ok_and(|min| state.prompt_cmdstack.len() >= min),
         b'/' | b'd' => {
-            let cwd = resolve_cwd(state, world);
+            let cwd = logical_cwd(state, world);
             let comps = cwd
                 .as_bytes()
                 .split(|&b| b == b'/')
@@ -594,20 +595,8 @@ fn resolve_shlvl(state: &ShellState) -> i32 {
         .unwrap_or(1)
 }
 
-fn resolve_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
-    if let Ok(cwd) = world.getcwd() {
-        return SmallBytes::from_slice(cwd.as_bytes());
-    }
-    state
-        .interner
-        .lookup(b"PWD")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
-        .and_then(|slot| slot.value.as_ref())
-        .map_or_else(|| SmallBytes::from("/"), |v| v.to_scalar_bytes(b' '))
-}
-
 fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
-    let cwd = resolve_cwd(state, world);
+    let cwd = logical_cwd(state, world);
     match abbreviate_dir(state, cwd.as_bytes()) {
         Some((name, rest)) => {
             let mut out = name.as_bytes().to_vec();

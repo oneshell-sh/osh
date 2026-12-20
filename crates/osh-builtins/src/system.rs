@@ -20,7 +20,7 @@ use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{Message, ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, VmError, logical_cwd};
 
 use crate::flags::FlagParser;
 use crate::util::{get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr};
@@ -70,7 +70,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
     }
 
     let rest = fp.rest();
-    let current_pwd = current_logical_pwd(state, world);
+    let current_pwd = logical_cwd(state, world);
 
     let target = match rest.len() {
         0 => match get_var_scalar(state, b"HOME") {
@@ -129,7 +129,7 @@ fn change_directory<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let old_pwd = current_logical_pwd(state, world);
+    let old_pwd = logical_cwd(state, world);
     let mut resolved_target = target.clone();
     let chase_dots = state.extra_option("chasedots", false)
         && target.as_bytes().split(|&b| b == b'/').any(|c| c == b"..");
@@ -270,23 +270,6 @@ fn run_chpwd_hooks<W: OsWorld>(
     Ok(())
 }
 
-fn current_logical_pwd<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
-    if let Some(pwd) = get_var_scalar(state, b"PWD")
-        && pwd.as_bytes().starts_with(b"/")
-        && let Ok(pwd_nfb) = NulFreeBytes::new(pwd.as_bytes())
-        && let Ok(dot_nfb) = NulFreeBytes::new(b".")
-        && let (Ok(pm), Ok(dm)) = (world.stat(&pwd_nfb), world.stat(&dot_nfb))
-        && pm.dev == dm.dev
-        && pm.ino == dm.ino
-    {
-        return pwd;
-    }
-    world
-        .getcwd()
-        .map(|c| SmallBytes::from_slice(c.as_bytes()))
-        .unwrap_or_else(|_| SmallBytes::from("/"))
-}
-
 fn normalize_logical_path(base: &[u8], target: &[u8]) -> SmallBytes {
     let mut parts: Vec<&[u8]> = Vec::new();
     let combined: Vec<u8> = if target.starts_with(b"/") {
@@ -353,7 +336,7 @@ pub(crate) fn builtin_pwd<W: OsWorld>(
             }
         }
     } else {
-        current_logical_pwd(state, world)
+        logical_cwd(state, world)
     };
     let mut out = dir.as_bytes().to_vec();
     out.push(b'\n');
@@ -372,7 +355,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
         write_builtin_stderr(state, world, "pushd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    let cur = current_logical_pwd(state, world);
+    let cur = logical_cwd(state, world);
     let cd_opts = CdOpts {
         physical: state.extra_option("chaselinks", false),
         ..CdOpts::default()
@@ -482,7 +465,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
             _ => {}
         }
     }
-    let cur = current_logical_pwd(state, world);
+    let cur = logical_cwd(state, world);
     let home = (!long_paths)
         .then(|| get_var_scalar(state, b"HOME"))
         .flatten()

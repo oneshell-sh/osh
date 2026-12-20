@@ -458,3 +458,98 @@ bindkey '^Xq'; print -r -- ${+widgets[kept]} ${+widgets[lost]} ${+functions[kept
 zstyle -L"#,
     );
 }
+
+#[test]
+fn diff_prompt_and_pwd_keep_the_path_through_a_symbolic_link() {
+    assert_single_parity(
+        "prompt_logical_directory",
+        r#"d=$(mktemp -d); mkdir -p $d/real/sub; ln -s real $d/link; cd $d/link
+print -P '%1/ %1~ %1d'; print ${PWD:t}; cd sub; print -P '%2/'; cd -P ..; print -P '%1/'
+HOME=$d; cd $d/link/sub; print -P '%~'; rm -rf $d"#,
+    );
+}
+
+#[test]
+fn diff_trap_functions_run_for_every_signal() {
+    assert_single_parity(
+        "trap_functions",
+        r#"for s in CONT URG IO VTALRM; do
+  functions[TRAP$s]="print $s"; kill -$s $$
+done"#,
+    );
+}
+
+#[test]
+fn gap_zsh_langinfo_module() {
+    assert_single_parity(
+        "zsh_langinfo_codeset_and_keys",
+        concat!(
+            "print -r -- \"before:${+langinfo}\"\n",
+            "zmodload zsh/langinfo\n",
+            "print -r -- \"after:${+langinfo}:${+langinfo[CODESET]}:${+langinfo[NO_SUCH]}\"\n",
+            "LC_ALL=en_US.UTF-8; print -r -- \"utf8:$langinfo[CODESET]:$langinfo[DAY_1]:$langinfo[ABMON_1]\"\n",
+            "LC_ALL=C; print -r -- \"c:$langinfo[CODESET]:$langinfo[AM_STR]:$langinfo[PM_STR]\"\n",
+        ),
+    );
+}
+
+/// Zsh knows the second names only on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn diff_trap_functions_and_trap_share_the_names_of_a_signal() {
+    assert_single_parity(
+        "trap_function_aliases",
+        r#"TRAPIO() { print io $1 }; kill -IO $$
+TRAPPOLL() { print poll $1 }; kill -IO $$; print ${(ok)functions}
+trap 'print text' IO; kill -IO $$; print "[${(ok)functions}]"
+TRAPCLD() { : }; TRAPIOT() { print iot $1 }; kill -ABRT $$; print ${(ok)functions}
+trap - CHLD ABRT; print "[${(ok)functions}]""#,
+    );
+}
+
+#[test]
+fn diff_ksh_arrays_bare_name_is_one_element() {
+    assert_single_parity(
+        "ksh_arrays_bare_name",
+        r#"setopt ksharrays
+typeset -A h=(key value); a=(one three)
+print -rl -- $h "$h" ${(k)h} ${(kv)h} ${#h} ${h:-z} ${h/val/VAL} $a ${#a} ${(k)a} ${h[@]} ${(k)h[@]} ${#h[@]} ${#a[@]}
+alias -g only=alias
+for name in options aliases parameters commands; do
+  eval "x=(\$$name); print \$name \${#x[@]}; x=(\"\${(k)$name}\"); print \${#x[@]}"
+done"#,
+    );
+}
+
+/// Commands after `true|false`, each followed by a look at the statuses it left. Pipelines in blocks
+/// and functions are missing, because Zsh itself treats them differently at the top level.
+#[test]
+fn diff_pipestatus_after_each_command() {
+    for command in [
+        "true",
+        "x=1",
+        "x=$(exit 3)",
+        "[[ a = b ]]",
+        "(( 0 ))",
+        "typeset y=1",
+        "x=1 true",
+        "if true; then :; fi",
+        "if false; then :; fi",
+        "for i in 1 2; do true|false; done",
+        "for i in; do :; done",
+        "{ false; }",
+        "case a in b) false;; esac",
+        "(exit 4)",
+        "f() { return 3; }; f",
+        "! true",
+        "while false; do :; done",
+        "eval 'true|true|false'",
+        "true && false",
+        "f() { :; }",
+    ] {
+        assert_single_parity(
+            command,
+            &format!("true|false; {command}\nprint -r -- $pipestatus"),
+        );
+    }
+}

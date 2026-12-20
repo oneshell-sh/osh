@@ -88,7 +88,7 @@ pub(super) fn spawn_external_with_envp(
     if spec.cwd.is_none() && spec.pgid.is_none() {
         spawn_via_posix_spawn(spec, envp, &mut scratch.argv_ptrs, &mut scratch.envp_ptrs)
     } else {
-        spawn_via_fork_exec(spec, envp, scratch)
+        super::fork_exec::spawn_via_fork_exec(spec, envp, scratch)
     }
 }
 
@@ -517,63 +517,6 @@ pub(super) fn is_shell_text(program: &CStr) -> bool {
         .any(|&byte| byte == 0)
 }
 
-fn spawn_via_fork_exec(
-    spec: &SpawnSpec,
-    envp: &[NulFreeBytes],
-    scratch: &mut SpawnScratch,
-) -> Result<Pid, SysError> {
-    // Pre-build all raw pointer arrays and POD action records BEFORE `fork` so the child
-    // performs zero heap allocations, zero locks, and zero Rust drops between `fork` and `execve`.
-    let program_ptr = spec.program.as_c_str().as_ptr();
-    fill_cstr_ptrs_mut(&mut scratch.argv_ptrs, &spec.argv, Some(&spec.program));
-    fill_cstr_ptrs_mut(&mut scratch.envp_ptrs, envp, None);
-    let (shell_prog, shell_argv) =
-        script_shell_argv(spec, spec.program.as_c_str(), &scratch.argv_ptrs);
-    let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
-    let pgid = spec.pgid.map(|p| p.0);
-    let reset_mask = spec.reset_signals.as_raw();
-    scratch.fill_fd_actions(&spec.fd_actions);
-
-    // SAFETY: `osh` is single-threaded; child path executes only async-signal-safe syscalls.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(SysError::last_os_error("fork"));
-    }
-    if pid > 0 {
-        return Ok(Pid(pid));
-    }
-
-    // Child process: strictly async-signal-safe syscalls, zero heap allocations.
-    // SAFETY: Every pointer in `program_ptr`, `argv_ptrs`, `envp_ptrs`, `cwd_ptr`, and
-    // `actions` refers to live memory inherited across `fork` and remains valid until `execve`.
-    unsafe {
-        if let Some(pg) = pgid
-            && libc::setpgid(0, pg) != 0
-        {
-            libc::_exit(127);
-        }
-
-        apply_exec_prep(reset_mask, cwd_ptr, &scratch.fd_actions, true);
-
-        libc::execve(
-            program_ptr,
-            scratch.argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
-            scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
-        );
-        if *crate::signal::errno_ptr() == libc::ENOEXEC {
-            if is_shell_text(spec.program.as_c_str()) {
-                libc::execve(
-                    shell_prog.as_ptr(),
-                    shell_argv.as_ptr().cast::<*const libc::c_char>(),
-                    scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
-                );
-            }
-            libc::_exit(126);
-        }
-        libc::_exit(127);
-    }
-}
-
 /// Replaces the current process image with `spec` using `envp` (returns only on error).
 pub(super) fn exec_replace_with_envp(
     spec: &SpawnSpec,
@@ -591,7 +534,7 @@ pub(super) fn exec_replace_with_envp(
 
     // SAFETY: All pointer arrays remain valid until `execve` replaces the process image.
     unsafe {
-        if !apply_exec_prep(reset_mask, cwd_ptr, &scratch.fd_actions, false) {
+        if !apply_exec_prep(reset_mask, cwd_ptr, &scratch.fd_actions) {
             return Err(SysError::last_os_error("exec_prep"));
         }
         libc::execve(
@@ -612,12 +555,12 @@ pub(super) fn exec_replace_with_envp(
     }
 }
 
-/// Applies signal resets, `chdir`, and FD actions prior to `execve`.
+/// Applies signal resets, `chdir`, and FD actions prior to `execve`. Returns `false` with `errno`
+/// set by the first step that failed.
 pub(super) unsafe fn apply_exec_prep(
     mut reset_mask: u64,
     cwd_ptr: Option<*const libc::c_char>,
     actions: &[PreparedFdAction],
-    exit_on_err: bool,
 ) -> bool {
     // SAFETY: Caller guarantees `cwd_ptr` and `actions` pointers are valid NUL-terminated C strings.
     unsafe {
@@ -636,9 +579,6 @@ pub(super) unsafe fn apply_exec_prep(
         if let Some(cwd) = cwd_ptr
             && libc::chdir(cwd) != 0
         {
-            if exit_on_err {
-                libc::_exit(127);
-            }
             return false;
         }
         for action in actions {
@@ -655,9 +595,6 @@ pub(super) unsafe fn apply_exec_prep(
                             break res;
                         }
                         if *crate::signal::errno_ptr() != libc::EINTR {
-                            if exit_on_err {
-                                libc::_exit(1);
-                            }
                             return false;
                         }
                     };
@@ -667,9 +604,6 @@ pub(super) unsafe fn apply_exec_prep(
                                 break;
                             }
                             if *crate::signal::errno_ptr() != libc::EINTR {
-                                if exit_on_err {
-                                    libc::_exit(1);
-                                }
                                 return false;
                             }
                         }
@@ -680,17 +614,11 @@ pub(super) unsafe fn apply_exec_prep(
                     if from == to {
                         let cur = libc::fcntl(to, libc::F_GETFD);
                         if cur < 0 {
-                            if exit_on_err {
-                                libc::_exit(1);
-                            }
                             return false;
                         }
                         if (cur & libc::FD_CLOEXEC) != 0
                             && libc::fcntl(to, libc::F_SETFD, cur & !libc::FD_CLOEXEC) < 0
                         {
-                            if exit_on_err {
-                                libc::_exit(1);
-                            }
                             return false;
                         }
                     } else {
@@ -699,9 +627,6 @@ pub(super) unsafe fn apply_exec_prep(
                                 break;
                             }
                             if *crate::signal::errno_ptr() != libc::EINTR {
-                                if exit_on_err {
-                                    libc::_exit(1);
-                                }
                                 return false;
                             }
                         }
