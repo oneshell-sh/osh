@@ -422,3 +422,114 @@ print -r -- "${+x}:$x ${+s}:$s ${+u}:$u $sc"
         ],
     );
 }
+
+#[test]
+fn func_jit_twenty_arm_case_switch_bytes_parity() {
+    let script = r#"
+dispatch() {
+  integer r=0
+  case "$1" in
+    "") (( r = 1 )) ;;
+    a) (( r = 2 )) ;;
+    ab) (( r = 3 )) ;;
+    add) (( r = 4 )) ;;
+    sub) (( r = 5 )) ;;
+    mul) (( r = 6 )) ;;
+    div) (( r = 7 )) ;;
+    mod) (( r = 8 )) ;;
+    and) (( r = 9 )) ;;
+    xor) (( r = 10 )) ;;
+    start) (( r = 11 )) ;;
+    stop) (( r = 12 )) ;;
+    restart) (( r = 13 )) ;;
+    configure_all) (( r = 14 )) ;;
+    uninstall_all) (( r = 15 )) ;;
+    benchmark_all) (( r = 16 )) ;;
+    translate_all) (( r = 17 )) ;;
+    abcdefgh_alpha) (( r = 18 )) ;;
+    abcdefgh_bravo) (( r = 19 )) ;;
+    add) (( r = 999 )) ;;
+    fall) (( r = 20 )) ;&
+    glob_*) (( r += 30 )) ;;
+    cont_*) (( r = 40 )) ;|
+    cont_hit) (( r += 5 )) ;;
+    alpha_lit) (( r = 60 )) ;;
+    bravo_lit) (( r = 61 )) ;;
+    charlie_lit) (( r = 62 )) ;;
+    *) (( r = 70 )) ;;
+  esac
+  (( acc += r ))
+  return 0
+}
+
+integer acc=0 i=0
+keys=("" a ab add sub mul div mod and xor start stop restart configure_all uninstall_all benchmark_all translate_all abcdefgh_alpha abcdefgh_bravo fall glob_x cont_hit cont_miss alpha_lit bravo_lit charlie_lit unknown)
+integer n=${#keys}
+while (( i < 200 )); do
+  integer k=$(( (i % n) + 1 ))
+  dispatch "${keys[k]}"
+  (( i += 1 ))
+done
+print -r -- "$acc"
+"#;
+
+    let mut state = osh_state::ShellState::new(DialectId::Zsh, false);
+    let mut world = MockWorld::new();
+    let mut vm = osh_vm::ShellVm::new_lazy_jit(true);
+    vm.set_runtime_parser(|_| osh_parse_zsh::RUNTIME_PARSER);
+    let mut builtins = osh_builtins::BuiltinRegistry::new();
+    struct Host;
+    impl osh_vm::EvalHost<MockWorld> for Host {
+        fn eval_bytes(
+            &mut self,
+            _s: &mut osh_state::ShellState,
+            _w: &mut MockWorld,
+            _d: DialectId,
+            _src: &[u8],
+        ) -> Result<ExitStatus, osh_vm::VmError> {
+            Ok(ExitStatus::FAILURE)
+        }
+        fn source_file(
+            &mut self,
+            _s: &mut osh_state::ShellState,
+            _w: &mut MockWorld,
+            _p: &osh_core::SmallBytes,
+            _d: Option<DialectId>,
+            _a: &[osh_core::SmallBytes],
+        ) -> Result<ExitStatus, osh_vm::VmError> {
+            Ok(ExitStatus::FAILURE)
+        }
+        fn exec_hir_unit(
+            &mut self,
+            _s: &mut osh_state::ShellState,
+            _w: &mut MockWorld,
+            _u: &osh_hir::HirUnit,
+        ) -> Result<ExitStatus, osh_vm::VmError> {
+            Ok(ExitStatus::FAILURE)
+        }
+    }
+    let view = osh_frontend::SyntaxView::with_options(&state.syntax);
+    let units = osh_parse_zsh::parse_zsh_all(
+        script.as_bytes(),
+        osh_core::SourceId(0),
+        &view,
+        std::sync::Arc::make_mut(&mut state.interner),
+    )
+    .expect("valid zsh");
+    for u in &units {
+        let st = vm
+            .exec_hir(&mut state, &mut world, &mut builtins, &mut Host, u)
+            .expect("exec ok");
+        assert_eq!(st, ExitStatus::SUCCESS);
+    }
+    assert!(
+        vm.func_jit_compiled_count() >= 1,
+        "expected dispatch() to compile via Whole-Function JIT, got {}",
+        vm.func_jit_compiled_count()
+    );
+
+    assert_batched_parity(
+        "func_jit_twenty_arm_case_switch_bytes_parity",
+        &[("twenty_arm_case", script)],
+    );
+}

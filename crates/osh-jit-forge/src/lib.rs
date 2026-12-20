@@ -56,6 +56,7 @@ pub mod backend;
 mod div_magic;
 pub mod lower;
 mod lower_ext;
+mod lower_switch;
 mod osr_ops;
 pub mod osr_rt;
 pub mod slab;
