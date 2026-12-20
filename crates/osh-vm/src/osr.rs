@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use osh_core::ExitStatus;
-use osh_jit_forge::JitExitCode;
+use osh_jit_forge::{JitExitCode, JitOptTier};
 use osh_mir::MirFuncId;
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -278,7 +278,14 @@ impl ShellVm {
         let unit = &chunk.unit;
         let plan = analyze_loop(unit, meta.stmt_id, state)?;
         let (mir, layout) = build_loop_mir(unit, &plan, unit.dialect, settings.array_base)?;
-        let code = NativeCode::compile(self, MirFuncId(loop_id), mir, &layout.slots, settings)?;
+        let code = NativeCode::compile(
+            self,
+            MirFuncId(loop_id),
+            mir,
+            &layout.slots,
+            settings,
+            JitOptTier::FastOsr,
+        )?;
         Some(CompiledOsrLoop {
             code,
             layout,

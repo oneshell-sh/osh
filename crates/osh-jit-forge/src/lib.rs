@@ -61,6 +61,9 @@ mod osr_ops;
 pub mod osr_rt;
 pub mod slab;
 
+/// `true` when `osh-jit-forge` was compiled with the optional `opt-o2` (`forge-opt`) feature.
+pub const OPT_O2_ENABLED: bool = cfg!(feature = "opt-o2");
+
 pub use abi::{
     CompiledJitEntry, JitBackend, JitCompileError, JitExecCtx, JitExitCode, JitOptTier,
     RT_ARRAY_COMMIT_SYMBOL, RT_ARRAY_GET_INT_SYMBOL, RT_ARRAY_GET_SYMBOL, RT_ARRAY_SET_SYMBOL,
@@ -76,6 +79,8 @@ pub use osr_rt::{
 };
 pub use slab::JitSlab;
 
+#[cfg(all(test, not(miri)))]
+mod abi_guard_tests;
 #[cfg(all(test, not(miri)))]
 mod determinism_tests;
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use osh_core::{ExitStatus, SmallBytes};
-use osh_jit_forge::JitExitCode;
+use osh_jit_forge::{JitExitCode, JitOptTier};
 use osh_mir::MirFuncId;
 use osh_state::{FunctionEntry, ShellState};
 use osh_sys::OsWorld;
@@ -21,6 +21,17 @@ use crate::vm::{ExecCtx, ShellVm};
 
 /// Number of calls before attempting lazy Whole-Function Tier-2 Forge JIT compilation.
 pub(crate) const FUNC_JIT_THRESHOLD: u32 = 16;
+
+/// Selects `JitOptTier::Optimizing` for hot whole functions when `osh-jit-forge/opt-o2` is enabled,
+/// keeping `JitOptTier::FastOsr` otherwise.
+#[inline]
+const fn func_opt_tier() -> JitOptTier {
+    if osh_jit_forge::OPT_O2_ENABLED {
+        JitOptTier::Optimizing
+    } else {
+        JitOptTier::FastOsr
+    }
+}
 
 /// Consecutive speculative fallback deopts before marking a function ineligible.
 const MAX_DEOPT_STREAK: u32 = 64;
@@ -148,7 +159,7 @@ impl ShellVm {
         let (mir, layout) = build_func_mir(hir, &plan, entry.name, hir.dialect, array_base)?;
         let id = MirFuncId(entry.id as u32);
         Some(CompiledJitFunc {
-            code: NativeCode::compile(self, id, mir, &layout, settings)?,
+            code: NativeCode::compile(self, id, mir, &layout, settings, func_opt_tier())?,
             layout,
             deopt_streak: AtomicU32::new(0),
         })
