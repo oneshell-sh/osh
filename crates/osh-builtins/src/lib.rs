@@ -87,7 +87,7 @@ mod tests {
     use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
     use osh_hir::HirUnit;
     use osh_state::{ShellState, TrapAction, TrapTrigger, Value};
-    use osh_sys::{MockWorld, OsWorld};
+    use osh_sys::{FdIo, FsOps, MockWorld};
     use osh_vm::{BuiltinDispatcher, EvalHost, NoopEvalHost, VmError};
 
     use super::*;

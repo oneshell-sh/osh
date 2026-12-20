@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use osh::ShellSession;
 use osh_core::{DialectId, ExitStatus, Fd};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FdIo, MockWorld};
 use osh_vm::PipeTraceEvent;
 
 use super::{TraceWorld, check_spec};

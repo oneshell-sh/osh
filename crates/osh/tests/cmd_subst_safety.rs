@@ -25,7 +25,7 @@ use osh_core::{DialectId, ExitStatus, Fd};
 use osh_core::{NulFreeBytes, Signal};
 #[cfg(target_os = "linux")]
 use osh_sys::{FdAction, SigDisp, SignalSet, SpawnSpec, UnixWorld, WaitOpts};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FdIo, MockWorld, ProcessOps, SignalOps};
 
 #[cfg(target_os = "linux")]
 use common::run_cmd;

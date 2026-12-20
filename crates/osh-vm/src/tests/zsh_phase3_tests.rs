@@ -12,7 +12,7 @@ use osh_hir::{
     WordExpr, WordId, WordPart,
 };
 use osh_state::{AutoloadSpec, ShellState, Value, VarFlags};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FsOps, MockWorld, OsWorld};
 use smallvec::smallvec;
 
 use crate::arith::{ArithVal, eval_math_func};

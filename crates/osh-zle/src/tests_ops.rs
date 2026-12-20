@@ -4,8 +4,9 @@
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, OpenFlags,
+    PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError,
+    TtyOps, WaitOpts, WaitStatus,
 };
 
 use crate::{CompletionItem, ReadLineResult, ZleEditor, ZleHost};
@@ -557,97 +558,59 @@ struct FlakyRestoreWorld {
     restore_attempts: usize,
 }
 
-impl OsWorld for FlakyRestoreWorld {
-    fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
-        self.inner.pipe_cloexec()
+macro_rules! fwd {
+    ($(fn $n:ident(&mut self $(, $a:ident: $t:ty)*) -> $r:ty;)*) => {
+        $(fn $n(&mut self $(, $a: $t)*) -> $r { self.inner.$n($($a),*) })*
+    };
+    ($(fn $n:ident(&self $(, $a:ident: $t:ty)*) -> $r:ty;)*) => {
+        $(fn $n(&self $(, $a: $t)*) -> $r { self.inner.$n($($a),*) })*
+    };
+}
+impl FdIo for FlakyRestoreWorld {
+    fwd! {
+        fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError>;
+        fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError>;
+        fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError>;
+        fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError>;
+        fn close_fd(&mut self, fd: Fd) -> Result<(), SysError>;
+        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
+        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
     }
-    fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
-        self.inner.dup_high_cloexec(fd, min_fd)
+    fwd! { fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>; }
+}
+impl ProcessOps for FlakyRestoreWorld {
+    fwd! {
+        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
+        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
+        fn exit_subshell(&mut self, status: ExitStatus) -> !;
+        fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError>;
+        fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
+        fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError>;
     }
-    fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
-        self.inner.open_fd(p, f, m)
+}
+impl SignalOps for FlakyRestoreWorld {
+    fwd! {
+        fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError>;
+        fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError>;
+        fn take_pending_signals(&mut self) -> SignalSet;
+        fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
     }
-    fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
-        self.inner.dup2(from, to)
+    fwd! { fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64; }
+}
+impl FsOps for FlakyRestoreWorld {
+    fwd! {
+        fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
+        fn umask(&mut self, mask: Option<u32>) -> u32;
     }
-    fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
-        self.inner.close_fd(fd)
+    fwd! {
+        fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
+        fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
+        fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
+        fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;
     }
-    fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
-        self.inner.read_fd(fd, buf)
-    }
-    fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
-        self.inner.write_fd(fd, buf)
-    }
-    fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
-        self.inner.spawn_external(spec)
-    }
-    fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
-        self.inner.fork_subshell()
-    }
-    fn exit_subshell(&mut self, status: ExitStatus) -> ! {
-        self.inner.exit_subshell(status)
-    }
-    fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
-        self.inner.wait_pid(pid, opts)
-    }
-    fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
-        self.inner.send_signal(target, sig)
-    }
-    fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError> {
-        self.inner.set_signal_disposition(sig, disp)
-    }
-    fn take_pending_signals(&mut self) -> SignalSet {
-        self.inner.take_pending_signals()
-    }
-    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
-        self.inner.take_pending_signals_masked(mask)
-    }
-    fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64 {
-        self.inner.pending_signals_atomic()
-    }
-    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
-        self.inner.spawn_multio_tee(input, outputs)
-    }
-    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
-        self.inner.spawn_multio_cat(inputs, output)
-    }
-    fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
-        self.inner.getcwd()
-    }
-    fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
-        self.inner.chdir(path)
-    }
-    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
-        self.inner.fstat_fd(fd)
-    }
-    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
-        self.inner.ftruncate_fd(fd, len)
-    }
-    fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        self.inner.stat(path)
-    }
-    fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        self.inner.lstat(path)
-    }
-    fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
-        self.inner.read_dir(path)
-    }
-    fn pid(&self) -> Pid {
-        self.inner.pid()
-    }
-    fn umask(&mut self, mask: Option<u32>) -> u32 {
-        self.inner.umask(mask)
-    }
-    fn isatty(&self, fd: Fd) -> bool {
-        self.inner.isatty(fd)
-    }
-    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
-        self.inner.term_size(fd)
-    }
-    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
-        self.inner.raw_mode_enter(fd)
-    }
+}
+impl TtyOps for FlakyRestoreWorld {
     fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
         self.restore_attempts += 1;
         if self.fail_restores_remaining > 0 {
@@ -659,9 +622,17 @@ impl OsWorld for FlakyRestoreWorld {
         }
         self.inner.raw_mode_restore(fd, saved)
     }
-    fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
-        self.inner.poll_readable(fds, timeout_ms)
+    fwd! {
+        fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>;
+        fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError>;
     }
+    fwd! {
+        fn isatty(&self, fd: Fd) -> bool;
+        fn term_size(&self, fd: Fd) -> Option<(u16, u16)>;
+    }
+}
+impl HostInfo for FlakyRestoreWorld {
+    fwd! { fn pid(&self) -> Pid; }
 }
 
 struct NoopHost;

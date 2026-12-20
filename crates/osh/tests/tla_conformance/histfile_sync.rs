@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use osh::{HistDiskKind, HistTraceEvent, ShellSession};
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 use osh_sys::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, OpenFlags,
+    PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError,
+    TtyOps, WaitOpts, WaitStatus,
 };
 
 struct SharedHistInner {
@@ -93,7 +94,7 @@ macro_rules! fwd_ref {
     };
 }
 
-impl OsWorld for SharedHistWorld {
+impl FdIo for SharedHistWorld {
     fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
         let mut g = self.0.borrow_mut();
         g.active_session = self.2;
@@ -104,7 +105,7 @@ impl OsWorld for SharedHistWorld {
             && g.read_faults_left > 0
         {
             g.read_faults_left -= 1;
-            return Err(SysError::new(13, "open"));
+            return Err(SysError::permission_denied("open"));
         }
         g.mock.open_fd(p, f, m)
     }
@@ -119,49 +120,71 @@ impl OsWorld for SharedHistWorld {
         Ok(n)
     }
 
-    fn pending_signals_atomic(&self) -> &AtomicU64 {
-        // Not used by `HistFileTracker` paths; return a static zero atomic.
-        static ZERO: AtomicU64 = AtomicU64::new(0);
-        &ZERO
-    }
-
     fwd_mut! {
         fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
         fn close_fd(&mut self, fd: Fd) -> Result<(), SysError>;
         fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError>;
         fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError>;
         fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError>;
+        fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError>;
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
+    }
+    fwd_ref! {
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
+    }
+}
+impl ProcessOps for SharedHistWorld {
+    fwd_mut! {
         fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
         fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
         fn exit_subshell(&mut self, status: ExitStatus) -> !;
         fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError>;
+        fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
+        fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError>;
+    }
+}
+impl SignalOps for SharedHistWorld {
+    fn pending_signals_atomic(&self) -> &AtomicU64 {
+        // Not used by `HistFileTracker` paths; return a static zero atomic.
+        static ZERO: AtomicU64 = AtomicU64::new(0);
+        &ZERO
+    }
+    fwd_mut! {
         fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError>;
         fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError>;
         fn take_pending_signals(&mut self) -> SignalSet;
         fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
-        fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
-        fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError>;
+    }
+}
+impl FsOps for SharedHistWorld {
+    fwd_mut! {
         fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
         fn umask(&mut self, mask: Option<u32>) -> u32;
+    }
+    fwd_ref! {
+        fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
+        fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
+        fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
+        fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;
+    }
+}
+impl TtyOps for SharedHistWorld {
+    fwd_mut! {
         fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError>;
         fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError>;
         fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>;
         fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError>;
         fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError>;
-        fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError>;
-        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
     }
-
     fwd_ref! {
-        fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
-        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
-        fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
-        fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
-        fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;
-        fn pid(&self) -> Pid;
         fn isatty(&self, fd: Fd) -> bool;
         fn term_size(&self, fd: Fd) -> Option<(u16, u16)>;
         fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError>;
+    }
+}
+impl HostInfo for SharedHistWorld {
+    fwd_ref! {
+        fn pid(&self) -> Pid;
     }
 }
 

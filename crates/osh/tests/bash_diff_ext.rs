@@ -13,7 +13,7 @@ use osh::DialectHost;
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{ShellState, TrapAction, TrapTrigger};
-use osh_sys::{ForkOutcome, OsWorld, UnixWorld, WaitOpts, WaitStatus};
+use osh_sys::{FdIo, ForkOutcome, FsOps, ProcessOps, UnixWorld, WaitOpts, WaitStatus};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
 const BASH_BIN: &str = if cfg!(target_os = "macos") {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use osh_core::{DialectId, ExitStatus, Fd, Signal, SmallBytes};
 use osh_state::ShellState;
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FdIo, MockWorld, SignalOps};
 use osh_zle::{ReadLineResult, ZleEditor, ZleTraceEvent};
 
 use super::{TestZleHost, check_spec};

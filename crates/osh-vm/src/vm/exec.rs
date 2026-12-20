@@ -597,7 +597,10 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (is_builtin, direct_handler) =
         match ctx.builtins.resolve_builtin(argv[0].as_bytes(), dialect) {
             crate::traits::BuiltinLookup::Found(h) => (true, Some(h)),
-            crate::traits::BuiltinLookup::NotFound => (false, None),
+            crate::traits::BuiltinLookup::NotFound => (
+                dialect == DialectId::Bash && ctx.world.has_loaded_builtin(argv[0].as_bytes()),
+                None,
+            ),
             crate::traits::BuiltinLookup::Fallback => {
                 (ctx.builtins.is_builtin(argv[0].as_bytes(), dialect), None)
             }

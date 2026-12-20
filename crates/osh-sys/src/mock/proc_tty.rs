@@ -300,7 +300,7 @@ impl MockWorld {
     }
 
     pub(super) fn relay_fds(&mut self, inputs: &[Fd], outputs: &[Fd]) -> Result<Pid, SysError> {
-        use crate::types::{OsWorld, WaitStatus};
+        use crate::types::{FdIo, WaitStatus};
         use osh_core::ExitStatus;
         let mut buf = [0u8; 4096];
         for &in_fd in inputs {

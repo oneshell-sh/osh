@@ -8,8 +8,9 @@ use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes}
 use osh_hir::{AssignScope, HirUnit};
 use osh_state::{ShellState, Value};
 use osh_sys::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, UnixWorld, WaitOpts, WaitStatus,
+    DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, OpenFlags,
+    PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError,
+    TtyOps, UnixWorld, WaitOpts, WaitStatus,
 };
 use osh_vm::{EvalHost, NoopEvalHost, VmError};
 
@@ -47,7 +48,7 @@ impl FaultZptyWorld {
     }
 }
 
-impl OsWorld for FaultZptyWorld {
+impl FdIo for FaultZptyWorld {
     fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
         let (r, w) = self.inner.pipe_cloexec()?;
         self.last_sync_w = Some(w);
@@ -81,6 +82,15 @@ impl OsWorld for FaultZptyWorld {
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
         self.inner.write_fd(fd, buf)
     }
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        self.inner.fstat_fd(fd)
+    }
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.inner.ftruncate_fd(fd, len)
+    }
+}
+
+impl ProcessOps for FaultZptyWorld {
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
         self.inner.spawn_external(spec)
     }
@@ -105,6 +115,15 @@ impl OsWorld for FaultZptyWorld {
         }
         self.inner.wait_pid(pid, opts)
     }
+    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.inner.spawn_multio_tee(input, outputs)
+    }
+    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.inner.spawn_multio_cat(inputs, output)
+    }
+}
+
+impl SignalOps for FaultZptyWorld {
     fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
         self.sent_signals.push((target, sig));
         self.inner.send_signal(target, sig)
@@ -121,23 +140,14 @@ impl OsWorld for FaultZptyWorld {
     fn pending_signals_atomic(&self) -> &AtomicU64 {
         self.inner.pending_signals_atomic()
     }
-    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
-        self.inner.spawn_multio_tee(input, outputs)
-    }
-    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
-        self.inner.spawn_multio_cat(inputs, output)
-    }
+}
+
+impl FsOps for FaultZptyWorld {
     fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
         self.inner.getcwd()
     }
     fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
         self.inner.chdir(path)
-    }
-    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
-        self.inner.fstat_fd(fd)
-    }
-    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
-        self.inner.ftruncate_fd(fd, len)
     }
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         self.inner.stat(path)
@@ -148,12 +158,12 @@ impl OsWorld for FaultZptyWorld {
     fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
         self.inner.read_dir(path)
     }
-    fn pid(&self) -> Pid {
-        self.inner.pid()
-    }
     fn umask(&mut self, mask: Option<u32>) -> u32 {
         self.inner.umask(mask)
     }
+}
+
+impl TtyOps for FaultZptyWorld {
     fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
         self.inner.raw_mode_enter(fd)
     }
@@ -168,6 +178,12 @@ impl OsWorld for FaultZptyWorld {
     }
     fn setup_pty_child(&mut self, _slave_fd: Fd) -> Result<(), SysError> {
         Ok(())
+    }
+}
+
+impl HostInfo for FaultZptyWorld {
+    fn pid(&self) -> Pid {
+        self.inner.pid()
     }
 }
 
@@ -189,7 +205,7 @@ fn zpty_test_reaps_child_and_delete_does_not_signal_reaped_pid() {
     // First wait returns EINTR (4), retry observes Exited(7).
     world
         .wait_script
-        .push_back(Err(SysError::new(4, "waitpid")));
+        .push_back(Err(SysError::interrupted("waitpid")));
     world
         .wait_script
         .push_back(Ok(WaitStatus::Exited(ExitStatus(7))));
@@ -242,7 +258,7 @@ fn zpty_spawn_handshake_and_fork_failures_clean_up_fds_and_reap_child() {
     assert_eq!(world.inner.is_fd_cloexec(Fd::new(10).expect("fd 10")), None);
 
     // 2. fork_subshell failure cleans up master, slave, and sync pipe FDs.
-    world.fork_err = Some(SysError::new(11, "fork"));
+    world.fork_err = Some(SysError::would_block("fork"));
     let st = builtin_zpty(&sb(&["nofork", "cat"]), &mut state, &mut world, &mut host)
         .expect("zpty fork failure");
     assert_eq!(st, ExitStatus::FAILURE);

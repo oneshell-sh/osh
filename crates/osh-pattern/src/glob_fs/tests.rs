@@ -3,8 +3,9 @@ use std::sync::atomic::AtomicU64;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
 use osh_sys::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, OpenFlags,
+    PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError,
+    TtyOps, WaitOpts, WaitStatus,
 };
 
 use super::{GlobFsOpts, expand_pathname_glob};
@@ -40,7 +41,7 @@ impl CountingWorld {
     }
 }
 
-impl OsWorld for CountingWorld {
+impl FdIo for CountingWorld {
     fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
         self.inner.pipe_cloexec()
     }
@@ -62,6 +63,15 @@ impl OsWorld for CountingWorld {
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
         self.inner.write_fd(fd, buf)
     }
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        self.inner.fstat_fd(fd)
+    }
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.inner.ftruncate_fd(fd, len)
+    }
+}
+
+impl ProcessOps for CountingWorld {
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
         self.inner.spawn_external(spec)
     }
@@ -74,6 +84,15 @@ impl OsWorld for CountingWorld {
     fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
         self.inner.wait_pid(pid, opts)
     }
+    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.inner.spawn_multio_tee(input, outputs)
+    }
+    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.inner.spawn_multio_cat(inputs, output)
+    }
+}
+
+impl SignalOps for CountingWorld {
     fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
         self.inner.send_signal(target, sig)
     }
@@ -89,23 +108,14 @@ impl OsWorld for CountingWorld {
     fn pending_signals_atomic(&self) -> &AtomicU64 {
         self.inner.pending_signals_atomic()
     }
-    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
-        self.inner.spawn_multio_tee(input, outputs)
-    }
-    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
-        self.inner.spawn_multio_cat(inputs, output)
-    }
+}
+
+impl FsOps for CountingWorld {
     fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
         self.inner.getcwd()
     }
     fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
         self.inner.chdir(path)
-    }
-    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
-        self.inner.fstat_fd(fd)
-    }
-    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
-        self.inner.ftruncate_fd(fd, len)
     }
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         self.stats.borrow_mut().push(path.as_bytes().to_vec());
@@ -119,12 +129,12 @@ impl OsWorld for CountingWorld {
         self.read_dirs.borrow_mut().push(path.as_bytes().to_vec());
         self.inner.read_dir(path)
     }
-    fn pid(&self) -> Pid {
-        self.inner.pid()
-    }
     fn umask(&mut self, mask: Option<u32>) -> u32 {
         self.inner.umask(mask)
     }
+}
+
+impl TtyOps for CountingWorld {
     fn isatty(&self, fd: Fd) -> bool {
         self.inner.isatty(fd)
     }
@@ -139,6 +149,12 @@ impl OsWorld for CountingWorld {
     }
     fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
         self.inner.poll_readable(fds, timeout_ms)
+    }
+}
+
+impl HostInfo for CountingWorld {
+    fn pid(&self) -> Pid {
+        self.inner.pid()
     }
 }
 

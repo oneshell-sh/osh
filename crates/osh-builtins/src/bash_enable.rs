@@ -7,7 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::registry::{BuiltinRegistry, is_builtin_for_dialect};
+use crate::registry::{BuiltinRegistry, is_builtin_for_dialect, is_builtin_for_world};
 use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr};
 
 /// Bash `enable [-adnps] [-f filename] [name ...]`.
@@ -47,7 +47,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
         }
         let mut status = ExitStatus::SUCCESS;
         for name in rest {
-            match osh_sys::load_dynamic_builtin(filename, name.as_bytes()) {
+            match world.load_dynamic_builtin(filename, name.as_bytes()) {
                 Ok(()) => {
                     state.disabled_builtins.remove(name.as_bytes());
                 }
@@ -64,9 +64,9 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
         let mut status = ExitStatus::SUCCESS;
         for name in rest {
             let bytes = name.as_bytes();
-            if osh_sys::unload_dynamic_builtin(bytes) {
+            if world.unload_dynamic_builtin(bytes) {
                 state.disabled_builtins.remove(bytes);
-            } else if is_builtin_for_dialect(bytes, DialectId::Bash) {
+            } else if is_builtin_for_world(bytes, DialectId::Bash, world) {
                 write_builtin_stderr(
                     state,
                     world,
@@ -93,7 +93,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
             .map(|name| name.to_vec())
             .collect();
         if !special_only {
-            for dyn_name in osh_sys::loaded_builtin_names() {
+            for dyn_name in world.loaded_builtin_names() {
                 if !names.iter().any(|n| n == &dyn_name) {
                     names.push(dyn_name);
                 }
@@ -116,7 +116,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     for name in rest {
         let bytes = name.as_bytes();
-        if !is_builtin_for_dialect(bytes, DialectId::Bash) {
+        if !is_builtin_for_world(bytes, DialectId::Bash, world) {
             write_builtin_stderr(
                 state,
                 world,
@@ -143,7 +143,7 @@ pub(crate) fn run_loaded_builtin<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let raw_args: Vec<&[u8]> = args.iter().map(SmallBytes::as_bytes).collect();
-    match osh_sys::call_loaded_builtin(name, &raw_args) {
+    match world.call_loaded_builtin(name, &raw_args) {
         Ok(rc) => Ok(ExitStatus(rc)),
         Err(msg) => {
             write_builtin_stderr(state, world, &String::from_utf8_lossy(name), &msg);

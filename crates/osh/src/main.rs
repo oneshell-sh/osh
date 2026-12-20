@@ -8,7 +8,7 @@ use std::process;
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
 use osh_state::{CommandSource, EmulationMode, HotOptions, ShellState};
-use osh_sys::{OsWorld, UnixWorld, os_environ_count, visit_os_environ};
+use osh_sys::{FsOps, TtyOps, UnixWorld, os_environ_count, visit_os_environ};
 
 #[derive(Copy, Clone)]
 enum RcStage {

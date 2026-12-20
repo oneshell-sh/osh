@@ -11,7 +11,7 @@ use osh_vm::{EvalHost, LaunchError, VmError};
 
 use crate::bash_lookup::{builtin_bash_type, describe_commands};
 use crate::flags::FlagParser;
-use crate::registry::{dispatch_builtin, is_builtin_for_dialect};
+use crate::registry::{dispatch_builtin, is_builtin_for_world};
 use crate::util::{
     quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd,
     write_builtin_stderr,
@@ -74,7 +74,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
     let cmd = rest[0].as_bytes();
     if (state.policy.dialect != DialectId::Zsh
         || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
-        && is_builtin_for_dialect(cmd, state.policy.dialect)
+        && is_builtin_for_world(cmd, state.policy.dialect, world)
     {
         if cmd == b"." || cmd == b"source" {
             return crate::control::run_source_nonfatal(
@@ -141,7 +141,7 @@ fn describe_command_v<W: OsWorld>(
         } else {
             format!("{ns}\n")
         }
-    } else if is_builtin_for_dialect(name, state.policy.dialect)
+    } else if is_builtin_for_world(name, state.policy.dialect, world)
         && state.modules.is_builtin_enabled(name)
         && crate::zmodload_features::is_catalog_builtin_enabled(state, name)
         && !state.disabled_builtins.contains(name)
@@ -192,7 +192,7 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     {
         return Ok(ExitStatus::FAILURE);
     }
-    if !is_builtin_for_dialect(name.as_bytes(), state.policy.dialect)
+    if !is_builtin_for_world(name.as_bytes(), state.policy.dialect, world)
         || !state.modules.is_builtin_enabled(name.as_bytes())
         || !crate::zmodload_features::is_catalog_builtin_enabled(state, name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
@@ -518,7 +518,7 @@ fn run_whence<W: OsWorld>(
                 }
             }
 
-            if is_builtin_for_dialect(raw, state.policy.dialect)
+            if is_builtin_for_world(raw, state.policy.dialect, world)
                 && state.modules.is_builtin_enabled(raw)
                 && crate::zmodload_features::is_catalog_builtin_enabled(state, raw)
                 && !state.disabled_builtins.contains(raw)

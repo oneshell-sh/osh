@@ -8,7 +8,7 @@ use osh_hir::{
     Subscript, WordExpr, WordId, WordPart,
 };
 use osh_state::{ShellState, Value};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FdIo, MockWorld};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 use std::sync::Arc;

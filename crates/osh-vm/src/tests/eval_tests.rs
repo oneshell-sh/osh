@@ -7,7 +7,7 @@ use osh_hir::{
     TildePrefix, TrimSide, WordExpr, WordPart, ZshModifier,
 };
 use osh_state::{ShellState, Value, VarFlags};
-use osh_sys::{MockWorld, OpenFlags, OsWorld};
+use osh_sys::{FdIo, FsOps, MockWorld, OpenFlags};
 use smallvec::smallvec;
 
 use crate::tests::{TestBuiltins, flags, lit_word, simple_words, span};

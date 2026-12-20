@@ -105,7 +105,7 @@ impl<W: OsWorld> ShellSession<W> {
                         write_stderr_all(&mut self.world, &line);
                     }
                 }
-                Err(err) if self.state.interactive && err.errno() == 5 => {
+                Err(err) if self.state.interactive && err.is_io_error() => {
                     if !pending.is_empty() {
                         let _ = self.exec_stdin_unit(&pending);
                     }

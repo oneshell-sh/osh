@@ -373,7 +373,7 @@ fn clear_cloexec_raw(fd: libc::c_int) -> Result<(), SysError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ForkOutcome, OsWorld, UnixWorld, WaitOpts, WaitStatus};
+    use crate::{FdIo, ForkOutcome, ProcessOps, UnixWorld, WaitOpts, WaitStatus};
     use osh_core::ExitStatus;
 
     #[test]

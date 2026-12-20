@@ -13,7 +13,7 @@
 
 use osh_core::{DialectId, Fd, NulFreeBytes};
 use osh_state::{PrivateFdKind, ShellState};
-use osh_sys::{MockWorld, OpenFlags, OsWorld};
+use osh_sys::{FdIo, MockWorld, OpenFlags};
 use osh_vm::{SavedFdFrame, check_user_fd, close_private_handle, promote_private_fd};
 
 fn open_set_json(world: &MockWorld) -> String {

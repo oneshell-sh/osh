@@ -4,7 +4,7 @@
 use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::{AssignScope, HirUnit};
 use osh_state::{ShellState, Value, WidgetKind};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FsOps, MockWorld};
 use osh_vm::{BuiltinDispatcher, EvalHost, NoopEvalHost, VmError};
 
 use crate::BuiltinRegistry;

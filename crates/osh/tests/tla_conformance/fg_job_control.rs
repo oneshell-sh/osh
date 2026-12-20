@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use osh::ShellSession;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_state::{JobState, ShellState};
-use osh_sys::{OpenFlags, OsWorld, WaitStatus};
+use osh_sys::{FdIo, OpenFlags, TtyOps, WaitStatus};
 use osh_vm::FgJobTraceEvent;
 use osh_zle::{ReadLineResult, ZleEditor, ZleTraceEvent};
 

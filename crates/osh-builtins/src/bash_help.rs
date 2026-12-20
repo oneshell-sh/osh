@@ -561,7 +561,7 @@ pub(crate) fn builtin_help<W: OsWorld>(
     let rest = fp.rest();
     if rest.is_empty() {
         if let Err(err) = show_help_list(state, world) {
-            if matches!(err, VmError::Sys(ref s) if s.errno() == crate::util::ERRNO_EBADF) {
+            if matches!(err, VmError::Sys(ref s) if s.is_bad_fd()) {
                 return Ok(ExitStatus::SUCCESS);
             }
             return Err(err);
