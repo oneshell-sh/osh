@@ -1,98 +1,29 @@
-# Unified Shell (`osh`) architecture: Zsh-first, multi-layer IR, Forge JIT
+# Unified Shell (`osh`) architecture
 
-`osh` is a greenfield Rust shell engineered from first principles to deliver complete Zsh functionality for daily local use while beating C `zsh` by multiples across pure-shell execution, parameter expansion, plugin hooks, and startup latency. Its four-layer compiler pipeline uses `0xtlt/forge` (`forge-ir`, `forge-opt`, `forge-codegen`, `forge-x86_64` / `forge-aarch64`) as the Tier-2 native JIT backend behind a clean `JitBackend` trait, while keeping the semantic HIR and `SemanticsPolicy` dialect-neutral so POSIX `sh` and Bash share one VM with Zsh. The dialects still differ at run time: `osh-vm` and `osh-builtins` branch on `policy.dialect` where no policy field names the difference. Fish has no parser, and the CLI rejects it.
+`osh` is a single-threaded Rust shell targeting Zsh 5.9+ as its primary dialect, with Bash 5.3 and POSIX `sh` sharing the same HIR, runtime state, VM, and Forge JIT pipeline. Fish is not supported and has no parser or stub variants.
 
-For exact Rust types across all four IR layers, read [ir-spec.md](ir-spec.md). For the Zsh-first phased buildout and performance gates, read [roadmap.md](roadmap.md).
-
-## Empirical grounding
-
-### 1. Audit of `MenkeTechnologies/zshrs` (`v0.13.88`, commit `bb2311bb6`)
-
-- **Monolithic build and stack bloat.** 1,041 `.rs` files (1,107,991 LOC total; 754,130 LOC in root `src/`), 7.28 GB rustc LTO RSS, 38.8 MB binary, and `-Wl,-stack_size,0x10000000` (256 MB macOS stack hack). Top files exceed 21k to 35k LOC (`subst.rs`, `builtin.rs`, `fusevm_bridge.rs`, `params.rs`, `compile_zsh.rs`).
-- **Stringly-typed words and PUA tokens.** `ZshSimple::words` stores raw `Vec<String>` containing Unicode Private Use Area markers (`U+E184..U+E1A2`) ported from C Zsh metafied bytes, forcing secondary re-parsing in `compile_zsh.rs` and runtime fallback to `BUILTIN_EXPAND_TEXT`.
-- **Generic stack VM bottleneck.** `compile_zsh.rs` emits `Op::CallBuiltin` at 329 sites across 342 builtin IDs (201 custom) with 20+ `thread_local!` carrier cells. Dynamic stack arity prevents Cranelift register-native lowering, blocking JIT on basic loops.
-- **Global mutable state and unsafe sprawl.** 2,184 `unsafe` occurrences, 1,674 `static` items, 162 `thread_local!` blocks, crate-wide `#![allow(clippy::all)]`, manual 30-table `SubshellSnapshot`, and a `FORK_SERIAL` mutex plus `SignalGuardedAlloc` caused by multi-threaded `multios` and daemon threads.
-
-### 2. Local A/B baseline (`zsh 5.9.2` vs `zshrs 0.13.88`) and Forge JIT prototype measurements
-
-All numbers below were measured on the target 16-core Linux x86-64 host (`rust-forge` v0.2.1, Rust 1.100.1). The throwaway Forge in-process JIT prototype lives at `scratch/forge-jit-proto/` and links `forge-ir`, `forge-opt`, `forge-codegen`, and `forge-x86_64` directly (`0xtlt/forge` v0.2.2, zero LLVM, zero `rustc` dependency).
-
-| Workload | `/usr/bin/zsh 5.9.2` | `zshrs 0.13.88` | Forge JIT prototype (measured) | `osh` release target |
-| :--- | ---: | ---: | ---: | :--- |
-| Empty startup (`-fc ':'` / `--noop`) | 0.740 to 0.900 ms | 2.94 ms (38.8 MB) | **0.633 ms** (8.9 MB stripped) | <= 0.80 ms (lazy init, zero JIT/ZLE pages touched) |
-| External spawn (50x `/bin/true`) | 26.97 ms (`clone`) | 22.74 ms (`clone3`) | not measured in proto | <= 21.0 ms (`posix_spawn` / `vfork` + `PATH` cache) |
-| 10,000x arith loop (`(( i += 1 ))`) | 3.50 ms (`3,500 us`) | 14.51 ms (no JIT) | **compile 170 us (`O0+fast`) / 214 us (`O2`), exec 2.25 us** (with volatile signal poll) | <= 0.40 ms cold / <= 0.05 ms warm (>8x faster than C `zsh`) |
-| 5,000x param trim (`${s#foo}/${x%_baz}`) | 5.59 ms (`5,590 us`) | 48.16 ms | **compile 177 us (`O2`), exec 5.71 us** (JIT calling `extern "C"` Rust trim helper) | <= 1.00 ms cold / <= 0.25 ms warm (>5x faster than C `zsh`) |
-| 200x highlight lookup (`_zsh_highlight_main__type`) | 9.47 ms | 24.64 ms | not measured in proto | <= 3.00 ms (>3x faster than C `zsh`) |
-| Local `~/.zshrc` (`-ic 'exit'`) | 108.9 ms cold / 298.8 ms no-TTY | 822.2 ms cold / 251.3 ms warm | not measured in proto | <= 75 ms cold / <= 60 ms warm |
-
-**Prototype verification boundaries.** The Forge prototype proved three load-bearing facts: (1) linking `forge-ir` + `forge-opt` + `forge-codegen` + `forge-x86_64` produces an 8.9 MB stripped binary whose `--noop` startup (0.633 ms) beats `/usr/bin/zsh -fc ':'` (0.740 ms) via OS demand paging; (2) Forge compiles a real loop with volatile safepoint checks to 63 bytes of x86-64 machine code in ~170 to 214 microseconds; and (3) a 70-line `mmap` RW-to-RX `JitSlab` resolves `X86GotPcRel32` and `X86CallPc32` relocations to host `extern "C"` Rust runtime functions cleanly. The prototype did not yet measure full Zsh parsing, dynamic scope lookups, deoptimization frame reconstruction, or AArch64 (`forge-aarch64`).
-
-## Four-layer IR and multi-tier execution pipeline
-
-Shell code has two opposite latency regimes. One-shot commands and startup scripts need sub-millisecond parse and execution with minimal memory pages touched. Hot loops, prompt hooks, completion functions, and syntax-highlighting widgets run hundreds to tens of thousands of times and benefit massively from SSA optimization and native code generation. `osh` separates these concerns into four explicit IR and execution layers.
-
-```mermaid
-flowchart TD
-    Src["Source Bytes (Zsh primary; POSIX/Bash via DialectFrontend)"] --> Driver["Command-Unit Driver"]
-    State["ShellState (scopes, policy, aliases, functions, traps, jobs, ZLE)"] -. "project SyntaxView" .-> Driver
-    Driver --> L0["Layer 0: DialectFrontend (osh-parse-zsh, osh-parse-bash)"]
-    L0 <--> HD["Parser-local HereDocQueue"]
-    L0 --> L1["Layer 1: Shell HIR (osh-hir: arena-backed typed semantic IR)"]
-    L1 -- "compile_hir" --> BC["Layer 3A: Tier-1 Bytecode VM (osh-vm)"]
-    L1 -- "hot loop (>=32) or hot fn (>=16): osh-vm/src/osr" --> L2["Layer 2: Shell MIR (osh-mir: SSA CFG + opt passes)"]
-    L2 --> JIT["Layer 3B: Tier-2 Forge JIT (osh-jit-forge)"]
-    JIT --> FIR["forge-ir -> forge-opt -> forge-x86_64 / forge-aarch64"]
-    FIR --> Slab["JitSlab (mmap RW->RX + GOT/call veneers)"]
-    Slab -- "DeoptReason (signal / epoch / type change)" --> BC
-    Slab -- "extern C leaf helpers" --> RT["Runtime leaf ops (trim, assoc, param flags, call)"]
-    BC <--> State
-    RT <--> State
-    BC --> Sys["osh-sys::OsWorld (UnixWorld | MockWorld)"]
-    Sys --> OS["OS Kernel (posix_spawn, single-threaded fork, pipes, self-pipe signals)"]
-```
-
-### Why four layers are necessary and sufficient
-
-1. **Layer 1 (`osh-hir`, Arena Semantic Tree):** Preserves exact shell structure (`WordExpr`, `ParamExpand`, Zsh flags and modifiers, `Redir`, `TryAlways`, `Multios`, source `Span`s) with zero PUA markers. It serves diagnostics, `typeset -f` / `functions` introspection, `xtrace`, and dialect neutrality (`emulate -L sh` plus future Bash/Fish frontends).
-2. **Layer 2 (`osh-mir`, typed SSA IR for the JIT):** `osh-vm/src/osr` lowers hot loops and functions from HIR into basic blocks with block parameters, which match the SSA form of `forge-ir`. `optimize_mir` then specializes patterns, folds constants, hoists and removes `scope_epoch` guards, forwards known facts and numbers values. Cold code never reaches this layer.
-3. **Layer 3A (`osh-vm`, Tier-1 bytecode VM):** `compile_hir` turns HIR into bytecode in one pass. The operations are statement-sized, such as `ExecSimple(StmtId)`, and expand words by walking HIR. The VM uses heap `CallFrame`s and a static PC-range `UnwindTable`, and it handles every construct.
-4. **Layer 3B (`osh-jit-forge`, Tier-2 native JIT via `0xtlt/forge`):** Runs on hot loop backedges (32) and hot functions (16 calls). It lowers MIR into `forge_ir::Module`, compiles it via `forge-x86_64` or `forge-aarch64`, and loads it into an in-process `JitSlab`. `forge-opt` runs only with the `opt-o2` feature, which is off by default. A pending signal, a stale `scope_epoch`, an integer overflow or an unexpected type returns a `DeoptReason`, and the VM resumes at the matching `Safepoint`.
-
-The two tiers implement shell semantics separately. A change to how the VM evaluates arithmetic, conditions, assignments or expansions also needs a check of `osh-vm/src/osr`. The `osr_*_parity` and `jit_*` tests compare both tiers.
-
-### Zsh runtime completeness and daily-use boundary
-
-- **Zero-copy `SmallBytes` (`24 bytes`):** Stores strings up to 22 bytes inline with zero heap allocation and spills longer strings to `ArcSlice { arc: Arc<[u8]>, start: u32, len: u32 }`. Prefix/suffix trimming (`${s#foo}`, `${x%_baz}`) and Zsh array/string slicing (`${s[2,5]}`) on heap strings adjust `start` and `len` with zero allocation and zero `memcpy`. Supports embedded NUL bytes (`NulPolicy::Allow`).
-- **Lazy initialization for sub-ms startup:** Builtin lookup tables live in static `.rodata` (`phf` or sorted binary-search slices). Special Zsh parameters (`$commands`, `$functions`, `$builtins`, `$aliases`, `$options`, `$widgets`, `$parameters`, `$EPOCHREALTIME`) materialize lazily on first read. `osh-zle` and the completion runtime initialize only when `interactive == true`.
-- **Single-threaded core, fork safety, and `multios`:** Zero background threads exist in the shell process. External simple commands take the `posix_spawn` / `vfork` fast path with pre-validated `NulFreeBytes` and a `PATH` lookup cache. Subshells, pipelines, and Zsh `multios` (`tee`/`cat` relays) use deadlock-free single-threaded `fork()`. The sole `static` item in the workspace is the async-signal-safe `AtomicU64` bitmask and self-pipe FD in `osh-sys`.
-- **Interactive ZLE and standard modules:** `osh-zle` exposes Zsh's real widget contract (`zle -N`, `bindkey`, `BUFFER`, `LBUFFER`, `RBUFFER`, `CURSOR`, `region_highlight`, `zle-line-init`, `zle-line-pre-redraw`, `zle-keymap-select`) and `osh-builtins` exposes `compdef`, `compadd`, `compset`, `zstyle`, `$compstate`, `$words`, and `$CURRENT` so real local `~/.zshrc` plugins (`p10k`, `starship`, `atuin`, `zsh-syntax-highlighting`, `zsh-autosuggestions`, `fzf-tab`) run natively. Core `zmodload` modules (`zsh/parameter`, `zsh/zle`, `zsh/datetime`, `zsh/stat`, `zsh/system`, `zsh/regex`, `zsh/mathfunc`, `zsh/terminfo`, `zsh/zutil`, `zsh/computil`) ship as lazy built-in Rust modules.
+For exact core data shapes and IR contracts, read [ir-spec.md](ir-spec.md). For historical buildout phases, read [roadmap.md](roadmap.md).
 
 ## Workspace layout and acyclic dependency DAG
 
-Every crate except `osh-sys` and `osh-jit-forge` enforces `#![forbid(unsafe_code)]`. `osh-sys` encapsulates POSIX syscalls and the self-pipe signal handler. `osh-jit-forge` encapsulates the `mmap` RW-to-RX `JitSlab` loader and `extern "C"` function entry trampolines. Source files target under 500 LOC and cap at 750 LOC excluding imports and pure data definitions.
+The workspace contains 11 crates (505 non-test `.rs` files, 194,285 non-test LOC as of PR-10). Every crate except `osh-sys` and `osh-jit` enforces `#![forbid(unsafe_code)]`, and `scripts/check-structure.sh` enforces zero `unsafe` outside those two crates, a 750-line file cap, and zero `.unwrap()` calls in non-test production code.
 
 ```text
 osh/
-├── Cargo.toml                 # Workspace manifest, shared lints, pinned 0xtlt/forge git SHA
+├── Cargo.toml             # Workspace manifest, shared lints, pinned 0xtlt/forge rev
 └── crates/
-    ├── osh-core/              # SmallBytes (inline + ArcSlice), Symbol, Interner, NulFreeBytes, Fd, Span, DialectId, SemanticsPolicy
-    ├── osh-sys/               # Unsafe boundary #1: OsWorld, UnixWorld, MockWorld, SignalBridge
-    ├── osh-hir/               # Layer 1: Arena-backed HirUnit, WordExpr, ParamExpand, Redir, verifier
-    ├── osh-pattern/           # CompiledPattern fast paths, Zsh EXTENDED_GLOB + qualifiers, POSIX/Bash glob, regex
-    ├── osh-mir/               # Layer 2: SSA Shell MIR for the JIT, optimization passes, MIR verifier
-    ├── osh-state/             # Value, ScopeStack (dense slots + scope_epoch), FuncTable, AliasTable, TrapTable, ShellState
-    ├── osh-jit-forge/         # Unsafe boundary #2: JitBackend trait and its Forge implementation, JitSlab
-    ├── osh-vm/                # Layer 3A: Bytecode compiler + VM, UnwindTable, expander, HIR-to-MIR lowering for the JIT
-    ├── osh-frontend/          # DialectFrontend trait, SourceCursor, SyntaxView, AliasExpander, HereDocQueue
-    ├── osh-parse-zsh/         # Layer 0 (primary): Zsh + POSIX/ksh emulation lexer, parser, HIR lowerer
-    ├── osh-builtins/          # Zsh builtins + lazy standard zmodload modules + POSIX/emulate builtins over EvalHost
-    ├── osh-zle/               # Interactive ZLE line editor, widgets, keymaps, region_highlight (lazy on -i)
-    ├── osh-parse-bash/        # Layer 0: Bash and POSIX sh lexer, parser, HIR lowerer
-    └── osh/                   # Thin CLI binary and embeddable Shell composition root
+    ├── osh-core/          # SmallBytes (24B), Symbol, Interner, NulFreeBytes, Fd, DialectId, ShellOptions (40B), BashQuoter
+    ├── osh-sys/           # Unsafe boundary #1: 6-trait OsWorld, SysErrorKind, UnixWorld, MockWorld, SignalBridge, pure-Rust TZif/POSIX TZ, per-session LoadedBuiltins
+    ├── osh-hir/           # Arena-backed HirUnit, WordExpr, ParamExpand, Redir, verifier, rkyv lazy archive
+    ├── osh-pattern/       # Unified glob compiler + matcher (including (#b)/(#m) captures), FsOps pathname glob, ERE (regex) + PCRE (fancy-regex) facade and RegexCache
+    ├── osh-parse/         # Unified Bourne-family parser (shared lexer/grammar/cond/alias/diag + zsh/ and bash/ frontends)
+    ├── osh-state/         # CoreState, SessionState (HistFileTracker, lazy Option<Box<ZleState/CompletionState>>), RngState, ScopeStack, shared runtime primitives (cwd, fd_ops, file_test, job_ops, launch_error, diag)
+    ├── osh-jit/           # Unsafe boundary #2: HIR->compact SSA OSR analyzer, 6 opt passes, Forge lowering, page-sealed CodeArena, raw-pointer OsrBridge
+    ├── osh-vm/            # Tier-1 bytecode compiler + VM, VmScratch, expander, arith/cond/redir, EvalHost & BuiltinDispatcher seams, OSR entry/deopt glue
+    ├── osh-builtins/      # Zsh/POSIX/Bash builtins + lazy zmodload modules over EvalHost and osh-state
+    ├── osh-zle/           # Interactive ZLE line editor, widgets, keymaps, vi mode, RAII-guarded engine loan (lazy on -i)
+    └── osh/               # Thin CLI (main.rs 41L + cli.rs 579L), startup.rs, ShellSession, bc-v1/zwc disk cache, ZleHost
 ```
-
-A new dialect needs a Layer 0 crate that depends on `osh-frontend` and `osh-hir`, its own `SemanticsPolicy` and `SyntaxOptions`, and a review of every `policy.dialect` branch in `osh-state`, `osh-vm` and `osh-builtins`. Give a difference that several places need a policy field instead of another branch.
 
 ```mermaid
 flowchart BT
@@ -102,86 +33,106 @@ flowchart BT
     pat["osh-pattern"] --> core
     pat --> hir
     pat --> sys
-    mir["osh-mir"] --> core
-    mir --> hir
+    parse["osh-parse"] --> core
+    parse --> hir
     state["osh-state"] --> core
     state --> hir
-    fe["osh-frontend"] --> core
-    fe --> hir
-
-    pzsh["osh-parse-zsh"] --> fe
-    pbash["osh-parse-bash"] --> fe
-
-    jit["osh-jit-forge (unsafe #2)"] --> core
-    jit --> mir
-
+    state --> pat
+    state --> sys
+    jit["osh-jit (unsafe #2)"] --> core
+    jit --> hir
+    jit --> pat
+    jit --> state
     vm["osh-vm"] --> core
+    vm --> sys
     vm --> hir
-    vm --> mir
-    vm --> jit
     vm --> pat
     vm --> state
-    vm --> sys
-
+    vm --> jit
     bi["osh-builtins"] --> core
+    bi --> sys
     bi --> hir
+    bi --> pat
     bi --> state
     bi --> vm
-    bi --> sys
-    bi --> pat
-
     zle["osh-zle"] --> core
-    zle --> state
     zle --> sys
-
-    bin["osh (CLI + composition root)"] --> vm
-    bin --> jit
-    bin --> bi
-    bin --> pzsh
-    bin --> pbash
-    bin --> zle
+    zle --> state
+    bin["osh (session + thin CLI)"] --> core
     bin --> sys
+    bin --> hir
+    bin --> jit
+    bin --> state
+    bin --> parse
+    bin --> vm
+    bin --> bi
+    bin --> zle
 ```
 
-### Cycle-breaking seams
+### Boundary choices
 
-1. **VM and JIT:** `osh-jit-forge` defines `JitBackend` and implements it. `osh-vm` depends on that crate directly, so the trait does not hide the JIT from the VM. `--no-jit` turns it off at run time.
-2. **Builtins calling frontends and VM (`eval`, `source`, `autoload`):** `osh-vm` defines `EvalHost` and `BuiltinDispatcher`. `osh-builtins` depends on those traits rather than `osh-parse-zsh`.
-3. **Runtime state affecting lexing (aliases, `setopt`):** Frontends receive a read-only `SyntaxView<'_>` between top-level commands instead of importing `osh-state`.
+- **Dual-tier execution over HIR.** Cold code never builds SSA. Tier 1 (`osh-vm/src/bytecode.rs`) compiles `HirUnit` directly into statement-sized bytecode and interprets words, arithmetic, and conditions over heap `CallFrame`s. Hot loops (backedge count >= 32) and hot functions (call count >= 16) enter `osh-jit`, which analyzes `HirUnit` into a private compact SSA IR, runs 6 shell optimization passes (constant fold, DCE, epoch guard hoisting, dominator fact propagation, GVN, pure LICM), lowers directly to `forge-ir` (`forge-opt` is not linked), and emits native machine code via `forge-x86_64` or `forge-aarch64`.
+- **Single pattern and regex owner.** `osh-pattern` owns `regex` and `fancy-regex` exclusively. Neither `osh-vm` nor `osh-builtins` links a regex crate directly. `osh-pattern` supports Zsh `(#b)`/`(#m)` captures natively, `REMATCH_PCRE` runs on `fancy-regex`, and `osh-jit` delegates non-literal globs to `osh-pattern`.
+- **Capability-split OS boundary.** `OsWorld` is a blanket supertrait over 6 focused traits (`FdIo`, `ProcessOps`, `SignalOps`, `FsOps`, `TtyOps`, `HostInfo`). `SysError::kind()` exposes `SysErrorKind`, keeping raw OS errno constants inside `osh-sys`.
+- **Lifecycle-split shell state.** `ShellState` separates `CoreState` (subshell-CoW variables, options, aliases, functions, traps, `path_table`, `RngState`), `SessionState` (jobs, directory stack, history, `HistFileTracker`, lazy `Option<Box<ZleState>>` and `Option<Box<CompletionState>>`, `RegexCache`, `PcreSpec`), and `VmScratch` (per-VM transient scratch on `ShellVm`).
+- **On-disk `rkyv` bytecode cache (`OSHB` v8).** `osh/src/bc_cache.rs` caches file-backed scripts >= 2,048 bytes and 2-hit admitted `eval` batches using `rkyv` 0.8 lazy archives. `osh-vm/build.rs` hashes `osh-core` archived types, `osh-hir`, and `osh-vm/src/bytecode*` into `BYTECODE_SCHEMA_HASH`; `osh/build.rs` hashes `osh-parse/src` and locked `rkyv` version into `OSH_PARSER_SCHEMA_HASH`, isolating parser edits from VM rebuilds.
 
-## Functional Requirements to Design Parameters (FR to DP) matrix
+### `rkyv` cache decision (measured A/B on `~/.zshrc`)
 
-| ID | Functional Requirement | Design Parameter |
+Measured on `target/forge/release/osh` (`12,006,408` bytes, 2 warmups + 15 runs p50):
+
+| Arm | p50 | Notes |
+| :--- | ---: | :--- |
+| Warm `rkyv` cache (`bc-v1`, 34 files, 2.06 MB) | **89.447 ms** | 11.317 ms faster than no cache |
+| No disk cache (`OSH_NO_CACHE=1`) | 100.764 ms | Pure `osh-parse` + Tier-1 compile |
+| Cold `rkyv` cache (fresh `XDG_CACHE_HOME`/run) | 110.529 ms | Pays parse + atomic cache write |
+| `/usr/bin/zsh -ic exit` | 103.943 ms | Host reference (max 694.297 ms) |
+
+`rkyv` is kept because the warm cache saves >11 ms on real `~/.zshrc` startup and backs `zcompile` `.zwc` bundles required by upstream `A09zwc.ztst`.
+
+### Process-global statics inventory
+
+Zero `thread_local!` items exist in the workspace. The remaining non-test statics are:
+
+- `osh-sys/src/signal.rs`: `PENDING_MASK` (`AtomicU64`) and `WAKE_WRITE_FD` (`AtomicI32`) for the async-signal-safe self-pipe.
+- `osh-sys/src/unix/dl.rs`: `STRMATCH_CB` (`AtomicPtr<()>`) and `KEEP_STRMATCH` (C ABI callback required by dynamically loaded Bash `.so` plugins).
+- `osh-sys/src/unix/environ.rs`: `extern "C" { static environ }`.
+- Monotonic ID counters: `NEXT_FD_GEN`, `NEXT_PROC_SUB_ID` (`osh-state`), `NEXT_CHUNK_ID`, `TEMP_FILE_SEQ` (`osh-vm`).
+- Read-only `OnceLock` tables/caches and empty sentinels: `BASH_HIST_EXPANDER`, `TERM_CACHE` (`osh-builtins`), `PROFILES`, `BUILTINS`, `DEFAULTS` (`osh-state`), `EXE` (`osh-vm`), `NO_FLAGS` (`osh-hir`), `EMPTY` (`osh-parse`).
+
+## Memory and concurrency invariants
+
+- **Single-threaded shell core.** No background threads run in the shell process. External commands use `posix_spawn` or `clone(CLONE_VM | CLONE_VFORK)` with a guard-paged spawn stack; pipelines and `multios` fork single-threaded child processes.
+- **Page-sealed JIT `CodeArena`.** On Linux, page 0 (shared GOT and helper veneers) is permanently `PROT_READ | PROT_EXEC`, and untouched tail pages start `PROT_NONE`. Each function publish aligns `entry_off` to the OS page boundary, transitions only fresh untouched pages `PROT_NONE -> RW -> RX`, and never remaps a page holding published code back to writable.
+- **Raw-pointer `OsrBridge` slots.** `OsrBridge` stores `owned_slots_ptr: *mut SmallBytes` and `owned_slots_len: usize` derived once before crossing into native code so inline `FastSlice` pointers into sibling slots stay sound under both Tree Borrows and Stacked Borrows.
+- **Formal verification.** Seven TLA+ specifications (`HistFileSync`, `FgJobControl`, `OsrDeoptBridge`, `ZleFdWatchFairness`, `PipeAboveStdio`, `FdTableLifecycle`, `JitCodeArenaLifecycle`) with 20 negative-control mutants run via `everystate`. All 7 verify live Rust execution traces via zero-cost optional observers or live state projection (`scripts/check-formal.sh --full`).
+
+## Functional requirements to design parameters matrix
+
+| ID | Requirement | Primary crate(s) |
 | :--- | :--- | :--- |
-| FR1 | Binary-safe, zero-copy strings, interned symbols, and PUA-free semantic IR | DP1: `osh-core` (`SmallBytes`/`ArcSlice`, `Symbol`) + `osh-hir` arena |
-| FR2 | Fast `posix_spawn`, deadlock-free single-threaded `fork`/`multios`, safe signals, fast tests | DP2: `osh-sys` (`OsWorld`, `UnixWorld`, `MockWorld`, self-pipe `SignalBridge`) |
-| FR3 | Precompiled literal trim fast paths and full Zsh extended glob + qualifiers | DP3: `osh-pattern` (`CompiledPattern` + `FsOps` globbing) |
-| FR4 | Shell-specific SSA optimization of hot code (epoch guard hoisting, constant folding, value numbering) | DP4: `osh-mir` (SSA CFG + passes) |
-| FR5 | Instantiable Zsh/multi-dialect state with dense O(1) variable slots and `scope_epoch` | DP5: `osh-state` (`Value`, `ScopeStack`, `FuncTable`, lazy special params) |
-| FR6 | Tier-2 native machine code generation with sub-ms compile and zero LLVM bloat | DP6: `osh-jit-forge` (`forge-ir` + `forge-opt` + `forge-x86_64`/`aarch64` + `JitSlab`) |
-| FR7 | Full Zsh syntax + parse-time aliases/options + future multi-shell extensibility | DP7: `osh-frontend` (`SyntaxView`, `HereDocQueue`) + `osh-parse-zsh` + `osh-parse-bash` |
-| FR8 | Stack-safe Tier-1 execution, OSR/deopt handoff, builtins, `zmodload`, and lazy ZLE/compsys | DP8: `osh-vm` + `osh-builtins` + `osh-zle` + `osh` composition root |
+| FR1 | Binary-safe zero-copy strings, IDs, unified options | `osh-core` |
+| FR2 | Capability-split POSIX syscalls, signals, TZif, mock world | `osh-sys` |
+| FR3 | Arena semantic HIR and lazy `rkyv` body archives | `osh-hir` |
+| FR4 | Globs with `(#b)`/`(#m)` captures, ERE, PCRE, `RegexCache` | `osh-pattern` |
+| FR5 | Zsh, Bash, and POSIX parsing with parse diagnostics | `osh-parse` |
+| FR6 | Lifecycle-split state, scopes, `HistFileTracker`, shared runtime ops | `osh-state` |
+| FR7 | OSR analysis, compact SSA opt, Forge JIT, page-sealed arena | `osh-jit` |
+| FR8 | Tier-1 bytecode VM, word expansion, builtins, `zmodload` | `osh-vm`, `osh-builtins` |
+| FR9 | Lazy interactive line editor and RAII widget callbacks | `osh-zle` |
+| FR10 | Session composition, `bc-v1`/`.zwc` cache, thin CLI | `osh` |
 
-| FR \ DP | DP1 | DP2 | DP3 | DP4 | DP5 | DP6 | DP7 | DP8 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **FR1** | **X** | | | | | | | |
-| **FR2** | X | **X** | | | | | | |
-| **FR3** | X | X | **X** | | | | | |
-| **FR4** | X | | | **X** | | | | X |
-| **FR5** | X | | | | **X** | | | |
-| **FR6** | X | | | X | X | **X** | | X |
-| **FR7** | X | | | | X | | **X** | X |
-| **FR8** | X | X | X | X | X | X | X | **X** |
+| FR \ DP | core | sys | hir | pattern | parse | state | jit | vm/builtins | zle | osh |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **FR1** | **X** | | | | | | | | | |
+| **FR2** | X | **X** | | | | | | | | |
+| **FR3** | X | | **X** | | | | | | | |
+| **FR4** | X | X | X | **X** | | | | | | |
+| **FR5** | X | | X | | **X** | | | | | |
+| **FR6** | X | X | X | X | | **X** | | | | |
+| **FR7** | X | | X | X | | X | **X** | | | |
+| **FR8** | X | X | X | X | | X | X | **X** | | |
+| **FR9** | X | X | | | | X | | | **X** | |
+| **FR10** | X | X | X | X | X | X | X | X | X | **X** |
 
-The matrix is not triangular, in two places:
-
-- **FR4 and FR6 need DP8.** `osh-vm/src/osr` decides which HIR is safe to compile and lowers it to MIR, while FR8 runs the result through DP6. A change to VM semantics and a change to the JIT therefore need each other.
-- **FR7 needs DP5 and DP8.** A dialect changes run-time behavior through `policy.dialect` branches in the state, the VM and the builtins, not only through its parser.
-
-## Rejected alternatives
-
-- **Cranelift or LLVM as the Tier-2 backend:** LLVM links >50 MB of C++ libraries and takes tens of milliseconds per JIT compile, violating our sub-ms cold startup and low-latency OSR goals. Cranelift works, but `0xtlt/forge` is pure Rust, compiles cleanly in 14 seconds under `rust-forge`, adds only ~8.9 MB total stripped binary size with 0.633 ms `--noop` startup, includes aggressive scalar/loop passes (`forge-opt`), and compiles hot shell loops in ~170 to 214 microseconds. Wrapping Forge behind `JitBackend` isolates us from `0xtlt/forge` v0.2.x API churn while keeping Cranelift as a trivial drop-in fallback if needed.
-- **Skipping `osh-mir` and lowering HIR directly to `forge-ir`:** `forge-ir` is a low-level machine-scalar SSA IR with no knowledge of `scope_epoch`, `SH_WORD_SPLIT` or `CompiledPattern`. Without `osh-mir`, those rules would leak into code generation.
-- **Compiling bytecode from MIR:** Cold commands would pay for SSA construction that they never use. Tier 1 compiles straight from HIR instead, at the cost of keeping two lowerings in agreement.
-- **Bytecode-only VM without Tier-2 native JIT:** A register bytecode VM can match or slightly beat C `zsh` on tight loops, but cannot achieve 10x+ speedups on hot numeric loops, string-processing loops, or 200x syntax-highlighting hook loops where hardware register allocation and native branch/compare codegen dominate.
-- **Multi-threaded shell core or C Zsh porting:** Porting C Zsh line-by-line (as `zshrs` did) locks in global mutable state, PUA byte metafication, and `FORK_SERIAL` races. Designing cleanly in Rust from first principles avoids all of them.
+The crate dependency matrix is strictly lower triangular. Two known runtime seams remain inside `osh-vm`/`osh-builtins` (documented for future narrowing): `EvalHost` keeps 10 methods because `BuiltinHandler` receives `&mut dyn EvalHost<W>` rather than a VM handle, and `osh-builtins` retains 7 non-seam `osh_vm::` imports (`StoreAttr`, `store_text`, `element_text`, `expand_prompt_with_host`, `report_arith_error`, `run_trap_text`, `verify_bytecode_bundle_header`).
