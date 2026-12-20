@@ -1,5 +1,7 @@
 //! Unix/POSIX [`OsWorld`] implementation backed by direct `libc` syscalls.
 
+#[cfg(target_os = "linux")]
+mod clone_spawn;
 mod dirfd;
 mod environ;
 mod spawn;
@@ -26,8 +28,7 @@ const GETCWD_MAX_CAP: usize = 1 << 20;
 #[derive(Debug, Default)]
 pub struct UnixWorld {
     signals: SignalBridge,
-    argv_ptrs: Vec<*mut libc::c_char>,
-    envp_ptrs: Vec<*mut libc::c_char>,
+    spawn_scratch: spawn::SpawnScratch,
     read_bufs: crate::read_buf::SeekableReadBufCache,
 }
 
@@ -38,8 +39,7 @@ impl UnixWorld {
     pub const fn new() -> Self {
         Self {
             signals: SignalBridge::new(),
-            argv_ptrs: Vec::new(),
-            envp_ptrs: Vec::new(),
+            spawn_scratch: spawn::SpawnScratch::new(),
             read_bufs: crate::read_buf::SeekableReadBufCache::new(),
         }
     }
@@ -271,7 +271,7 @@ impl OsWorld for UnixWorld {
 
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+        spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.spawn_scratch, &self.signals)
     }
 
     fn spawn_external_with_envp(
@@ -280,7 +280,7 @@ impl OsWorld for UnixWorld {
         envp: &[NulFreeBytes],
     ) -> Result<Pid, SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::spawn_external_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+        spawn::spawn_external_with_envp(spec, envp, &mut self.spawn_scratch, &self.signals)
     }
 
     fn exec_replace_with_envp(
@@ -289,7 +289,7 @@ impl OsWorld for UnixWorld {
         envp: &[NulFreeBytes],
     ) -> Result<(), SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::exec_replace_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+        spawn::exec_replace_with_envp(spec, envp, &mut self.spawn_scratch)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {

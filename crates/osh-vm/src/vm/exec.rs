@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
-use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
+use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::zsh_ext::ModuleFeatureKind;
-use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
+use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger};
 use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 
 use crate::arith::builtin_may_mutate_export_flags;
@@ -277,19 +277,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         .sym_underscore
         .get_or_insert_with(|| ctx.state.intern_str("_"));
     let last_arg = argv.last().cloned().unwrap_or_default();
-    if let Ok(Some(rem)) = ctx.state.scopes.try_set_plain_scalar(
-        sym_underscore,
-        last_arg,
-        AssignScope::Global,
-        &ctx.state.policy,
-    ) {
-        let _ = ctx.state.scopes.set_var(
-            sym_underscore,
-            Value::Scalar(rem),
-            AssignScope::Global,
-            &ctx.state.policy,
-        );
-    }
+    ctx.state
+        .scopes
+        .set_global_underscore(sym_underscore, last_arg, &ctx.state.policy);
 
     let is_posix_special = (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
         || argv[0].as_bytes() == b"times")

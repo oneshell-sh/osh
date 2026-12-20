@@ -3,13 +3,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use osh_core::{
-    ArrayBase, DialectId, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes,
-    Symbol, SyntaxOptions,
+    ArrayBase, DialectId, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
+    SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hot_options::HotOptions;
+use crate::scope_frame::CachedEnvp;
 pub use crate::scope_frame::ScopeFrame;
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
 use crate::tables::{FunctionEntry, TrapTable};
@@ -185,7 +186,7 @@ pub struct ScopeStack {
     func_frame_depth: u32,
     global_positional: Vec<SmallBytes>,
     pub(crate) export_epoch: u64,
-    pub(crate) cached_envp: Option<(u64, Arc<[NulFreeBytes]>)>,
+    pub(crate) cached_envp: Option<CachedEnvp>,
     pub(crate) frame_storage_pool: Vec<RecycledFrameStorage>,
     /// Mirrors Zsh `ALL_EXPORT` (`set -a` / `setopt allexport`) for O(1) assignment checks.
     pub allexport: bool,

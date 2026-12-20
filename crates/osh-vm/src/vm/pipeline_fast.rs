@@ -1,8 +1,8 @@
 //! Zero-fork `posix_spawn` fast path for multi-stage external command pipelines.
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
-use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirKind, Stmt, StmtId};
-use osh_state::{HotOptions, TrapTrigger, Value};
+use osh_hir::{HirUnit, OpenMode, RedirFd, RedirKind, Stmt, StmtId};
+use osh_state::{HotOptions, TrapTrigger};
 use osh_sys::{FdAction, OpenFlags, OsWorld};
 
 use crate::error::VmError;
@@ -208,12 +208,9 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
             .vm
             .sym_underscore
             .get_or_insert_with(|| ctx.state.intern_str("_"));
-        let _ = ctx.state.scopes.set_var(
-            sym_underscore,
-            Value::Scalar(arg),
-            AssignScope::Global,
-            &ctx.state.policy,
-        );
+        ctx.state
+            .scopes
+            .set_global_underscore(sym_underscore, arg, &ctx.state.policy);
     }
 
     let statuses = match fg.as_mut() {

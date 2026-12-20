@@ -7,24 +7,88 @@ use std::ptr;
 
 use osh_core::{Fd, NulFreeBytes, Pid};
 
+use crate::signal::SignalBridge;
 use crate::types::{FdAction, SignalSet, SpawnSpec, SysError};
 use crate::unix::raw_errno;
 
 const MULTIO_BUF_SIZE: usize = 8192;
 
-/// Spawns an external process using `posix_spawn` when no `cwd` or `pgid` change is requested
-/// (applying `fd_actions` and `reset_signals` natively via `posix_spawnattr_setsigdefault`),
-/// otherwise falling back to an async-signal-safe `fork` + `execve` sequence.
+/// Reusable parent-side scratch buffers for spawning external processes.
+#[derive(Debug, Default)]
+pub(super) struct SpawnScratch {
+    pub(super) argv_ptrs: Vec<*mut libc::c_char>,
+    pub(super) envp_ptrs: Vec<*mut libc::c_char>,
+    pub(super) fd_actions: Vec<PreparedFdAction>,
+    #[cfg(target_os = "linux")]
+    pub(super) stack: Option<super::clone_spawn::ReusableSpawnStack>,
+}
+
+impl SpawnScratch {
+    #[inline]
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            argv_ptrs: Vec::new(),
+            envp_ptrs: Vec::new(),
+            fd_actions: Vec::new(),
+            #[cfg(target_os = "linux")]
+            stack: None,
+        }
+    }
+
+    pub(super) fn fill_fd_actions(&mut self, actions: &[FdAction]) {
+        self.fd_actions.clear();
+        if self.fd_actions.capacity() < actions.len() {
+            self.fd_actions
+                .reserve(actions.len() - self.fd_actions.capacity());
+        }
+        for a in actions {
+            self.fd_actions.push(match a {
+                FdAction::Open {
+                    fd,
+                    path,
+                    flags,
+                    mode,
+                } => PreparedFdAction::Open {
+                    fd: fd.as_raw(),
+                    path: path.as_c_str().as_ptr(),
+                    oflags: flags.to_libc_flags(),
+                    mode: *mode as libc::c_uint,
+                },
+                FdAction::Dup2 { from, to } => PreparedFdAction::Dup2 {
+                    from: from.as_raw(),
+                    to: to.as_raw(),
+                },
+                FdAction::Close(fd) => PreparedFdAction::Close(fd.as_raw()),
+            });
+        }
+    }
+}
+
+/// Spawns an external process using Linux reusable-stack `clone(CLONE_VM | CLONE_VFORK)` when
+/// available, otherwise `posix_spawn` or async-signal-safe `fork` + `execve`.
 pub(super) fn spawn_external_with_envp(
     spec: &SpawnSpec,
     envp: &[NulFreeBytes],
-    argv_ptrs: &mut Vec<*mut libc::c_char>,
-    envp_ptrs: &mut Vec<*mut libc::c_char>,
+    scratch: &mut SpawnScratch,
+    signals: &SignalBridge,
 ) -> Result<Pid, SysError> {
+    #[cfg(target_os = "linux")]
+    {
+        let caught_mask = signals.caught_mask();
+        match super::clone_spawn::try_spawn_via_clone(spec, envp, scratch, caught_mask) {
+            super::clone_spawn::CloneSpawnResult::Spawned(pid) => return Ok(pid),
+            super::clone_spawn::CloneSpawnResult::Failed(err) => return Err(err),
+            super::clone_spawn::CloneSpawnResult::Unsupported => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = signals;
+
     if spec.cwd.is_none() && spec.pgid.is_none() {
-        spawn_via_posix_spawn(spec, envp, argv_ptrs, envp_ptrs)
+        spawn_via_posix_spawn(spec, envp, &mut scratch.argv_ptrs, &mut scratch.envp_ptrs)
     } else {
-        spawn_via_fork_exec(spec, envp, argv_ptrs, envp_ptrs)
+        spawn_via_fork_exec(spec, envp, scratch)
     }
 }
 
@@ -308,7 +372,8 @@ impl Drop for SpawnAttr {
 }
 
 /// Pre-validated POD FD action allocated before `fork` so the child performs zero allocations.
-enum PreparedFdAction {
+#[derive(Debug)]
+pub(super) enum PreparedFdAction {
     Open {
         fd: libc::c_int,
         path: *const libc::c_char,
@@ -322,7 +387,7 @@ enum PreparedFdAction {
     Close(libc::c_int),
 }
 
-fn fill_cstr_ptrs_mut(
+pub(super) fn fill_cstr_ptrs_mut(
     ptrs: &mut Vec<*mut libc::c_char>,
     items: &[NulFreeBytes],
     fallback: Option<&NulFreeBytes>,
@@ -405,7 +470,7 @@ fn spawn_via_posix_spawn(
 const SCRIPT_SHELL: &CStr = c"/bin/sh";
 
 /// The executable and arguments that run `program` when it lacks a `#!` line.
-fn script_shell_argv<'a>(
+pub(super) fn script_shell_argv<'a>(
     spec: &'a SpawnSpec,
     program: &'a CStr,
     argv: &[*mut libc::c_char],
@@ -430,7 +495,7 @@ fn script_shell_argv<'a>(
 
 /// Whether a file that the kernel does not recognize can be a shell script: its first line must
 /// not have a NUL byte. Makes only async-signal-safe calls.
-fn is_shell_text(program: &CStr) -> bool {
+pub(super) fn is_shell_text(program: &CStr) -> bool {
     let mut head = [0u8; 128];
     // SAFETY: `program` is NUL-terminated, `head` is valid storage, and the descriptor is closed
     // before it can be used for anything else.
@@ -455,40 +520,19 @@ fn is_shell_text(program: &CStr) -> bool {
 fn spawn_via_fork_exec(
     spec: &SpawnSpec,
     envp: &[NulFreeBytes],
-    argv_ptrs: &mut Vec<*mut libc::c_char>,
-    envp_ptrs: &mut Vec<*mut libc::c_char>,
+    scratch: &mut SpawnScratch,
 ) -> Result<Pid, SysError> {
     // Pre-build all raw pointer arrays and POD action records BEFORE `fork` so the child
     // performs zero heap allocations, zero locks, and zero Rust drops between `fork` and `execve`.
     let program_ptr = spec.program.as_c_str().as_ptr();
-    fill_cstr_ptrs_mut(argv_ptrs, &spec.argv, Some(&spec.program));
-    fill_cstr_ptrs_mut(envp_ptrs, envp, None);
-    let (shell_prog, shell_argv) = script_shell_argv(spec, spec.program.as_c_str(), argv_ptrs);
+    fill_cstr_ptrs_mut(&mut scratch.argv_ptrs, &spec.argv, Some(&spec.program));
+    fill_cstr_ptrs_mut(&mut scratch.envp_ptrs, envp, None);
+    let (shell_prog, shell_argv) =
+        script_shell_argv(spec, spec.program.as_c_str(), &scratch.argv_ptrs);
     let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
     let pgid = spec.pgid.map(|p| p.0);
     let reset_mask = spec.reset_signals.as_raw();
-    let actions: Vec<PreparedFdAction> = spec
-        .fd_actions
-        .iter()
-        .map(|a| match a {
-            FdAction::Open {
-                fd,
-                path,
-                flags,
-                mode,
-            } => PreparedFdAction::Open {
-                fd: fd.as_raw(),
-                path: path.as_c_str().as_ptr(),
-                oflags: flags.to_libc_flags(),
-                mode: *mode as libc::c_uint,
-            },
-            FdAction::Dup2 { from, to } => PreparedFdAction::Dup2 {
-                from: from.as_raw(),
-                to: to.as_raw(),
-            },
-            FdAction::Close(fd) => PreparedFdAction::Close(fd.as_raw()),
-        })
-        .collect();
+    scratch.fill_fd_actions(&spec.fd_actions);
 
     // SAFETY: `osh` is single-threaded; child path executes only async-signal-safe syscalls.
     let pid = unsafe { libc::fork() };
@@ -509,19 +553,19 @@ fn spawn_via_fork_exec(
             libc::_exit(127);
         }
 
-        apply_exec_prep(reset_mask, cwd_ptr, &actions, true);
+        apply_exec_prep(reset_mask, cwd_ptr, &scratch.fd_actions, true);
 
         libc::execve(
             program_ptr,
-            argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
-            envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            scratch.argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
         );
         if *crate::signal::errno_ptr() == libc::ENOEXEC {
             if is_shell_text(spec.program.as_c_str()) {
                 libc::execve(
                     shell_prog.as_ptr(),
                     shell_argv.as_ptr().cast::<*const libc::c_char>(),
-                    envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+                    scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
                 );
             }
             libc::_exit(126);
@@ -534,54 +578,33 @@ fn spawn_via_fork_exec(
 pub(super) fn exec_replace_with_envp(
     spec: &SpawnSpec,
     envp: &[NulFreeBytes],
-    argv_ptrs: &mut Vec<*mut libc::c_char>,
-    envp_ptrs: &mut Vec<*mut libc::c_char>,
+    scratch: &mut SpawnScratch,
 ) -> Result<(), SysError> {
     let program_ptr = spec.program.as_c_str().as_ptr();
-    fill_cstr_ptrs_mut(argv_ptrs, &spec.argv, Some(&spec.program));
-    fill_cstr_ptrs_mut(envp_ptrs, envp, None);
-    let (shell_prog, shell_argv) = script_shell_argv(spec, spec.program.as_c_str(), argv_ptrs);
+    fill_cstr_ptrs_mut(&mut scratch.argv_ptrs, &spec.argv, Some(&spec.program));
+    fill_cstr_ptrs_mut(&mut scratch.envp_ptrs, envp, None);
+    let (shell_prog, shell_argv) =
+        script_shell_argv(spec, spec.program.as_c_str(), &scratch.argv_ptrs);
     let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
     let reset_mask = spec.reset_signals.as_raw();
-    let actions: Vec<PreparedFdAction> = spec
-        .fd_actions
-        .iter()
-        .map(|a| match a {
-            FdAction::Open {
-                fd,
-                path,
-                flags,
-                mode,
-            } => PreparedFdAction::Open {
-                fd: fd.as_raw(),
-                path: path.as_c_str().as_ptr(),
-                oflags: flags.to_libc_flags(),
-                mode: *mode as libc::c_uint,
-            },
-            FdAction::Dup2 { from, to } => PreparedFdAction::Dup2 {
-                from: from.as_raw(),
-                to: to.as_raw(),
-            },
-            FdAction::Close(fd) => PreparedFdAction::Close(fd.as_raw()),
-        })
-        .collect();
+    scratch.fill_fd_actions(&spec.fd_actions);
 
     // SAFETY: All pointer arrays remain valid until `execve` replaces the process image.
     unsafe {
-        if !apply_exec_prep(reset_mask, cwd_ptr, &actions, false) {
+        if !apply_exec_prep(reset_mask, cwd_ptr, &scratch.fd_actions, false) {
             return Err(SysError::last_os_error("exec_prep"));
         }
         libc::execve(
             program_ptr,
-            argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
-            envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            scratch.argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
         );
         let mut err = SysError::last_os_error("execve");
         if err.errno() == libc::ENOEXEC && is_shell_text(spec.program.as_c_str()) {
             libc::execve(
                 shell_prog.as_ptr(),
                 shell_argv.as_ptr().cast::<*const libc::c_char>(),
-                envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+                scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
             );
             err = SysError::last_os_error("execve");
         }
@@ -590,7 +613,7 @@ pub(super) fn exec_replace_with_envp(
 }
 
 /// Applies signal resets, `chdir`, and FD actions prior to `execve`.
-unsafe fn apply_exec_prep(
+pub(super) unsafe fn apply_exec_prep(
     mut reset_mask: u64,
     cwd_ptr: Option<*const libc::c_char>,
     actions: &[PreparedFdAction],
