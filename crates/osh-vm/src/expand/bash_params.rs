@@ -119,6 +119,12 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             array_or_unset(state.bash_calls().lines.iter().map(text).collect())
         }
         b"BASH_SOURCE" => array_or_unset(state.bash_calls().files),
+        b"BASH_ARGV" if state.get_bash_shopt("extdebug") == Some(true) => {
+            array_or_unset(state.scopes.bash_arg_stack().0)
+        }
+        b"BASH_ARGC" if state.get_bash_shopt("extdebug") == Some(true) => {
+            array_or_unset(state.scopes.bash_arg_stack().1)
+        }
         _ => ParamVal::Unset,
     }
 }

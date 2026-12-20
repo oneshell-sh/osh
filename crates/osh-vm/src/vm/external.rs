@@ -10,7 +10,7 @@ use crate::vm::ExecCtx;
 use crate::vm::exec::build_external_spawn_spec;
 use crate::vm::launch_error::LaunchError;
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
-use crate::vm::traps::poll_signal_traps;
+use crate::vm::traps::poll_signal_traps_after_fg_child;
 
 fn is_exec_file<W: OsWorld>(world: &W, path: &NulFreeBytes) -> bool {
     world
@@ -216,7 +216,7 @@ fn finish_spawned_child<W: OsWorld, B: BuiltinDispatcher<W>>(
         None => wait_for_exit_status(ctx.world, pid),
     };
     ctx.state.last_status = st;
-    poll_signal_traps(ctx)?;
+    poll_signal_traps_after_fg_child(ctx)?;
     Ok(ctx.state.last_status)
 }
 

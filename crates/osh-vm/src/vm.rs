@@ -27,7 +27,7 @@ mod traps;
 pub use pipeline::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
 };
-pub use traps::{SIG_EXIT, reap_completed_bg_jobs, run_trap_text, signal_arg};
+pub use traps::{SIG_EXIT, reap_completed_bg_jobs, run_return_trap, run_trap_text, signal_arg};
 mod unwind;
 pub(crate) mod xtrace;
 
@@ -624,10 +624,6 @@ impl ShellVm {
                     if let Some(flow) = trap_flow {
                         self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
                     } else if was_fn && !frames.is_empty() {
-                        if state.policy.dialect != DialectId::Zsh {
-                            // The call fails on its own, after the command in the function.
-                            state.zerr_already_fired = false;
-                        }
                         let err_flow = traps::check_err_action(state, world, host)?;
                         if !matches!(err_flow, ControlFlow::Normal) {
                             self.unwind_or_drain(&mut frames, err_flow, None, state, world, host)?;

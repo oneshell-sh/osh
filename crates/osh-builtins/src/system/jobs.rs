@@ -296,6 +296,8 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     } else {
         args
     };
+    let mut chld_fired = 0usize;
+    let mut completed = 0usize;
     if args.is_empty() {
         let pids: Vec<(JobId, Vec<Pid>)> = state
             .jobs
@@ -306,14 +308,18 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         for (id, jpids) in pids {
             let mut last = ExitStatus::SUCCESS;
             for pid in jpids {
-                match wait_one(state, world, host, pid)? {
-                    WaitOutcome::Exited(st) => last = st,
+                match wait_one(state, world, host, pid, &mut chld_fired)? {
+                    WaitOutcome::Exited(st) => {
+                        completed += 1;
+                        last = st;
+                    }
                     WaitOutcome::NotChild => last = ExitStatus::NOT_FOUND,
                     WaitOutcome::Interrupted(st) => return Ok(st),
                 }
             }
             state.jobs.update_state(id, JobState::Done(last));
         }
+        finish_wait_chld(completed, chld_fired, state, world, host)?;
         osh_vm::notify_done_jobs(state, world);
         let _ = state.jobs.reap_done();
         return Ok(ExitStatus::SUCCESS);
@@ -344,8 +350,11 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 _ => {
                     let mut st_out = last_status;
                     for pid in entry.pids {
-                        match wait_one(state, world, host, pid)? {
-                            WaitOutcome::Exited(st) => st_out = st,
+                        match wait_one(state, world, host, pid, &mut chld_fired)? {
+                            WaitOutcome::Exited(st) => {
+                                completed += 1;
+                                st_out = st;
+                            }
                             WaitOutcome::NotChild => st_out = ExitStatus::NOT_FOUND,
                             WaitOutcome::Interrupted(st) => return Ok(st),
                         }
@@ -366,8 +375,11 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
                 continue;
             }
-            match wait_one(state, world, host, pid)? {
-                WaitOutcome::Exited(st) => last_status = st,
+            match wait_one(state, world, host, pid, &mut chld_fired)? {
+                WaitOutcome::Exited(st) => {
+                    completed += 1;
+                    last_status = st;
+                }
                 WaitOutcome::Interrupted(st) => return Ok(st),
                 WaitOutcome::NotChild => {
                     if !posix_builtins {
@@ -395,7 +407,30 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     }
+    finish_wait_chld(completed, chld_fired, state, world, host)?;
     Ok(last_status)
+}
+
+fn finish_wait_chld<W: OsWorld>(
+    completed: usize,
+    mut chld_fired: usize,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    if state.policy.dialect == osh_core::DialectId::Zsh || completed == 0 {
+        return Ok(());
+    }
+    let _ = poll_wait_interrupt(state, world, host, &mut chld_fired)?;
+    if completed <= chld_fired {
+        return Ok(());
+    }
+    let saved_status = state.last_status;
+    for _ in 0..(completed - chld_fired) {
+        let _ = dispatch_signal_trap(SIG_CHLD, state, world, host)?;
+    }
+    state.last_status = saved_status;
+    Ok(())
 }
 
 fn emit_missing_job_warning<W: OsWorld>(state: &ShellState, world: &mut W, raw: &[u8]) {
@@ -452,6 +487,7 @@ fn poll_wait_interrupt<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
+    chld_fired: &mut usize,
 ) -> Result<Option<ExitStatus>, VmError> {
     let pending = world.take_pending_signals();
     if pending.is_empty() {
@@ -460,7 +496,9 @@ fn poll_wait_interrupt<W: OsWorld>(
     let mut interrupted_by: Option<Signal> = None;
     for sig in pending {
         let ran = dispatch_signal_trap(sig, state, world, host)?;
-        if ran && sig != SIG_CHLD && interrupted_by.is_none() {
+        if ran && sig == SIG_CHLD {
+            *chld_fired += 1;
+        } else if ran && sig != SIG_CHLD && interrupted_by.is_none() {
             interrupted_by = Some(sig);
         }
     }
@@ -472,9 +510,10 @@ fn wait_one<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
     pid: Pid,
+    chld_fired: &mut usize,
 ) -> Result<WaitOutcome, VmError> {
     loop {
-        if let Some(st) = poll_wait_interrupt(state, world, host)? {
+        if let Some(st) = poll_wait_interrupt(state, world, host, chld_fired)? {
             return Ok(WaitOutcome::Interrupted(st));
         }
         match world.wait_pid(pid, WaitOpts::default()) {
@@ -487,7 +526,7 @@ fn wait_one<W: OsWorld>(
             }
             Ok(WaitStatus::Running) => continue,
             Err(err) if err.is_interrupted() => {
-                if let Some(st) = poll_wait_interrupt(state, world, host)? {
+                if let Some(st) = poll_wait_interrupt(state, world, host, chld_fired)? {
                     return Ok(WaitOutcome::Interrupted(st));
                 }
             }

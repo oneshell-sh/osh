@@ -88,6 +88,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         };
         let saved_runtime = (state.policy.dialect != target_dialect)
             .then(|| state.switch_dialect_runtime(target_dialect));
+        let uninherited_traps = (state.policy.dialect == DialectId::Bash
+            && !state.traps.is_empty())
+        .then(|| state.take_uninherited_traps(false));
         state.syntax.interactive_comments = true;
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
@@ -122,13 +125,45 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.scopes.set_positional_params(old);
         }
         self.eval_depth -= 1;
-        match res {
+        let out = match res {
             Err(VmError::Control(ControlFlow::Return(status))) => {
                 state.last_status = status;
                 Ok(status)
             }
             other => other,
+        };
+        let return_trap = state
+            .traps
+            .get(osh_state::TrapTrigger::Return)
+            .or_else(|| {
+                uninherited_traps
+                    .as_ref()
+                    .and_then(|t| t.get(osh_state::TrapTrigger::Return))
+            })
+            .cloned();
+        if let Ok(st) = out
+            && state.policy.dialect == DialectId::Bash
+            && let Some(action) = return_trap
+        {
+            state.last_status = st;
+            let source_site = state
+                .call_trace
+                .last()
+                .is_some_and(|s| s.callee.is_none())
+                .then(|| state.call_trace.pop())
+                .flatten();
+            let ret = osh_vm::run_return_trap(action, state, world, self);
+            if let Some(site) = source_site {
+                state.call_trace.push(site);
+            }
+            if let Ok(Some(ControlFlow::Return(r))) = ret {
+                state.last_status = r;
+            }
         }
+        if let Some(taken) = uninherited_traps {
+            state.traps.restore_uninherited(taken);
+        }
+        out
     }
 
     fn is_set(

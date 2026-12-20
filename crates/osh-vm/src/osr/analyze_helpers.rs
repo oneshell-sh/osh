@@ -143,6 +143,8 @@ pub(super) fn is_lazy_special_name(name: &[u8]) -> bool {
             | b"BASHPID"
             | b"BASH_SUBSHELL"
             | b"BASH_ARGV0"
+            | b"BASH_ARGV"
+            | b"BASH_ARGC"
             | b"BASH_MONOSECONDS"
             | b"BASH_ALIASES"
             | b"BASH_CMDS"

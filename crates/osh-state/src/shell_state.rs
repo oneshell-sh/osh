@@ -619,6 +619,7 @@ impl ShellState {
         self.traps.remove(TrapTrigger::Exit);
         if self.policy.dialect == DialectId::Bash {
             self.take_uninherited_traps(false);
+            self.traps.remove(TrapTrigger::Signal(osh_core::Signal(17)));
         }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();

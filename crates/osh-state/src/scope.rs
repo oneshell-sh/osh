@@ -561,6 +561,22 @@ impl ScopeStack {
         self.global_positional = params;
     }
 
+    /// Returns `(BASH_ARGV, BASH_ARGC)` from innermost function frame outward to top-level args.
+    #[must_use]
+    pub fn bash_arg_stack(&self) -> (Vec<SmallBytes>, Vec<SmallBytes>) {
+        let mut argv = Vec::new();
+        let mut argc = Vec::new();
+        for frame in self.frames.iter().rev() {
+            if let ScopeKind::Function { ref positional, .. } = frame.kind {
+                argv.extend(positional.iter().rev().cloned());
+                argc.push(SmallBytes::from(positional.len().to_string()));
+            }
+        }
+        argv.extend(self.global_positional.iter().rev().cloned());
+        argc.push(SmallBytes::from(self.global_positional.len().to_string()));
+        (argv, argc)
+    }
+
     /// Returns the index of the innermost non-`TempEnv` scope frame (the active local frame).
     #[inline]
     #[must_use]

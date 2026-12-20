@@ -286,14 +286,21 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
     }
 }
 
-/// Runs a Bash `RETURN` trap on function exit, preserving `state.last_status` unless the trap
-/// explicitly executes `return` or `exit`.
-pub(super) fn run_return_trap<W: OsWorld>(
+/// Runs a Bash `RETURN` trap on function or sourced-file exit, preserving `state.last_status`
+/// unless the trap explicitly executes `return` or `exit`.
+///
+/// # Errors
+///
+/// Returns fatal VM errors encountered while running the trap body.
+pub fn run_return_trap<W: OsWorld>(
     action: TrapAction,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<Option<ControlFlow>, VmError> {
+    if state.trap_run.is_running(TrapTrigger::Debug) {
+        return Ok(None);
+    }
     let TrapAction::Run { source, dialect } = action else {
         return Ok(None);
     };
@@ -460,6 +467,23 @@ pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W)
 pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
     ctx: &mut crate::vm::ExecCtx<'_, W, B>,
 ) -> Result<(), VmError> {
+    poll_signal_traps_inner(ctx, false)
+}
+
+/// Like [`poll_signal_traps`], accounting for a foreground child that just exited.
+pub(crate) fn poll_signal_traps_after_fg_child<
+    W: OsWorld,
+    B: crate::traits::BuiltinDispatcher<W>,
+>(
+    ctx: &mut crate::vm::ExecCtx<'_, W, B>,
+) -> Result<(), VmError> {
+    poll_signal_traps_inner(ctx, true)
+}
+
+fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
+    ctx: &mut crate::vm::ExecCtx<'_, W, B>,
+    fg_child_exited: bool,
+) -> Result<(), VmError> {
     let pending = ctx.world.take_pending_signals();
     if pending.is_empty() {
         return Ok(());
@@ -469,8 +493,16 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<
     for sig in pending {
         let runs = if sig == SIG_CHLD {
             let jobs = reap_completed_bg_jobs(ctx.state, ctx.world);
-            // Bash runs the trap for the commands that it waits for as well.
-            jobs.max((ctx.state.policy.dialect != DialectId::Zsh).into())
+            // Bash runs the trap for foreground children as well as completed background jobs.
+            if ctx.state.policy.dialect != DialectId::Zsh {
+                if fg_child_exited {
+                    jobs + 1
+                } else {
+                    jobs.max(1)
+                }
+            } else {
+                jobs
+            }
         } else {
             1
         };

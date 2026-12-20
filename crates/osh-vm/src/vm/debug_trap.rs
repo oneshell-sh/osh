@@ -207,7 +207,11 @@ impl ShellVm {
             let function = state.call_trace.last().and_then(|call| call.callee);
             let first_line = state.current_lineno;
             if let Some(entry) = function.and_then(|name| state.functions.get(name)) {
-                state.current_lineno = entry.source_line;
+                let body_line = chunk
+                    .unit
+                    .stmt(entry.root)
+                    .and_then(|(_, span)| self.file_line_at_offset_cached(&chunk.unit, span.start));
+                state.current_lineno = body_line.unwrap_or(entry.source_line);
             }
             let outcome = run_bash_debug_trap(state, world, host)?;
             state.current_lineno = first_line;

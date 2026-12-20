@@ -384,11 +384,26 @@ impl ShellVm {
             if state.policy.dialect == osh_core::DialectId::Bash
                 && let Some(action) = return_trap
             {
+                if frame.pc >= frame.chunk.ops.len()
+                    && let Some(line) = state
+                        .call_trace
+                        .last()
+                        .and_then(|call| call.callee)
+                        .and_then(|name| state.functions.get(name))
+                        .map(|entry| entry.source_line)
+                        .filter(|&line| line > 0)
+                {
+                    state.current_lineno = line;
+                }
                 match crate::vm::traps::run_return_trap(action, state, world, host) {
                     Ok(tf) => trap_flow = tf,
                     Err(err) if first_err.is_none() => first_err = Some(err),
                     Err(_) => {}
                 }
+            }
+            if state.policy.dialect != osh_core::DialectId::Zsh {
+                // The call fails on its own, after the command in the function.
+                state.zerr_already_fired = false;
             }
             let _ = state.pop_function_frame();
             state.traps.restore_uninherited(frame.uninherited_traps);
