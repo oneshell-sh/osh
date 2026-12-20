@@ -48,6 +48,11 @@ impl ShellInput<'_, '_, '_> {
         None
     }
 
+    /// Returns `true` if parentheses and the patterns in them are one word, as Zsh reads them.
+    pub fn joins_group(&self) -> bool {
+        self.is_zsh() && !self.view.options.sh_glob
+    }
+
     /// Reads one pattern of a `case` clause, up to a `|` or `)` outside of groups.
     ///
     /// After an optional `(`, the patterns of Zsh can contain blanks.
@@ -63,7 +68,7 @@ impl ShellInput<'_, '_, '_> {
             self.skip_ws_and_comments();
             let mark = self.mark_start();
             let (mut out, mut quoted, mut depth) = (Vec::new(), false, 0usize);
-            let joins_members = after_paren && self.is_zsh() && !self.view.options.sh_glob;
+            let joins_members = after_paren && self.joins_group();
             // After the optional `(` of Zsh, a `|` in a bracket expression is a member of it.
             let mut bracket_start = None;
             let mut end = (0, self.finish_span(mark));

@@ -457,9 +457,8 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.last_status = run_res?;
             return Ok(strip_trailing_newlines(raw));
         }
-        let reparse_src = cmd_subst_needs_alias_reparse(unit, body, ctx.state).then(|| {
-            osh_hir::zsh_text::format_zsh_stmt_structural(unit, body, &ctx.state.interner)
-        });
+        let reparse_src = cmd_subst_needs_alias_reparse(unit, body, ctx.state)
+            .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
         if reparse_src.is_none()
             && let Some(fast) = try_exec_cmd_subst_fast(ctx, unit, body)?
         {
@@ -591,8 +590,13 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-pub(crate) fn sub_unit_for_stmt(unit: &HirUnit, stmt: StmtId) -> Arc<HirUnit> {
+pub(crate) fn sub_unit_for_stmt(
+    unit: &HirUnit,
+    stmt: StmtId,
+    func_line_base: Option<u32>,
+) -> Arc<HirUnit> {
     let mut sub = unit.clone();
+    sub.func_line_base = func_line_base;
     sub.set_root(stmt);
     Arc::new(sub)
 }

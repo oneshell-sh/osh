@@ -76,11 +76,13 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
             arms: smallvec![
                 CaseArm {
                     patterns: smallvec![pat_a],
+                    is_group: false,
                     body: b1,
                     terminator: CaseTerminator::Fallthrough,
                 },
                 CaseArm {
                     patterns: smallvec![pat_b],
+                    is_group: false,
                     body: b2,
                     terminator: CaseTerminator::Break,
                 },

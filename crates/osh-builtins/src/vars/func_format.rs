@@ -1,5 +1,7 @@
-//! Canonical Zsh function formatting (`functions`, `typeset -f`, `which`, `whence -f`).
+//! Function formatting (`functions`, `typeset -f`, `which`, `whence -f`, `declare -f`).
 
+use osh_core::DialectId;
+use osh_hir::bash_text::format_bash_function;
 use osh_hir::zsh_text::{format_zsh_func_body, format_zsh_stmt_with_indent};
 use osh_hir::{BlockScopeKind, Stmt};
 use osh_state::{AutoloadSpec, FunctionEntry, ShellState};
@@ -76,7 +78,7 @@ pub(crate) fn format_autoload_entry(
     out.extend_from_slice(b"\n}\n");
 }
 
-/// Formats a shell function definition in canonical Zsh `getpermtext()` style.
+/// Formats a shell function definition the way the shell of the dialect prints it.
 pub(crate) fn format_function_entry(
     name: &[u8],
     entry: &FunctionEntry,
@@ -84,6 +86,14 @@ pub(crate) fn format_function_entry(
     state: &ShellState,
     out: &mut Vec<u8>,
 ) {
+    if state.policy.dialect != DialectId::Zsh {
+        if let Ok(hir) = entry.try_hir() {
+            let text = format_bash_function(name, hir, entry.root, &state.interner);
+            out.extend_from_slice(&text);
+            out.push(b'\n');
+        }
+        return;
+    }
     let indent = make_indent(tab_spaces);
     format_func_name(name, state, out);
     out.extend_from_slice(b" () {\n");

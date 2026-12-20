@@ -1,9 +1,9 @@
 //! What Bash and POSIX shells add to the shared word syntax.
 
-use osh_core::{Interner, SourceId, Span};
+use osh_core::{Interner, Span};
 use osh_frontend::scan::{Scanner, is_ident_cont, is_ident_start};
 use osh_frontend::word::{self, WordSyntax};
-use osh_frontend::{Diagnostic, SyntaxView};
+use osh_frontend::{Diagnostic, SourceText, SyntaxView};
 use osh_hir::{ArithId, HirUnit, ParamExpand, StmtId};
 
 pub(crate) use osh_frontend::word::{parse_arith_dynamic_word, parse_word_no_glob};
@@ -20,13 +20,12 @@ impl WordSyntax for Bash {
     const ZSH: bool = false;
 
     fn parse_code(
-        source: &[u8],
-        source_id: SourceId,
+        source: SourceText<'_>,
         view: &SyntaxView<'_>,
         interner: &mut Interner,
         unit: &mut HirUnit,
     ) -> Result<StmtId, Diagnostic> {
-        crate::parser::parse_nested_stmt(source, source_id, view, interner, unit)
+        crate::parser::parse_nested_stmt(source, view, interner, unit)
     }
 
     fn parse_arith(

@@ -667,6 +667,7 @@ fn materialize_wire_chunk(
     )?;
     remap_op_symbols_decode(&mut wire.ops, local_syms)?;
 
+    let func_line_base = wire.unit.func_line_base;
     let chunk = BytecodeChunk {
         chunk_id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
         unit: Arc::new(wire.unit),
@@ -679,6 +680,7 @@ fn materialize_wire_chunk(
         loop_count: wire.loop_count,
         func_id: None,
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
+        func_line_base,
     };
     validate_decoded_chunk(&chunk)?;
 

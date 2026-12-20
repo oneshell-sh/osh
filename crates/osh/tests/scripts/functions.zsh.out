@@ -1,0 +1,20 @@
+f () {
+	[[ ( -n $x || $y == a* ) && ! -z $z ]] && a &> f <<< w 2>> g
+	[[ $x -nt $y ]] || {
+		ls -l a
+		ls -l b G
+	}
+	x=$(a  b; c) `d  e` "$(f
+  g)"
+	cat <<A | tr a b
+$x
+A
+	for i in 1 2
+	do
+		(( i++ ))
+	done
+	case $x in
+		(a|b) c ;;
+		(*) d ;|
+	esac
+}

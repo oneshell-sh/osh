@@ -53,9 +53,18 @@ impl ShellInput<'_, '_, '_> {
         Ok(Some(true))
     }
 
+    /// Whether an escaped newline goes away in backticks, as Bash does it.
+    fn drops_newlines(&self) -> bool {
+        !self.in_code && !self.is_zsh()
+    }
+
     fn scan_backslash(&mut self, out: &mut Vec<u8>, quoted: &mut bool) -> bool {
         if self.peek_raw_n(1) == Some(b'\n') {
-            self.skip(2);
+            if self.in_code {
+                self.copy(2, out);
+            } else {
+                self.skip(2);
+            }
             return false;
         }
         *quoted = true;
@@ -123,6 +132,14 @@ impl ShellInput<'_, '_, '_> {
     ) -> Result<(), Diagnostic> {
         self.copy(1, out);
         while let Some(b) = self.bump_raw() {
+            if b == b'\\'
+                && delim == b'`'
+                && self.peek_raw() == Some(b'\n')
+                && self.drops_newlines()
+            {
+                self.skip(1);
+                continue;
+            }
             out.push(b);
             if b == delim {
                 return Ok(());
@@ -142,16 +159,22 @@ impl ShellInput<'_, '_, '_> {
         within: Within,
     ) -> Result<(), Diagnostic> {
         let zsh = self.is_zsh();
+        if self.peek_raw_n(1) == Some(b'"') && within == Within::Plain && !zsh {
+            // There are no translations, so the `$` has no meaning.
+            *quoted = true;
+            if self.in_code {
+                self.copy(1, out);
+            } else {
+                self.skip(1);
+            }
+            return self.scan_double_quoted(out, mark);
+        }
         self.copy(1, out);
         match self.peek_raw() {
             Some(b'\'') if within != Within::Double => {
                 *quoted = true;
                 let message = "unterminated ANSI-C quoted string";
                 return self.scan_escaped_delim(out, mark, b'\'', message);
-            }
-            Some(b'"') if within == Within::Plain && !zsh => {
-                *quoted = true;
-                return self.scan_double_quoted(out, mark);
             }
             Some(b'{') => return self.scan_param(out, mark, within),
             _ => {}
@@ -304,6 +327,13 @@ impl ShellInput<'_, '_, '_> {
     ///
     /// Returns a [`Diagnostic`] if there is no such `)`.
     pub fn scan_shell_parens(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
+        let outer = std::mem::replace(&mut self.in_code, true);
+        let result = self.scan_code(out, mark);
+        self.in_code = outer;
+        result
+    }
+
+    fn scan_code(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let mut tracker = CaseParenTracker::new();
         while let Some(b) = self.peek_raw() {
             if let Some(added) = self.scan_atom(out, &mut false, mark)? {

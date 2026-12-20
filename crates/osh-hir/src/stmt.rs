@@ -64,9 +64,12 @@ pub struct HirUnit {
     pub arith_texts: Vec<ArithText>,
     /// Number formats of Zsh assignments and whole expressions, sorted by node.
     pub arith_formats: Vec<ArithNumberFormat>,
-    /// Subscripts of parameter expansions as they were written, sorted by word. See
-    /// [`Self::subscript_text`].
-    pub subscript_texts: Vec<(WordId, SmallBytes)>,
+    /// What was written for the words whose span does not tell, sorted by word. See
+    /// [`Self::written_text`].
+    pub word_texts: Vec<(WordId, SmallBytes)>,
+    /// The parts of words that Bash prints in another way than they were written, and where they
+    /// are. An inner one comes before the one around it.
+    pub reworded: Vec<(Reworded, Span)>,
     /// Byte offset in the original source where `source` begins.
     pub source_byte_base: u32,
     /// 1-based line number of `source_byte_base` in the original source (`0` if unavailable).
@@ -76,6 +79,16 @@ pub struct HirUnit {
     pub func_line_base: Option<u32>,
     /// Optional original source slice covering this unit for `LINENO` and `ZSH_DEBUG_CMD`.
     pub source: Option<SmallBytes>,
+}
+
+/// A part of a word that Bash prints in its own way.
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub enum Reworded {
+    /// The code of `$(...)`, `<(...)` or `>(...)`.
+    Code(StmtId),
+    /// The text of `$'...'`.
+    Quote(SmallBytes),
 }
 
 impl HirUnit {
@@ -98,7 +111,8 @@ impl HirUnit {
             expanded_ariths: Vec::new(),
             arith_texts: Vec::new(),
             arith_formats: Vec::new(),
-            subscript_texts: Vec::new(),
+            word_texts: Vec::new(),
+            reworded: Vec::new(),
             source_byte_base: 0,
             source_line_base: 0,
             func_line_base: None,
@@ -682,6 +696,8 @@ pub enum LoopStmt {
 #[rkyv(derive(Debug))]
 pub struct CaseArm {
     pub patterns: SmallVec<[WordId; 2]>,
+    /// Zsh read the parentheses with the patterns as one word.
+    pub is_group: bool,
     pub body: StmtId,
     pub terminator: CaseTerminator,
 }

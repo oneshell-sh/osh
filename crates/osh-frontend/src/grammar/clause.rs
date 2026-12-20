@@ -176,6 +176,7 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         self.take_peeked_if(|token| token.kind.ends_case_clause());
         Ok(CaseArm {
             patterns,
+            is_group: after_paren && self.input().joins_group(),
             body,
             terminator,
         })
@@ -227,13 +228,14 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         start: Span,
     ) -> Result<StmtId, Diagnostic> {
         self.skip_newlines()?;
-        let body_start = self.peek(true)?.span.start as usize;
+        let mut body_span = self.peek(true)?.span;
         let body = self.parse_command()?;
-        let body_end = self.current_source_pos();
+        body_span.end = self.current_source_pos();
         let source_text = self
             .input()
-            .source_slice(body_start, body_end)
-            .map(|text| SmallBytes::from_slice(text.trim_ascii()));
+            .source()
+            .locate(body_span)
+            .map(|(_, text)| SmallBytes::from_slice(text.trim_ascii()));
         let redirs = self.parse_trailing_redirs()?;
         let has_trailing_redirs = !redirs.is_empty();
         let body = self.redirect_stmt(body, redirs, start);

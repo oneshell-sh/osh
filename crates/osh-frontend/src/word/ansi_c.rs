@@ -1,7 +1,7 @@
 //! Decodes `$'...'`.
 
 use osh_core::{SmallBytes, SourceId, Span};
-use osh_hir::WordPart;
+use osh_hir::{Reworded, WordPart};
 
 use super::param::bad_subst_param;
 use super::{ParsedPart, WordCtx, WordSyntax};
@@ -44,7 +44,11 @@ pub(super) fn parse_ansi_c_quoted<S: WordSyntax>(
         quoted: true,
     };
     let part = match result {
-        AnsiCResult::Bytes(bytes) => literal(bytes),
+        AnsiCResult::Bytes(bytes) => {
+            let text = ctx.locate_code(&raw[start..end], span);
+            ctx.reword(Reworded::Quote(bytes.clone()), text);
+            literal(bytes)
+        }
         AnsiCResult::RuntimeError(message) => WordPart::Param(Box::new(bad_subst_param(
             SmallBytes::from(message),
             ctx.interner,

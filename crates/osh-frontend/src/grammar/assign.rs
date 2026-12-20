@@ -46,7 +46,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
             scope: AssignScope::Default,
             target,
             append: text.append,
-            rhs: AssignRhs::Scalar(self.unit().alloc_word(word, span)),
+            rhs: AssignRhs::Scalar(ctx.add_word(word, text.value, span)),
         }))
     }
 
@@ -119,7 +119,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 concat_override: None,
             }
         };
-        Ok(Some(self.unit().alloc_word(word, span)))
+        Ok(Some(ctx.add_word(word, raw, span)))
     }
 
     /// Splits `raw` if its name can be assigned to.
@@ -162,7 +162,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         };
         let span = part_span(span, text.name.len() + 1, raw);
         let word = Self::Syntax::parse_assign_subscript(raw, span, ctx)?;
-        let index = ctx.unit.alloc_word(word, span);
+        let index = ctx.add_word(word, raw, span);
         if HirUnit::subscript_is_operator_expr(raw)
             && let Ok(arith) = Self::Syntax::parse_strict_arith(raw, span, ctx)
         {
@@ -212,11 +212,11 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
             let key_span = part_span(token.span, 1, key);
             let value_span = token.span.trim((raw.len() - text.value.len()) as u32, 0);
             let ctx = &mut self.word_ctx();
-            let key = parse_word_no_glob(key, key_span, ctx)?;
+            let key_word = parse_word_no_glob(key, key_span, ctx)?;
             let value = parse_assign_rhs_word(text.value, value_span, ctx)?;
             items.push(ArrayInitItem::Keyed {
-                key: ctx.unit.alloc_word(key, key_span),
-                value: ctx.unit.alloc_word(value, value_span),
+                key: ctx.add_word(key_word, key, key_span),
+                value: ctx.add_word(value, text.value, value_span),
                 append: text.append,
             });
         }

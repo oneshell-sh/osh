@@ -12,12 +12,14 @@ mod param;
 use std::fmt;
 use std::marker::PhantomData;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
+use osh_core::{DialectId, Interner, SmallBytes, Span};
 use osh_hir::{
-    ArithId, GlobPart, HirUnit, ParamExpand, ProcSubstDir, StmtId, TildePrefix, WordExpr, WordPart,
+    ArithId, GlobPart, HirUnit, ParamExpand, ProcSubstDir, Reworded, StmtId, TildePrefix, WordExpr,
+    WordId, WordPart,
 };
 
 use crate::context::{Diagnostic, SyntaxView};
+use crate::cursor::SourceText;
 use crate::scan::{Scanner, is_plain, is_valid_ident};
 use crate::token::{Token, TokenKind};
 
@@ -31,7 +33,9 @@ pub use param::{
 
 /// The source context and the unit that receives what a word contains.
 pub struct WordCtx<'view, 'b, S> {
-    pub source_id: SourceId,
+    source: SourceText<'b>,
+    /// The index in the source after the last code that was found there.
+    searched: usize,
     pub view: SyntaxView<'view>,
     pub interner: &'b mut Interner,
     pub unit: &'b mut HirUnit,
@@ -41,13 +45,14 @@ pub struct WordCtx<'view, 'b, S> {
 impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
     /// Creates a context that allocates nested nodes in `unit`.
     pub const fn new(
-        source_id: SourceId,
+        source: SourceText<'b>,
         view: &SyntaxView<'view>,
         interner: &'b mut Interner,
         unit: &'b mut HirUnit,
     ) -> Self {
         Self {
-            source_id,
+            source,
+            searched: 0,
             view: *view,
             interner,
             unit,
@@ -60,16 +65,50 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
         S::ZSH || self.view.options.dialect != DialectId::Posix
     }
 
-    /// Parses the shell code of a command or process substitution.
-    fn parse_code(&mut self, source: &[u8]) -> Result<StmtId, Diagnostic> {
-        S::parse_code(source, self.source_id, &self.view, self.interner, self.unit)
+    /// Adds a word to the unit, with its text `raw` if the source at `span` says something else.
+    pub fn add_word(&mut self, word: WordExpr, raw: &[u8], span: Span) -> WordId {
+        let id = self.unit.alloc_word(word, span);
+        if self.source.locate(span).is_none_or(|(_, text)| text != raw) {
+            self.unit.record_text(id, raw);
+        }
+        id
+    }
+
+    /// Finds where `code`, a part of the word at `span`, is in the source.
+    fn locate_code<'c>(&mut self, code: &'c [u8], span: Span) -> SourceText<'c> {
+        let (code, searched) = self.source.nested(code, span, self.searched);
+        self.searched = searched;
+        code
+    }
+
+    /// Parses shell code that is a part of the word at `span`.
+    fn parse_code(&mut self, code: &[u8], span: Span) -> Result<StmtId, Diagnostic> {
+        let code = self.locate_code(code, span);
+        S::parse_code(code, &self.view, self.interner, self.unit)
+    }
+
+    /// Parses the code in the parentheses of a substitution, which Bash prints in its own style.
+    fn parse_paren_code(&mut self, code: &[u8], span: Span) -> Result<StmtId, Diagnostic> {
+        let code = self.locate_code(code, span);
+        let body = S::parse_code(code, &self.view, self.interner, self.unit)?;
+        self.reword(Reworded::Code(body), code);
+        Ok(body)
+    }
+
+    /// Records that Bash prints `part` in place of `text`.
+    fn reword(&mut self, part: Reworded, text: SourceText<'_>) {
+        if !S::ZSH
+            && let Some(span) = text.span_in_source()
+        {
+            self.unit.reworded.push((part, span));
+        }
     }
 }
 
 impl<S> fmt::Debug for WordCtx<'_, '_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WordCtx")
-            .field("source_id", &self.source_id)
+            .field("source", &self.source)
             .field("view", &self.view)
             .finish_non_exhaustive()
     }
@@ -106,8 +145,7 @@ pub trait WordSyntax: Sized {
     ///
     /// Returns a [`Diagnostic`] if the code is malformed.
     fn parse_code(
-        source: &[u8],
-        source_id: SourceId,
+        source: SourceText<'_>,
         view: &SyntaxView<'_>,
         interner: &mut Interner,
         unit: &mut HirUnit,
@@ -341,7 +379,7 @@ fn parse_word<S: WordSyntax>(
                         let text = format!("unterminated `{}(...)'", char::from(b));
                         Diagnostic::unclosed(span, b')', text)
                     })?;
-                let body = ctx.parse_code(&raw[pos + 2..end])?;
+                let body = ctx.parse_paren_code(&raw[pos + 2..end], span)?;
                 let dir = match b {
                     b'<' => ProcSubstDir::ReadFrom,
                     b'>' => ProcSubstDir::WriteTo,

@@ -82,7 +82,7 @@ impl ElementIndex {
     /// The subscript as it was written.
     fn source(self, state: &ShellState, unit: &HirUnit) -> SmallBytes {
         match self {
-            Self::Word(word) => SmallBytes::from_slice(unit.subscript_text(word)),
+            Self::Word(word) => SmallBytes::from_slice(unit.written_text(word)),
             Self::Arith(arith) => arith_subscript_source(state, unit, arith),
             Self::All => SmallBytes::from("@"),
         }

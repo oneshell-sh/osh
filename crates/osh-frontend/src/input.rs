@@ -4,10 +4,10 @@ mod constructs;
 mod operators;
 mod patterns;
 
-use osh_core::{SmallBytes, SourceId, Span};
+use osh_core::{SmallBytes, Span};
 
 use crate::context::SyntaxView;
-use crate::cursor::SourceCursor;
+use crate::cursor::{SourceCursor, SourceText};
 use crate::scan::{Scanner, is_meta, is_plain};
 
 /// The text of an alias, which is read before the source after it.
@@ -42,6 +42,8 @@ pub struct ShellInput<'src, 'view, 'c> {
     /// Whether the words are the items of `name=(...)`, which can start with a subscript.
     pub in_array_items: bool,
     syntax: Scanner,
+    /// Whether the text is code that is parsed later, when escaped newlines are dropped from it.
+    in_code: bool,
     frames: Vec<AliasFrame>,
     ended_with_blank: bool,
 }
@@ -59,21 +61,16 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
             view,
             in_array_items: false,
             syntax,
+            in_code: false,
             frames: Vec::new(),
             ended_with_blank: false,
         }
     }
 
-    /// Returns the source that the cursor reads.
+    /// Returns the text that the cursor reads.
     #[must_use]
-    pub const fn source_id(&self) -> SourceId {
-        self.cursor.source_id()
-    }
-
-    /// Returns the source text in `[start, end)`, if it is there.
-    #[must_use]
-    pub fn source_slice(&self, start: usize, end: usize) -> Option<&'src [u8]> {
-        self.cursor.bytes().get(start..end)
+    pub const fn source(&self) -> SourceText<'src> {
+        self.cursor.text()
     }
 
     /// Returns an empty span at the current position, or the word that the current alias replaced.

@@ -2,10 +2,10 @@
 
 mod declare;
 
-use osh_core::{Interner, SmallBytes, SourceId, Span};
+use osh_core::{Interner, SmallBytes, Span};
 use osh_frontend::grammar::{AssignGrammar, ClauseGrammar, Grammar, Lookahead, RedirGrammar};
 use osh_frontend::token::{Token, TokenKind};
-use osh_frontend::{Diagnostic, HereDocQueue, ShellInput, SourceCursor, SyntaxView};
+use osh_frontend::{Diagnostic, HereDocQueue, ShellInput, SourceCursor, SourceText, SyntaxView};
 use osh_hir::{AssignScope, HirUnit, SimpleCmd, Stmt, StmtId, TimeFormat};
 
 use crate::lexer::Lexer;
@@ -48,7 +48,7 @@ impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for ZshParser<'src, 'view, '_, 'c
 
     fn input_and_ctx(&mut self) -> (&mut ShellInput<'src, 'view, 'c>, WordCtx<'view, '_>) {
         let input = &mut self.lexer.input;
-        let ctx = WordCtx::new(input.source_id(), &input.view, self.interner, self.unit);
+        let ctx = WordCtx::new(input.source(), &input.view, self.interner, self.unit);
         (input, ctx)
     }
 
@@ -282,13 +282,12 @@ pub(crate) fn error_near(token: &Token) -> Diagnostic {
 
 /// Parses the code of a substitution into `unit`.
 pub(crate) fn parse_nested_stmt(
-    source: &[u8],
-    source_id: SourceId,
+    source: SourceText<'_>,
     view: &SyntaxView<'_>,
     interner: &mut Interner,
     unit: &mut HirUnit,
 ) -> Result<StmtId, Diagnostic> {
-    let mut cursor = SourceCursor::new(source_id, source);
+    let mut cursor = SourceCursor::of(source);
     let mut parser = ZshParser::new(&mut cursor, *view, interner, unit);
     let list = parser.parse_commands(|token| token.kind == TokenKind::Eof)?;
     parser.drain_heredocs()?;

@@ -189,7 +189,7 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
                     return self.alloc_word(text, token.span);
                 }
                 let word = parse_word_no_glob(text.as_bytes(), token.span, self.ctx)?;
-                Ok(self.ctx.unit.alloc_word(word, token.span))
+                Ok(self.ctx.add_word(word, text.as_bytes(), token.span))
             }
             _ => Err(unexpected::<S>(&token, message)),
         }
@@ -197,7 +197,7 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
 
     fn alloc_word(&mut self, text: &SmallBytes, span: Span) -> Result<WordId, Diagnostic> {
         let word = parse_word_expr(text.as_bytes(), span, self.ctx)?;
-        Ok(self.ctx.unit.alloc_word(word, span))
+        Ok(self.ctx.add_word(word, text.as_bytes(), span))
     }
 }
 

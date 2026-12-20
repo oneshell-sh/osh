@@ -1,6 +1,6 @@
 //! Reads operators, redirections and here-document bodies.
 
-use osh_core::{AliasMode, DialectId, Fd, SmallBytes};
+use osh_core::{AliasMode, DialectId, Fd, SmallBytes, Span};
 
 use super::{Mark, ShellInput};
 use crate::context::PendingHereDoc;
@@ -207,14 +207,15 @@ impl<'view> ShellInput<'_, 'view, '_> {
         }
     }
 
-    /// Reads the body of `heredoc`. If its delimiter is missing, the cursor records that.
+    /// Reads the body of `heredoc`. If its delimiter is missing, the cursor records that. Returns its span too.
     ///
     /// Without quotes, an escaped newline joins two lines before one is compared to the delimiter.
-    pub fn read_heredoc(&mut self, heredoc: &PendingHereDoc) -> SmallBytes {
+    pub fn read_heredoc(&mut self, heredoc: &PendingHereDoc) -> (SmallBytes, Span) {
         let start = self.cursor.pos();
         let mut body = Vec::new();
         'lines: while !self.cursor.is_eof() {
             let line_start = body.len();
+            let body_end = self.cursor.pos();
             let mut strips_tabs = heredoc.strip_tabs;
             while let Some(line) = self.cursor.read_line() {
                 let tabs = line.iter().take_while(|&&b| b == b'\t').count();
@@ -225,7 +226,7 @@ impl<'view> ShellInput<'_, 'view, '_> {
                 if heredoc.quoted || !has_newline || escapes % 2 == 0 {
                     if body[line_start..] == *heredoc.delimiter.as_bytes() {
                         body.truncate(line_start);
-                        return SmallBytes::from(body);
+                        return (SmallBytes::from(body), self.cursor.span(start, body_end));
                     }
                     if has_newline || !self.is_zsh() {
                         body.push(b'\n');
@@ -237,6 +238,6 @@ impl<'view> ShellInput<'_, 'view, '_> {
         }
         self.cursor
             .set_open_heredoc(start, heredoc.delimiter.clone());
-        SmallBytes::from(body)
+        (SmallBytes::from(body), self.cursor.span_from(start))
     }
 }

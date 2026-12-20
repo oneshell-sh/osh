@@ -190,6 +190,8 @@ pub struct BytecodeChunk {
     pub loop_count: u32,
     pub func_id: Option<u64>,
     pub hotness_threshold: u32,
+    /// The line that line numbers count from in a function.
+    pub func_line_base: Option<u32>,
 }
 
 impl BytecodeChunk {
@@ -327,6 +329,7 @@ pub fn compile_hir_subroot(
         loop_count,
         func_id,
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
+        func_line_base,
     }))
 }
 

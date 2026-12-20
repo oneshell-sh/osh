@@ -120,12 +120,11 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     }
 
     /// Returns the offset in the source of what has yet to be parsed.
-    fn current_source_pos(&mut self) -> usize {
-        let start = match self.lookahead() {
+    fn current_source_pos(&mut self) -> u32 {
+        match self.lookahead() {
             Some((token, _)) => token.span.start,
             None => self.input().current_span().start,
-        };
-        start as usize
+        }
     }
 
     /// Skips blanks, comments and newlines without reading the token after them, which the caller
@@ -193,13 +192,13 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     /// Returns a [`Diagnostic`] if an expansion in a body is malformed.
     fn drain_heredocs(&mut self) -> Result<(), Diagnostic> {
         while let Some(heredoc) = self.heredocs().pop_front() {
-            let text = self.input().read_heredoc(&heredoc);
+            let (text, span) = self.input().read_heredoc(&heredoc);
             let body = if heredoc.quoted {
                 HereDocBody::Literal(text)
             } else {
-                let span = self.input().current_span();
-                let word = parse_heredoc_word(text.as_bytes(), span, &mut self.word_ctx())?;
-                HereDocBody::Expanded(self.unit().alloc_word(word, span))
+                let ctx = &mut self.word_ctx();
+                let word = parse_heredoc_word(text.as_bytes(), span, ctx)?;
+                HereDocBody::Expanded(ctx.add_word(word, text.as_bytes(), span))
             };
             let redirs = &mut self.unit().redirs;
             if let Some((redir, _)) = redirs.get_mut(heredoc.redir_id.index()) {
@@ -219,8 +218,9 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     ///
     /// Returns a [`Diagnostic`] if an expansion in it is malformed.
     fn alloc_word(&mut self, raw: &[u8], span: Span) -> Result<WordId, Diagnostic> {
-        let word = parse_word_expr(raw, span, &mut self.word_ctx())?;
-        Ok(self.unit().alloc_word(word, span))
+        let ctx = &mut self.word_ctx();
+        let word = parse_word_expr(raw, span, ctx)?;
+        Ok(ctx.add_word(word, raw, span))
     }
 
     /// Takes the next token if it is a word, and parses it into the unit.

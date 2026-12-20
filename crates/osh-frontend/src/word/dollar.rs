@@ -50,7 +50,7 @@ pub fn parse_dollar_part<S: WordSyntax>(
                 && matches!(body.first(), Some(b' ' | b'\t' | b'\n' | b'\r'))
             {
                 WordPart::CmdSubst {
-                    body: ctx.parse_code(body)?,
+                    body: ctx.parse_code(body, span)?,
                     mode: CmdSubstMode::NoFork,
                 }
             } else {
@@ -79,7 +79,7 @@ pub fn parse_dollar_part<S: WordSyntax>(
                 .ok_or_else(|| {
                     Diagnostic::unclosed(span, b')', "unterminated '$(...)' command substitution")
                 })?;
-            let body = ctx.parse_code(&raw[start + 1..end])?;
+            let body = ctx.parse_paren_code(&raw[start + 1..end], span)?;
             return Ok((
                 WordPart::CmdSubst {
                     body,
@@ -174,7 +174,7 @@ pub fn parse_backtick_part<S: WordSyntax>(
             .flatten();
         source.push(escaped.unwrap_or(b));
     }
-    let body = ctx.parse_code(&source)?;
+    let body = ctx.parse_code(&source, span)?;
     Ok((
         WordPart::CmdSubst {
             body,

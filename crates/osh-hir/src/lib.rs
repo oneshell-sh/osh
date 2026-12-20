@@ -33,6 +33,7 @@
 //! );
 //! ```
 
+pub mod bash_text;
 pub mod codec;
 pub mod ids;
 pub mod lazy;
@@ -42,11 +43,11 @@ mod runtime_parse;
 pub mod simple;
 mod source_text;
 pub mod stmt;
+mod syntax_text;
 pub mod test_expr;
 pub mod verify;
 pub mod word;
 pub mod zsh_text;
-mod zsh_text_helpers;
 
 pub use codec::{
     CodecError, SymbolRemapper, finalize_decoded_hir_unit, finalize_decoded_hir_unit_with_source,
@@ -65,7 +66,7 @@ pub use stmt::{
     ArithNumberFormat, ArithOutput, ArithText, ArrayInitItem, AssignRhs, AssignScope, AssignTarget,
     Assignment, BlockScopeKind, CaseArm, CaseTerminator, DeclCmd, DeclOperand, FlowControl,
     FuncDefAttrs, HereDocBody, HirUnit, ListOp, LoopStmt, OpenMode, Redir, RedirFd, RedirKind,
-    SimpleCmd, Stmt, TimeFormat,
+    Reworded, SimpleCmd, Stmt, TimeFormat,
 };
 pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
 pub use verify::{HirVerifyError, verify_hir};

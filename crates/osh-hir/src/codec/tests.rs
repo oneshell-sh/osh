@@ -405,6 +405,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
             scrutinee: w_lit,
             arms: smallvec![CaseArm {
                 patterns: smallvec![w_pat],
+                is_group: true,
                 body: s_cfor,
                 terminator: CaseTerminator::ContinueTest
             }],

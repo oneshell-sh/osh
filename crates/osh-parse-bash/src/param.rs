@@ -79,6 +79,12 @@ fn parse_param_body(
         }
     }
 
+    if !body.get(pos).is_some_and(|&b| is_param_start(b)) {
+        return Ok(bad_subst_param(
+            SmallBytes::from_slice(b"bad substitution"),
+            ctx.interner,
+        ));
+    }
     let mut target = parse_param_name(body, &mut pos, span, ctx)?;
     let mut subscript: Option<Subscript> = None;
 
@@ -186,8 +192,7 @@ pub(crate) fn parse_subscript(
         return Ok(Subscript::Star);
     }
     let key_word = parse_word_no_glob(raw, span, ctx)?;
-    let key = ctx.unit.alloc_word(key_word, span);
-    ctx.unit.record_subscript_text(key, raw);
+    let key = ctx.add_word(key_word, raw, span);
     if let Ok(arith) = parse_arith_expr(raw, span, ctx) {
         Ok(Subscript::IndexOrKey { arith, key })
     } else {

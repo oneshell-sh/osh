@@ -322,7 +322,7 @@ fn canonical_zsh_text_formatting_matches_zsh_text_c() {
             b"fn() { case $1 in ( one | two ) print $1 ;; (*) ;; esac }",
             b"\t",
         ),
-        "\tcase $1 in\n\t\t(one | two) print $1 ;;\n\t\t(*)  ;;\n\tesac"
+        "\tcase $1 in\n\t\t(one|two) print $1 ;;\n\t\t(*)  ;;\n\tesac"
     );
     assert_eq!(
         format_func_body(b"fn() { () { print $1; } with args; print end; }", b"\t",),

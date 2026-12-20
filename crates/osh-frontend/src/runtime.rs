@@ -4,7 +4,7 @@ use osh_core::{Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_hir::{HirUnit, StmtId, WordId, WordPart};
 
 use crate::context::{Diagnostic, DialectFrontend, SyntaxView};
-use crate::cursor::SourceCursor;
+use crate::cursor::{SourceCursor, SourceText};
 use crate::word::{WordCtx, WordSyntax, parse_heredoc_word};
 
 /// Completes `unit` with its root and the text that the cursor read since `start`.
@@ -93,7 +93,12 @@ pub fn parse_standalone<S: WordSyntax, T>(
     let view = SyntaxView::with_options(options);
     let mut unit = HirUnit::new(options.dialect);
     let span = Span::new(SourceId(0), 0, text.len() as u32);
-    let mut ctx = WordCtx::new(SourceId(0), &view, interner, &mut unit);
+    let mut ctx = WordCtx::new(
+        SourceText::whole(SourceId(0), text),
+        &view,
+        interner,
+        &mut unit,
+    );
     let parsed = parse(span, &mut ctx).map_err(|diag| diag.message)?;
     Ok((unit, parsed))
 }

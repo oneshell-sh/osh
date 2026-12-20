@@ -21,15 +21,13 @@ pub(crate) fn parse_subscript(
     }
     if raw.starts_with(b"(") {
         let word = parse_subscript_word(raw, in_double, span, ctx)?;
-        let word_id = ctx.unit.alloc_word(word, span);
-        ctx.unit.record_subscript_text(word_id, raw);
+        let word_id = ctx.add_word(word, raw, span);
         return Ok(Subscript::Key(word_id));
     }
     if let Some(comma) = find_top_level_comma(raw) {
         let (lhs, rhs) = (&raw[..comma], &raw[comma + 1..]);
         let word = parse_subscript_word(raw, in_double, span, ctx)?;
-        let word_id = ctx.unit.alloc_word(word, span);
-        ctx.unit.record_subscript_text(word_id, raw);
+        let word_id = ctx.add_word(word, raw, span);
         if let Ok(start) = parse_arith_expr(lhs, span, ctx) {
             if rhs.iter().all(u8::is_ascii_whitespace) {
                 return Ok(Subscript::Slice {
@@ -54,8 +52,7 @@ pub(crate) fn parse_subscript(
         return Ok(Subscript::Index(arith_id));
     }
     let word = parse_subscript_word(raw, in_double, span, ctx)?;
-    let word_id = ctx.unit.alloc_word(word, span);
-    ctx.unit.record_subscript_text(word_id, raw);
+    let word_id = ctx.add_word(word, raw, span);
     Ok(if let Ok(arith) = parse_arith_expr(raw, span, ctx) {
         Subscript::IndexOrKey {
             arith,

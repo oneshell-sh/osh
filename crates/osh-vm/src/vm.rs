@@ -110,7 +110,7 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
         unit: &HirUnit,
         stmt: StmtId,
     ) -> Result<ExitStatus, VmError> {
-        let sub = sub_unit_for_stmt(unit, stmt);
+        let sub = sub_unit_for_stmt(unit, stmt, self.vm.func_line_base);
         self.vm
             .exec_hir_arc(self.state, self.world, self.builtins, self.host, sub)
     }
@@ -119,7 +119,7 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
         unit: &HirUnit,
         stmt: StmtId,
     ) -> Result<ExitStatus, VmError> {
-        let sub = sub_unit_for_stmt(unit, stmt);
+        let sub = sub_unit_for_stmt(unit, stmt, self.vm.func_line_base);
         let mut child_state = self.state.fork_logical();
         self.vm
             .exec_hir_arc(&mut child_state, self.world, self.builtins, self.host, sub)
@@ -260,6 +260,8 @@ pub struct ShellVm {
     chunk_cache: SharedChunkCache,
     last_func_chunk: Option<(u64, Arc<BytecodeChunk>)>,
     reusable_frames: Vec<CallFrame>,
+    /// Of the chunk that runs.
+    func_line_base: Option<u32>,
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
@@ -315,6 +317,7 @@ impl ShellVm {
             chunk_cache: SharedChunkCache::new(),
             last_func_chunk: None,
             reusable_frames: Vec::new(),
+            func_line_base: None,
             compiled_jit: FxHashMap::default(),
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
@@ -573,6 +576,8 @@ impl ShellVm {
         let mut frames = std::mem::take(&mut self.reusable_frames);
         frames.clear();
         self.push_proc_sub_scope();
+        let outer_line_base =
+            std::mem::replace(&mut self.func_line_base, root_chunk.func_line_base);
         let res = (|| -> Result<ExitStatus, VmError> {
             let pushed_base_eval_ctx = state.eval_context.is_empty();
             if pushed_base_eval_ctx {
@@ -637,6 +642,7 @@ impl ShellVm {
                     (frame.pc, frame.chunk.ops[frame.pc], frame.is_function);
                 if !Arc::ptr_eq(&cur_chunk, &frame.chunk) {
                     cur_chunk = Arc::clone(&frame.chunk);
+                    self.func_line_base = cur_chunk.func_line_base;
                 }
                 if (frame_is_fn || !preserve_root_lineno)
                     && let Some(&ln) = cur_chunk.pc_lines.get(cur_pc)
@@ -727,6 +733,7 @@ impl ShellVm {
                 }
             }
         })();
+        self.func_line_base = outer_line_base;
         let chunk_psubs = self.pop_proc_sub_scope(state);
         self.cleanup_proc_subs(state, world, chunk_psubs);
         frames.clear();

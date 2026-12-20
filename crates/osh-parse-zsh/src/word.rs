@@ -2,10 +2,10 @@
 
 mod qualifiers;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
+use osh_core::{DialectId, Interner, SmallBytes, Span};
 use osh_frontend::scan::Scanner;
 use osh_frontend::word::{self, ParsedPart, WordSyntax};
-use osh_frontend::{Diagnostic, SyntaxView};
+use osh_frontend::{Diagnostic, SourceText, SyntaxView};
 use osh_hir::{ArithId, GlobPart, HirUnit, ParamExpand, StmtId, TildePrefix, WordExpr};
 
 pub(crate) use osh_frontend::word::{
@@ -30,13 +30,12 @@ impl WordSyntax for Zsh {
     const ZSH: bool = true;
 
     fn parse_code(
-        source: &[u8],
-        source_id: SourceId,
+        source: SourceText<'_>,
         view: &SyntaxView<'_>,
         interner: &mut Interner,
         unit: &mut HirUnit,
     ) -> Result<StmtId, Diagnostic> {
-        crate::parser::parse_nested_stmt(source, source_id, view, interner, unit)
+        crate::parser::parse_nested_stmt(source, view, interner, unit)
     }
 
     fn parse_arith(
