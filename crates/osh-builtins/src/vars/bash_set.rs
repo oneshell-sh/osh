@@ -6,10 +6,8 @@ use osh_sys::OsWorld;
 use osh_vm::VmError;
 
 use crate::flags::FlagParser;
+use crate::usage::report_usage;
 use crate::util::{write_all_fd, write_builtin_stderr};
-
-const USAGE: &[u8] =
-    b"set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]\n";
 
 /// `set [-letters] [-o option] [--] [arg ...]`
 pub(super) fn builtin_bash_set<W: OsWorld>(
@@ -49,8 +47,7 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
             let option = format!("{}{}", if on { '-' } else { '+' }, letter as char);
             let message = state.message(Message::BadOption { option: &option });
             write_builtin_stderr(state, world, "set", &message);
-            write_all_fd(world, Fd::STDERR, USAGE)?;
-            return Ok(ExitStatus(2));
+            return Ok(report_usage("set", state, world));
         }
     };
     if set_positional {

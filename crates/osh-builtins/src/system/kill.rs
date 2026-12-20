@@ -9,12 +9,10 @@ use super::jobs::{dispatch_signal_trap, resolve_jobs_spec};
 use crate::signals::{
     bash_signal_table, named_signals, parse_signal, signal_name, zsh_signal_table,
 };
+use crate::usage::report_usage;
 use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
 
 const SIGTERM: Signal = Signal(15);
-const BASH_USAGE: &[u8] = b"kill: usage: kill [-s sigspec | -n signum | -sigspec] \
-    pid | jobspec ... or kill -l [sigspec]\n";
-
 /// Why the options of `kill` make no sense. The text is the operand or the option.
 enum BadOption {
     /// A lone `-`.
@@ -53,8 +51,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
             write_builtin_stderr(state, world, "kill", "not enough arguments");
             return Ok(ExitStatus::FAILURE);
         }
-        write_all_fd(world, Fd::STDERR, BASH_USAGE)?;
-        return Ok(ExitStatus(2));
+        return Ok(report_usage("kill", state, world));
     }
 
     let mut failures = 0usize;

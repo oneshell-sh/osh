@@ -1,16 +1,15 @@
 //! `trap` in the Bash dialect.
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
-use osh_state::{Message, ShellState, TrapAction, TrapTrigger};
+use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
 use crate::flags::FlagParser;
 use crate::signals::bash_signal_table;
 use crate::trap::{format_trigger, install_trap, parse_trigger};
+use crate::usage::report_usage;
 use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr};
-
-const USAGE: &[u8] = b"trap: usage: trap [-Plp] [[action] signal_spec ...]\n";
 
 /// How `trap` shows the traps that are set.
 #[derive(Copy, Clone)]
@@ -35,12 +34,7 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
             }
             b'p' => listing = Some(Listing::Commands),
             b'P' => listing = Some(Listing::ActionsOnly),
-            _ => {
-                let option = format!("-{}", letter as char);
-                let message = state.message(Message::BadOption { option: &option });
-                write_builtin_stderr(state, world, "trap", &message);
-                return usage_error(world);
-            }
+            _ => return Ok(flags.bad_option(state, world, "trap", letter)),
         }
     }
     let mut specs = flags.rest();
@@ -48,7 +42,7 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
         && specs.is_empty()
     {
         write_builtin_stderr(state, world, "trap", "-P requires at least one signal name");
-        return usage_error(world);
+        return Ok(report_usage("trap", state, world));
     }
     if specs.is_empty() || listing.is_some() {
         return list_traps(listing.unwrap_or(Listing::Commands), specs, state, world);
@@ -64,7 +58,7 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
             action = (first.as_bytes() != b"-").then_some(first.as_bytes());
         }
         if specs.is_empty() || (is_number && rest.is_empty()) {
-            return usage_error(world);
+            return Ok(report_usage("trap", state, world));
         }
     }
     let mut status = ExitStatus::SUCCESS;
@@ -136,11 +130,6 @@ fn list_traps<W: OsWorld>(
 
 fn trigger_of(spec: &SmallBytes) -> Option<TrapTrigger> {
     parse_trigger(std::str::from_utf8(spec.as_bytes()).ok()?)
-}
-
-fn usage_error<W: OsWorld>(world: &mut W) -> Result<ExitStatus, VmError> {
-    write_all_fd(world, Fd::STDERR, USAGE)?;
-    Ok(ExitStatus(2))
 }
 
 fn report_bad_signal<W: OsWorld>(spec: &SmallBytes, state: &ShellState, world: &mut W) {

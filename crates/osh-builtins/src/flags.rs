@@ -1,9 +1,10 @@
 //! Shared zero-allocation CLI option parser for `osh-builtins`.
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::{Message, ShellState};
 use osh_sys::OsWorld;
 
+use crate::usage::report_usage;
 use crate::util::{parse_int_arg, write_builtin_stderr};
 
 /// Behavior configuration for [`FlagParser`].
@@ -260,7 +261,7 @@ impl<'a> FlagParser<'a> {
         Ok(fd)
     }
 
-    /// Emits `bad option: -x` (or `+x`) to stderr and returns the status of a usage error.
+    /// Reports the option `flag`, which `cmd` does not have, and returns the status of a usage error.
     pub(crate) fn bad_option<W: OsWorld>(
         &self,
         state: &ShellState,
@@ -272,10 +273,7 @@ impl<'a> FlagParser<'a> {
         let option = format!("{p}{}", flag as char);
         let message = state.message(Message::BadOption { option: &option });
         write_builtin_stderr(state, world, cmd, &message);
-        match state.policy.dialect {
-            DialectId::Zsh => ExitStatus::FAILURE,
-            _ => ExitStatus::MISUSE,
-        }
+        report_usage(cmd, state, world)
     }
 
     /// Returns the remaining positional arguments.

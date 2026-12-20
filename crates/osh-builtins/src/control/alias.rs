@@ -1,12 +1,13 @@
 //! Zsh/POSIX `alias` and `unalias` builtins (`-L`, `-m`, `-g`, `-s`, `-r`, `-a`, `--`).
 
-use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
 use osh_pattern::{Pattern, PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::bash_lookup::{builtin_bash_alias, builtin_bash_unalias};
 use crate::flags::FlagParser;
 use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr, write_shell_stderr};
 
@@ -32,6 +33,9 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect != DialectId::Zsh {
+        return builtin_bash_alias(args, state, world);
+    }
     let mut scope = AliasScope::Default;
     let mut reusable = false;
     let mut pattern_mode = false;
@@ -306,6 +310,9 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect != DialectId::Zsh {
+        return builtin_bash_unalias(args, state, world);
+    }
     let mut all = false;
     let mut pattern_mode = false;
     let mut suffix_only = false;

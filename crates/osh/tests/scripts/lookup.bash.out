@@ -1,0 +1,183 @@
+q is aliased to `it's'
+alias q='it'\''s'
+q is aliased to `it's'
+alias q='it'\''s'
+lookup.bash: line 4: alias: nope: not found
+lookup.bash: line 4: unalias: nope: not found
+lookup.bash: line 4: alias: -z: invalid option
+alias: usage: alias [-p] [name[=value] ... ]
+1
+/bin/sh is /bin/sh
+echo is a shell builtin
+echo is /usr/bin/echo
+echo is /bin/echo
+]] is a shell keyword
+unalias: usage: unalias [-a] name [name ...]
+0
+lookup.bash: line 6: alias: `a/b': invalid alias name
+lookup.bash: line 6: alias: =x: not found
+lookup.bash: line 6: alias: -x: invalid option
+alias: usage: alias [-p] [name[=value] ... ]
+alias -- -x='1'
+/usr/bin/sh
+0
+lookup.bash: line 7: command: nope: not found
+lookup.bash: line 7: type: nope: not found
+1
+f is a function
+f () 
+{ 
+    echo hi
+}
+function
+lookup.bash: line 9: type: f: not found
+f is a function
+f () 
+{ 
+    echo hi
+}
+f
+f is a function
+f () 
+{ 
+    echo hi
+}
+f
+f is a function
+f () 
+{ 
+    echo hi
+}
+file
+lookup.bash: line 13: alias: --: invalid option
+alias: usage: alias [-p] [name[=value] ... ]
+2
+lookup.bash: line 13: alias: -!: invalid option
+alias: usage: alias [-p] [name[=value] ... ]
+2
+lookup.bash: line 13: caller: --: invalid option
+caller: usage: caller [expr]
+2
+lookup.bash: line 13: caller: -!: invalid option
+caller: usage: caller [expr]
+2
+lookup.bash: line 13: command: --: invalid option
+command: usage: command [-pVv] command [arg ...]
+2
+lookup.bash: line 13: command: -!: invalid option
+command: usage: command [-pVv] command [arg ...]
+2
+lookup.bash: line 13: declare: --: invalid option
+declare: usage: declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]
+2
+lookup.bash: line 13: declare: -!: invalid option
+declare: usage: declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]
+2
+lookup.bash: line 13: enable: --: invalid option
+enable: usage: enable [-a] [-dnps] [-f filename] [name ...]
+2
+lookup.bash: line 13: enable: -!: invalid option
+enable: usage: enable [-a] [-dnps] [-f filename] [name ...]
+2
+lookup.bash: line 13: export: --: invalid option
+export: usage: export [-fn] [name[=value] ...] or export -p [-f]
+2
+lookup.bash: line 13: export: -!: invalid option
+export: usage: export [-fn] [name[=value] ...] or export -p [-f]
+2
+lookup.bash: line 13: hash: --: invalid option
+hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]
+2
+lookup.bash: line 13: hash: -!: invalid option
+hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]
+2
+lookup.bash: line 13: jobs: --: invalid option
+jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]
+2
+lookup.bash: line 13: jobs: -!: invalid option
+jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]
+2
+lookup.bash: line 13: kill: -zz: invalid signal specification
+1
+lookup.bash: line 13: kill: !: invalid signal specification
+1
+0
+lookup.bash: line 13: let: -!: arithmetic syntax error: operand expected (error token is "!")
+1
+lookup.bash: line 13: local: can only be used in a function
+1
+lookup.bash: line 13: local: can only be used in a function
+1
+lookup.bash: line 13: mapfile: --: invalid option
+mapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]
+2
+lookup.bash: line 13: mapfile: -!: invalid option
+mapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]
+2
+lookup.bash: line 13: pwd: --: invalid option
+pwd: usage: pwd [-LP]
+2
+lookup.bash: line 13: pwd: -!: invalid option
+pwd: usage: pwd [-LP]
+2
+lookup.bash: line 13: read: --: invalid option
+read: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]
+2
+lookup.bash: line 13: read: -!: invalid option
+read: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]
+2
+lookup.bash: line 13: readonly: --: invalid option
+readonly: usage: readonly [-aAf] [name[=value] ...] or readonly -p
+2
+lookup.bash: line 13: readonly: -!: invalid option
+readonly: usage: readonly [-aAf] [name[=value] ...] or readonly -p
+2
+lookup.bash: line 13: set: --: invalid option
+set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]
+2
+lookup.bash: line 13: set: -!: invalid option
+set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]
+2
+lookup.bash: line 13: shopt: --: invalid option
+shopt: usage: shopt [-pqsu] [-o] [optname ...]
+2
+lookup.bash: line 13: shopt: -!: invalid option
+shopt: usage: shopt [-pqsu] [-o] [optname ...]
+2
+lookup.bash: line 13: trap: --: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+2
+lookup.bash: line 13: trap: -!: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+2
+lookup.bash: line 13: type: --: invalid option
+type: usage: type [-afptP] name [name ...]
+2
+lookup.bash: line 13: type: -!: invalid option
+type: usage: type [-afptP] name [name ...]
+2
+lookup.bash: line 13: typeset: --: invalid option
+typeset: usage: typeset [-aAfFgiIlnrtux] name[=value] ... or typeset -p [-aAfFilnrtux] [name ...]
+2
+lookup.bash: line 13: typeset: -!: invalid option
+typeset: usage: typeset [-aAfFgiIlnrtux] name[=value] ... or typeset -p [-aAfFilnrtux] [name ...]
+2
+lookup.bash: line 13: ulimit: --: invalid option
+ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]
+2
+lookup.bash: line 13: ulimit: -!: invalid option
+ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]
+2
+lookup.bash: line 13: unalias: --: invalid option
+unalias: usage: unalias [-a] name [name ...]
+2
+lookup.bash: line 13: unalias: -!: invalid option
+unalias: usage: unalias [-a] name [name ...]
+2
+lookup.bash: line 13: unset: --: invalid option
+unset: usage: unset [-f] [-v] [-n] [name ...]
+2
+lookup.bash: line 13: unset: -!: invalid option
+unset: usage: unset [-f] [-v] [-n] [name ...]
+2
+lookup.bash: line 15: ${(M)x}: bad substitution

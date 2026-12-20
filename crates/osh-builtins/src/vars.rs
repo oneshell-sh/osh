@@ -23,6 +23,7 @@ use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args, apply_typeset_pat
 use bash_list::{Selection, list_assignments, list_declarations, print_declarations};
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
+use funcs::list_bash_functions;
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_state::{CaseMap, ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
@@ -72,6 +73,14 @@ pub(crate) fn builtin_local<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     run_typeset("local", args, VarFlags::empty(), true, state, world, host)
+}
+
+/// Returns the options that a builtin which declares variables has in Bash.
+fn bash_options_of(builtin: &str) -> &'static [u8] {
+    match builtin {
+        "export" | "readonly" => b"aAfnp",
+        _ => b"aAcfFgiIlnprtux",
+    }
 }
 
 /// `typeset [opts] [name[=value] ...]`
@@ -148,6 +157,9 @@ fn run_typeset<W: OsWorld>(
             break;
         };
         let adding = !is_plus;
+        if state.policy.dialect != DialectId::Zsh && !bash_options_of(cmd_name).contains(&c) {
+            return Ok(fp.bad_option(state, world, cmd_name, c));
+        }
         match c {
             b'g' if cmd_name == "local" => return Ok(fp.bad_option(state, world, cmd_name, b'g')),
             b'g' => {
@@ -187,6 +199,10 @@ fn run_typeset<W: OsWorld>(
                 {
                     opts.int_base = Some(base as u8);
                 }
+            }
+            b'F' if state.policy.dialect != DialectId::Zsh => {
+                opts.functions = true;
+                opts.functions_names_only = true;
             }
             b'F' | b'E' => {
                 set_flag(&mut opts, VarFlags::FLOAT, adding);
@@ -327,6 +343,9 @@ fn run_typeset<W: OsWorld>(
                 state.autoloads.register(sym, spec.clone());
             }
             return Ok(ExitStatus::SUCCESS);
+        }
+        if state.policy.dialect != DialectId::Zsh {
+            return list_bash_functions(rest, opts.functions_names_only, state, world);
         }
         return list_functions(
             rest,

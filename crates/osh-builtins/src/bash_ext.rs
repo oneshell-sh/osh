@@ -22,6 +22,10 @@ pub(crate) fn builtin_caller<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let mut flags = FlagParser::new(args);
+    if let Some((_, flag)) = flags.next_flag() {
+        return Ok(flags.bad_option(state, world, "caller", flag));
+    }
     if state.call_trace.is_empty() {
         return Ok(ExitStatus::FAILURE);
     }

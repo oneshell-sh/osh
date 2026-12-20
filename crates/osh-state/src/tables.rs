@@ -131,6 +131,14 @@ impl AliasTable {
         )
     }
 
+    /// Removes all command-position aliases and updates `fingerprint`.
+    pub fn clear_normal(&mut self) {
+        let names: Vec<_> = self.normal.keys().copied().collect();
+        for name in names {
+            self.remove_normal(name);
+        }
+    }
+
     /// Removes a global alias and updates `fingerprint`.
     pub fn remove_global(&mut self, name: Symbol) -> Option<SmallBytes> {
         Self::remove_in(

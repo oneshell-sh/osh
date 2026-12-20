@@ -88,6 +88,52 @@ pub(super) fn list_functions<W: OsWorld>(
     })
 }
 
+/// `declare -f [name ...]`, or `declare -F [name ...]` if `names_only`.
+pub(super) fn list_bash_functions<W: OsWorld>(
+    names: &[SmallBytes],
+    names_only: bool,
+    state: &ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut out = Vec::new();
+    let mut status = ExitStatus::SUCCESS;
+    if names.is_empty() {
+        let mut functions: Vec<_> = state
+            .functions
+            .iter()
+            .filter_map(|(&symbol, entry)| Some((state.interner.try_resolve(symbol)?, entry)))
+            .collect();
+        functions.sort_unstable_by_key(|(name, _)| *name);
+        for (name, entry) in functions {
+            if !names_only {
+                format_function_entry(name, entry, None, state, &mut out);
+            }
+            if names_only || entry.traced {
+                out.extend_from_slice(if entry.traced {
+                    b"declare -ft "
+                } else {
+                    b"declare -f "
+                });
+                out.extend_from_slice(name);
+                out.push(b'\n');
+            }
+        }
+    }
+    for name in names {
+        let symbol = state.interner.lookup(name.as_bytes());
+        match symbol.and_then(|symbol| state.functions.get(symbol)) {
+            Some(_) if names_only => {
+                out.extend_from_slice(name.as_bytes());
+                out.push(b'\n');
+            }
+            Some(entry) => format_function_entry(name.as_bytes(), entry, None, state, &mut out),
+            None => status = ExitStatus::FAILURE,
+        }
+    }
+    write_all_fd(world, Fd::STDOUT, &out)?;
+    Ok(status)
+}
+
 /// Applies `-t`/`+t`/`-T`/`+T` tracing flags to named functions (`functions` / `typeset -f`).
 pub(crate) fn apply_function_trace_flags(
     names: &[SmallBytes],

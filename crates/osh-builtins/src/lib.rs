@@ -38,6 +38,7 @@
 
 pub mod bash;
 mod bash_ext;
+mod bash_lookup;
 mod bash_trap;
 mod comp;
 pub mod control;
@@ -53,6 +54,7 @@ mod signals;
 pub mod system;
 mod test_expr;
 mod trap;
+mod usage;
 mod util;
 mod var_target;
 pub mod vars;
@@ -84,7 +86,7 @@ mod tests {
     use osh_vm::{BuiltinDispatcher, EvalHost, NoopEvalHost, VmError};
 
     use super::*;
-    use crate::registry::{ALL_BUILTIN_NAMES, SPECIAL_BUILTINS, static_table_names};
+    use crate::registry::{ALL_BUILTIN_NAMES, SPECIAL_BUILTINS};
     use crate::zmodload_catalog::MODULE_CATALOG;
 
     fn sb(list: &[&str]) -> Vec<SmallBytes> {
@@ -143,21 +145,15 @@ mod tests {
     fn static_tables_are_strictly_sorted_and_zero_sized() {
         assert_eq!(std::mem::size_of::<BuiltinRegistry>(), 0);
 
-        let entry_names = static_table_names::<MockWorld>();
-        assert_eq!(entry_names.as_slice(), ALL_BUILTIN_NAMES);
-        assert!(entry_names.windows(2).all(|w| w[0] < w[1]));
+        assert!(ALL_BUILTIN_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(SPECIAL_BUILTINS.windows(2).all(|w| w[0] < w[1]));
         assert!(MODULE_CATALOG.windows(2).all(|w| w[0].name < w[1].name));
 
         let reg = BuiltinRegistry::new();
         for &name in ALL_BUILTIN_NAMES {
-            assert!(
-                <BuiltinRegistry as BuiltinDispatcher<MockWorld>>::is_builtin(
-                    &reg,
-                    name,
-                    DialectId::Bash
-                )
-            );
+            assert!([DialectId::Zsh, DialectId::Bash].iter().any(|&dialect| {
+                <BuiltinRegistry as BuiltinDispatcher<MockWorld>>::is_builtin(&reg, name, dialect)
+            }));
         }
         for &bash_only in &[b"shopt".as_slice(), b"mapfile", b"readarray"] {
             assert!(

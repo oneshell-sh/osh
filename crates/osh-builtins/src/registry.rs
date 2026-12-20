@@ -29,6 +29,7 @@ pub(crate) struct DialectMask(u8);
 impl DialectMask {
     pub(crate) const ALL: Self = Self(0b1111);
     pub(crate) const BASH_ONLY: Self = Self(1 << 2);
+    pub(crate) const ZSH_ONLY: Self = Self(1 << 0);
 
     #[inline]
     #[must_use]
@@ -94,9 +95,9 @@ define_builtins![
     (b":", control::builtin_colon),
     (b"[", control::builtin_bracket),
     (b"alias", control::builtin_alias),
-    (b"autoload", system::builtin_autoload),
+    (b"autoload", system::builtin_autoload, DialectMask::ZSH_ONLY),
     (b"bg", modules::builtin_bg),
-    (b"bindkey", zle_comp::builtin_bindkey),
+    (b"bindkey", zle_comp::builtin_bindkey, DialectMask::ZSH_ONLY),
     (b"break", control::builtin_break),
     (b"builtin", system::builtin_builtin),
     (
@@ -105,80 +106,152 @@ define_builtins![
         DialectMask::BASH_ONLY
     ),
     (b"cd", system::builtin_cd),
-    (b"chdir", system::builtin_cd),
+    (b"chdir", system::builtin_cd, DialectMask::ZSH_ONLY),
     (b"command", system::builtin_command),
-    (b"compadd", crate::comp::builtin_compadd),
-    (b"comparguments", crate::comp::builtin_comparguments),
-    (b"compctl", zle_comp::builtin_comp_noop_ok),
-    (b"compdef", zle_comp::builtin_compdef),
-    (b"compdescribe", crate::comp::builtin_compdescribe),
-    (b"compfiles", crate::comp::builtin_compfiles),
+    (
+        b"compadd",
+        crate::comp::builtin_compadd,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"comparguments",
+        crate::comp::builtin_comparguments,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"compctl",
+        zle_comp::builtin_comp_noop_ok,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"compdef", zle_comp::builtin_compdef, DialectMask::ZSH_ONLY),
+    (
+        b"compdescribe",
+        crate::comp::builtin_compdescribe,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"compfiles",
+        crate::comp::builtin_compfiles,
+        DialectMask::ZSH_ONLY
+    ),
     (
         b"compgen",
         crate::bash_ext::builtin_compgen,
         DialectMask::BASH_ONLY
     ),
-    (b"compgroups", crate::comp::builtin_compgroups),
-    (b"compinit", zle_comp::builtin_compinit),
-    (b"compquote", zle_comp::builtin_compquote),
-    (b"compset", crate::comp::builtin_compset),
-    (b"comptags", crate::comp::builtin_comptags),
-    (b"comptry", crate::comp::builtin_comptry),
-    (b"compvalues", crate::comp::builtin_compvalues),
+    (
+        b"compgroups",
+        crate::comp::builtin_compgroups,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"compinit",
+        zle_comp::builtin_compinit,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"compquote",
+        zle_comp::builtin_compquote,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"compset",
+        crate::comp::builtin_compset,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"comptags",
+        crate::comp::builtin_comptags,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"comptry",
+        crate::comp::builtin_comptry,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"compvalues",
+        crate::comp::builtin_compvalues,
+        DialectMask::ZSH_ONLY
+    ),
     (b"continue", control::builtin_continue),
     (b"declare", vars::builtin_declare),
     (b"dirs", system::builtin_dirs),
-    (b"disable", modules::builtin_disable),
+    (b"disable", modules::builtin_disable, DialectMask::ZSH_ONLY),
     (b"disown", modules::builtin_disown),
     (b"echo", io::builtin_echo),
-    (b"echotc", modules::builtin_echotc),
-    (b"echoti", modules::builtin_echoti),
-    (b"emulate", vars::builtin_emulate),
+    (b"echotc", modules::builtin_echotc, DialectMask::ZSH_ONLY),
+    (b"echoti", modules::builtin_echoti, DialectMask::ZSH_ONLY),
+    (b"emulate", vars::builtin_emulate, DialectMask::ZSH_ONLY),
     (b"enable", modules::builtin_enable),
     (b"eval", control::builtin_eval),
-    (b"example", zmodload::builtin_example),
+    (b"example", zmodload::builtin_example, DialectMask::ZSH_ONLY),
     (b"exec", system::builtin_exec),
     (b"exit", control::builtin_exit),
     (b"export", vars::builtin_export),
     (b"false", control::builtin_false),
     (b"fc", modules::builtin_fc),
     (b"fg", modules::builtin_fg),
-    (b"float", vars::builtin_float),
-    (b"functions", modules::builtin_functions),
+    (b"float", vars::builtin_float, DialectMask::ZSH_ONLY),
+    (
+        b"functions",
+        modules::builtin_functions,
+        DialectMask::ZSH_ONLY
+    ),
     (b"getopts", modules::builtin_getopts),
     (b"hash", system::builtin_hash),
     (b"history", modules::builtin_history),
-    (b"integer", vars::builtin_integer),
+    (b"integer", vars::builtin_integer, DialectMask::ZSH_ONLY),
     (b"jobs", system::builtin_jobs),
     (b"kill", system::builtin_kill),
     (b"let", control::builtin_let),
-    (b"limit", modules::builtin_limit),
+    (b"limit", modules::builtin_limit, DialectMask::ZSH_ONLY),
     (b"local", vars::builtin_local),
     (b"mapfile", bash::builtin_mapfile, DialectMask::BASH_ONLY),
-    (b"pcre_compile", modules::builtin_pcre_compile),
-    (b"pcre_match", modules::builtin_pcre_match),
-    (b"pcre_study", modules::builtin_pcre_study),
+    (
+        b"pcre_compile",
+        modules::builtin_pcre_compile,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"pcre_match",
+        modules::builtin_pcre_match,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"pcre_study",
+        modules::builtin_pcre_study,
+        DialectMask::ZSH_ONLY
+    ),
     (b"popd", system::builtin_popd),
-    (b"print", io::builtin_print),
+    (b"print", io::builtin_print, DialectMask::ZSH_ONLY),
     (b"printf", io::builtin_printf),
-    (b"private", private::builtin_private),
+    (b"private", private::builtin_private, DialectMask::ZSH_ONLY),
     (b"pushd", system::builtin_pushd),
     (b"pwd", system::builtin_pwd),
     (b"read", io::builtin_read),
     (b"readarray", bash::builtin_mapfile, DialectMask::BASH_ONLY),
     (b"readonly", vars::builtin_readonly),
-    (b"rehash", system::builtin_rehash),
+    (b"rehash", system::builtin_rehash, DialectMask::ZSH_ONLY),
     (b"return", control::builtin_return),
     (b"set", vars::builtin_set),
-    (b"setopt", vars::builtin_setopt),
+    (b"setopt", vars::builtin_setopt, DialectMask::ZSH_ONLY),
     (b"shift", vars::builtin_shift),
     (b"shopt", bash::builtin_shopt, DialectMask::BASH_ONLY),
     (b"source", control::builtin_source),
-    (b"stat", modules::builtin_zstat),
-    (b"strftime", modules::builtin_strftime),
-    (b"sysopen", modules::builtin_sysopen),
-    (b"sysread", modules::builtin_sysread),
-    (b"syswrite", modules::builtin_syswrite),
+    (b"stat", modules::builtin_zstat, DialectMask::ZSH_ONLY),
+    (
+        b"strftime",
+        modules::builtin_strftime,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"sysopen", modules::builtin_sysopen, DialectMask::ZSH_ONLY),
+    (b"sysread", modules::builtin_sysread, DialectMask::ZSH_ONLY),
+    (
+        b"syswrite",
+        modules::builtin_syswrite,
+        DialectMask::ZSH_ONLY
+    ),
     (b"test", control::builtin_test),
     (b"times", modules::builtin_times),
     (b"trap", trap::builtin_trap),
@@ -188,32 +261,64 @@ define_builtins![
     (b"ulimit", modules::builtin_ulimit),
     (b"umask", system::builtin_umask),
     (b"unalias", control::builtin_unalias),
-    (b"unfunction", vars::builtin_unfunction),
-    (b"unhash", system::builtin_unhash),
-    (b"unlimit", modules::builtin_unlimit),
+    (
+        b"unfunction",
+        vars::builtin_unfunction,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"unhash", system::builtin_unhash, DialectMask::ZSH_ONLY),
+    (b"unlimit", modules::builtin_unlimit, DialectMask::ZSH_ONLY),
     (b"unset", vars::builtin_unset),
-    (b"unsetopt", vars::builtin_unsetopt),
-    (b"vared", modules::builtin_vared),
+    (b"unsetopt", vars::builtin_unsetopt, DialectMask::ZSH_ONLY),
+    (b"vared", modules::builtin_vared, DialectMask::ZSH_ONLY),
     (b"wait", system::builtin_wait),
-    (b"whence", system::builtin_whence),
-    (b"which", system::builtin_which),
-    (b"zcompile", zle_comp::builtin_zcompile),
-    (b"zf_chmod", modules::builtin_zf_chmod),
-    (b"zf_ln", modules::builtin_zf_ln),
-    (b"zf_mkdir", modules::builtin_zf_mkdir),
-    (b"zf_mv", modules::builtin_zf_mv),
-    (b"zf_rm", modules::builtin_zf_rm),
-    (b"zf_rmdir", modules::builtin_zf_rmdir),
-    (b"zformat", zutil::builtin_zformat),
-    (b"zle", zle_comp::builtin_zle),
-    (b"zmodload", zmodload::builtin_zmodload),
-    (b"zparseopts", zutil::builtin_zparseopts),
-    (b"zpty", modules::builtin_zpty),
-    (b"zregexparse", zutil::builtin_zregexparse),
-    (b"zselect", modules::builtin_zselect),
-    (b"zstat", modules::builtin_zstat),
-    (b"zstyle", zutil::builtin_zstyle),
-    (b"zsystem", modules::builtin_zsystem),
+    (b"whence", system::builtin_whence, DialectMask::ZSH_ONLY),
+    (b"which", system::builtin_which, DialectMask::ZSH_ONLY),
+    (
+        b"zcompile",
+        zle_comp::builtin_zcompile,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"zf_chmod",
+        modules::builtin_zf_chmod,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"zf_ln", modules::builtin_zf_ln, DialectMask::ZSH_ONLY),
+    (
+        b"zf_mkdir",
+        modules::builtin_zf_mkdir,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"zf_mv", modules::builtin_zf_mv, DialectMask::ZSH_ONLY),
+    (b"zf_rm", modules::builtin_zf_rm, DialectMask::ZSH_ONLY),
+    (
+        b"zf_rmdir",
+        modules::builtin_zf_rmdir,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"zformat", zutil::builtin_zformat, DialectMask::ZSH_ONLY),
+    (b"zle", zle_comp::builtin_zle, DialectMask::ZSH_ONLY),
+    (
+        b"zmodload",
+        zmodload::builtin_zmodload,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"zparseopts",
+        zutil::builtin_zparseopts,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"zpty", modules::builtin_zpty, DialectMask::ZSH_ONLY),
+    (
+        b"zregexparse",
+        zutil::builtin_zregexparse,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"zselect", modules::builtin_zselect, DialectMask::ZSH_ONLY),
+    (b"zstat", modules::builtin_zstat, DialectMask::ZSH_ONLY),
+    (b"zstyle", zutil::builtin_zstyle, DialectMask::ZSH_ONLY),
+    (b"zsystem", modules::builtin_zsystem, DialectMask::ZSH_ONLY),
 ];
 
 /// Zero-sized, zero-allocation Zsh/POSIX builtin dispatcher backed by a static sorted table.
@@ -324,15 +429,6 @@ impl<W: OsWorld> BuiltinDispatcher<W> for BuiltinRegistry {
 }
 
 #[cfg(test)]
-pub(crate) fn static_table_names<W: OsWorld>() -> Vec<&'static [u8]> {
-    ALL_BUILTIN_NAMES
-        .iter()
-        .copied()
-        .filter(|&name| lookup_builtin::<W>(name, DialectId::Bash).is_some())
-        .collect()
-}
-
-#[cfg(test)]
 mod tests {
     use osh_core::DialectId;
     use osh_sys::MockWorld;
@@ -347,11 +443,22 @@ mod tests {
         assert!(BUILTIN_SPECS.windows(2).all(|w| w[0].name < w[1].name));
         assert!(SPECIAL_BUILTINS.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(BUILTIN_SPECS.len(), ALL_BUILTIN_NAMES.len());
-        assert!(
-            ALL_BUILTIN_NAMES
-                .iter()
-                .all(|&n| lookup_builtin::<MockWorld>(n, DialectId::Bash).is_some())
-        );
+        for spec in BUILTIN_SPECS {
+            for dialect in [DialectId::Zsh, DialectId::Bash, DialectId::Posix] {
+                assert_eq!(
+                    lookup_builtin::<MockWorld>(spec.name, dialect).is_some(),
+                    spec.is_enabled_for(dialect)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bash_runs_the_stat_of_the_system() {
+        for &name in &[b"stat".as_slice(), b"print", b"which", b"rehash"] {
+            assert!(is_builtin_for_dialect(name, DialectId::Zsh));
+            assert!(!is_builtin_for_dialect(name, DialectId::Bash));
+        }
     }
 
     #[test]

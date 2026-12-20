@@ -9,8 +9,6 @@ use osh_vm::{ControlFlow, EvalHost, VmError, element_text};
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
-const SHOPT_USAGE: &[u8] = b"shopt: usage: shopt [-pqsu] [-o] [optname ...]\n";
-
 /// `shopt [-pqsu] [-o] [optname ...]`
 pub(crate) fn builtin_shopt<W: OsWorld>(
     args: &[SmallBytes],
@@ -32,11 +30,7 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
             b'q' => quiet = true,
             b'p' => print_reusable = true,
             b'o' => use_set_o = true,
-            _ => {
-                let status = fp.bad_option(state, world, "shopt", c);
-                write_all_fd(world, Fd::STDERR, SHOPT_USAGE)?;
-                return Ok(status);
-            }
+            _ => return Ok(fp.bad_option(state, world, "shopt", c)),
         }
     }
     if set_mode && unset_mode {

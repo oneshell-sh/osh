@@ -9,6 +9,7 @@ use osh_state::ShellState;
 use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, LaunchError, VmError};
 
+use crate::bash_lookup::{builtin_bash_type, describe_commands};
 use crate::flags::FlagParser;
 use crate::registry::{dispatch_builtin, is_builtin_for_dialect};
 use crate::util::{
@@ -50,6 +51,9 @@ pub(crate) fn builtin_command<W: OsWorld>(
 
     let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 
+    if (describe_short || describe_long) && state.policy.dialect != DialectId::Zsh {
+        return describe_commands(rest, describe_long, path_override, state, world);
+    }
     if describe_short || describe_long {
         let mut status = ExitStatus::SUCCESS;
         for name in rest {
@@ -295,6 +299,9 @@ pub(crate) fn builtin_type<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect != DialectId::Zsh {
+        return builtin_bash_type(args, state, world);
+    }
     run_whence(args, true, false, state, world)
 }
 
@@ -318,7 +325,6 @@ fn run_whence<W: OsWorld>(
     let mut verbose = default_verbose;
     let mut csh = default_csh;
     let mut kind_only = false;
-    let mut bash_type_only = false;
     let mut path_only = false;
     let mut all = false;
     let mut show_func = false;
@@ -331,10 +337,6 @@ fn run_whence<W: OsWorld>(
         match c {
             b'v' => verbose = true,
             b'w' => kind_only = true,
-            b't' if default_verbose && state.policy.dialect == DialectId::Bash => {
-                bash_type_only = true;
-                verbose = false;
-            }
             b'p' => path_only = true,
             b'a' => all = true,
             b'f' => show_func = true,
@@ -384,15 +386,7 @@ fn run_whence<W: OsWorld>(
         if !path_only {
             let emit =
                 |out: &mut Vec<u8>, kind_s: &str, csh_s: &str, verb_s: &str, plain: &[u8]| {
-                    if bash_type_only {
-                        let bash_kind = if kind_s == "reserved" {
-                            "keyword"
-                        } else {
-                            kind_s
-                        };
-                        out.extend_from_slice(bash_kind.as_bytes());
-                        out.push(b'\n');
-                    } else if kind_only {
+                    if kind_only {
                         out.extend_from_slice(format!("{name_s}: {kind_s}\n").as_bytes());
                     } else if csh {
                         out.extend_from_slice(format!("{name_s}: {csh_s}\n").as_bytes());
@@ -529,9 +523,7 @@ fn run_whence<W: OsWorld>(
                 Vec::new()
             };
             found = true;
-            if bash_type_only {
-                out.extend_from_slice(b"file\n");
-            } else if kind_only {
+            if kind_only {
                 out.extend_from_slice(format!("{name_s}: command\n").as_bytes());
             } else if verbose {
                 out.extend_from_slice(
