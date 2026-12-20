@@ -2,6 +2,7 @@
 
 mod append;
 pub(crate) mod array_init;
+pub(super) mod bash_special;
 pub(crate) mod slice;
 pub(crate) mod special;
 mod subscript;
@@ -100,6 +101,29 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             if !env_prefix {
                 assign_numeric_param(ctx, &name_owned, scalar, assign.append)?;
             }
+            return Ok(AssignOutcome::Ok);
+        }
+    }
+    if !env_prefix
+        && ctx.state.policy.dialect == osh_core::DialectId::Bash
+        && let Some(name) = ctx.state.interner.try_resolve(sym)
+    {
+        if bash_special::is_bash_noassign_var(name) {
+            let _ = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
+            return Ok(AssignOutcome::Ok);
+        }
+        if name == b"BASH_ARGV0" {
+            let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
+            let rhs_bytes = val.to_scalar_bytes(b' ');
+            let next = if assign.append {
+                let mut buf = ctx.state.arg0.as_bytes().to_vec();
+                buf.extend_from_slice(rhs_bytes.as_bytes());
+                SmallBytes::from(buf)
+            } else {
+                rhs_bytes
+            };
+            ctx.state.arg0 = next;
+            ctx.state.arg0_explicit = true;
             return Ok(AssignOutcome::Ok);
         }
     }
@@ -325,6 +349,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         crate::vm::assign::special::normalize_ifs_assign(ctx.state, ctx.world, name, &mut val);
+        if !env_prefix {
+            bash_special::validate_bash_xtracefd_assign(ctx.state, ctx.world, name, &val);
+        }
     }
     if existing_is_readonly {
         let var_name = resolve_var_name_lossy(ctx, sym);

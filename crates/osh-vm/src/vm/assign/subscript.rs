@@ -141,6 +141,16 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     scope: AssignScope,
     env_prefix: bool,
 ) -> Result<(), VmError> {
+    if !env_prefix
+        && ctx.state.policy.dialect == DialectId::Bash
+        && ctx
+            .state
+            .interner
+            .try_resolve(var)
+            .is_some_and(crate::vm::assign::bash_special::is_bash_noassign_var)
+    {
+        return Ok(());
+    }
     let rhs = match &assign.rhs {
         AssignRhs::Scalar(w) => {
             let text = expand_word_scalar(ctx, unit, *w)?;
