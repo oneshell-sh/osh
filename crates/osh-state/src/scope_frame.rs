@@ -1,6 +1,6 @@
 //! One frame of the scope stack.
 
-use osh_core::{NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
+use osh_core::{NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
@@ -39,6 +39,7 @@ impl ScopeFrame {
     }
 
     /// Finds the dense slot index for `name` within this frame.
+    #[inline]
     #[must_use]
     pub fn find_slot(&self, name: Symbol) -> Option<usize> {
         if let Some(ref map) = self.index {
@@ -201,6 +202,27 @@ impl ScopeStack {
             return Ok(None);
         }
         Ok(Some(val))
+    }
+
+    /// Returns `true` when `name` resolves directly to a writable plain scalar slot.
+    #[must_use]
+    pub fn is_plain_scalar_slot(&self, name: Symbol, mode: ScopeLookupMode) -> bool {
+        if self.allexport || self.has_sub_namerefs || self.has_private_vars {
+            return false;
+        }
+        let Ok((target, LookupHit::Slot { frame, slot })) = self.resolve_symbol(name, mode) else {
+            return false;
+        };
+        if frame > GLOBAL_FRAME_IDX && self.has_exported_ancestor(frame, target) {
+            return false;
+        }
+        matches!(
+            &self.frames[frame].slots[slot],
+            ScopeCell::Slot(s)
+                if s.flags.is_empty()
+                    && s.tied_peer.is_none()
+                    && matches!(s.value, Some(Value::Scalar(_)))
+        )
     }
 
     /// Pushes a single plain exported scalar into a recycled `TempEnv` frame in one lookup.

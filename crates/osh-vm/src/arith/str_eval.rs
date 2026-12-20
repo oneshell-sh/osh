@@ -62,6 +62,20 @@ pub(super) fn eval_sh_value<W: OsWorld, B: BuiltinDispatcher<W>>(
 
 /// Reads an optionally signed integer constant, the usual form of a number in Bash.
 pub(crate) fn signed_int_constant(text: &[u8]) -> Option<i64> {
+    if text == b"0" {
+        return Some(0);
+    }
+    if !text.is_empty()
+        && text.len() <= 18
+        && matches!(text[0], b'1'..=b'9')
+        && text.iter().all(u8::is_ascii_digit)
+    {
+        let mut n = 0i64;
+        for &b in text {
+            n = n * 10 + i64::from(b - b'0');
+        }
+        return Some(n);
+    }
     let (negative, digits) = match text {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),

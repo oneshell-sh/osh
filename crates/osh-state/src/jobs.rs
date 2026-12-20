@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use osh_core::{ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes};
+use rustc_hash::FxHashMap;
 
 /// Execution status of a background or stopped job.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -31,6 +32,7 @@ pub struct JobEntry {
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct JobTable {
     jobs: BTreeMap<JobId, JobEntry>,
+    procsub_statuses: FxHashMap<Pid, ExitStatus>,
     next_id: u32,
     current: Option<JobId>,
     previous: Option<JobId>,
@@ -264,5 +266,20 @@ impl JobTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
+    }
+
+    /// Records the exit status of a reaped process-substitution child (capped at 64 entries).
+    pub fn record_procsub_status(&mut self, pid: Pid, status: ExitStatus) {
+        if self.procsub_statuses.len() >= 64
+            && let Some(&oldest) = self.procsub_statuses.keys().next()
+        {
+            self.procsub_statuses.remove(&oldest);
+        }
+        self.procsub_statuses.insert(pid, status);
+    }
+
+    /// Returns and removes the recorded exit status for a process-substitution child `pid`.
+    pub fn take_procsub_status(&mut self, pid: Pid) -> Option<ExitStatus> {
+        self.procsub_statuses.remove(&pid)
     }
 }

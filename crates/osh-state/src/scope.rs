@@ -688,6 +688,32 @@ impl ScopeStack {
         name: Symbol,
         mode: ScopeLookupMode,
     ) -> Result<(Symbol, LookupHit), StateError> {
+        if !self.has_private_vars && self.frames.len() <= 2 {
+            let mut idx = self.frames.len();
+            while idx > 0 {
+                idx -= 1;
+                if let Some(slot) = self.frames[idx].find_slot(name) {
+                    match &self.frames[idx].slots[slot] {
+                        ScopeCell::Slot(_) => {
+                            return Ok((name, LookupHit::Slot { frame: idx, slot }));
+                        }
+                        ScopeCell::UnsetShadow => {
+                            return Ok((name, LookupHit::UnsetShadow { frame: idx, slot }));
+                        }
+                        ScopeCell::Nameref { .. } => return self.resolve_symbol_slow(name, mode),
+                    }
+                }
+            }
+            return Ok((name, LookupHit::Missing));
+        }
+        self.resolve_symbol_slow(name, mode)
+    }
+
+    fn resolve_symbol_slow(
+        &self,
+        name: Symbol,
+        mode: ScopeLookupMode,
+    ) -> Result<(Symbol, LookupHit), StateError> {
         let mut current = name;
         for hops in 0..=MAX_NAMEREF_HOPS {
             match self.find_cell_in_visible_frames(current, mode) {

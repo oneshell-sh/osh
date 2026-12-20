@@ -262,6 +262,7 @@ fn spawn_external_direct<W: OsWorld>(
         fd_actions: Vec::new(),
         pgid: None,
         reset_signals: SignalSet::EMPTY,
+        script_shell: None,
     };
     let pid = match world.spawn_external(&spec) {
         Ok(pid) => pid,

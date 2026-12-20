@@ -211,6 +211,7 @@ fn posix_spawn_resets_ignored_signals_and_interactive_pty_clears_sigign() {
         ],
         pgid: None,
         reset_signals: reset,
+        script_shell: None,
     };
     let pid = world.spawn_external(&spec).expect("posix_spawn grep");
     let _ = world.close_fd(wfd);

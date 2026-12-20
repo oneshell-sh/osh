@@ -600,6 +600,9 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.set_cloexec(exposed, false);
             let id = ctx.state.private_fds.register_proc_sub(exposed);
             ctx.vm.record_proc_sub((id, child));
+            if ctx.state.policy.dialect == DialectId::Bash {
+                ctx.state.last_bg_pid = Some(child);
+            }
             Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))
         }
         Err(err) => {

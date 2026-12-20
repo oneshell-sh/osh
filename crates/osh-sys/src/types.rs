@@ -288,6 +288,7 @@ pub struct SpawnSpec {
     pub fd_actions: Vec<FdAction>,
     pub pgid: Option<Pgid>,
     pub reset_signals: SignalSet,
+    pub script_shell: Option<(NulFreeBytes, NulFreeBytes)>,
 }
 
 /// Outcome returned by [`OsWorld::fork_subshell`].
@@ -667,44 +668,37 @@ pub trait OsWorld {
     }
 
     /// Sets the process group ID of `pid` to `pgid` (`setpgid`).
-    fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
-        let _ = (pid, pgid);
+    fn setpgid(&mut self, _pid: Pid, _pgid: Pgid) -> Result<(), SysError> {
         Err(SysError::new(libc::ENOSYS, "setpgid"))
     }
 
     /// Returns the foreground process group ID associated with terminal `fd` (`tcgetpgrp`).
-    fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
-        let _ = fd;
+    fn tcgetpgrp(&self, _fd: Fd) -> Result<Pgid, SysError> {
         Err(SysError::new(libc::ENOTTY, "tcgetpgrp"))
     }
 
     /// Sets the foreground process group ID associated with terminal `fd` (`tcsetpgrp`).
-    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
-        let _ = (fd, pgid);
+    fn tcsetpgrp(&mut self, _fd: Fd, _pgid: Pgid) -> Result<(), SysError> {
         Err(SysError::new(libc::ENOTTY, "tcsetpgrp"))
     }
 
     /// Returns the terminal window dimensions `(cols, rows)` for `fd` via `TIOCGWINSZ`.
-    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
-        let _ = fd;
+    fn term_size(&self, _fd: Fd) -> Option<(u16, u16)> {
         None
     }
 
     /// Switches terminal `fd` into raw input mode and returns its prior attributes.
-    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
-        let _ = fd;
+    fn raw_mode_enter(&mut self, _fd: Fd) -> Result<SavedTermios, SysError> {
         Err(SysError::new(libc::ENOTTY, "tcgetattr"))
     }
 
     /// Restores terminal `fd` to the attributes previously captured by [`Self::raw_mode_enter`].
-    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
-        let _ = (fd, saved);
+    fn raw_mode_restore(&mut self, _fd: Fd, _saved: &SavedTermios) -> Result<(), SysError> {
         Err(SysError::new(libc::ENOTTY, "tcsetattr"))
     }
 
     /// Polls `fds` for readability/hangup/error up to `timeout_ms` ms (`-1` forever, `0` immediate).
-    fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
-        let _ = timeout_ms;
+    fn poll_readable(&mut self, fds: &[Fd], _timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
         Ok(fds
             .iter()
             .copied()
@@ -718,26 +712,36 @@ pub trait OsWorld {
     }
 
     /// Acquires an advisory BSD `flock` (`LOCK_EX`/`LOCK_SH`) on `fd`, retrying on `EINTR`.
-    fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
-        let _ = (fd, exclusive);
+    fn flock_fd(&mut self, _fd: Fd, _exclusive: bool) -> Result<(), SysError> {
         Ok(())
     }
 
     /// Acquires a POSIX `fcntl` whole-file record lock on `fd` (`Ok(false)` if non-blocking conflict).
-    fn fcntl_lock_fd(&mut self, fd: Fd, exclusive: bool, blocking: bool) -> Result<bool, SysError> {
-        let _ = (fd, exclusive, blocking);
+    fn fcntl_lock_fd(
+        &mut self,
+        _fd: Fd,
+        _exclusive: bool,
+        _blocking: bool,
+    ) -> Result<bool, SysError> {
         Ok(true)
     }
 
     /// Allocates a Unix pseudo-terminal pair `(master_fd, slave_fd)` with `FD_CLOEXEC`.
-    fn open_pty(&mut self, echo: bool, nonblocking: bool) -> Result<(Fd, Fd), SysError> {
-        let _ = (echo, nonblocking);
+    fn open_pty(&mut self, _echo: bool, _nonblocking: bool) -> Result<(Fd, Fd), SysError> {
         Err(SysError::new(libc::ENOSYS, "openpty"))
     }
 
     /// Starts a new session in a forked child and attaches `slave_fd` as controlling TTY and stdio.
-    fn setup_pty_child(&mut self, slave_fd: Fd) -> Result<(), SysError> {
-        let _ = slave_fd;
+    fn setup_pty_child(&mut self, _slave_fd: Fd) -> Result<(), SysError> {
         Err(SysError::new(libc::ENOSYS, "setsid"))
+    }
+    fn get_nofile_limit(&self) -> Result<u64, SysError> {
+        Ok(1024)
+    }
+    fn set_nofile_limit(&mut self, _soft: u64, _set_hard: bool) -> Result<(), SysError> {
+        Ok(())
+    }
+    fn is_signal_ignored(&self, _sig: Signal) -> bool {
+        false
     }
 }

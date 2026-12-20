@@ -594,3 +594,87 @@ pub(super) fn clear_numeric_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 }
+
+pub(super) fn is_special_assign_name(name: &[u8]) -> bool {
+    name.is_empty()
+        || name.iter().all(u8::is_ascii_digit)
+        || matches!(
+            name,
+            b"UID"
+                | b"EUID"
+                | b"PATH"
+                | b"path"
+                | b"MANPATH"
+                | b"manpath"
+                | b"FPATH"
+                | b"fpath"
+                | b"CDPATH"
+                | b"cdpath"
+                | b"MAILPATH"
+                | b"mailpath"
+                | b"MODULE_PATH"
+                | b"module_path"
+        )
+}
+
+pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assigns: &[Assignment],
+) -> Result<bool, VmError> {
+    if assigns.len() != 1
+        || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        || ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+        || xtrace::is_xtrace_active(ctx.state)
+    {
+        return Ok(false);
+    }
+    let a = &assigns[0];
+    let (AssignTarget::Var(sym), AssignRhs::Scalar(wid), false) = (&a.target, &a.rhs, a.append)
+    else {
+        return Ok(false);
+    };
+    let Some(name) = ctx.state.interner.try_resolve(*sym) else {
+        return Ok(false);
+    };
+    if is_special_assign_name(name)
+        || matches!(name, b"IFS" | b"BASH_ARGV0" | b"BASH_XTRACEFD")
+        || (ctx.state.policy.dialect == osh_core::DialectId::Bash
+            && bash_special::is_bash_noassign_var(name))
+        || !ctx
+            .state
+            .scopes
+            .is_plain_scalar_slot(*sym, ctx.state.policy.scope_mode)
+    {
+        return Ok(false);
+    }
+    let Some((word, _)) = unit.word(*wid) else {
+        return Ok(false);
+    };
+    let [osh_hir::WordPart::Arith(arith_id)] = word.parts.as_slice() else {
+        return Ok(false);
+    };
+    if word.concat_override.is_some() {
+        return Ok(false);
+    }
+    let val = crate::arith::eval_arith(ctx, unit, *arith_id)?;
+    ctx.state.last_arith_val = val.as_last_result();
+    let s = val.to_small_bytes();
+    if let Some(rem) = ctx
+        .state
+        .scopes
+        .try_set_plain_scalar(*sym, s, AssignScope::Default, &ctx.state.policy)
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
+    {
+        ctx.state
+            .scopes
+            .set_var(
+                *sym,
+                Value::Scalar(rem),
+                AssignScope::Default,
+                &ctx.state.policy,
+            )
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+    }
+    Ok(true)
+}

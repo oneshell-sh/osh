@@ -111,7 +111,26 @@ impl ArithVal {
     #[must_use]
     pub fn to_small_bytes(self) -> SmallBytes {
         match self {
-            Self::Int(n) => SmallBytes::from(n.to_string()),
+            Self::Int(n) => {
+                let mut buf = [0u8; 24];
+                let mut pos = buf.len();
+                let mut v = n.unsigned_abs();
+                if v == 0 {
+                    pos -= 1;
+                    buf[pos] = b'0';
+                } else {
+                    while v > 0 {
+                        pos -= 1;
+                        buf[pos] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                    }
+                }
+                if n < 0 {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                SmallBytes::from_slice(&buf[pos..])
+            }
             Self::Float(f) => format_zsh_arith_float(f, 0),
             Self::FormattedInt {
                 value,

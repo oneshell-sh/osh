@@ -145,6 +145,17 @@ fn main() {
         if interactive || session.world.isatty(Fd::STDOUT) || session.world.isatty(Fd::STDIN) {
             session.init_terminal_size();
         }
+        if !interactive && config.dialect != osh_core::DialectId::Zsh {
+            for s in 1..=31 {
+                // Skip SIGKILL (9), SIGSTOP (19), and SIGPIPE (13) which Rust `std` sets to SIG_IGN.
+                if !matches!(s, 9 | 13 | 19) {
+                    let sig = osh_core::Signal(s);
+                    if session.world.is_signal_ignored(sig) {
+                        session.state.traps.mark_startup_ignored(sig);
+                    }
+                }
+            }
+        }
         session.set_raw_argv0(config.raw_argv0);
         session.set_invocation_args(config.arg0, config.positional);
 
@@ -165,7 +176,17 @@ fn main() {
             }
         }
         for (opt_name, enable) in config.named_opts {
-            if let Err(err) = session.state.set_zsh_option(&opt_name, enable) {
+            if config.dialect == osh_core::DialectId::Bash {
+                if !session.state.set_bash_option(&opt_name, enable) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}: -o: {}: invalid option name",
+                        session.prog_basename(),
+                        opt_name
+                    );
+                    process::exit(ExitStatus::MISUSE.code());
+                }
+            } else if let Err(err) = session.state.set_zsh_option(&opt_name, enable) {
                 let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
                 process::exit(ExitStatus::FAILURE.code());
             }

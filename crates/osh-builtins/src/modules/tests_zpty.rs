@@ -325,6 +325,7 @@ impl EvalHost<UnixWorld> for ShChildEvalHost {
             fd_actions: Vec::new(),
             pgid: None,
             reset_signals: SignalSet::EMPTY,
+            script_shell: None,
         };
         let pid = world.spawn_external(&spec)?;
         let _ = world.wait_pid(pid, WaitOpts::default());

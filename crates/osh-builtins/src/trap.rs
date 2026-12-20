@@ -112,6 +112,12 @@ pub(crate) fn install_trap<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) {
+    if !state.interactive
+        && let TrapTrigger::Signal(sig) = trigger
+        && state.traps.is_startup_ignored(sig)
+    {
+        return;
+    }
     let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.policy.dialect));
     if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {
         state.functions_mut().remove(sym);

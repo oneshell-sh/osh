@@ -169,6 +169,7 @@ mod tests {
             fd_actions: Vec::new(),
             pgid: None,
             reset_signals: SignalSet::EMPTY,
+            script_shell: None,
         };
         let pid = world.spawn_external(&true_spec).expect("spawn /bin/true");
         let status = world
@@ -193,6 +194,7 @@ mod tests {
             ],
             pgid: None,
             reset_signals: SignalSet::EMPTY,
+            script_shell: None,
         };
         let pid = world.spawn_external(&echo_spec).expect("spawn /bin/echo");
         world.close_fd(wfd).expect("close parent write end");
@@ -223,6 +225,7 @@ mod tests {
             ],
             pgid: Some(Pgid(0)),
             reset_signals: reset,
+            script_shell: None,
         };
         let pid = world.spawn_external(&pwd_spec).expect("spawn /bin/pwd");
         world.close_fd(wfd).expect("close parent write end");
@@ -507,6 +510,7 @@ mod tests {
             fd_actions: Vec::new(),
             pgid: None,
             reset_signals: SignalSet::EMPTY,
+            script_shell: None,
         };
         let child = world.spawn_external(&spec).unwrap();
         assert_eq!(world.spawned().len(), 1);

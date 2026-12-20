@@ -469,7 +469,7 @@ impl OsWorld for UnixWorld {
         let Some(dir_ptr) = NonNull::new(raw_dir) else {
             return Err(SysError::last_os_error("opendir"));
         };
-        let _guard = DirGuard(dir_ptr);
+        let _guard = dirfd::DirGuard(dir_ptr);
 
         let mut entries = Vec::new();
         loop {
@@ -719,14 +719,14 @@ impl OsWorld for UnixWorld {
     fn setup_pty_child(&mut self, slave_fd: Fd) -> Result<(), SysError> {
         tty::setup_pty_child(slave_fd)
     }
-}
-
-struct DirGuard(NonNull<libc::DIR>);
-
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was opened by `opendir` and has not been closed yet.
-        let _ = unsafe { libc::closedir(self.0.as_ptr()) };
+    fn get_nofile_limit(&self) -> Result<u64, SysError> {
+        environ::get_nofile_limit()
+    }
+    fn set_nofile_limit(&mut self, s: u64, h: bool) -> Result<(), SysError> {
+        environ::set_nofile_limit(s, h)
+    }
+    fn is_signal_ignored(&self, sig: Signal) -> bool {
+        environ::is_signal_ignored(sig)
     }
 }
 

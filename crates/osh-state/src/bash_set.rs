@@ -78,6 +78,9 @@ impl ShellState {
             Backing::Zsh(zsh) => drop(self.set_zsh_option(zsh, on)),
             Backing::Flag(_) => {
                 Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);
+                if name == "posix" {
+                    let _ = self.set_bash_shopt("expand_aliases", on || self.interactive);
+                }
             }
         }
         true

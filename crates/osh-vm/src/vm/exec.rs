@@ -61,6 +61,9 @@ pub(crate) fn build_external_spawn_spec(
     fd_actions: Vec<FdAction>,
     pgid: Option<Pgid>,
 ) -> SpawnSpec {
+    let script_shell = (state.policy.dialect == DialectId::Bash)
+        .then(bash_script_shell)
+        .flatten();
     SpawnSpec {
         program,
         argv,
@@ -69,7 +72,20 @@ pub(crate) fn build_external_spawn_spec(
         fd_actions,
         pgid,
         reset_signals: child_reset_signals(state),
+        script_shell,
     }
+}
+
+fn bash_script_shell() -> Option<(NulFreeBytes, NulFreeBytes)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::OnceLock;
+    static EXE: OnceLock<Option<NulFreeBytes>> = OnceLock::new();
+    let exe = EXE.get_or_init(|| {
+        let path = std::env::current_exe().ok()?;
+        NulFreeBytes::new(path.as_os_str().as_bytes()).ok()
+    });
+    let flag = NulFreeBytes::new(b"--dialect=bash").ok()?;
+    Some((exe.clone()?, flag))
 }
 
 pub(crate) use crate::vm::external::resolve_command_path;
@@ -168,10 +184,14 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let stage_pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
     let direct_exec = std::mem::take(&mut ctx.vm.direct_exec_in_child);
 
-    if !cmd.args.is_empty() || !cmd.redirs.is_empty() {
-        // handled below
-    } else {
+    if cmd.args.is_empty() && cmd.redirs.is_empty() {
         ctx.vm.cmd_subst_ran = false;
+        if crate::vm::assign::try_exec_simple_arith_assign(ctx, unit, &cmd.assigns)? {
+            if !ctx.vm.cmd_subst_ran {
+                ctx.state.last_status = ExitStatus::SUCCESS;
+            }
+            return Ok(SimpleOutcome::Done(ctx.state.last_status));
+        }
         if apply_assignments(ctx, unit, &cmd.assigns, false)? == AssignOutcome::AbortCommand {
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
@@ -328,28 +348,32 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if traced && (assigns_first || cmd.assigns.is_empty()) {
         crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
     }
-    let saved_redirs = match apply_redirs(ctx, unit, &cmd.redirs) {
-        Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
-            pop_temp_env(ctx, has_env);
-            return Err(err);
-        }
-        Err(err) => {
-            pop_temp_env(ctx, has_env);
-            crate::vm::diag::write_diag_stderr(
-                ctx.state,
-                ctx.world,
-                None,
-                err.to_string().as_bytes(),
-            );
-            ctx.state.last_status = ExitStatus::FAILURE;
-            if is_posix_special
-                && !ctx.state.interactive
-                && !ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
-            {
-                return Err(VmError::Exit(ExitStatus::FAILURE));
+    let saved_redirs = if cmd.redirs.is_empty() && !stage_pipe_in && !stage_pipe_out {
+        SavedFdFrame::default()
+    } else {
+        match apply_redirs(ctx, unit, &cmd.redirs) {
+            Ok(s) => s,
+            Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+                pop_temp_env(ctx, has_env);
+                return Err(err);
             }
-            return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+            Err(err) => {
+                pop_temp_env(ctx, has_env);
+                crate::vm::diag::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    err.to_string().as_bytes(),
+                );
+                ctx.state.last_status = ExitStatus::FAILURE;
+                if is_posix_special
+                    && !ctx.state.interactive
+                    && !ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+                {
+                    return Err(VmError::Exit(ExitStatus::FAILURE));
+                }
+                return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+            }
         }
     };
     if !cmd.assigns.is_empty() && !assigns_first {
@@ -484,26 +508,7 @@ fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
         return None;
     };
     let name = ctx.state.interner.try_resolve(sym)?;
-    if name.is_empty()
-        || name.iter().all(u8::is_ascii_digit)
-        || matches!(
-            name,
-            b"UID"
-                | b"EUID"
-                | b"PATH"
-                | b"path"
-                | b"MANPATH"
-                | b"manpath"
-                | b"FPATH"
-                | b"fpath"
-                | b"CDPATH"
-                | b"cdpath"
-                | b"MAILPATH"
-                | b"mailpath"
-                | b"MODULE_PATH"
-                | b"module_path"
-        )
-    {
+    if crate::vm::assign::is_special_assign_name(name) {
         return None;
     }
     let (word, _) = unit.word(word_id)?;

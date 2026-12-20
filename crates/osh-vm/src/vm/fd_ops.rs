@@ -408,7 +408,10 @@ impl crate::vm::ShellVm {
             close_proc_sub_by_id(state, world, id);
         }
         for (_, pid) in items {
-            let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
+            let status = crate::vm::pipeline::wait_for_exit_status(world, pid);
+            if state.policy.dialect == osh_core::DialectId::Bash {
+                state.jobs.record_procsub_status(pid, status);
+            }
         }
         self.cleanup_temp_files(state, world, temps);
     }

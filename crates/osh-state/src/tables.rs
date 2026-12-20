@@ -251,6 +251,7 @@ pub enum TrapAction {
 pub struct TrapTable {
     traps: FxHashMap<TrapTrigger, TrapAction>,
     epoch: u64,
+    startup_ignored: u64,
 }
 
 impl PartialEq for TrapTable {
@@ -353,6 +354,21 @@ impl TrapTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.traps.is_empty()
+    }
+
+    /// Records a signal that was `SIG_IGN` when a non-interactive shell started.
+    pub fn mark_startup_ignored(&mut self, sig: Signal) {
+        if (1..64).contains(&sig.0) {
+            self.startup_ignored |= 1u64 << sig.0;
+        }
+        self.set(TrapTrigger::Signal(sig), TrapAction::Ignore);
+    }
+
+    /// Returns `true` if `sig` was `SIG_IGN` at non-interactive shell startup.
+    #[inline]
+    #[must_use]
+    pub fn is_startup_ignored(&self, sig: Signal) -> bool {
+        (1..64).contains(&sig.0) && (self.startup_ignored & (1u64 << sig.0)) != 0
     }
 
     /// Clears all registered traps.

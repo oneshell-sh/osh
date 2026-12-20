@@ -662,11 +662,11 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Scalar(SmallBytes::from(ctx.state.last_status.code().to_string()))
         }
         SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(shell_pid(ctx).0.to_string())),
-        SpecialParam::LastBgPid => ParamVal::Scalar(
-            ctx.state
-                .last_bg_pid
-                .map_or_else(SmallBytes::empty, |pid| SmallBytes::from(pid.0.to_string())),
-        ),
+        SpecialParam::LastBgPid => match ctx.state.last_bg_pid {
+            Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
+            None if ctx.state.policy.dialect != DialectId::Zsh => ParamVal::Unset,
+            None => ParamVal::Scalar(SmallBytes::empty()),
+        },
         SpecialParam::Flags => ParamVal::Scalar(format_shell_flags(ctx.state)),
         SpecialParam::Arg0 => ParamVal::Scalar(resolve_arg0(ctx)),
         SpecialParam::LastArg => {

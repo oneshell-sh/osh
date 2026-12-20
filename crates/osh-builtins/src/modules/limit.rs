@@ -36,12 +36,15 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut show_all = false;
+    let mut hard_only = false;
+    let mut soft_only = false;
     let mut resource = b'f';
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'a' => show_all = true,
-            b'H' | b'S' => {}
+            b'H' => hard_only = true,
+            b'S' => soft_only = true,
             b'c' | b'd' | b'f' | b'k' | b'l' | b'm' | b'n' | b'p' | b's' | b't' | b'u' | b'v'
             | b'w' => resource = c,
             _ => return Ok(fp.bad_option(state, world, "ulimit", c)),
@@ -49,7 +52,9 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
     }
 
     if show_all {
-        let table = "\
+        let nofile = world.get_nofile_limit().unwrap_or(1024);
+        let table = format!(
+            "\
 -t: cpu time (seconds)              unlimited
 -f: file size (blocks)              unlimited
 -d: data seg size (kbytes)          unlimited
@@ -57,23 +62,44 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
 -c: core file size (blocks)         0
 -m: resident set size (kbytes)      unlimited
 -u: processes                       unlimited
--n: file descriptors                1024
+-n: file descriptors                {nofile}
 -l: locked-in-memory size (kbytes)  unlimited
 -v: address space (kbytes)          unlimited
-";
+"
+        );
         write_all_fd(world, Fd::STDOUT, table.as_bytes())?;
         return Ok(ExitStatus::SUCCESS);
     }
 
-    if !fp.rest().is_empty() {
+    if let Some(arg) = fp.rest().first() {
+        if resource == b'n' {
+            let raw = arg.as_bytes();
+            let parsed = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok());
+            if let Some(limit) = parsed {
+                if let Err(err) = world.set_nofile_limit(limit, hard_only || !soft_only) {
+                    write_builtin_stderr(state, world, "ulimit", &err.to_string());
+                    return Ok(ExitStatus::FAILURE);
+                }
+            } else if raw != b"unlimited" && raw != b"soft" && raw != b"hard" {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "ulimit",
+                    &format!("{}: invalid number", String::from_utf8_lossy(raw)),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
         return Ok(ExitStatus::SUCCESS);
     }
 
     let val = match resource {
-        b'n' => "1024\n",
-        b's' => "8192\n",
-        b'c' => "0\n",
-        _ => "unlimited\n",
+        b'n' => format!("{}\n", world.get_nofile_limit().unwrap_or(1024)),
+        b's' => "8192\n".to_owned(),
+        b'c' => "0\n".to_owned(),
+        _ => "unlimited\n".to_owned(),
     };
     write_all_fd(world, Fd::STDOUT, val.as_bytes())?;
     Ok(ExitStatus::SUCCESS)

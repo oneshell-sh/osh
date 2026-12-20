@@ -205,3 +205,12 @@ fn nlink_to_u64(nlink: libc::nlink_t) -> u64 {
 fn nsec_to_i64(nsec: libc::c_long) -> i64 {
     nsec as i64
 }
+
+pub(super) struct DirGuard(pub(super) std::ptr::NonNull<libc::DIR>);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened by `opendir` and has not been closed yet.
+        let _ = unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}

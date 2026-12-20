@@ -29,6 +29,15 @@ pub(in crate::expand) fn param_label(
         ParamTarget::Positional(n) => n.to_string(),
         ParamTarget::Special(SpecialParam::AllAt) if param.subscript.is_none() => "@".to_owned(),
         ParamTarget::Special(SpecialParam::AllStar) if param.subscript.is_none() => "*".to_owned(),
+        ParamTarget::Special(SpecialParam::ArgCount) if param.subscript.is_none() => "#".to_owned(),
+        ParamTarget::Special(SpecialParam::Status) if param.subscript.is_none() => "?".to_owned(),
+        ParamTarget::Special(SpecialParam::Pid) if param.subscript.is_none() => "$".to_owned(),
+        ParamTarget::Special(SpecialParam::LastBgPid) if param.subscript.is_none() => {
+            "!".to_owned()
+        }
+        ParamTarget::Special(SpecialParam::Flags) if param.subscript.is_none() => "-".to_owned(),
+        ParamTarget::Special(SpecialParam::Arg0) if param.subscript.is_none() => "0".to_owned(),
+        ParamTarget::Special(SpecialParam::LastArg) if param.subscript.is_none() => "_".to_owned(),
         target => {
             let sym = match target {
                 ParamTarget::Named(named) => sym.or(Some(*named)),

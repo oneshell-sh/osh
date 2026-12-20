@@ -31,7 +31,11 @@ fn parse_param_body(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ParamExpand, Diagnostic> {
-    if body.is_empty() {
+    if body.is_empty()
+        || (body.len() == 2
+            && body[0] == b'#'
+            && matches!(body[1], b':' | b'/' | b'%' | b'=' | b'+'))
+    {
         return Ok(bad_subst_param(
             SmallBytes::from_slice(b"bad substitution"),
             ctx.interner,

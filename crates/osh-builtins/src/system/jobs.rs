@@ -434,6 +434,10 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
                 continue;
             }
+            if let Some(st) = state.jobs.take_procsub_status(pid) {
+                last_status = st;
+                continue;
+            }
             match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                 WaitOutcome::Exited(st) => {
                     completed += 1;
