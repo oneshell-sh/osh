@@ -464,11 +464,10 @@ pub(crate) fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
             dirs.push(SmallBytes::from("/usr/share/zsh/vendor-completions"));
         }
     }
-    let func_root = std::path::Path::new("/usr/share/zsh/functions");
-    if func_root.is_dir() {
-        let subdirs = sorted_child_dirs(func_root);
+    if let Some(func_root) = system_function_root(std::path::Path::new("/usr/share/zsh")) {
+        let subdirs = sorted_child_dirs(&func_root);
         if subdirs.is_empty() {
-            dirs.push(SmallBytes::from("/usr/share/zsh/functions"));
+            dirs.push(SmallBytes::from(func_root.to_string_lossy().as_ref()));
         } else {
             for sub in subdirs {
                 dirs.push(SmallBytes::from(sub.to_string_lossy().as_ref()));
@@ -487,6 +486,20 @@ pub(crate) fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
     dirs
 }
 
+/// Distributions install the functions in `functions`. Zsh itself, and macOS, use
+/// `<version>/functions`.
+fn system_function_root(share: &std::path::Path) -> Option<std::path::PathBuf> {
+    let unversioned = share.join("functions");
+    if unversioned.is_dir() {
+        return Some(unversioned);
+    }
+    sorted_child_dirs(share)
+        .into_iter()
+        .rev()
+        .map(|version| version.join("functions"))
+        .find(|dir| dir.is_dir())
+}
+
 fn sorted_child_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -498,4 +511,23 @@ fn sorted_child_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         .collect();
     dirs.sort_unstable();
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_function_root;
+
+    #[test]
+    fn functions_are_found_with_and_without_a_version_directory() {
+        let share = std::env::temp_dir().join(format!("osh-fpath-{}", std::process::id()));
+        let versioned = share.join("5.9/functions");
+        std::fs::create_dir_all(share.join("site-functions")).expect("create site-functions");
+        assert_eq!(system_function_root(&share), None);
+        std::fs::create_dir_all(&versioned).expect("create versioned functions");
+        assert_eq!(system_function_root(&share), Some(versioned));
+        let unversioned = share.join("functions");
+        std::fs::create_dir_all(&unversioned).expect("create functions");
+        assert_eq!(system_function_root(&share), Some(unversioned));
+        std::fs::remove_dir_all(&share).expect("remove temp dir");
+    }
 }
