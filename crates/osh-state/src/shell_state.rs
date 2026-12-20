@@ -62,6 +62,7 @@ pub struct ShellState {
     pub modules: ModuleRegistry,
     pub dir_stack: Vec<SmallBytes>,
     pub buffer_stack: Vec<SmallBytes>,
+    pub read_scratch: Vec<u8>,
     pub fpath: Vec<SmallBytes>,
     pub last_status: ExitStatus,
     pub pipestatus: Vec<ExitStatus>,
@@ -173,6 +174,7 @@ impl ShellState {
             modules: ModuleRegistry::new(),
             dir_stack: Vec::new(),
             buffer_stack: Vec::new(),
+            read_scratch: Vec::new(),
             fpath: Vec::new(),
             last_status: ExitStatus::SUCCESS,
             pipestatus: Vec::new(),
@@ -328,6 +330,7 @@ impl ShellState {
     #[must_use]
     pub fn fork_logical(&self) -> Self {
         let mut child = self.clone();
+        child.read_scratch = Vec::new();
         child.subshell_depth = child.subshell_depth.saturating_add(1);
         child
     }

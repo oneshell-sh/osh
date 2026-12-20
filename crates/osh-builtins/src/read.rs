@@ -180,10 +180,25 @@ pub(crate) fn builtin_read<W: OsWorld>(
 
     let ifs = validate_ifs(state, world, multibyte, &mut is_utf8);
 
-    let (line, hit_eof) = if from_buffer_stack {
+    let mut scratch_owned: Option<Vec<u8>> = None;
+    let (line_vec, hit_eof) = if from_buffer_stack {
         match state.buffer_stack.pop() {
             Some(buf) => (buf.as_bytes().to_vec(), false),
             None => return Ok(ExitStatus::FAILURE),
+        }
+    } else if read_chars.is_none() && delim.len() == 1 {
+        let mut scratch = std::mem::take(&mut state.read_scratch);
+        scratch.clear();
+        let res = read_until_byte_into(world, in_fd, delim.as_bytes()[0], raw, &mut scratch);
+        match res {
+            Ok(hit_eof) => {
+                scratch_owned = Some(scratch);
+                (Vec::new(), hit_eof)
+            }
+            Err(err) => {
+                restore_read_scratch(state, scratch);
+                return Ok(read_failed(state, world, in_fd, err));
+            }
         }
     } else {
         let input = match read_chars {
@@ -195,22 +210,32 @@ pub(crate) fn builtin_read<W: OsWorld>(
             Err(err) => return Ok(read_failed(state, world, in_fd, err)),
         }
     };
+    let line: &[u8] = scratch_owned.as_deref().unwrap_or(&line_vec);
 
     if array_mode {
         let utf8 = is_utf8(state);
         let target = single_var.unwrap_or(b"reply");
         if !no_assign && !is_valid_ident(target) {
+            if let Some(s) = scratch_owned {
+                restore_read_scratch(state, s);
+            }
             write_builtin_stderr(state, world, "read", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
         }
-        let fields = split_ifs_all(&line, &ifs, utf8);
+        let fields = split_ifs_all(line, &ifs, utf8);
         if echo_output {
             let mut out = Vec::new();
             for elem in &fields {
                 out.extend_from_slice(elem.as_bytes());
                 out.push(b'\n');
             }
+            if let Some(s) = scratch_owned.take() {
+                restore_read_scratch(state, s);
+            }
             write_all_fd(world, Fd::STDOUT, &out)?;
+        }
+        if let Some(s) = scratch_owned.take() {
+            restore_read_scratch(state, s);
         }
         if !no_assign {
             let sym = state.intern(target);
@@ -235,13 +260,17 @@ pub(crate) fn builtin_read<W: OsWorld>(
 
     let Some(first_var) = single_var else {
         if echo_output {
-            let mut out = line.clone();
+            let mut out = line.to_vec();
             out.push(b'\n');
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
-        if !no_assign {
+        let val = (!no_assign).then(|| SmallBytes::from_slice(line));
+        if let Some(s) = scratch_owned {
+            restore_read_scratch(state, s);
+        }
+        if let Some(v) = val {
             let sym = state.intern_str("REPLY");
-            store_text(sym, SmallBytes::from(line), state, world, host)?;
+            store_text(sym, v, state, world, host)?;
         }
         return Ok(if hit_eof {
             ExitStatus::FAILURE
@@ -253,17 +282,23 @@ pub(crate) fn builtin_read<W: OsWorld>(
     if extra_vars.is_empty() {
         let name = first_var;
         if !no_assign && !check_target("read", name, state, world) {
+            if let Some(s) = scratch_owned {
+                restore_read_scratch(state, s);
+            }
             return Ok(ExitStatus::FAILURE);
         }
         let trimmed = if ifs.is_empty() {
-            SmallBytes::from(line)
+            SmallBytes::from_slice(line)
         } else if bash {
             let utf8 = is_utf8(state);
-            let mut parts = split_ifs_n(&line, &ifs, 1, utf8, true);
+            let mut parts = split_ifs_n(line, &ifs, 1, utf8, true);
             parts.pop().unwrap_or_default()
         } else {
-            SmallBytes::from_slice(trim_ifs_ws(&line, ifs.as_bytes()))
+            SmallBytes::from_slice(trim_ifs_ws(line, ifs.as_bytes()))
         };
+        if let Some(s) = scratch_owned {
+            restore_read_scratch(state, s);
+        }
         if echo_output {
             let mut out = trimmed.as_bytes().to_vec();
             out.push(b'\n');
@@ -275,7 +310,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
     } else {
         let total_vars = 1 + extra_vars.len();
         let utf8 = is_utf8(state);
-        let parts = split_ifs_n(&line, &ifs, total_vars, utf8, bash);
+        let parts = split_ifs_n(line, &ifs, total_vars, utf8, bash);
+        if let Some(s) = scratch_owned {
+            restore_read_scratch(state, s);
+        }
         if echo_output {
             let mut out = Vec::new();
             for part in &parts {
@@ -440,6 +478,58 @@ fn read_n_chars<W: OsWorld>(
     Ok((out, false))
 }
 
+const READ_SCRATCH_MAX_CAP: usize = 65_536;
+
+#[inline]
+fn restore_read_scratch(state: &mut ShellState, mut buf: Vec<u8>) {
+    if buf.capacity() > READ_SCRATCH_MAX_CAP {
+        buf = Vec::new();
+    }
+    state.read_scratch = buf;
+}
+
+fn read_until_byte_into<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
+    delim: u8,
+    raw: bool,
+    out: &mut Vec<u8>,
+) -> Result<bool, SysError> {
+    if let Some(hit_eof) = world.read_until_byte_buffered(fd, delim, raw, out)? {
+        return Ok(hit_eof);
+    }
+    if world.seek_fd_rel(fd, 0).is_ok() {
+        return read_until_delim_seekable_into(world, fd, delim, raw, out);
+    }
+    let mut byte = [0u8; 1];
+    let mut escaped = false;
+    loop {
+        match world.read_fd(fd, &mut byte) {
+            Ok(0) => return Ok(true),
+            Ok(_) => {
+                let b = byte[0];
+                if escaped {
+                    escaped = false;
+                    if b != b'\n' {
+                        out.push(b);
+                    }
+                    continue;
+                }
+                if !raw && b == b'\\' {
+                    escaped = true;
+                    continue;
+                }
+                if b == delim {
+                    return Ok(false);
+                }
+                out.push(b);
+            }
+            Err(e) if e.is_interrupted() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn read_until_delim<W: OsWorld>(
     world: &mut W,
     fd: Fd,
@@ -448,12 +538,8 @@ fn read_until_delim<W: OsWorld>(
 ) -> Result<(Vec<u8>, bool), SysError> {
     if delim.len() == 1 {
         let mut buf = Vec::new();
-        if let Some(hit_eof) = world.read_until_byte_buffered(fd, delim[0], raw, &mut buf)? {
-            return Ok((buf, hit_eof));
-        }
-        if world.seek_fd_rel(fd, 0).is_ok() {
-            return read_until_delim_seekable(world, fd, delim[0], raw);
-        }
+        let hit_eof = read_until_byte_into(world, fd, delim[0], raw, &mut buf)?;
+        return Ok((buf, hit_eof));
     }
     let mut out = Vec::new();
     let mut byte = [0u8; 1];
@@ -487,18 +573,18 @@ fn read_until_delim<W: OsWorld>(
 }
 
 /// Chunked 4 KiB reader for seekable regular files, rewinding unread bytes via `SEEK_CUR`.
-fn read_until_delim_seekable<W: OsWorld>(
+fn read_until_delim_seekable_into<W: OsWorld>(
     world: &mut W,
     fd: Fd,
     delim: u8,
     raw: bool,
-) -> Result<(Vec<u8>, bool), SysError> {
-    let mut out = Vec::new();
+    out: &mut Vec<u8>,
+) -> Result<bool, SysError> {
     let mut buf = [0u8; 4096];
     let mut escaped = false;
     loop {
         let n = match world.read_fd(fd, &mut buf) {
-            Ok(0) => return Ok((out, true)),
+            Ok(0) => return Ok(true),
             Ok(n) => n,
             Err(e) if e.is_interrupted() => continue,
             Err(e) => return Err(e),
@@ -511,7 +597,7 @@ fn read_until_delim_seekable<W: OsWorld>(
                 if unread > 0 {
                     let _ = world.seek_fd_rel(fd, -(unread as i64));
                 }
-                return Ok((out, false));
+                return Ok(false);
             }
             out.extend_from_slice(chunk);
             continue;
@@ -533,7 +619,7 @@ fn read_until_delim_seekable<W: OsWorld>(
                 if unread > 0 {
                     let _ = world.seek_fd_rel(fd, -(unread as i64));
                 }
-                return Ok((out, false));
+                return Ok(false);
             }
             out.push(b);
         }

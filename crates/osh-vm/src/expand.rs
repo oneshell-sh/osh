@@ -117,6 +117,7 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
                 continue;
             }
         }
+        let was_empty = argv.is_empty();
         let glob_mode = if suppress_all_glob {
             GlobMode::Disabled
         } else if decl_suppress_assign_glob {
@@ -124,21 +125,15 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             GlobMode::Normal
         };
-        let fields = expand_word_fields_with_glob_tracked(
+        expand_word_fields_with_glob_tracked(
             ctx,
             unit,
             word_id,
             glob_mode,
             Some(&mut csh_tracker),
+            &mut argv,
         )?;
-        let was_empty = argv.is_empty();
-        argv.extend(fields);
-        if was_empty
-            && !argv.is_empty()
-            && (dialect == DialectId::Zsh || ctx.state.syntax.ksh_typeset)
-            && crate::vm::exec::is_zsh_decl_builtin(argv[0].as_bytes())
-            && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
-        {
+        if was_empty_check(&argv, was_empty, dialect, ctx.state) {
             decl_suppress_assign_glob = true;
         }
     }
@@ -164,7 +159,9 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     word_id: WordId,
     glob_mode: GlobMode,
 ) -> Result<Vec<SmallBytes>, VmError> {
-    expand_word_fields_with_glob_tracked(ctx, unit, word_id, glob_mode, None)
+    let mut out = Vec::new();
+    expand_word_fields_with_glob_tracked(ctx, unit, word_id, glob_mode, None, &mut out)?;
+    Ok(out)
 }
 
 fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -173,7 +170,8 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
     word_id: WordId,
     glob_mode: GlobMode,
     mut csh_tracker: Option<&mut CshNullGlobTracker>,
-) -> Result<Vec<SmallBytes>, VmError> {
+    out: &mut Vec<SmallBytes>,
+) -> Result<(), VmError> {
     let word = &unit
         .word(word_id)
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
@@ -186,8 +184,8 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_mode
         };
 
-    if let Some(fast) = try_zsh_fast_path(ctx, unit, word, effective_glob)? {
-        return Ok(fast);
+    if try_fast_word_into(ctx, unit, word, effective_glob, out)? {
+        return Ok(());
     }
 
     let mut qualifiers: Vec<ZshGlobQualifier> = Vec::new();
@@ -255,7 +253,7 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let allow_equals = dyn_dir::allow_post_equals_subst(ctx, &word.parts, has_brace);
-    let mut out = Vec::with_capacity(after_split.len());
+    out.reserve(after_split.len());
     for mut field in after_split {
         if allow_equals {
             dyn_dir::try_apply_equals_subst(ctx, &mut field)?;
@@ -266,16 +264,10 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
         if suppress {
             out.push(concat_segments_literal(&field));
         } else {
-            expand_field_glob(
-                ctx,
-                &field,
-                &qualifiers,
-                csh_tracker.as_deref_mut(),
-                &mut out,
-            )?;
+            expand_field_glob(ctx, &field, &qualifiers, csh_tracker.as_deref_mut(), out)?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Expands a [`WordExpr`] into a single scalar byte string (assignments, redirs, case, cond).
@@ -345,42 +337,67 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(SmallBytes::from(out))
 }
 
-fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
+#[inline]
+fn was_empty_check(
+    argv: &[SmallBytes],
+    was_empty: bool,
+    dialect: DialectId,
+    state: &osh_state::ShellState,
+) -> bool {
+    was_empty
+        && !argv.is_empty()
+        && (dialect == DialectId::Zsh || state.syntax.ksh_typeset)
+        && crate::vm::exec::is_zsh_decl_builtin(argv[0].as_bytes())
+        && !state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+}
+
+#[inline]
+fn truncate_posix_nul(state: &osh_state::ShellState, bytes: &SmallBytes) -> SmallBytes {
+    if state.syntax.posix_strings
+        && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
+    {
+        bytes.slice(..nul)
+    } else {
+        bytes.clone()
+    }
+}
+
+fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     word: &WordExpr,
     glob_mode: GlobMode,
-) -> Result<Option<Vec<SmallBytes>>, VmError> {
-    if ctx.state.policy.word_split_default
-        || ctx.state.policy.glob_on_expansion
-        || word.concat_override.is_some()
-        || word.parts.len() != 1
-    {
-        return Ok(None);
+    out: &mut Vec<SmallBytes>,
+) -> Result<bool, VmError> {
+    if word.concat_override.is_some() || word.parts.len() != 1 {
+        return Ok(false);
     }
 
     match &word.parts[0] {
         WordPart::Literal { bytes, quoted } => {
             if !*quoted {
                 let raw = bytes.as_bytes();
+                if raw.starts_with(b"~[") {
+                    return Ok(false);
+                }
                 if raw.starts_with(b"=")
                     && raw.len() > 1
                     && ctx.state.policy.dialect == DialectId::Zsh
                     && ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
                 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST)
                     && raw.contains(&b'=')
                 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if glob_mode != GlobMode::Disabled
                     && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN)
                     && raw.len() > 1
                     && raw.contains(&b'[')
                 {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             let skip_glob = *quoted
@@ -393,36 +410,39 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .is_some_and(|p| p > 0))
                 || !has_glob_meta(ctx.state, bytes.as_bytes());
             if skip_glob {
-                if ctx.state.syntax.posix_strings
-                    && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
-                {
-                    return Ok(Some(vec![bytes.slice(..nul)]));
-                }
-                return Ok(Some(vec![bytes.clone()]));
+                out.push(truncate_posix_nul(ctx.state, bytes));
+                return Ok(true);
             }
-            Ok(None)
+            Ok(false)
         }
         WordPart::DoubleQuoted(inner) if inner.len() == 1 => match &inner[0] {
-            WordPart::Literal { bytes, .. } => Ok(Some(vec![bytes.clone()])),
+            WordPart::Literal { bytes, .. } => {
+                out.push(truncate_posix_nul(ctx.state, bytes));
+                Ok(true)
+            }
             WordPart::Arith(a) => {
                 let v = eval_arith(ctx, unit, *a)?;
                 ctx.state.last_arith_val = match v {
                     crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
                     _ => (v.to_int(), false, v.to_float()),
                 };
-                Ok(Some(vec![v.to_small_bytes()]))
+                out.push(v.to_small_bytes());
+                Ok(true)
             }
-            _ => Ok(None),
+            _ => Ok(false),
         },
-        WordPart::Arith(a) => {
+        WordPart::Arith(a)
+            if !ctx.state.policy.word_split_default && !ctx.state.policy.glob_on_expansion =>
+        {
             let v = eval_arith(ctx, unit, *a)?;
             ctx.state.last_arith_val = match v {
                 crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
                 _ => (v.to_int(), false, v.to_float()),
             };
-            Ok(Some(vec![v.to_small_bytes()]))
+            out.push(v.to_small_bytes());
+            Ok(true)
         }
-        _ => Ok(None),
+        _ => Ok(false),
     }
 }
 
