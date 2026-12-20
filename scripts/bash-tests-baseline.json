@@ -34,7 +34,7 @@
     "extglob2": 0,
     "extglob3": 0,
     "func": 281,
-    "getopts": null,
+    "getopts": 23,
     "glob-bracket": 103,
     "glob-test": 145,
     "globstar": 117,

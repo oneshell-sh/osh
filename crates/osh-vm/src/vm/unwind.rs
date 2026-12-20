@@ -598,29 +598,29 @@ pub(crate) fn save_zsh_getopts_for_call(
     vm: &mut crate::vm::ShellVm,
     state: &mut ShellState,
     dialect: osh_core::DialectId,
-) -> Option<(Option<Value>, Option<Value>)> {
+) -> Option<crate::vm::SavedZshGetopts> {
     if dialect != osh_core::DialectId::Zsh {
         return None;
     }
     let mode = state.policy.scope_mode;
-    let saved_optind = vm.lookup_optind_sym(&state.interner).and_then(|sym| {
+    let optind_sym = vm.lookup_optind_sym(&state.interner);
+    let saved_cursor = optind_sym.and_then(|sym| state.scopes.getopts_cursor_for(sym));
+    let saved_optind = optind_sym.and_then(|sym| {
         let prev = state.scopes.get(sym, mode).and_then(|s| s.value.clone())?;
         let _ = state
             .scopes
             .set_var(sym, Value::Integer(1), AssignScope::Default, &state.policy);
         Some(prev)
     });
-    let saved_off = vm.lookup_getopts_off_sym(&state.interner).and_then(|sym| {
-        let prev = state.scopes.get(sym, mode).and_then(|s| s.value.clone())?;
-        let _ = state.scopes.unset_var(sym, mode);
-        Some(prev)
-    });
-    Some((saved_optind, saved_off))
+    if let Some(sym) = optind_sym {
+        state.scopes.set_getopts_cursor_for(sym, None);
+    }
+    Some((saved_optind, saved_cursor))
 }
 
 fn restore_zsh_getopts(
     state: &mut ShellState,
-    (prev_optind, prev_off): (Option<Value>, Option<Value>),
+    (prev_optind, prev_cursor): crate::vm::SavedZshGetopts,
 ) {
     let mode = state.policy.scope_mode;
     if let Some(sym) = state.interner.lookup(b"OPTIND") {
@@ -630,21 +630,7 @@ fn restore_zsh_getopts(
                 .set_var(sym, v, AssignScope::Default, &state.policy),
             None => state.scopes.unset_var(sym, mode).map(|_| ()),
         };
-    }
-    if let Some(sym) = state.interner.lookup(b"__osh_getopts_off") {
-        if let Some(v) = prev_off {
-            let _ = state
-                .scopes
-                .set_var(sym, v, AssignScope::Global, &state.policy);
-            if let Some(fi) = state.scopes.frames.first_mut()
-                && let Some(si) = fi.find_slot(sym)
-                && let osh_state::ScopeCell::Slot(ref mut slot) = fi.slots[si]
-            {
-                slot.flags |= osh_state::VarFlags::HIDE;
-            }
-        } else {
-            let _ = state.scopes.unset_var(sym, mode);
-        }
+        state.scopes.set_getopts_cursor_for(sym, prev_cursor);
     }
 }
 

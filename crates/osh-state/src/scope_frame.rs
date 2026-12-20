@@ -18,6 +18,8 @@ pub struct ScopeFrame {
     /// must not be dropped.
     pub(crate) index: Option<FxHashMap<Symbol, u32>>,
     pub(crate) touched_export: bool,
+    /// Scoped `getopts` `(optind, char_offset)` cursor owned by this frame's `OPTIND`.
+    pub getopts_cursor: Option<(usize, usize)>,
 }
 
 impl ScopeFrame {
@@ -29,6 +31,7 @@ impl ScopeFrame {
             slots: Vec::new(),
             index: None,
             touched_export: false,
+            getopts_cursor: None,
         }
     }
 

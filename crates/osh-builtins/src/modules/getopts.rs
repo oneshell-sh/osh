@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ScopeCell, ShellState, Value, VarFlags};
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -10,7 +10,6 @@ use crate::util::{
     get_var_scalar, is_valid_ident, parse_int_arg, write_builtin_stderr, write_shell_stderr,
 };
 
-const GETOPTS_OFF_VAR: &str = "__osh_getopts_off";
 const END_OF_WORD_OFF: usize = usize::MAX;
 
 /// `getopts optstring name [args...]`
@@ -49,19 +48,19 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         .map_or(1, |n| n as usize);
 
     let posix_builtins = state.extra_option("posixbuiltins", false);
-    let mut char_off = read_getopts_offset(state, optind);
-    if char_off == END_OF_WORD_OFF {
-        optind += 1;
-        char_off = 0;
-    }
     let policy = state.policy.clone();
     let var_sym = state.intern(var_name);
     let optind_sym = state.intern_str("OPTIND");
     let optarg_sym = state.intern_str("OPTARG");
+    let mut char_off = read_getopts_offset(state, optind_sym, optind);
+    if char_off == END_OF_WORD_OFF {
+        optind += 1;
+        char_off = 0;
+    }
 
     let Some(cur_arg) = input_args.get(optind - 1) else {
         set_optind(state, optind_sym, optind as i64)?;
-        set_getopts_offset(state, optind, 0);
+        set_getopts_offset(state, optind_sym, optind, 0);
         state.scopes.set_var(
             var_sym,
             Value::Scalar(SmallBytes::from("?")),
@@ -76,7 +75,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     if arg_b == b"--" {
         let next_ind = optind + 1;
         set_optind(state, optind_sym, next_ind as i64)?;
-        set_getopts_offset(state, next_ind, 0);
+        set_getopts_offset(state, optind_sym, next_ind, 0);
         state.scopes.set_var(
             var_sym,
             Value::Scalar(SmallBytes::from("?")),
@@ -91,7 +90,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     let is_opt_word = arg_b.len() >= 2 && (arg_b[0] == b'-' || (allow_plus && arg_b[0] == b'+'));
     if !is_opt_word {
         set_optind(state, optind_sym, optind as i64)?;
-        set_getopts_offset(state, optind, 0);
+        set_getopts_offset(state, optind_sym, optind, 0);
         state.scopes.set_var(
             var_sym,
             Value::Scalar(SmallBytes::from("?")),
@@ -151,7 +150,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         let val = SmallBytes::from_slice(&arg_b[pos + 1..]);
         let next_ind = optind + 1;
         set_optind(state, optind_sym, next_ind as i64)?;
-        set_getopts_offset(state, next_ind, 0);
+        set_getopts_offset(state, optind_sym, next_ind, 0);
         state.scopes.set_var(
             var_sym,
             Value::Scalar(opt_val_bytes),
@@ -170,7 +169,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     if let Some(next_val) = input_args.get(optind) {
         let next_ind = optind + 2;
         set_optind(state, optind_sym, next_ind as i64)?;
-        set_getopts_offset(state, next_ind, 0);
+        set_getopts_offset(state, optind_sym, next_ind, 0);
         state.scopes.set_var(
             var_sym,
             Value::Scalar(opt_val_bytes),
@@ -189,10 +188,10 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     if posix_builtins {
         let next_ind = optind + 1;
         set_optind(state, optind_sym, next_ind as i64)?;
-        set_getopts_offset(state, next_ind, 0);
+        set_getopts_offset(state, optind_sym, next_ind, 0);
     } else {
         set_optind(state, optind_sym, optind as i64)?;
-        set_getopts_offset(state, optind, END_OF_WORD_OFF);
+        set_getopts_offset(state, optind_sym, optind, END_OF_WORD_OFF);
     }
     if silent {
         state.scopes.set_var(
@@ -243,36 +242,26 @@ fn write_getopts_stderr<W: OsWorld>(state: &ShellState, world: &mut W, msg: &str
     }
 }
 
-fn read_getopts_offset(state: &ShellState, current_optind: usize) -> usize {
-    let Some(raw) = get_var_scalar(state, GETOPTS_OFF_VAR.as_bytes()) else {
-        return 0;
-    };
-    let Ok(text) = raw.as_str() else {
-        return 0;
-    };
-    let Some((ind_s, off_s)) = text.split_once(':') else {
-        return 0;
-    };
-    if ind_s.parse::<usize>().ok() == Some(current_optind) {
-        off_s.parse::<usize>().unwrap_or(0)
-    } else {
-        0
+fn read_getopts_offset(
+    state: &ShellState,
+    optind_sym: osh_core::Symbol,
+    current_optind: usize,
+) -> usize {
+    match state.scopes.getopts_cursor_for(optind_sym) {
+        Some((ind, off)) if ind == current_optind => off,
+        _ => 0,
     }
 }
 
-fn set_getopts_offset(state: &mut ShellState, optind: usize, off: usize) {
-    let sym = state.intern_str(GETOPTS_OFF_VAR);
-    let encoded = SmallBytes::from(format!("{optind}:{off}"));
-    let policy = state.policy.clone();
-    let _ = state
+fn set_getopts_offset(
+    state: &mut ShellState,
+    optind_sym: osh_core::Symbol,
+    optind: usize,
+    off: usize,
+) {
+    state
         .scopes
-        .set_var(sym, Value::Scalar(encoded), AssignScope::Global, &policy);
-    if let Some(fi) = state.scopes.frames.first_mut()
-        && let Some(si) = fi.find_slot(sym)
-        && let ScopeCell::Slot(ref mut slot) = fi.slots[si]
-    {
-        slot.flags |= VarFlags::HIDE;
-    }
+        .set_getopts_cursor_for(optind_sym, Some((optind, off)));
 }
 
 fn set_optind(
@@ -300,14 +289,14 @@ fn advance_getopts_cursor(
     let optind_sym = state.intern_str("OPTIND");
     if pos + 1 < arg_len {
         set_optind(state, optind_sym, optind as i64)?;
-        set_getopts_offset(state, optind, pos + 1);
+        set_getopts_offset(state, optind_sym, optind, pos + 1);
     } else if posix_builtins {
         let next_ind = optind + 1;
         set_optind(state, optind_sym, next_ind as i64)?;
-        set_getopts_offset(state, next_ind, 0);
+        set_getopts_offset(state, optind_sym, next_ind, 0);
     } else {
         set_optind(state, optind_sym, optind as i64)?;
-        set_getopts_offset(state, optind, END_OF_WORD_OFF);
+        set_getopts_offset(state, optind_sym, optind, END_OF_WORD_OFF);
     }
     Ok(())
 }

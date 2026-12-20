@@ -195,6 +195,8 @@ pub struct ScopeStack {
     /// Sticky guard set once any subscripted nameref (`declare -n r='a[1]'`) is declared so
     /// per-read/per-write subscript-nameref resolution is a single predicted branch otherwise.
     pub(crate) has_sub_namerefs: bool,
+    /// Cached `OPTIND` symbol so writes/unsets clear that frame's `getopts_cursor`.
+    pub(crate) optind_sym: Option<Symbol>,
 }
 
 impl Default for ScopeStack {
@@ -218,6 +220,7 @@ impl ScopeStack {
             allexport: false,
             has_private_vars: false,
             has_sub_namerefs: false,
+            optind_sym: None,
         }
     }
 
@@ -524,6 +527,9 @@ impl ScopeStack {
 
         self.frames[frame].ensure_index();
         self.clear_unset_cell(frame, slot);
+        if self.frames[frame].getopts_cursor.is_some() && Some(resolved) == self.optind_sym {
+            self.frames[frame].getopts_cursor = None;
+        }
         if let Some((peer_sym, _)) = tied_peer
             && let Some(peer_slot) = self.frames[frame].find_slot(peer_sym)
         {
@@ -600,6 +606,9 @@ impl ScopeStack {
         slot: VarSlot,
     ) {
         let sym = slot.name;
+        if self.frames[frame_idx].getopts_cursor.is_some() && Some(sym) == self.optind_sym {
+            self.frames[frame_idx].getopts_cursor = None;
+        }
         if slot.flags.contains(VarFlags::PRIVATE) {
             self.has_private_vars = true;
         }

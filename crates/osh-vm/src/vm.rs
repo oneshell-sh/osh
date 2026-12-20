@@ -169,6 +169,8 @@ pub(super) struct PendingAlways {
 }
 
 /// Heap-allocated shell VM activation frame (enables 2,000+ deep shell recursion on 8 MB stacks).
+pub(super) type SavedZshGetopts = (Option<osh_state::Value>, Option<(usize, usize)>);
+
 #[derive(Debug)]
 pub(crate) struct CallFrame {
     pub(super) chunk: Arc<BytecodeChunk>,
@@ -181,7 +183,7 @@ pub(crate) struct CallFrame {
     pub(super) saved_source_file: Option<Option<SmallBytes>>,
     pub(super) saved_underscore: Option<SmallBytes>,
     pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
-    pub(super) saved_optind: Option<(Option<osh_state::Value>, Option<osh_state::Value>)>,
+    pub(super) saved_optind: Option<SavedZshGetopts>,
     /// `ERR`, `DEBUG` and `RETURN` traps that a Bash function does not inherit.
     pub(super) uninherited_traps: osh_state::TrapTable,
     pub(super) pushed_eval_context: bool,
@@ -377,11 +379,6 @@ impl ShellVm {
     #[inline]
     pub(crate) fn lookup_optind_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
         self.lookup_sym_cached(2, interner, b"OPTIND")
-    }
-
-    #[inline]
-    pub(crate) fn lookup_getopts_off_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
-        self.lookup_sym_cached(3, interner, b"__osh_getopts_off")
     }
 
     /// Creates a new `ShellVm` with lazy Forge JIT instantiation.

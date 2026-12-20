@@ -56,20 +56,51 @@ impl ScopeStack {
 
     /// Builds a [`ScopeFrame`] reusing a pooled slot buffer when available.
     #[must_use]
-    pub(crate) fn take_recycled_frame(&mut self, kind: ScopeKind) -> ScopeFrame {
+    pub fn take_recycled_frame(&mut self, kind: ScopeKind) -> ScopeFrame {
         if let Some((slots, index)) = self.frame_storage_pool.pop() {
             ScopeFrame {
                 kind,
                 slots,
                 index,
                 touched_export: false,
+                getopts_cursor: None,
             }
         } else {
             ScopeFrame::new(kind)
         }
     }
 
+    /// Returns the index of the innermost frame owning a binding for `optind_sym`, or `0`.
+    #[must_use]
+    pub fn optind_owner_frame(&self, optind_sym: Symbol) -> usize {
+        for (idx, frame) in self.frames.iter().enumerate().rev() {
+            if let Some(slot_idx) = frame.find_slot(optind_sym)
+                && matches!(frame.slots[slot_idx], ScopeCell::Slot(_))
+            {
+                return idx;
+            }
+        }
+        GLOBAL_FRAME_IDX
+    }
+
+    /// Reads the `getopts` cursor `(optind, char_offset)` associated with the active `OPTIND`.
+    #[must_use]
+    pub fn getopts_cursor_for(&self, optind_sym: Symbol) -> Option<(usize, usize)> {
+        self.frames[self.optind_owner_frame(optind_sym)].getopts_cursor
+    }
+
+    /// Updates the `getopts` cursor associated with the active `OPTIND` owner frame.
+    pub fn set_getopts_cursor_for(&mut self, optind_sym: Symbol, cursor: Option<(usize, usize)>) {
+        self.optind_sym = Some(optind_sym);
+        let owner = self.optind_owner_frame(optind_sym);
+        self.frames[owner].getopts_cursor = cursor;
+    }
+
     /// Returns a popped frame's slot buffers to the reuse pool, preserving heap capacities.
+    pub fn recycle_frame(&mut self, frame: ScopeFrame) {
+        self.recycle_frame_storage(frame.slots, frame.index);
+    }
+
     pub(crate) fn recycle_frame_storage(
         &mut self,
         mut slots: Vec<ScopeCell>,
