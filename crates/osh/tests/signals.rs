@@ -46,7 +46,9 @@ const COMMON: &[(&str, &str)] = &[
     ("sleep 5 & kill %1; wait $!", "143"),
     ("sleep 5 & kill %sl; wait $!", "143"),
     ("trap 'echo got' USR1; kill -USR1 $$", "got\n0"),
+    #[cfg(target_os = "linux")]
     ("trap 'echo got' RTMIN+2; kill -RTMIN+2 $$", "got\n0"),
+    #[cfg(target_os = "linux")]
     ("kill -l 2 TERM 130 34 64", "INT\n15\nINT\nRTMIN\nRTMAX\n0"),
     ("kill -s 0 $$", "0"),
 ];

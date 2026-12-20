@@ -818,7 +818,8 @@ def main() -> int:
     ap.add_argument("--zsh", default="/usr/bin/zsh")
     ap.add_argument("--baseline")
     ap.add_argument("--glob", default="[ABCDEVZ]*.ztst")
-    ap.add_argument("--timeout", type=float, default=3.0)
+    # The slowest case, in A05execution, takes three seconds.
+    ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--max-cases", type=int, default=0)
     ap.add_argument("--show-failures", type=int, default=5)
     ap.add_argument("--self-check", action="store_true")

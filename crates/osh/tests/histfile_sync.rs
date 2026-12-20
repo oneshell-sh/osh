@@ -113,8 +113,8 @@ def wait_and_drain(pid, master, buf, timeout=5.0):
     return os.waitstatus_to_exitcode(status)
 "#;
     let script = format!("{preamble}\n{body}");
-    let mut cmd = Command::new("timeout");
-    cmd.args(["20s", "python3", "-c", &script, OSH_BIN]);
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", &script, OSH_BIN]);
     cmd.args(args);
     let output = cmd.output().expect("execute python3 PTY harness");
     (

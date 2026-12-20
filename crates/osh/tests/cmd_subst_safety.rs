@@ -195,7 +195,7 @@ fn posix_spawn_resets_ignored_signals_and_interactive_pty_clears_sigign() {
     // 1. Direct `UnixWorld::spawn_external` check: `reset_signals` with `cwd: None, pgid: None`
     //    takes the `posix_spawn` + `POSIX_SPAWN_SETSIGDEF` fast path.
     let mut world = UnixWorld::new();
-    let sig_usr2 = Signal(12);
+    let sig_usr2 = Signal::USR2;
     world
         .set_signal_disposition(sig_usr2, SigDisp::Ignore)
         .expect("ignore SIGUSR2");

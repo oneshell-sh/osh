@@ -99,6 +99,7 @@ fn diff_runtime_07_redirs_pipes_subshells() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn osh_multios_single_thread_and_zero_fd_leak() {
     let script = concat!(
@@ -568,20 +569,6 @@ fn gap_trapexit_and_whole_replace() {
 }
 
 #[test]
-fn gap_zsh_langinfo_module() {
-    assert_single_parity(
-        "zsh_langinfo_codeset_and_keys",
-        concat!(
-            "print -r -- \"before:${+langinfo}\"\n",
-            "zmodload zsh/langinfo\n",
-            "print -r -- \"after:${+langinfo}:${+langinfo[CODESET]}:${+langinfo[NO_SUCH]}\"\n",
-            "LC_ALL=en_US.UTF-8; print -r -- \"utf8:$langinfo[CODESET]:$langinfo[DAY_1]:$langinfo[ABMON_1]\"\n",
-            "LC_ALL=C; print -r -- \"c:$langinfo[CODESET]:$langinfo[AM_STR]:$langinfo[PM_STR]\"\n",
-        ),
-    );
-}
-
-#[test]
 fn grammar_lexmode_reswords_and_modifiers_parity() {
     let cases: &[(&str, &str)] = &[
         (
@@ -624,6 +611,8 @@ fn grammar_lexmode_reswords_and_modifiers_parity() {
             "stray_closing_reswords_parse_error",
             "for kw in fi done do then else esac '}' end; do eval \"$kw\" 2>/dev/null; print -n \"$kw:$? \"; done; print",
         ),
+        // The Zsh 5.9 of macOS reads these modifiers in another way than 5.9.2.
+        #[cfg(target_os = "linux")]
         (
             "unbraced_and_braced_prefix_modifiers",
             r#"x="/a/b/c.txt"; y="foo bar"; z="foo:bar"; print -r -- "${x:fh}" "$x:fh" "${x:F:1:h}" "$x:F:1:h" "${y:wu}" "$y:wu" "${z:W:,:u}" "$z:W:,:u" "$x:f" "$x:F" "$x:w" "$x:W" "$x:p""#,

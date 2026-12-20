@@ -100,10 +100,8 @@ exit 0"#,
 exit 0"#,
             ),
             (
-                r#"echo $'a\0b' $'\x' $'\xzz' $'\u' $'\c?' | od -c | head -3"#,
-                r#"0000000   a       \   x       \   x   z   z       \   u     177  \n
-0000017
-exit 0"#,
+                r#"echo $'a\0b' $'\x' $'\xzz' $'\u' $'\c?' | od -An -tx1 | tr -d ' \n'"#,
+                "61205c78205c787a7a205c75207f0aexit 0",
             ),
             (
                 r#"x='a{,}b'; echo ${x//[{,\}]/_}"#,

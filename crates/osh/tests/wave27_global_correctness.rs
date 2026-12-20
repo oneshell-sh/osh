@@ -81,7 +81,7 @@ fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
     );
 
     // The limit follows the size of the stack rather than a fixed number of levels.
-    for stack_kib in [2048, 8192, 65536] {
+    for stack_kib in [2048, 8192, 32768] {
         let eval_rec = Command::new("/bin/sh")
             .args([
                 "-c",

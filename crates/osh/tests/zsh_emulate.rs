@@ -151,7 +151,7 @@ fn emulation_changes_options_and_nothing_else() {
 #[test]
 fn export_is_global_without_globalexport() {
     assert_same_output(&[
-        "unsetopt globalexport; f() { export X=1; typeset -x Z=3; typeset -p X Z; }; f; \
+        "unsetopt globalexport; f() { export X=1; typeset -x Z=3; typeset -p X; echo ${(t)Z}; }; f; \
          echo \"$X|$Z\"",
         "unsetopt globalexport; X=0; f() { export X; }; f; typeset -p X",
         "unsetopt globalexport; f() { local X=0; export X=1; typeset -p X; }; f; echo \"[$X]\"",

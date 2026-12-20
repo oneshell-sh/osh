@@ -124,7 +124,7 @@ try:
     pos = read_until(b"OSH> ", start_pos=pos)
 
     # 5. Check open FD count in child
-    send(b"print -r -- \"FD_COUNT:$(ls /proc/self/fd | wc -l)\"\r")
+    send(b"print -r -- \"FD_COUNT:$(ls /dev/fd/ | wc -l)\"\r")
     pos = read_until(b"OSH> ", start_pos=pos)
 
     # 6. Exit cleanly with status 0
@@ -152,8 +152,8 @@ sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
 
-    let output = Command::new("timeout")
-        .args(["15s", "python3", "-c", py_driver, OSH_BIN])
+    let output = Command::new("python3")
+        .args(["-c", py_driver, OSH_BIN])
         .arg(&zdotdir)
         .output()
         .expect("run PTY isolated lifecycle driver");
@@ -371,8 +371,8 @@ sys.stdout.buffer.write(buf)
 sys.exit(rc)
 "#;
 
-    let output = Command::new("timeout")
-        .args(["15s", "python3", "-c", py_driver, OSH_BIN])
+    let output = Command::new("python3")
+        .args(["-c", py_driver, OSH_BIN])
         .output()
         .expect("run PTY real zshrc smoke driver");
 

@@ -113,8 +113,8 @@ for name, steps, rc, want in CASES:
         print(f"{name}: want {want!r} got {got!r} raw {raw[-300:]!r}")
 sys.exit(failed)
 "#;
-    let out = Command::new("timeout")
-        .args(["90", "python3", "-c", driver, OSH_BIN])
+    let out = Command::new("python3")
+        .args(["-c", driver, OSH_BIN])
         .output()
         .expect("run PTY driver");
     assert!(
