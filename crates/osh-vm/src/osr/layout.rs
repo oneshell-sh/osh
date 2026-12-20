@@ -142,6 +142,8 @@ pub(super) struct SlotLayout {
     pub(super) total_local_slots: usize,
     pub(super) trim_pat_indices: Vec<usize>,
     pub(super) match_pat_raws: Vec<(usize, SmallBytes)>,
+    pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) max_inline_depth: u8,
 }
 
 impl SlotLayout {
@@ -161,6 +163,8 @@ impl SlotLayout {
             control,
             trim_pat_indices: patterns.trims,
             match_pat_raws: patterns.matches,
+            inlined_funcs: Vec::new(),
+            max_inline_depth: 0,
         }
     }
 }

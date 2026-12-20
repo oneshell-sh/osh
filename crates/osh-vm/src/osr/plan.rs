@@ -16,6 +16,9 @@ use crate::osr::int_slot::IntUse;
 /// Scratch results that code may hold at once, kept below the 32-entry ring of the runtime.
 pub(super) const MAX_SCRATCH: usize = 24;
 
+/// Maximum nesting depth of speculatively inlined function calls (`outer -> mid -> leaf`).
+pub(super) const MAX_INLINE_DEPTH: u8 = 2;
+
 /// Where the initial value of an integer slot comes from.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub(super) enum IntOrigin {
@@ -329,6 +332,15 @@ pub(super) enum InlineArg {
     Both { bytes: BytesExpr, int: IntExpr },
 }
 
+impl InlineArg {
+    pub(super) fn scratch_uses(&self) -> usize {
+        match self {
+            Self::PureUnused | Self::Int { .. } => 0,
+            Self::Bytes { expr, .. } | Self::Both { bytes: expr, .. } => expr.scratch_uses(),
+        }
+    }
+}
+
 /// Shell function call compiled into the loop that makes it.
 #[derive(Clone, Debug)]
 pub(super) struct InlineCall {
@@ -459,6 +471,23 @@ impl NativeStmt {
         }
     }
 
+    /// Counts statements in this tree, including bodies of any inlined calls.
+    pub(super) fn stmt_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Seq(items) => items.iter().map(Self::stmt_count).sum(),
+            Self::InlineCall(call) => 1 + call.callee_plan.body.stmt_count(),
+            _ => {
+                let mut total = 1;
+                self.any_child(&mut |child| {
+                    total += child.stmt_count();
+                    false
+                });
+                total
+            }
+        }
+    }
+
     /// Counts the recycled scratch results the statement may hold at once.
     pub(super) fn scratch_uses(&self) -> usize {
         let own = match self {
@@ -468,6 +497,10 @@ impl NativeStmt {
             Self::Cond(cond) => cond.scratch_uses(),
             Self::If { branches, .. } => branches.iter().map(|(c, _)| c.scratch_uses()).sum(),
             Self::Case { scrutinee, .. } => scrutinee.scratch_uses(),
+            Self::InlineCall(call) => {
+                call.args.iter().map(InlineArg::scratch_uses).sum::<usize>()
+                    + call.callee_plan.body.scratch_uses()
+            }
             Self::Loop { .. } => 32,
             _ => 0,
         };
@@ -506,6 +539,7 @@ pub(super) struct LoopPlan {
     pub(super) footprint: Footprint,
     pub(super) exists: ArithExists,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) max_inline_depth: u8,
     pub(super) has_arg_guard: bool,
     pub(super) span: Span,
 }
@@ -516,6 +550,8 @@ pub(super) struct FuncPlan {
     pub(super) body: NativeStmt,
     pub(super) footprint: Footprint,
     pub(super) exists: ArithExists,
+    pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) max_inline_depth: u8,
     pub(super) has_loops: bool,
     pub(super) has_deopt_fallback: bool,
     pub(super) span: Span,

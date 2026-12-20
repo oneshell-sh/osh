@@ -308,7 +308,7 @@ fn loop_may_run(state: &ShellState, layout: &LoopLayout) -> bool {
         !state.xtrace_local
             && state.func_exit_trap.is_none()
             && inline_call::inlined_funcs_allow_osr(&layout.inlined_funcs, state)
-            && funcnest_allows_call(state, 1)
+            && funcnest_allows_call(state, usize::from(layout.slots.max_inline_depth.max(1)))
     };
     settings_allow_native(state)
         && !(state.functions.has_warn_nested() && warns_nested())

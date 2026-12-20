@@ -11,7 +11,9 @@ use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{is_flow_count_one, unwrap_single_part};
 use crate::osr::inline_call::try_analyze_inline_call;
 use crate::osr::int_text::parse_canonical_decimal;
-use crate::osr::plan::{BytesExpr, CaseArm, CasePattern, InnerLoopKind, IntExpr, NativeStmt};
+use crate::osr::plan::{
+    BytesExpr, CaseArm, CasePattern, InnerLoopKind, IntExpr, MAX_INLINE_DEPTH, NativeStmt,
+};
 
 impl Analyzer<'_> {
     /// Analyzes a statement that may not run, so its assignments do not count afterwards.
@@ -280,7 +282,7 @@ impl Analyzer<'_> {
                 integer,
                 operands,
             } if self.is_function() => self.analyze_local_decl(builtin, operands, integer),
-            SimpleForm::Call { name, args } if !self.is_function() => {
+            SimpleForm::Call { name, args } if self.inline_depth < MAX_INLINE_DEPTH => {
                 try_analyze_inline_call(self, name.as_bytes(), args)
             }
             _ => None,

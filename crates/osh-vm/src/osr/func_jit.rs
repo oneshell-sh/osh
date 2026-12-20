@@ -18,6 +18,7 @@ use crate::osr::analyze::analyze_function;
 use crate::osr::array_access::array_slot_allows_osr;
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, build_func_mir};
 use crate::osr::inline_args::unquoted_args_allow_osr;
+use crate::osr::inline_call::{inlined_funcs_allow_osr, inlined_funcs_ids_match};
 use crate::osr::int_slot::store_int;
 use crate::osr::int_text::int_text_is_exact;
 use crate::osr::layout::SlotLayout;
@@ -145,42 +146,61 @@ impl ShellVm {
 
         let settings = CodeSettings::of(state);
         let key = (entry.id, FUNC_CACHE_LOOP_ID);
-        let cached = match self.osr_cache.get(&key) {
-            Some(OsrCacheEntry::Ineligible | OsrCacheEntry::Compiled(_)) => return Ok(None),
-            Some(OsrCacheEntry::CompiledFunc(cached)) if cached.code.settings == settings => {
-                Some(Arc::clone(cached))
-            }
-            Some(OsrCacheEntry::CompiledFunc(_)) | None => None,
-        };
-        let compiled = match cached {
-            Some(compiled) => compiled,
-            None => {
-                if !settings_allow_native(state) || !funcnest_allows_call(state, 1) {
-                    return Ok(None);
-                }
-                let Some(compiled) = self.compile_jit_function(entry, state, settings) else {
-                    self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
-                    return Ok(None);
-                };
-                let compiled = Arc::new(compiled);
-                self.osr_cache
-                    .insert(key, OsrCacheEntry::CompiledFunc(Arc::clone(&compiled)));
-                compiled
-            }
-        };
-        let layout = &compiled.layout;
-        let protector = state.jit_protector_key();
         let mut frame = self
             .native_frame_scratch
             .take()
             .unwrap_or_else(NativeFrame::new_empty);
-
-        let load_status =
-            load_with_guard_cache(&compiled, layout, protector, &mut frame, args, state);
-        if load_status != CachedLoadStatus::Loaded {
-            self.native_frame_scratch = Some(frame);
-            return Ok(None);
-        }
+        let mut recompiled = false;
+        let (compiled, protector) = loop {
+            let cached = match self.osr_cache.get(&key) {
+                Some(OsrCacheEntry::Ineligible | OsrCacheEntry::Compiled(_)) => {
+                    self.native_frame_scratch = Some(frame);
+                    return Ok(None);
+                }
+                Some(OsrCacheEntry::CompiledFunc(cached)) if cached.code.settings == settings => {
+                    Some(Arc::clone(cached))
+                }
+                Some(OsrCacheEntry::CompiledFunc(_)) | None => None,
+            };
+            let compiled = match cached {
+                Some(compiled) => compiled,
+                None => {
+                    if !settings_allow_native(state) || !funcnest_allows_call(state, 1) {
+                        self.native_frame_scratch = Some(frame);
+                        return Ok(None);
+                    }
+                    let Some(compiled) = self.compile_jit_function(entry, state, settings) else {
+                        self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                        self.native_frame_scratch = Some(frame);
+                        return Ok(None);
+                    };
+                    let compiled = Arc::new(compiled);
+                    self.osr_cache
+                        .insert(key, OsrCacheEntry::CompiledFunc(Arc::clone(&compiled)));
+                    compiled
+                }
+            };
+            let protector = state.jit_protector_key();
+            match load_with_guard_cache(
+                &compiled,
+                &compiled.layout,
+                protector,
+                &mut frame,
+                args,
+                state,
+            ) {
+                CachedLoadStatus::Loaded => break (compiled, protector),
+                CachedLoadStatus::Stale if !recompiled => {
+                    recompiled = true;
+                    self.osr_cache.remove(&key);
+                }
+                CachedLoadStatus::ValueRejected | CachedLoadStatus::Stale => {
+                    self.native_frame_scratch = Some(frame);
+                    return Ok(None);
+                }
+            }
+        };
+        let layout = &compiled.layout;
 
         let outcome = compiled.code.run(layout, &mut frame, None, state, world);
         if outcome.exit == JitExitCode::Completed && frame.body_ran(layout) {
@@ -216,9 +236,11 @@ impl ShellVm {
         settings: CodeSettings,
     ) -> Option<CompiledJitFunc> {
         let hir = entry.try_hir().ok()?;
-        let plan = analyze_function(hir, entry.root, state)?;
-        let (mir, layout) =
+        let plan = analyze_function(hir, entry.root, entry.id, state)?;
+        let (mir, mut layout) =
             build_func_mir(hir, &plan, entry.name, hir.dialect, settings.array_base)?;
+        layout.inlined_funcs = plan.inlined_funcs;
+        layout.max_inline_depth = plan.max_inline_depth;
         let id = MirFuncId(entry.id as u32);
         Some(CompiledJitFunc {
             code: NativeCode::compile(self, id, mir, &layout, settings, func_opt_tier())?,
@@ -257,8 +279,14 @@ fn load_with_guard_cache(
     }
 
     *guard = None;
+    let required_depth = 1usize.saturating_add(usize::from(layout.max_inline_depth));
+    if !layout.inlined_funcs.is_empty() && !inlined_funcs_ids_match(&layout.inlined_funcs, state) {
+        return CachedLoadStatus::Stale;
+    }
     if !settings_allow_native(state)
-        || !funcnest_allows_call(state, 1)
+        || !funcnest_allows_call(state, required_depth)
+        || (!layout.inlined_funcs.is_empty()
+            && !inlined_funcs_allow_osr(&layout.inlined_funcs, state))
         || !state_allows_layout(state, layout, args.len())
     {
         return CachedLoadStatus::ValueRejected;
@@ -352,7 +380,8 @@ impl EntryGuardCache {
         if self.max_call_depth != state.max_call_depth {
             return CachedLoadStatus::Stale;
         }
-        let depth_next = (state.scopes.func_frame_depth() as usize).saturating_add(1);
+        let required_depth = 1usize.saturating_add(usize::from(layout.max_inline_depth));
+        let depth_next = (state.scopes.func_frame_depth() as usize).saturating_add(required_depth);
         match &self.funcnest {
             FuncnestCache::Unset if depth_next > state.max_call_depth as usize => {
                 return CachedLoadStatus::ValueRejected;
@@ -373,7 +402,7 @@ impl EntryGuardCache {
                     return CachedLoadStatus::ValueRejected;
                 }
             }
-            FuncnestCache::Dynamic if !funcnest_allows_call(state, 1) => {
+            FuncnestCache::Dynamic if !funcnest_allows_call(state, required_depth) => {
                 return CachedLoadStatus::ValueRejected;
             }
             FuncnestCache::Unset | FuncnestCache::Dynamic => {}

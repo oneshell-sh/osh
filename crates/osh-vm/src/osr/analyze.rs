@@ -4,6 +4,7 @@ use osh_core::Symbol;
 use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
 use osh_state::{ShellState, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::is_lazy_special_name;
 use crate::osr::def_writes::{DefWrites, loop_def_writes, stmt_def_writes};
@@ -46,6 +47,10 @@ pub(super) struct Analyzer<'a> {
     pub(super) int_copies: Vec<(usize, usize, bool)>,
     pub(super) exists: ArithExists,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) inline_depth: u8,
+    pub(super) max_inline_depth: u8,
+    pub(super) inlined_stmts: usize,
+    pub(super) active_callees: SmallVec<[u64; 4]>,
     pub(super) has_arg_guard: bool,
     pub(super) has_loops: bool,
     pub(super) has_deopt_fallback: bool,
@@ -54,7 +59,14 @@ pub(super) struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(unit: &'a HirUnit, state: &'a ShellState, target: Target, hints: VarHints) -> Self {
+    fn new(
+        unit: &'a HirUnit,
+        state: &'a ShellState,
+        target: Target,
+        hints: VarHints,
+        inline_depth: u8,
+        active_callees: SmallVec<[u64; 4]>,
+    ) -> Self {
         Self {
             unit,
             state,
@@ -73,6 +85,10 @@ impl<'a> Analyzer<'a> {
             int_copies: Vec::new(),
             exists: ArithExists::default(),
             inlined_funcs: Vec::new(),
+            inline_depth,
+            max_inline_depth: 0,
+            inlined_stmts: 0,
+            active_callees,
             has_arg_guard: false,
             has_loops: false,
             has_deopt_fallback: false,
@@ -357,7 +373,7 @@ pub(super) fn analyze_loop(
         return None;
     }
 
-    let mut analyzer = Analyzer::new(unit, state, Target::Loop, hints);
+    let mut analyzer = Analyzer::new(unit, state, Target::Loop, hints, 0, SmallVec::new());
     let (mut kind, body_id) = match lp {
         LoopStmt::While { cond, body, redirs } if redirs.is_empty() => {
             (LoopKind::While(analyzer.analyze_cond_stmt(*cond)?), *body)
@@ -413,6 +429,7 @@ pub(super) fn analyze_loop(
         footprint: analyzer.footprint,
         exists: analyzer.exists,
         inlined_funcs: analyzer.inlined_funcs,
+        max_inline_depth: analyzer.max_inline_depth,
         has_arg_guard: analyzer.has_arg_guard,
         span: *span,
     })
@@ -422,10 +439,13 @@ pub(super) fn analyze_loop(
 pub(super) fn analyze_function(
     unit: &HirUnit,
     root: StmtId,
+    entry_id: u64,
     state: &ShellState,
 ) -> Option<FuncPlan> {
     let empty = FxHashSet::default();
-    analyze_function_with_int_hints(unit, root, state, &empty)
+    let mut active_callees = SmallVec::new();
+    active_callees.push(entry_id);
+    analyze_function_with_int_hints(unit, root, state, &empty, 0, &active_callees)
 }
 
 /// Analyzes the body `root` of a shell function, inheriting non-conflicting global integer hints
@@ -435,6 +455,8 @@ pub(super) fn analyze_function_with_int_hints(
     root: StmtId,
     state: &ShellState,
     outer_ints: &FxHashSet<Symbol>,
+    inline_depth: u8,
+    active_callees: &SmallVec<[u64; 4]>,
 ) -> Option<FuncPlan> {
     let (_, span) = unit.stmt(root)?;
     let mut hints = VarHints::of(unit, state, root);
@@ -448,7 +470,14 @@ pub(super) fn analyze_function_with_int_hints(
     let ints = &hints.ints;
     hints.bytes.retain(|s| !ints.contains(s));
 
-    let mut analyzer = Analyzer::new(unit, state, Target::Function, hints);
+    let mut analyzer = Analyzer::new(
+        unit,
+        state,
+        Target::Function,
+        hints,
+        inline_depth,
+        active_callees.clone(),
+    );
     let body = analyzer.analyze_stmt(root)?;
     analyzer.resolve_text_reads()?;
     if !has_completing_path(&body) || !analyzer.can_undo() {
@@ -461,6 +490,8 @@ pub(super) fn analyze_function_with_int_hints(
         body,
         footprint: analyzer.footprint,
         exists: analyzer.exists,
+        inlined_funcs: analyzer.inlined_funcs,
+        max_inline_depth: analyzer.max_inline_depth,
         has_loops: analyzer.has_loops,
         has_deopt_fallback: analyzer.has_deopt_fallback,
         span: *span,
