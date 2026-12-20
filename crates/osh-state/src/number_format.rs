@@ -73,10 +73,9 @@ impl ScopeStack {
         name: Symbol,
         value: Value,
         format: VarFlags,
-        policy: &SemanticsPolicy,
+        _policy: &SemanticsPolicy,
     ) -> Result<(), StateError> {
-        let (name, frame, existing) =
-            self.locate_assign_target(name, AssignScope::Default, policy.scope_mode)?;
+        let (name, frame, existing) = self.locate_assign_target(name, AssignScope::Default)?;
         let mut flags = format;
         flags |= match value {
             Value::Float(_) => VarFlags::FLOAT | VarFlags::FIXED,
@@ -99,8 +98,8 @@ impl ScopeStack {
     }
 
     /// Gives an integer without a base the one that its new value was written in.
-    pub fn adopt_int_base(&mut self, name: Symbol, base: u8, policy: &SemanticsPolicy) {
-        let target = self.locate_assign_target(name, AssignScope::Default, policy.scope_mode);
+    pub fn adopt_int_base(&mut self, name: Symbol, base: u8, _policy: &SemanticsPolicy) {
+        let target = self.locate_assign_target(name, AssignScope::Default);
         let Ok((_, frame, Some(idx))) = target else {
             return;
         };

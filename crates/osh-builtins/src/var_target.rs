@@ -64,7 +64,7 @@ pub(crate) fn assign_target<W: OsWorld>(
     let text = element_text(sym, text, state, world, host)?;
     let (value, flags) = state
         .scopes
-        .get(sym, policy.scope_mode)
+        .get(sym)
         .map_or((None, VarFlags::empty()), |slot| {
             (slot.value.clone(), slot.flags)
         });

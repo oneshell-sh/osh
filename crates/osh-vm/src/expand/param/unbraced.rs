@@ -52,7 +52,7 @@ pub(super) fn split_unbraced_ksh_subscripts<W: OsWorld, B: BuiltinDispatcher<W>>
             | Subscript::Slice {
                 raw_key: Some(key), ..
             } => out.extend_from_slice(expand_word_scalar(ctx, unit, *key)?.as_bytes()),
-            Subscript::Slice { raw_key: None, .. } | Subscript::Fish(_) => {}
+            Subscript::Slice { raw_key: None, .. } => {}
         }
         out.push(b']');
     }

@@ -65,7 +65,7 @@ pub(crate) fn get_ifs(state: &ShellState) -> SmallBytes {
     match state
         .interner
         .lookup(b"IFS")
-        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|s| state.scopes.get(s))
     {
         Some(slot) => match slot.value.as_ref() {
             Some(v) => v.to_scalar_bytes(b' '),

@@ -2,9 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use osh_core::{
-    ArrayBase, DialectId, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
-};
+use osh_core::{ArrayBase, DialectId, NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -158,7 +156,6 @@ pub enum ScopeKind {
         saved_disabled_patterns: Option<Box<FxHashSet<SmallBytes>>>,
         saved_arg0: Option<SmallBytes>,
         saved_script_name: Option<SmallBytes>,
-        lexical_barrier: bool,
     },
     LexicalBlock,
     TempEnv,
@@ -330,17 +327,13 @@ impl ScopeStack {
 
     /// Looks up a variable according to `mode`, following up to [`MAX_NAMEREF_HOPS`] namerefs.
     #[must_use]
-    pub fn get(&self, name: Symbol, mode: ScopeLookupMode) -> Option<&VarSlot> {
-        self.try_get(name, mode).ok().flatten()
+    pub fn get(&self, name: Symbol) -> Option<&VarSlot> {
+        self.try_get(name).ok().flatten()
     }
 
     /// Looks up a variable according to `mode`, reporting nameref cycles as [`StateError`].
-    pub fn try_get(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Result<Option<&VarSlot>, StateError> {
-        match self.resolve_symbol(name, mode)?.1 {
+    pub fn try_get(&self, name: Symbol) -> Result<Option<&VarSlot>, StateError> {
+        match self.resolve_symbol(name)?.1 {
             LookupHit::Slot { frame, slot } => match &self.frames[frame].slots[slot] {
                 ScopeCell::Slot(var_slot) => Ok(Some(var_slot)),
                 _ => Ok(None),
@@ -360,9 +353,7 @@ impl ScopeStack {
         scope: AssignScope,
         policy: &SemanticsPolicy,
     ) -> Result<(), StateError> {
-        let mode = policy.scope_mode;
-        let (target_name, target_frame, existing_slot) =
-            self.locate_assign_target(name, scope, mode)?;
+        let (target_name, target_frame, existing_slot) = self.locate_assign_target(name, scope)?;
         let existing_meta =
             existing_slot.and_then(|idx| match &self.frames[target_frame].slots[idx] {
                 ScopeCell::Slot(slot) => Some((slot.flags, slot.tied_peer, slot.justify_width)),
@@ -374,7 +365,7 @@ impl ScopeStack {
                 return Err(StateError::ReadonlyVariable { name: target_name });
             }
             if let Some((peer_sym, _)) = tied_peer
-                && self.is_readonly_in_scope(peer_sym, target_frame, mode)
+                && self.is_readonly_in_scope(peer_sym, target_frame)
             {
                 return Err(StateError::ReadonlyVariable { name: peer_sym });
             }
@@ -406,7 +397,7 @@ impl ScopeStack {
 
         if let Some((peer_sym, sep)) = tied_peer {
             let peer_unique = self
-                .find_peer_flags(peer_sym, target_frame, mode)
+                .find_peer_flags(peer_sym, target_frame)
                 .is_some_and(|f| f.contains(VarFlags::UNIQUE));
             let dedup = flags.contains(VarFlags::UNIQUE) || peer_unique;
             let (primary_val, peer_val) =
@@ -422,7 +413,7 @@ impl ScopeStack {
                     justify_width,
                 },
             );
-            self.sync_tied_peer(target_frame, peer_sym, peer_val, target_name, sep, mode);
+            self.sync_tied_peer(target_frame, peer_sym, peer_val, target_name, sep);
             return Ok(());
         }
 
@@ -482,7 +473,7 @@ impl ScopeStack {
         {
             let dedup = merged_flags.contains(VarFlags::UNIQUE)
                 || self
-                    .find_peer_flags(peer_sym, frame_idx, ScopeLookupMode::Dynamic)
+                    .find_peer_flags(peer_sym, frame_idx)
                     .is_some_and(|f| f.contains(VarFlags::UNIQUE));
             let (primary_val, peer_val) =
                 split_tied_pair(val, sep, merged_flags.contains(VarFlags::PATH_SPLIT), dedup);
@@ -497,14 +488,7 @@ impl ScopeStack {
                     justify_width,
                 },
             );
-            self.sync_tied_peer(
-                frame_idx,
-                peer_sym,
-                peer_val,
-                name,
-                sep,
-                ScopeLookupMode::Dynamic,
-            );
+            self.sync_tied_peer(frame_idx, peer_sym, peer_val, name, sep);
             return Ok(());
         }
 
@@ -520,8 +504,8 @@ impl ScopeStack {
     }
 
     /// Unsets `name` in the nearest visible scope, rejecting `readonly` variables.
-    pub fn unset_var(&mut self, name: Symbol, mode: ScopeLookupMode) -> Result<bool, StateError> {
-        let (resolved, hit) = self.resolve_symbol(name, mode)?;
+    pub fn unset_var(&mut self, name: Symbol) -> Result<bool, StateError> {
+        let (resolved, hit) = self.resolve_symbol(name)?;
         let LookupHit::Slot { frame, slot } = hit else {
             return Ok(false);
         };
@@ -536,7 +520,7 @@ impl ScopeStack {
             return Err(StateError::ReadonlyVariable { name: resolved });
         }
         if let Some((peer_sym, _)) = tied_peer
-            && self.is_readonly_in_scope(peer_sym, frame, mode)
+            && self.is_readonly_in_scope(peer_sym, frame)
         {
             return Err(StateError::ReadonlyVariable { name: peer_sym });
         }
@@ -666,7 +650,6 @@ impl ScopeStack {
         &self,
         name: Symbol,
         scope: AssignScope,
-        mode: ScopeLookupMode,
     ) -> Result<(Symbol, usize, Option<usize>), StateError> {
         Ok(match scope {
             AssignScope::Local | AssignScope::Global => {
@@ -680,19 +663,19 @@ impl ScopeStack {
                     && let ScopeCell::Nameref { target, .. } = self.frames[frame].slots[slot]
                     && !self.is_empty_nameref_target(target)
                     && let Ok((resolved, _, false, _)) =
-                        self.resolve_nameref_for_declare(name, mode, !is_global, is_global)
+                        self.resolve_nameref_for_declare(name, !is_global, is_global)
                 {
                     return Ok((resolved, frame, self.frames[frame].find_slot(resolved)));
                 }
                 (name, frame, self.frames[frame].find_slot(name))
             }
             AssignScope::EnvPrefix => {
-                let resolved = self.resolve_nameref_for_tempenv(name, mode);
+                let resolved = self.resolve_nameref_for_tempenv(name);
                 let frame = self.env_prefix_target_frame_idx();
                 (resolved, frame, self.frames[frame].find_slot(resolved))
             }
             _ => {
-                let (resolved, hit) = self.resolve_symbol(name, mode)?;
+                let (resolved, hit) = self.resolve_symbol(name)?;
                 match hit {
                     LookupHit::Slot { frame, slot } | LookupHit::UnsetShadow { frame, slot } => {
                         (resolved, frame, Some(slot))
@@ -703,11 +686,7 @@ impl ScopeStack {
         })
     }
 
-    pub(crate) fn resolve_symbol(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Result<(Symbol, LookupHit), StateError> {
+    pub(crate) fn resolve_symbol(&self, name: Symbol) -> Result<(Symbol, LookupHit), StateError> {
         if !self.has_private_vars && self.frames.len() <= 2 {
             let mut idx = self.frames.len();
             while idx > 0 {
@@ -720,13 +699,13 @@ impl ScopeStack {
                         ScopeCell::UnsetShadow => {
                             return Ok((name, LookupHit::UnsetShadow { frame: idx, slot }));
                         }
-                        ScopeCell::Nameref { .. } => return self.resolve_symbol_slow(name, mode),
+                        ScopeCell::Nameref { .. } => return self.resolve_symbol_slow(name),
                     }
                 }
             }
             return Ok((name, LookupHit::Missing));
         }
-        self.resolve_symbol_slow(name, mode)
+        self.resolve_symbol_slow(name)
     }
 }
 

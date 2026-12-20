@@ -62,7 +62,7 @@ impl ElementIndex {
                 raw_key: Some(key), ..
             } => Some(Self::Word(*key)),
             Subscript::At | Subscript::Star => Some(Self::All),
-            Subscript::Slice { raw_key: None, .. } | Subscript::Fish(_) => None,
+            Subscript::Slice { raw_key: None, .. } => None,
         }
     }
 
@@ -212,12 +212,10 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
         append,
     } = write;
     let existing_kind = {
-        let existing_slot = ctx.state.scopes.try_get(var, ctx.state.policy.scope_mode)?;
+        let existing_slot = ctx.state.scopes.try_get(var)?;
         if existing_slot.is_none() {
             if !env_prefix && ctx.state.policy.dialect == DialectId::Bash {
-                let mode = ctx.state.policy.scope_mode;
-                if let Some((_, _, target, None, _)) =
-                    ctx.state.scopes.lookup_nameref_cell(var, mode)
+                if let Some((_, _, target, None, _)) = ctx.state.scopes.lookup_nameref_cell(var)
                     && ctx.state.scopes.is_empty_nameref_target(target)
                 {
                     crate::vm::diag::write_diag_stderr(
@@ -228,9 +226,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                     );
                     return Ok(());
                 }
-                if let Ok(Some((target, sub))) =
-                    ctx.state.scopes.resolve_nameref_subscript(var, mode)
-                {
+                if let Ok(Some((target, sub))) = ctx.state.scopes.resolve_nameref_subscript(var) {
                     let tname = resolve_var_name_lossy(ctx, target);
                     let msg = format!(
                         "`{tname}[{}]': not a valid identifier",
@@ -461,7 +457,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             let cur = ctx
                 .state
                 .scopes
-                .try_get(var, ctx.state.policy.scope_mode)?
+                .try_get(var)?
                 .and_then(|s| s.value.as_ref())
                 .map(|v| v.to_scalar_bytes(b' '))
                 .unwrap_or_default();
@@ -529,7 +525,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (mut val, attr) = convert_for(ctx, var, rhs.into_scalar())?;
     let mut append = append;
     if append && attr.is_numeric() {
-        let slot = ctx.state.scopes.try_get(var, ctx.state.policy.scope_mode)?;
+        let slot = ctx.state.scopes.try_get(var)?;
         let old = slot
             .and_then(|slot| slot.value.as_ref())
             .and_then(|map| map.get_assoc(key.as_bytes()));
@@ -568,7 +564,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let k = key_opt.unwrap_or_default();
     let v = val_opt.unwrap_or_default();
-    let slot = ctx.state.scopes.try_get(var, ctx.state.policy.scope_mode)?;
+    let slot = ctx.state.scopes.try_get(var)?;
     let mut map = slot
         .and_then(|s| s.value.as_ref())
         .map_or_else(FxHashMap::default, Value::to_assoc);
@@ -668,7 +664,7 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut elems = match ctx
         .state
         .scopes
-        .try_get(var, ctx.state.policy.scope_mode)?
+        .try_get(var)?
         .and_then(|s| s.value.as_ref())
     {
         Some(Value::DenseArray(old)) => old.clone(),

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use super::Printer;
 use crate::param_flags::{FlagText, FlagTextSource, MatchReport, PadFlag, ZshFlags};
-use crate::word::{FishIndex, ParamExpand, ParamOp, ParamTarget, Subscript, ZshModifier};
+use crate::word::{ParamExpand, ParamOp, ParamTarget, Subscript, ZshModifier};
 
 impl Printer<'_> {
     pub(super) fn param(&mut self, param: &ParamExpand) {
@@ -26,14 +26,6 @@ impl Printer<'_> {
                     self.opt_arith(*end);
                 }
                 Subscript::Key(w) => self.word(*w),
-                Subscript::Fish(items) => self.sep_list(items, |p, item| match item {
-                    FishIndex::Single(id) => p.arith(*id),
-                    FishIndex::Range { start, end } => {
-                        p.opt_arith(*start);
-                        p.out.push_str("..");
-                        p.opt_arith(*end);
-                    }
-                }),
             }
             self.out.push(']');
         }

@@ -111,7 +111,7 @@ fn run_unset<W: OsWorld>(
                 }
             }
             for sym in matching {
-                if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
+                if let Err(err) = state.scopes.unset_var(sym) {
                     report_unset_err(state, world, "unset", &err);
                     status = ExitStatus::FAILURE;
                 }
@@ -171,19 +171,13 @@ fn run_unset<W: OsWorld>(
         }
         if let Some(sym) = state.interner.lookup(raw) {
             if unset_nameref {
-                if let Err(err) = state
-                    .scopes
-                    .unset_nameref_self(sym, state.policy.scope_mode)
-                {
+                if let Err(err) = state.scopes.unset_nameref_self(sym) {
                     report_unset_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                 }
                 continue;
             }
-            if let Ok(Some((target_sym, sub))) = state
-                .scopes
-                .resolve_nameref_subscript(sym, state.policy.scope_mode)
-            {
+            if let Ok(Some((target_sym, sub))) = state.scopes.resolve_nameref_subscript(sym) {
                 if !super::unset::unset_array_element(
                     target_sym,
                     sub.as_bytes(),
@@ -197,14 +191,8 @@ fn run_unset<W: OsWorld>(
                 }
                 continue;
             }
-            let has_var = state
-                .scopes
-                .try_get(sym, state.policy.scope_mode)
-                .is_ok_and(|s| s.is_some())
-                || state
-                    .scopes
-                    .lookup_nameref_cell(sym, state.policy.scope_mode)
-                    .is_some();
+            let has_var = state.scopes.try_get(sym).is_ok_and(|s| s.is_some())
+                || state.scopes.lookup_nameref_cell(sym).is_some();
             if func_mode.is_none() && state.policy.dialect == DialectId::Bash && !has_var {
                 state.functions_mut().remove(sym);
                 state.scopes.remove_exported_bash_func(sym);
@@ -212,11 +200,9 @@ fn run_unset<W: OsWorld>(
             }
             let unset_res = if state.policy.dialect == DialectId::Bash {
                 let reveal_outer = !state.get_bash_shopt("localvar_unset").unwrap_or(false);
-                state
-                    .scopes
-                    .unset_var_bash(sym, state.policy.scope_mode, reveal_outer)
+                state.scopes.unset_var_bash(sym, reveal_outer)
             } else {
-                state.scopes.unset_var(sym, state.policy.scope_mode)
+                state.scopes.unset_var(sym)
             };
             if let Err(err) = unset_res {
                 report_unset_err(state, world, cmd_name, &err);
@@ -227,7 +213,7 @@ fn run_unset<W: OsWorld>(
                 && !super::tied::is_hidden_special(state, peer_name)
                 && let Some(peer_sym) = state.interner.lookup(peer_name)
             {
-                let _ = state.scopes.unset_var(peer_sym, state.policy.scope_mode);
+                let _ = state.scopes.unset_var(peer_sym);
             }
             if raw == b"PATH" || raw == b"path" {
                 state.path_cache.clear();
@@ -261,7 +247,7 @@ fn is_dense_array(state: &ShellState, name: &[u8]) -> bool {
     state
         .interner
         .lookup(name)
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .is_some_and(|slot| matches!(slot.value, Some(Value::DenseArray(_))))
 }
 
@@ -351,7 +337,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
             state.interner.lookup(arr_arg.as_bytes()).and_then(|sym| {
                 state
                     .scopes
-                    .get(sym, state.policy.scope_mode)
+                    .get(sym)
                     .and_then(|s| s.value.clone())
                     .map(|v| (sym, v))
             })
@@ -498,10 +484,7 @@ fn apply_set_array<W: OsWorld>(
     };
 
     let sym = state.intern(arr_name);
-    let existing = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone());
+    let existing = state.scopes.get(sym).and_then(|s| s.value.clone());
 
     let new_val = match existing {
         Some(Value::AssocArray(mut map)) => {

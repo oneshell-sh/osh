@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use osh_core::{
-    ArrayBase, ConcatMode, DialectId, ExitStatus, NoMatchPolicy, Pgid, Pid, ScopeLookupMode,
-    SemanticsPolicy, Signal, SmallBytes, SourceId, Span,
+    ArrayBase, ConcatMode, DialectId, ExitStatus, NoMatchPolicy, Pgid, Pid, SemanticsPolicy,
+    Signal, SmallBytes, SourceId, Span,
 };
 use osh_hir::{AssignScope, HirUnit};
 use rustc_hash::FxHashMap;
@@ -121,7 +121,7 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
         )
         .unwrap();
 
-    sh.push_function_frame(sym_fn1, DialectId::Fish, vec!["arg1".into()]);
+    sh.push_function_frame(sym_fn1, DialectId::Zsh, vec!["arg1".into()]);
     sh.scopes
         .declare_local(
             sym_outer,
@@ -131,7 +131,7 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
         .unwrap();
     assert_eq!(sh.scopes.positional_params(), &[SmallBytes::from("arg1")]);
 
-    sh.push_function_frame(sym_fn2, DialectId::Fish, vec!["arg2".into()]);
+    sh.push_function_frame(sym_fn2, DialectId::Zsh, vec!["arg2".into()]);
     sh.scopes
         .declare_local(
             sym_inner,
@@ -141,22 +141,15 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
         .unwrap();
 
     assert_eq!(
-        sh.scopes
-            .get(sym_outer, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_outer).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("from_fn1".into()))
     );
-    assert_eq!(sh.scopes.get(sym_outer, ScopeLookupMode::Lexical), None);
     assert_eq!(
-        sh.scopes
-            .get(sym_inner, ScopeLookupMode::Lexical)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_inner).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("from_fn2".into()))
     );
     assert_eq!(
-        sh.scopes
-            .get(sym_g, ScopeLookupMode::Lexical)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_g).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("global".into()))
     );
 
@@ -169,9 +162,7 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
     }
     let sym_v11 = sh.intern_str("v11");
     assert_eq!(
-        sh.scopes
-            .get(sym_v11, ScopeLookupMode::Lexical)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_v11).and_then(|s| s.value.as_ref()),
         Some(&Value::Integer(11))
     );
 
@@ -181,15 +172,13 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
     sh.scopes
         .declare_nameref(sym_r1, sym_inner, VarFlags::empty());
     assert_eq!(
-        sh.scopes
-            .get(sym_r1, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_r1).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("from_fn2".into()))
     );
     sh.scopes.declare_nameref(sym_r1, sym_r2, VarFlags::empty());
     sh.scopes.declare_nameref(sym_r2, sym_r1, VarFlags::empty());
     assert!(matches!(
-        sh.scopes.try_get(sym_r1, ScopeLookupMode::Dynamic),
+        sh.scopes.try_get(sym_r1),
         Err(StateError::NamerefCycle {
             hops: MAX_NAMEREF_HOPS,
             ..
@@ -224,7 +213,7 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
         Err(StateError::ReadonlyVariable { name: sym_ro })
     );
     assert_eq!(
-        sh.scopes.unset_var(sym_ro, ScopeLookupMode::Dynamic),
+        sh.scopes.unset_var(sym_ro),
         Err(StateError::ReadonlyVariable { name: sym_ro })
     );
 
@@ -243,9 +232,7 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
         .unwrap();
     assert_eq!(sh.scopes.scope_epoch(), epoch_after_tie);
     assert_eq!(
-        sh.scopes
-            .get(sym_arr, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![
             "/usr/bin".into(),
             "/bin".into(),
@@ -258,15 +245,11 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
         .declare_local(sym_arr, None, VarFlags::UNIQUE)
         .unwrap();
     assert_eq!(
-        sh.scopes
-            .get(sym_arr, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec!["/usr/bin".into(), "/bin".into()]))
     );
     assert_eq!(
-        sh.scopes
-            .get(sym_path, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_path).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/usr/bin:/bin".into()))
     );
 
@@ -281,9 +264,7 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
         .unwrap();
     assert_eq!(sh.scopes.scope_epoch(), epoch_after_tie);
     assert_eq!(
-        sh.scopes
-            .get(sym_path, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_path).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/opt/bin:/bin".into()))
     );
 
@@ -380,12 +361,7 @@ fn zsh_option_normalization_and_toggling() {
     assert!(!sh.policy.multios);
     assert!(sh.syntax.rc_quotes);
     assert!(!sh.syntax.short_loops);
-    assert_eq!(
-        sh.policy.concat_mode,
-        ConcatMode::Cartesian {
-            empty_annihilates: false
-        }
-    );
+    assert_eq!(sh.policy.concat_mode, ConcatMode::Cartesian);
     assert!(sh.prompt_subst);
     assert!(sh.set_zsh_option("not_a_real_option", true).is_err());
 }
@@ -427,11 +403,7 @@ fn export_env_pairs_and_fork_logical_isolation() {
             &policy,
         )
         .unwrap();
-    assert!(
-        sh.scopes
-            .unset_var(sym_drop, ScopeLookupMode::Dynamic)
-            .unwrap()
-    );
+    assert!(sh.scopes.unset_var(sym_drop).unwrap());
 
     sh.scopes.push_frame(ScopeFrame::new(ScopeKind::TempEnv));
     sh.scopes
@@ -637,7 +609,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     assert_eq!(sh.scopes.scope_epoch(), epoch_before);
     assert_eq!(
         sh.scopes
-            .get(sym_comps, ScopeLookupMode::Dynamic)
+            .get(sym_comps)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"git")),
         Some(SmallBytes::from("_git"))
@@ -662,9 +634,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
         });
     assert_eq!(err, Err(StateError::ReadonlyVariable { name: sym_ro }));
     assert_eq!(
-        sh.scopes
-            .get(sym_ro, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_ro).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![SmallBytes::from("a")]))
     );
 
@@ -680,7 +650,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     assert_eq!(local_outcome, InPlaceOutcome::Fallback);
     assert_eq!(
         sh.scopes
-            .get(sym_comps, ScopeLookupMode::Dynamic)
+            .get(sym_comps)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"bad")),
         None

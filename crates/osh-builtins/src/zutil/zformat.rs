@@ -346,7 +346,7 @@ fn zformat_align<W: OsWorld>(
         && state
             .interner
             .lookup(b"argv")
-            .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+            .and_then(|s| state.scopes.get(s))
             .is_none()
     {
         state.scopes.set_positional_params(out_arr);

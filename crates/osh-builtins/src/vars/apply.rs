@@ -318,7 +318,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 }
             })
         } else {
-            state.scopes.get(sym, state.policy.scope_mode)
+            state.scopes.get(sym)
         };
 
         if val_opt.is_none()
@@ -628,8 +628,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 }
             }
         } else {
-            let mode = state.policy.scope_mode;
-            let already_exists = state.scopes.get(sym, mode).is_some();
+            let already_exists = state.scopes.get(sym).is_some();
             let is_global_explicit =
                 opts.global_flag == Some(true) && state.policy.dialect == osh_core::DialectId::Bash;
             if is_bash

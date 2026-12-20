@@ -628,7 +628,7 @@ pub enum BlockScopeKind {
     /// Shares the enclosing variable scope (`{ ...; }`).
     #[default]
     Shared,
-    /// Introduces a lexical scope (Fish `begin ... end`).
+    /// Introduces a lexical scope.
     Lexical,
 }
 

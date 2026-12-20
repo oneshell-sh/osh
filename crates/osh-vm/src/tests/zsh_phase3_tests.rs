@@ -631,14 +631,7 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
         let mut vm = ShellVm::new(None);
         vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
             .unwrap();
-        assert_eq!(
-            state
-                .scopes
-                .get(sym_out, state.policy.scope_mode)
-                .unwrap()
-                .value,
-            Some(expected)
-        );
+        assert_eq!(state.scopes.get(sym_out).unwrap().value, Some(expected));
     }
 }
 
@@ -709,7 +702,7 @@ fn numeric_positional_assignments_update_positional_params_not_scopes() {
             SmallBytes::from("gamma"),
         ]
     );
-    assert!(state.scopes.get(sym_0, state.policy.scope_mode).is_none());
-    assert!(state.scopes.get(sym_1, state.policy.scope_mode).is_none());
-    assert!(state.scopes.get(sym_3, state.policy.scope_mode).is_none());
+    assert!(state.scopes.get(sym_0).is_none());
+    assert!(state.scopes.get(sym_1).is_none());
+    assert!(state.scopes.get(sym_3).is_none());
 }

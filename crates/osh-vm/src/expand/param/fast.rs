@@ -32,8 +32,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(None);
     }
-    let mode = ctx.state.policy.scope_mode;
-    let slot = match ctx.state.scopes.try_get(sym, mode) {
+    let slot = match ctx.state.scopes.try_get(sym) {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(None),
         Err(osh_state::StateError::NamerefCycle { .. })

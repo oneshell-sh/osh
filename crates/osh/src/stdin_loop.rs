@@ -1,8 +1,8 @@
 //! Line-buffered stdin reader, non-ZLE interactive loop, `PRINT_EXIT_VALUE`, and `RM_STAR_SILENT`.
 
 use osh_core::{ExitStatus, Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
-use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{HirUnit, Stmt, StmtId};
+use osh_parse::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_zle::ZleHost;
@@ -415,7 +415,7 @@ fn read_yes_confirmation<W: OsWorld>(world: &mut W) -> bool {
 
 fn current_dir_bytes<W: OsWorld>(state: &ShellState, world: &W) -> Vec<u8> {
     if let Some(sym) = state.interner.lookup(b"PWD")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && let Some(val) = slot.value.as_ref()
     {
         let b = val.to_scalar_bytes(b' ');
@@ -606,7 +606,7 @@ fn read_stdin_line<W: OsWorld>(
 
 fn read_prompt_var(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     Some(slot.value.as_ref()?.to_scalar_bytes(b' '))
 }
 

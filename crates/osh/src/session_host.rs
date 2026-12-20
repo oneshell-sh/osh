@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, SourceId};
-use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
+use osh_parse::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
@@ -21,19 +21,29 @@ use crate::dialect_dispatch::AnyFrontend;
 use crate::eval_cache::{SmallEvalCache, resume_after_discard};
 use crate::histfile::HistFileTracker;
 use crate::histfile_trace::{HistObserverSlot, ObserverSlot};
-use crate::parse_diag::{
-    format_comsub_heredoc_warning, format_open_heredoc_warning, format_parse_diag,
+pub(crate) use osh_parse::diag::ParseOrigin;
+use osh_parse::diag::{
+    DiagContext, format_comsub_heredoc_warning, format_open_heredoc_warning, format_parse_diag,
     format_sh_syntax_error,
 };
-use crate::stdin_loop::confirm_rm_star_if_needed;
 
-/// Parse origin controlling Zsh diagnostic prefixing (`-c`, stdin, or `eval`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum ParseOrigin {
-    CommandString,
-    Stdin,
-    Eval,
+#[inline]
+pub(crate) fn diag_context(state: &ShellState) -> DiagContext<'_> {
+    DiagContext {
+        dialect: state.policy.dialect,
+        arg0: state.arg0.as_bytes(),
+        sh_diag_label: state.sh_diag_label(),
+        interactive: state.interactive,
+        text_line_base: state.text_line_base,
+        eval_lineno: state.hot_opt(osh_state::HotOptions::EVAL_LINENO),
+        in_eval_frame: state
+            .eval_context
+            .last()
+            .is_some_and(|t| t.as_bytes() == b"eval"),
+        script_is_eval: state.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"),
+    }
 }
+use crate::stdin_loop::confirm_rm_star_if_needed;
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
 const MAX_POOLED_VMS: usize = 8;
@@ -372,14 +382,14 @@ impl SessionHost {
             if let Some((pos, count)) = cursor.take_comsub_unterminated_heredoc()
                 && state.policy.dialect != DialectId::Zsh
             {
-                let msg = format_comsub_heredoc_warning(state, source, pos, count);
+                let msg = format_comsub_heredoc_warning(diag_context(state), source, pos, count);
                 write_stderr_all(world, &msg);
             }
             if let Some(open) = cursor.take_open_heredoc()
                 && state.policy.dialect != DialectId::Zsh
             {
                 saw_open_heredoc = true;
-                let msg = format_open_heredoc_warning(state, source, &open);
+                let msg = format_open_heredoc_warning(diag_context(state), source, &open);
                 write_stderr_all(world, &msg);
             }
             let unit = match parsed {
@@ -391,7 +401,7 @@ impl SessionHost {
                 }
                 Ok(None) => break,
                 Err(diag) if state.policy.dialect != DialectId::Zsh => {
-                    let msg = format_sh_syntax_error(state, source, &diag, origin);
+                    let msg = format_sh_syntax_error(diag_context(state), source, &diag, origin);
                     write_stderr_all(world, &msg);
                     if diag.discards_line {
                         last_status = ExitStatus::FAILURE;
@@ -405,7 +415,7 @@ impl SessionHost {
                 Err(diag) => {
                     let msg = match file_ctx {
                         Some(fctx) => format_file_syntax_error(fctx.path, source, &diag, false),
-                        None => format_parse_diag(state, source, &diag, origin),
+                        None => format_parse_diag(diag_context(state), source, &diag, origin),
                     };
                     return Err(VmError::SyntaxError(msg));
                 }

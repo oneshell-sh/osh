@@ -334,11 +334,10 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
         )));
     }
     let sym = ctx.state.intern(trimmed);
-    let mode = ctx.state.policy.scope_mode;
     let initial_seed = ctx
         .state
         .scopes
-        .try_get(sym, mode)?
+        .try_get(sym)?
         .and_then(|slot| slot.value.as_ref())
         .and_then(|val| {
             let scalar = val.to_scalar_bytes(b' ');

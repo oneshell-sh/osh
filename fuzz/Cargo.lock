@@ -344,12 +344,10 @@ version = "0.1.0"
 dependencies = [
  "osh-builtins",
  "osh-core",
- "osh-frontend",
  "osh-hir",
  "osh-jit-forge",
  "osh-mir",
- "osh-parse-bash",
- "osh-parse-zsh",
+ "osh-parse",
  "osh-state",
  "osh-sys",
  "osh-vm",
@@ -379,26 +377,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "osh-frontend"
-version = "0.1.0"
-dependencies = [
- "osh-core",
- "osh-hir",
- "rustc-hash",
- "smallvec",
-]
-
-[[package]]
 name = "osh-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "osh",
  "osh-core",
- "osh-frontend",
  "osh-hir",
- "osh-parse-bash",
- "osh-parse-zsh",
+ "osh-parse",
  "osh-sys",
  "osh-vm",
 ]
@@ -436,22 +422,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "osh-parse-bash"
+name = "osh-parse"
 version = "0.1.0"
 dependencies = [
  "osh-core",
- "osh-frontend",
  "osh-hir",
- "smallvec",
-]
-
-[[package]]
-name = "osh-parse-zsh"
-version = "0.1.0"
-dependencies = [
- "osh-core",
- "osh-frontend",
- "osh-hir",
+ "rustc-hash",
  "smallvec",
 ]
 

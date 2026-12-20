@@ -28,10 +28,7 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
         let saved_status = ctx.state.last_status;
         let saved_lineno = ctx.state.current_lineno;
         let reply_sym = ctx.state.intern_str("reply");
-        let _ = ctx
-            .state
-            .scopes
-            .unset_var(reply_sym, ctx.state.policy.scope_mode);
+        let _ = ctx.state.scopes.unset_var(reply_sym);
         let args = [SmallBytes::from("n"), SmallBytes::from_slice(name)];
         let res = ctx
             .host
@@ -40,7 +37,7 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
         let resolved = if res.as_ref().is_ok_and(|st| st.is_success()) {
             ctx.state
                 .scopes
-                .get(reply_sym, ctx.state.policy.scope_mode)
+                .get(reply_sym)
                 .and_then(|slot| slot.value.as_ref())
                 .and_then(|v| v.as_slice_elements().into_iter().next())
                 .filter(|s| !s.is_empty())
@@ -88,14 +85,14 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
     let saved_status = state.last_status;
     let saved_lineno = state.current_lineno;
     let reply_sym = state.intern_str("reply");
-    let _ = state.scopes.unset_var(reply_sym, state.policy.scope_mode);
+    let _ = state.scopes.unset_var(reply_sym);
     let args = [SmallBytes::from("d"), SmallBytes::from_slice(pwd)];
     let res = host.call_function(state, world, b"zsh_directory_name", &args);
     state.current_lineno = saved_lineno;
     let elems = if res.as_ref().is_ok_and(|st| st.is_success()) {
         state
             .scopes
-            .get(reply_sym, state.policy.scope_mode)
+            .get(reply_sym)
             .and_then(|slot| slot.value.as_ref())
             .map(osh_state::Value::as_slice_elements)
     } else {

@@ -1,7 +1,7 @@
 //! `.zwc` compiled dump validation, file-backed parse-error formatting, and `OsWorld` file I/O.
 
-use crate::parse_diag::zsh_unclosed_message;
 use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
+use osh_parse::diag::zsh_unclosed_message;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
 use osh_vm::{CachedChunk, VmError, decode_bytecode_bundle, fast_hash64};
 
@@ -83,7 +83,7 @@ pub(crate) fn write_stderr_all<W: OsWorld>(world: &mut W, mut slice: &[u8]) {
 pub(crate) fn format_file_syntax_error(
     path: &[u8],
     source: &[u8],
-    diag: &osh_frontend::Diagnostic,
+    diag: &osh_parse::Diagnostic,
     wrapped: bool,
 ) -> String {
     let display_name = if wrapped {

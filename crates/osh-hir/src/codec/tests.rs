@@ -156,13 +156,11 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
     let nested_param = ParamExpand {
         target: ParamTarget::Nested(Box::new(ParamExpand {
             target: ParamTarget::Special(SpecialParam::AllAt),
-            subscript: Some(Subscript::Fish(smallvec![
-                FishIndex::Single(a_int),
-                FishIndex::Range {
-                    start: Some(a_int),
-                    end: None
-                },
-            ])),
+            subscript: Some(Subscript::Slice {
+                start: a_int,
+                end: Some(a_int),
+                raw_key: None,
+            }),
             op: ParamOp::Replace {
                 mode: ReplaceMode::All,
                 pattern: w_pat,
@@ -287,9 +285,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
                     ZshGlobQualifier::Raw(SmallBytes::from("N")),
                 ])),
             ],
-            concat_override: Some(ConcatMode::Cartesian {
-                empty_annihilates: true,
-            }),
+            concat_override: Some(ConcatMode::Cartesian),
         },
         sp(4, 24),
     );

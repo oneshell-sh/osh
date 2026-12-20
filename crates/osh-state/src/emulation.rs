@@ -47,7 +47,7 @@ impl EmulationMode {
     pub const fn for_dialect(dialect: DialectId) -> Self {
         match dialect {
             DialectId::Posix => Self::Sh,
-            DialectId::Zsh | DialectId::Bash | DialectId::Fish => Self::Zsh,
+            DialectId::Zsh | DialectId::Bash => Self::Zsh,
         }
     }
 }

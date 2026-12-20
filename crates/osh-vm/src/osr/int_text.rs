@@ -82,10 +82,7 @@ impl Analyzer<'_> {
         let slot = self
             .state
             .scopes
-            .try_get(
-                self.footprint.int_vars[idx].global()?,
-                self.state.policy.scope_mode,
-            )
+            .try_get(self.footprint.int_vars[idx].global()?)
             .ok()?;
         int_text_is_exact(slot, at_entry).then_some(())
     }

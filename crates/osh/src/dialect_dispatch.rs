@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Interner, SmallBytes, SourceId};
-use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{HirUnit, RuntimeParser};
-use osh_parse_bash::BashFrontend;
-use osh_parse_zsh::ZshFrontend;
+use osh_parse::bash::BashFrontend;
+use osh_parse::zsh::ZshFrontend;
+use osh_parse::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{ArithVal, EvalHost, ShellVm, VmError, compile_hir};
@@ -36,7 +36,7 @@ impl AnyFrontend {
     pub const fn for_dialect(dialect: DialectId) -> Self {
         match dialect {
             DialectId::Bash | DialectId::Posix => Self::Bash(BashFrontend::new()),
-            DialectId::Zsh | DialectId::Fish => Self::Zsh(ZshFrontend::new()),
+            DialectId::Zsh => Self::Zsh(ZshFrontend::new()),
         }
     }
 
@@ -44,8 +44,8 @@ impl AnyFrontend {
     #[must_use]
     pub const fn runtime_parser(dialect: DialectId) -> RuntimeParser {
         match Self::for_dialect(dialect) {
-            Self::Zsh(_) => osh_parse_zsh::RUNTIME_PARSER,
-            Self::Bash(_) => osh_parse_bash::RUNTIME_PARSER,
+            Self::Zsh(_) => osh_parse::zsh::RUNTIME_PARSER,
+            Self::Bash(_) => osh_parse::bash::RUNTIME_PARSER,
         }
     }
 }

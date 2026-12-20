@@ -198,14 +198,10 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some(sym) = ctx.state.interner.lookup(&text[..open])
     {
         let sub = &text[open + 1..text.len() - 1];
-        let is_assoc = ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_some_and(|slot| {
-                matches!(slot.value, Some(osh_state::Value::AssocArray(_)))
-                    || slot.flags.contains(osh_state::VarFlags::ASSOC)
-            });
+        let is_assoc = ctx.state.scopes.try_get(sym)?.is_some_and(|slot| {
+            matches!(slot.value, Some(osh_state::Value::AssocArray(_)))
+                || slot.flags.contains(osh_state::VarFlags::ASSOC)
+        });
         if is_assoc {
             let expanded_sub;
             let eff_sub = if allow_assoc_reexpand
@@ -228,16 +224,12 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(ctx
                 .state
                 .scopes
-                .try_get(sym, ctx.state.policy.scope_mode)?
+                .try_get(sym)?
                 .and_then(|slot| slot.value.as_ref())
                 .and_then(|v| v.get_assoc(eff_sub))
                 .is_some());
         }
-        if ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_some()
+        if ctx.state.scopes.try_get(sym)?.is_some()
             && ctx.state.get_bash_shopt("array_expand_once") == Some(true)
             && (sub.windows(2).any(|w| w == b"$(") || sub.contains(&b'`'))
         {
@@ -331,11 +323,7 @@ fn is_set_bash<W: OsWorld, B: BuiltinDispatcher<W>>(
         (ParamTarget::Special(special), _) => return Ok(*special == SpecialParam::Arg0),
         // A reference to an element is never "set" itself.
         (ParamTarget::Named(sym), None)
-            if ctx
-                .state
-                .scopes
-                .resolve_nameref_subscript(*sym, ctx.state.policy.scope_mode)?
-                .is_some() =>
+            if ctx.state.scopes.resolve_nameref_subscript(*sym)?.is_some() =>
         {
             return Ok(false);
         }

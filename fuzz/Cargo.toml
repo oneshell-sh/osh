@@ -13,9 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 osh-core = { path = "../crates/osh-core" }
 osh-hir = { path = "../crates/osh-hir" }
-osh-frontend = { path = "../crates/osh-frontend" }
-osh-parse-zsh = { path = "../crates/osh-parse-zsh" }
-osh-parse-bash = { path = "../crates/osh-parse-bash" }
+osh-parse = { path = "../crates/osh-parse" }
 osh-vm = { path = "../crates/osh-vm" }
 osh-sys = { path = "../crates/osh-sys" }
 osh = { path = "../crates/osh" }

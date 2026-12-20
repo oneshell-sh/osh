@@ -10,7 +10,7 @@ pub fn logical_cwd<W: OsWorld + ?Sized>(state: &ShellState, world: &W) -> SmallB
     let pwd = state
         .interner
         .lookup(b"PWD")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|value| value.to_scalar_bytes(b' '))
         .filter(|pwd| pwd.as_bytes().starts_with(b"/"));

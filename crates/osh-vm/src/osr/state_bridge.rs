@@ -1,10 +1,10 @@
 //! Moves variables between `ShellState` and native slots, and decides when native code may run.
 
-use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes, Symbol};
+use osh_core::{ExitStatus, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_mir::LocalSlot;
 use osh_state::{
-    HotOptions, ScopeCell, ScopeKind, ScopeStack, ShellState, TrapTrigger, Value, VarFlags, VarSlot,
+    HotOptions, ScopeCell, ScopeStack, ShellState, TrapTrigger, Value, VarFlags, VarSlot,
 };
 use smallvec::SmallVec;
 
@@ -38,7 +38,7 @@ pub(super) type ScopeLoc = (usize, usize);
 pub(super) fn funcnest_allows_call(state: &ShellState, additional_depth: usize) -> bool {
     let limit = match state.interner.lookup(b"FUNCNEST") {
         None => state.max_call_depth as usize,
-        Some(sym) => match state.scopes.try_get(sym, state.policy.scope_mode) {
+        Some(sym) => match state.scopes.try_get(sym) {
             Ok(Some(slot)) => parse_funcnest_slot(slot, state.max_call_depth),
             Ok(None) => state.max_call_depth as usize,
             Err(_) => return false,
@@ -272,11 +272,7 @@ pub(super) enum SlotLookup<'a> {
     Dynamic,
 }
 
-pub(super) fn resolve_slot_state(
-    scopes: &ScopeStack,
-    sym: Symbol,
-    mode: ScopeLookupMode,
-) -> SlotLookup<'_> {
+pub(super) fn resolve_slot_state(scopes: &ScopeStack, sym: Symbol) -> SlotLookup<'_> {
     let active_local_frame = if scopes.has_private_vars {
         scopes.active_local_frame_idx()
     } else {
@@ -301,29 +297,13 @@ pub(super) fn resolve_slot_state(
                 ScopeCell::Nameref { .. } => return SlotLookup::Dynamic,
             }
         }
-        if mode == ScopeLookupMode::Lexical
-            && matches!(
-                frame.kind,
-                ScopeKind::Function {
-                    lexical_barrier: true,
-                    ..
-                }
-            )
-            && idx > 1
-        {
-            idx = 2;
-        }
     }
     SlotLookup::Missing
 }
 
 /// Finds the slot that `sym` resolves to, unless it is a nameref or hides an unset variable.
-pub(super) fn locate_plain_slot(
-    scopes: &ScopeStack,
-    sym: Symbol,
-    mode: ScopeLookupMode,
-) -> Option<(ScopeLoc, &VarSlot)> {
-    match resolve_slot_state(scopes, sym, mode) {
+pub(super) fn locate_plain_slot(scopes: &ScopeStack, sym: Symbol) -> Option<(ScopeLoc, &VarSlot)> {
+    match resolve_slot_state(scopes, sym) {
         SlotLookup::Found(loc, slot) => Some((loc, slot)),
         SlotLookup::Missing | SlotLookup::Dynamic => None,
     }
@@ -377,12 +357,11 @@ pub(super) enum CachedLoadStatus {
 pub(super) fn cache_global_slot(
     state: &ShellState,
     sym: Symbol,
-    mode: ScopeLookupMode,
     missing_ok: bool,
     allow_direct: bool,
     reject_flags: VarFlags,
 ) -> Option<CachedGlobalSlot> {
-    match resolve_slot_state(&state.scopes, sym, mode) {
+    match resolve_slot_state(&state.scopes, sym) {
         SlotLookup::Found(loc, slot) => Some(CachedGlobalSlot {
             loc: Some(loc),
             expected_flags: slot.flags,
@@ -407,12 +386,11 @@ pub(super) fn cache_global_slot(
 
 pub(super) fn collect_container_slots(
     state: &ShellState,
-    mode: ScopeLookupMode,
     syms: impl Iterator<Item = Symbol>,
 ) -> Option<SmallVec<[CachedContainerSlot; 4]>> {
     let mut out: SmallVec<[CachedContainerSlot; 4]> = SmallVec::new();
     for sym in syms {
-        let (loc, slot) = locate_plain_slot(&state.scopes, sym, mode)?;
+        let (loc, slot) = locate_plain_slot(&state.scopes, sym)?;
         if out.iter().any(|c| c.loc == loc) {
             return None;
         }
@@ -581,11 +559,11 @@ pub(super) fn funcnest_val_matches(slot: &VarSlot, expected: &FuncnestRawVal) ->
     }
 }
 
-pub(super) fn resolve_funcnest_cache(state: &ShellState, mode: ScopeLookupMode) -> FuncnestCache {
+pub(super) fn resolve_funcnest_cache(state: &ShellState) -> FuncnestCache {
     let Some(sym) = state.interner.lookup(b"FUNCNEST") else {
         return FuncnestCache::Unset;
     };
-    match resolve_slot_state(&state.scopes, sym, mode) {
+    match resolve_slot_state(&state.scopes, sym) {
         SlotLookup::Missing => FuncnestCache::Unset,
         SlotLookup::Found(loc, slot) => {
             let expected_val = match &slot.value {
@@ -610,7 +588,7 @@ pub(super) fn resolve_funcnest_cache(state: &ShellState, mode: ScopeLookupMode) 
 
 /// Reads `(is_set, optional_int)` for a global variable without mutating state.
 pub(super) fn read_var_state(state: &ShellState, sym: Symbol) -> (bool, Option<i64>) {
-    match resolve_slot_state(&state.scopes, sym, state.policy.scope_mode) {
+    match resolve_slot_state(&state.scopes, sym) {
         SlotLookup::Found(_, slot) => match &slot.value {
             None => (false, None),
             Some(Value::Integer(n)) => (true, Some(*n)),

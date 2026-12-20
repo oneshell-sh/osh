@@ -211,7 +211,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                             (hdr.is_array, hdr.is_assoc, hdr.is_global, hdr.is_inherit),
                             lookup_target_slot(ctx.state, sym, AssignScope::Local),
                             if cmd_name == b"local" {
-                                ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                                ctx.state.scopes.get(sym)
                             } else {
                                 lookup_target_or_inherited_slot(
                                     ctx.state,
@@ -597,19 +597,18 @@ fn lookup_target_slot(state: &ShellState, sym: Symbol, scope: AssignScope) -> Op
         .scopes
         .resolve_nameref_for_declare(
             sym,
-            state.policy.scope_mode,
             scope == AssignScope::Local,
             scope == AssignScope::Global,
         )
         .ok()
         .map_or(sym, |(t, _, _, _)| t);
     if target != sym {
-        return state.scopes.get(target, state.policy.scope_mode);
+        return state.scopes.get(target);
     }
     let frame = match scope {
         AssignScope::Global => state.scopes.global_frame(),
         AssignScope::Local => &state.scopes.frames[state.scopes.active_local_frame_idx()],
-        _ => return state.scopes.get(sym, state.policy.scope_mode),
+        _ => return state.scopes.get(sym),
     };
     let idx = frame.find_slot(sym)?;
     match &frame.slots[idx] {
@@ -629,7 +628,7 @@ fn lookup_target_or_inherited_slot(
         (!is_global
             && target_scope == AssignScope::Local
             && (is_inherit || state.get_bash_shopt("localvar_inherit") == Some(true)))
-        .then(|| state.scopes.get(sym, state.policy.scope_mode))
+        .then(|| state.scopes.get(sym))
         .flatten()
     })
 }

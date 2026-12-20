@@ -358,9 +358,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         if !no_assign && bash {
             let sym = state.intern(target);
             if let Ok((tsym, Some(sub), _, _)) =
-                state
-                    .scopes
-                    .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+                state.scopes.resolve_nameref_for_declare(sym, false, false)
             {
                 if let Some(s) = scratch_owned {
                     restore_read_scratch(state, s);
@@ -378,7 +376,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 );
                 return Ok(ExitStatus::FAILURE);
             }
-            if let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+            if let Some(slot) = state.scopes.get(sym)
                 && (slot.flags.contains(VarFlags::ASSOC)
                     || matches!(slot.value, Some(Value::AssocArray(_))))
             {

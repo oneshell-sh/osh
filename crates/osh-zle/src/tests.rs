@@ -132,7 +132,7 @@ fn set_array(state: &mut ShellState, name: &str, values: &[&str]) {
 
 fn get_scalar(state: &ShellState, name: &str) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name.as_bytes())?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(b' '))
 }
 

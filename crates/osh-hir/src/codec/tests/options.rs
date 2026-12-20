@@ -23,12 +23,7 @@ fn syntax_options_pack_round_trip() {
         ksh_typeset: v,
         posix_identifiers: v,
     };
-    for dialect in [
-        DialectId::Zsh,
-        DialectId::Posix,
-        DialectId::Bash,
-        DialectId::Fish,
-    ] {
+    for dialect in [DialectId::Zsh, DialectId::Posix, DialectId::Bash] {
         for alias_mode in [
             AliasMode::Disabled,
             AliasMode::CommandPosition,
@@ -40,7 +35,7 @@ fn syntax_options_pack_round_trip() {
         }
     }
     let all_true = make(DialectId::Zsh, AliasMode::GlobalAndSuffix, true);
-    let all_false = make(DialectId::Fish, AliasMode::Disabled, false);
+    let all_false = make(DialectId::Bash, AliasMode::Disabled, false);
     assert_eq!(
         unpack_syntax_options(pack_syntax_options(all_true)),
         Ok(all_true)

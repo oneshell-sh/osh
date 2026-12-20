@@ -65,7 +65,7 @@ fn finding1_write_only_histfile_not_truncated_by_first_precmd_fc_write() {
     let fc_rc = sess
         .state
         .scopes
-        .get(fc_rc_sym, sess.state.policy.scope_mode)
+        .get(fc_rc_sym)
         .and_then(|s| s.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' '));
     assert_eq!(
@@ -318,7 +318,7 @@ fn finding_hist_identity_blocks_aliases_links_and_histfile_switch_until_read_suc
         let val = sess
             .state
             .scopes
-            .get(sym, sess.state.policy.scope_mode)
+            .get(sym)
             .and_then(|s| s.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '));
         assert_eq!(
@@ -493,7 +493,7 @@ fn wave15_histfile_hardlink_fc_read_clears_original_path_and_no_append_exit() {
         let sym = sess.state.intern_str(name);
         sess.state
             .scopes
-            .get(sym, sess.state.policy.scope_mode)
+            .get(sym)
             .and_then(|s| s.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' ').as_bytes().to_vec())
     };

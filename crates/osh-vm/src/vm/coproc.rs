@@ -145,10 +145,8 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
                 map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
                 let policy = ctx.state.policy.clone();
-                if let Some((nr_fi, _, target, None, _)) = ctx
-                    .state
-                    .scopes
-                    .lookup_nameref_cell(arr_sym, policy.scope_mode)
+                if let Some((nr_fi, _, target, None, _)) =
+                    ctx.state.scopes.lookup_nameref_cell(arr_sym)
                     && ctx.state.scopes.is_empty_nameref_target(target)
                 {
                     let vname = String::from_utf8_lossy(ctx.state.interner.resolve(pid_base_sym))
@@ -255,7 +253,7 @@ fn resolve_bash_coproc_syms(
     };
     let (target_sym, sub_opt, is_empty, _) = state
         .scopes
-        .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+        .resolve_nameref_for_declare(sym, false, false)
         .map_err(|e| state.describe_error(&e))?;
     if let Some(sub) = sub_opt {
         let base = state.interner.resolve(target_sym);

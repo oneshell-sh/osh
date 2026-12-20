@@ -111,14 +111,13 @@ fn target_frame_for_noref(
         }
         return (lf, None);
     }
-    let mode = state.policy.scope_mode;
     if global_flag == Some(true) {
         let loc = state.scopes.frames[GLOBAL_FRAME_IDX]
             .find_slot(sym)
             .map(|si| (GLOBAL_FRAME_IDX, si));
         return (GLOBAL_FRAME_IDX, loc);
     }
-    let loc = state.scopes.find_cell_in_visible_frames(sym, mode);
+    let loc = state.scopes.find_cell_in_visible_frames(sym);
     let fi = loc.map_or(GLOBAL_FRAME_IDX, |(f, _)| f);
     (fi, loc)
 }
@@ -385,7 +384,6 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         let Some(sym) = state.interner.lookup(name_b) else {
             return Ok(Some(SmallBytes::from_slice(name_b)));
         };
-        let mode = state.policy.scope_mode;
         let nr_info = if make_local && opts.global_flag != Some(true) && state.in_function() {
             let lf = local_frame_idx(state);
             state
@@ -395,7 +393,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         } else {
             state
                 .scopes
-                .lookup_nameref_cell(sym, mode)
+                .lookup_nameref_cell(sym)
                 .map(|(fi, _, t, sub, f)| (fi, t, sub.cloned(), f))
         };
         let Some((nr_fi, target, sub_opt, nr_flags)) = nr_info else {
@@ -467,9 +465,8 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
     let assoc_noexpand = state.get_bash_shopt("assoc_expand_once") == Some(true);
     if let Some((base, _)) = split_bash_subscript(name_b, assoc_noexpand) {
         if let Some(base_sym) = state.interner.lookup(base)
-            && let Some((nr_fi, _, target, _, nr_flags)) = state
-                .scopes
-                .lookup_nameref_cell(base_sym, state.policy.scope_mode)
+            && let Some((nr_fi, _, target, _, nr_flags)) =
+                state.scopes.lookup_nameref_cell(base_sym)
         {
             if nr_flags.contains(VarFlags::READONLY)
                 && !state.scopes.is_empty_nameref_target(target)
@@ -505,25 +502,22 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
     let Some(sym) = state.interner.lookup(name_b) else {
         return Ok(Some(SmallBytes::from_slice(name_b)));
     };
-    let (target_sym, sub_opt, is_empty_nr, nr_frame) =
-        match state.scopes.resolve_nameref_for_declare(
-            sym,
-            state.policy.scope_mode,
-            make_local,
-            opts.global_flag == Some(true),
-        ) {
-            Ok(res) => res,
-            Err(_) => {
-                let text = String::from_utf8_lossy(name_b);
-                write_builtin_stderr(
-                    state,
-                    world,
-                    cmd_name,
-                    &format!("warning: {text}: maximum nameref depth (8) exceeded"),
-                );
-                return Ok(Some(SmallBytes::from_slice(name_b)));
-            }
-        };
+    let (target_sym, sub_opt, is_empty_nr, nr_frame) = match state
+        .scopes
+        .resolve_nameref_for_declare(sym, make_local, opts.global_flag == Some(true))
+    {
+        Ok(res) => res,
+        Err(_) => {
+            let text = String::from_utf8_lossy(name_b);
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!("warning: {text}: maximum nameref depth (8) exceeded"),
+            );
+            return Ok(Some(SmallBytes::from_slice(name_b)));
+        }
+    };
 
     if is_empty_nr {
         let nr_fi = nr_frame.unwrap_or(GLOBAL_FRAME_IDX);
@@ -594,9 +588,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                         &format!("`{text}': not a valid identifier"),
                     );
                     if !state.in_function() {
-                        let _ = state
-                            .scopes
-                            .unset_nameref_self(target_sym, state.policy.scope_mode);
+                        let _ = state.scopes.unset_nameref_self(target_sym);
                     }
                 }
                 *status = ExitStatus::FAILURE;

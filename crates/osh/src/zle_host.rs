@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, Interner, SmallBytes, SourceId, SyntaxOptions};
-use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::HirUnit;
-use osh_parse_zsh::ZshFrontend;
+use osh_parse::zsh::ZshFrontend;
+use osh_parse::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags, WidgetKind};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError, expand_prompt as vm_expand_prompt};
@@ -287,7 +287,7 @@ impl SessionZleHost<'_> {
 
         let mut merged: BTreeMap<SmallBytes, CompletionItem> = BTreeMap::new();
         for sym in [reply_sym, compreply_sym] {
-            if let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+            if let Some(slot) = state.scopes.get(sym)
                 && let Some(val) = slot.value.as_ref()
             {
                 for elem in val.as_slice_elements() {
@@ -357,7 +357,7 @@ fn collect_hook_targets(state: &ShellState, hook_name: &[u8]) -> Vec<SmallBytes>
     arr_name.extend_from_slice(hook_name);
     arr_name.extend_from_slice(b"_functions");
     if let Some(arr_sym) = state.interner.lookup(&arr_name)
-        && let Some(slot) = state.scopes.get(arr_sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(arr_sym)
         && let Some(val) = slot.value.as_ref()
     {
         for elem in val.as_slice_elements() {

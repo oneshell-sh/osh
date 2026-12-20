@@ -1,7 +1,4 @@
-use osh_core::{
-    DialectId, Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes,
-    Symbol,
-};
+use osh_core::{DialectId, Interner, NulFreeBytes, NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -35,10 +32,8 @@ impl ScopeStack {
         &self,
         name: Symbol,
         scope: AssignScope,
-        mode: ScopeLookupMode,
     ) -> Result<Option<&VarSlot>, StateError> {
-        let (target_name, target_frame, existing_slot) =
-            self.locate_assign_target(name, scope, mode)?;
+        let (target_name, target_frame, existing_slot) = self.locate_assign_target(name, scope)?;
         if let Some(idx) = existing_slot
             && let ScopeCell::Slot(slot) = &self.frames[target_frame].slots[idx]
         {
@@ -226,16 +221,13 @@ impl ScopeStack {
         &mut self,
         name: Symbol,
         scope: AssignScope,
-        policy: &SemanticsPolicy,
+        _policy: &SemanticsPolicy,
         mutate: F,
     ) -> Result<InPlaceOutcome, StateError>
     where
         F: FnOnce(&mut Value) -> bool,
     {
-        let mode = policy.scope_mode;
-        let (target_name, target_frame, Some(idx)) =
-            self.locate_assign_target(name, scope, mode)?
-        else {
+        let (target_name, target_frame, Some(idx)) = self.locate_assign_target(name, scope)? else {
             return Ok(InPlaceOutcome::Fallback);
         };
         let (old_flags, tied_peer, is_array) = match &self.frames[target_frame].slots[idx] {
@@ -248,7 +240,7 @@ impl ScopeStack {
             return Err(StateError::ReadonlyVariable { name: target_name });
         }
         if let Some((peer_sym, _)) = tied_peer
-            && self.is_readonly_in_scope(peer_sym, target_frame, mode)
+            && self.is_readonly_in_scope(peer_sym, target_frame)
         {
             return Err(StateError::ReadonlyVariable { name: peer_sym });
         }
@@ -302,7 +294,7 @@ impl ScopeStack {
 
         if let Some((peer_sym, sep)) = tied_peer {
             let peer_unique = self
-                .find_peer_flags(peer_sym, target_frame, mode)
+                .find_peer_flags(peer_sym, target_frame)
                 .is_some_and(|f| f.contains(VarFlags::UNIQUE));
             let dedup = new_flags.contains(VarFlags::UNIQUE) || peer_unique;
             let primary_is_scalar = new_flags.contains(VarFlags::PATH_SPLIT);
@@ -331,7 +323,7 @@ impl ScopeStack {
                     Value::Scalar(val.to_scalar_bytes(sep))
                 }
             };
-            self.sync_tied_peer(target_frame, peer_sym, peer_val, target_name, sep, mode);
+            self.sync_tied_peer(target_frame, peer_sym, peer_val, target_name, sep);
         }
 
         Ok(InPlaceOutcome::Mutated)
@@ -488,12 +480,11 @@ impl ScopeStack {
         peer_val: Value,
         primary_sym: Symbol,
         sep: u8,
-        mode: ScopeLookupMode,
     ) {
         let peer_loc = self.frames[preferred_frame]
             .find_slot(peer_sym)
             .map(|slot| (preferred_frame, slot))
-            .or_else(|| self.find_cell_in_visible_frames(peer_sym, mode));
+            .or_else(|| self.find_cell_in_visible_frames(peer_sym));
         match peer_loc {
             Some((frame_idx, slot_idx)) => {
                 let (flags, tied_peer, justify_width) =
@@ -537,12 +528,8 @@ impl ScopeStack {
     }
 
     /// Resolves the innermost visible frame and slot index for `name`, enforcing
-    /// `VarFlags::PRIVATE` frame-depth visibility and `ScopeLookupMode::Lexical` barriers.
-    pub fn find_cell_in_visible_frames(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Option<(usize, usize)> {
+    /// `VarFlags::PRIVATE` frame-depth visibility.
+    pub fn find_cell_in_visible_frames(&self, name: Symbol) -> Option<(usize, usize)> {
         let active_local_frame = if self.has_private_vars {
             self.local_target_frame_idx()
         } else {
@@ -562,18 +549,6 @@ impl ScopeStack {
             {
                 return Some((idx, slot));
             }
-            if mode == ScopeLookupMode::Lexical
-                && matches!(
-                    frame.kind,
-                    ScopeKind::Function {
-                        lexical_barrier: true,
-                        ..
-                    }
-                )
-                && idx > GLOBAL_FRAME_IDX
-            {
-                idx = GLOBAL_FRAME_IDX + 1;
-            }
         }
         None
     }
@@ -587,13 +562,8 @@ impl ScopeStack {
         self.frames.len().saturating_sub(1)
     }
 
-    pub(crate) fn is_readonly_in_scope(
-        &self,
-        sym: Symbol,
-        preferred_frame: usize,
-        mode: ScopeLookupMode,
-    ) -> bool {
-        self.find_peer_flags(sym, preferred_frame, mode)
+    pub(crate) fn is_readonly_in_scope(&self, sym: Symbol, preferred_frame: usize) -> bool {
+        self.find_peer_flags(sym, preferred_frame)
             .is_some_and(|f| f.contains(VarFlags::READONLY))
     }
 
@@ -629,18 +599,13 @@ impl ScopeStack {
         self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
     }
 
-    pub(super) fn find_peer_flags(
-        &self,
-        sym: Symbol,
-        preferred_frame: usize,
-        mode: ScopeLookupMode,
-    ) -> Option<VarFlags> {
+    pub(super) fn find_peer_flags(&self, sym: Symbol, preferred_frame: usize) -> Option<VarFlags> {
         if let Some(slot_idx) = self.frames[preferred_frame].find_slot(sym)
             && let ScopeCell::Slot(slot) = &self.frames[preferred_frame].slots[slot_idx]
         {
             return Some(slot.flags);
         }
-        self.get(sym, mode).map(|slot| slot.flags)
+        self.get(sym).map(|slot| slot.flags)
     }
 }
 

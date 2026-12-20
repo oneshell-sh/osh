@@ -389,10 +389,7 @@ fn seed_completion_params(
     let mut saved = Vec::new();
     let mut save_and_set = |state: &mut ShellState, name: &[u8], val: Value| {
         let sym = state.intern(name);
-        let prev = state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| s.value.clone());
+        let prev = state.scopes.get(sym).and_then(|s| s.value.clone());
         saved.push((sym, prev));
         let policy = Arc::clone(&state.policy);
         let _ = state
@@ -504,7 +501,7 @@ fn restore_completion_params(
                     .set_var(sym, val, AssignScope::Default, &policy);
             }
             None => {
-                let _ = state.scopes.unset_var(sym, policy.scope_mode);
+                let _ = state.scopes.unset_var(sym);
             }
         }
     }
@@ -558,11 +555,7 @@ pub(crate) fn sync_compstate_metrics(state: &mut ShellState) {
 
 pub(crate) fn set_compstate_entry(state: &mut ShellState, key: &[u8], value: SmallBytes) {
     let sym = state.intern(b"compstate");
-    let mut map = match state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone())
-    {
+    let mut map = match state.scopes.get(sym).and_then(|s| s.value.clone()) {
         Some(Value::AssocArray(m)) => m,
         _ => Arc::default(),
     };
@@ -577,11 +570,7 @@ pub(crate) fn read_compstate_entry(state: &ShellState, key: &[u8]) -> SmallBytes
     let Some(sym) = state.interner.lookup(b"compstate") else {
         return SmallBytes::empty();
     };
-    let Some(Value::AssocArray(map)) = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.as_ref())
-    else {
+    let Some(Value::AssocArray(map)) = state.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
         return SmallBytes::empty();
     };
     map.get(&SmallBytes::from_slice(key))
@@ -593,7 +582,7 @@ pub(crate) fn read_comp_scalar(state: &ShellState, name: &[u8]) -> SmallBytes {
     state
         .interner
         .lookup(name)
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
         .unwrap_or_default()
@@ -603,7 +592,7 @@ pub(crate) fn read_comp_int(state: &ShellState, name: &[u8]) -> i64 {
     state
         .interner
         .lookup(name)
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map_or(0, Value::to_int)
 }
@@ -612,11 +601,7 @@ pub(crate) fn read_comp_array(state: &ShellState, name: &[u8]) -> Vec<SmallBytes
     let Some(sym) = state.interner.lookup(name) else {
         return Vec::new();
     };
-    let Some(val) = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.as_ref())
-    else {
+    let Some(val) = state.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
         return Vec::new();
     };
     val.as_slice_elements()

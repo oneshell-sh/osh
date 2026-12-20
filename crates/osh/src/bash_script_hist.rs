@@ -21,7 +21,7 @@ pub(crate) fn sync_bash_history_toggle<W: OsWorld>(
         && !*prev_on
         && state.history.is_empty()
         && let Some(sym) = state.interner.lookup(b"HISTFILE")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && let Some(val) = slot.value.as_ref()
     {
         let path = val.to_scalar_bytes(b' ');

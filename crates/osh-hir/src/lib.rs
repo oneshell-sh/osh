@@ -2,8 +2,8 @@
 
 //! Layer 1 arena-backed Shell High-Level IR (`osh-hir`).
 //!
-//! Represents parsed shell programs across dialects (`Zsh`, `Posix`, `Bash`,
-//! `Fish`) using branded `u32` arena handles and zero private-use sentinel bytes.
+//! Represents parsed shell programs across dialects (`Zsh`, `Posix`, `Bash`)
+//! using branded `u32` arena handles and zero private-use sentinel bytes.
 //!
 //! # Examples
 //!
@@ -72,9 +72,9 @@ pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken
 pub use verify::{HirVerifyError, verify_hir};
 pub use word::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithUnaryOp, ArrayOp, BashTransform, BraceExpr,
-    CaseMode, CmdSubstMode, CondExpr, ExtGlobKind, FishIndex, GlobPart, ParamExpand, ParamOp,
-    ParamTarget, ProcSubstDir, ReplaceMode, SpecialParam, Subscript, TildePrefix, TrimSide,
-    WordExpr, WordPart, ZshGlobQualifier, ZshModifier,
+    CaseMode, CmdSubstMode, CondExpr, ExtGlobKind, GlobPart, ParamExpand, ParamOp, ParamTarget,
+    ProcSubstDir, ReplaceMode, SpecialParam, Subscript, TildePrefix, TrimSide, WordExpr, WordPart,
+    ZshGlobQualifier, ZshModifier,
 };
 pub use zsh_text::format_zsh_stmt;
 

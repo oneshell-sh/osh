@@ -157,7 +157,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
     let ps3 = state
         .interner
         .lookup(b"PS3")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
         .unwrap_or_else(|| {
@@ -382,10 +382,7 @@ fn assign_bash_or_zsh_for_var<W: OsWorld>(
                 return Err(VmError::Aborted(ExitStatus::FAILURE));
             }
         }
-        if let Some((frame_idx, _, _, _, flags)) = state
-            .scopes
-            .lookup_nameref_cell(var, state.policy.scope_mode)
-        {
+        if let Some((frame_idx, _, _, _, flags)) = state.scopes.lookup_nameref_cell(var) {
             let b = val.as_bytes();
             let valid_target = if let Some(lb) = b.iter().position(|&c| c == b'[')
                 && b.ends_with(b"]")

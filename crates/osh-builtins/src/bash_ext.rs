@@ -239,7 +239,7 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
         let ifs = state
             .interner
             .lookup(b"IFS")
-            .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+            .and_then(|s| state.scopes.get(s))
             .and_then(|slot| slot.value.as_ref())
             .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '));
         let ifs_b = ifs.as_bytes();

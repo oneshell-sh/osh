@@ -52,7 +52,7 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .interner
         .lookup(b"TMPPREFIX")
-        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+        .and_then(|s| ctx.state.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' '))
         .filter(|s| !s.is_empty());

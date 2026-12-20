@@ -28,7 +28,7 @@ use osh_vm::{
     encode_bytecode_bundle, fast_hash64,
 };
 
-/// Compile-time 64-bit FNV-1a fingerprint over `osh-parse-bash`, `osh-parse-zsh`, and locked
+/// Compile-time 64-bit FNV-1a fingerprint over `osh-parse` and locked
 /// `rkyv` version/checksum, kept out of `osh-vm/build.rs` for incremental build isolation.
 const PARSER_SCHEMA_HASH: u64 = parse_hex_u64(env!("OSH_PARSER_SCHEMA_HASH"));
 
@@ -53,7 +53,7 @@ const fn parse_hex_u64(s: &str) -> u64 {
     acc
 }
 
-use crate::alias_snapshot::mix64;
+use osh_parse::alias::mix64;
 
 /// Minimum source length in bytes eligible for automatic `bc-v1` disk caching.
 ///

@@ -155,7 +155,7 @@ pub(super) fn check_local_outer_readonly<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if let Some(outer) = state.scopes.get(sym, state.policy.scope_mode)
+    if let Some(outer) = state.scopes.get(sym)
         && !outer.flags.contains(VarFlags::LOCAL)
         && outer.flags.contains(VarFlags::READONLY)
     {
@@ -184,7 +184,7 @@ pub(super) fn check_outer_inherit_conflict<W: OsWorld>(
     if !is_inherit_active(opts, state) {
         return Ok((false, false));
     }
-    let Some(outer) = state.scopes.get(sym, state.policy.scope_mode) else {
+    let Some(outer) = state.scopes.get(sym) else {
         return Ok((false, false));
     };
     let outer_is_assoc =
@@ -212,7 +212,7 @@ pub(super) fn inherited_slot_for_local(
     if !is_inherit_active(opts, state) {
         return None;
     }
-    let outer = state.scopes.get(sym, state.policy.scope_mode)?;
+    let outer = state.scopes.get(sym)?;
     let flags = outer.flags.difference(VarFlags::READONLY | VarFlags::LOCAL);
     Some((outer.value.clone(), flags))
 }

@@ -345,7 +345,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         let sym = state.intern(base);
         if state
             .scopes
-            .get(sym, state.policy.scope_mode)
+            .get(sym)
             .is_some_and(|s| s.flags.contains(osh_state::VarFlags::READONLY))
         {
             let msg = format!(
@@ -356,7 +356,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         if sub.is_none() {
-            let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
+            let _ = state.scopes.unset_var(sym);
         }
     }
 

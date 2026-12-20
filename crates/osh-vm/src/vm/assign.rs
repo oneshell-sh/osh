@@ -148,11 +148,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !env_prefix
         && ctx.state.policy.dialect == osh_core::DialectId::Zsh
         && ctx.state.interner.try_resolve(sym) == Some(b"argv")
-        && ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_none()
+        && ctx.state.scopes.try_get(sym)?.is_none()
     {
         let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
         let mut next = if assign.append {
@@ -166,11 +162,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_none()
+        && ctx.state.scopes.try_get(sym)?.is_none()
         && let Some(alias_kind) = ctx
             .state
             .interner
@@ -187,11 +179,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
         && ctx.state.policy.dialect == osh_core::DialectId::Zsh
-        && ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_none()
+        && ctx.state.scopes.try_get(sym)?.is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"functions")
     {
         let (val, _) =
@@ -204,11 +192,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
         && ctx.state.policy.dialect == osh_core::DialectId::Zsh
-        && ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_none()
+        && ctx.state.scopes.try_get(sym)?.is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"options")
     {
         let (val, _) =
@@ -223,11 +207,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(outcome);
     }
 
-    let sub_nr = match ctx
-        .state
-        .scopes
-        .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
-    {
+    let sub_nr = match ctx.state.scopes.resolve_nameref_subscript(sym) {
         Ok(res) => res,
         Err(osh_state::StateError::NamerefCycle { .. })
             if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
@@ -257,7 +237,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         existing_flags,
         existing_slot_name,
     ) = {
-        let existing = match ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode) {
+        let existing = match ctx.state.scopes.try_get(sym) {
             Ok(slot) => slot,
             Err(osh_state::StateError::NamerefCycle { .. })
                 if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
@@ -500,7 +480,7 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let scalar = ctx
                     .state
                     .scopes
-                    .get(sym, ctx.state.policy.scope_mode)
+                    .get(sym)
                     .and_then(|s| s.value.as_ref())
                     .map(|v| v.to_scalar_bytes(b':'))
                     .unwrap_or_default();
@@ -528,7 +508,7 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let joined = ctx
                     .state
                     .scopes
-                    .get(sym, ctx.state.policy.scope_mode)
+                    .get(sym)
                     .and_then(|s| s.value.as_ref())
                     .map(|v| v.to_scalar_bytes(b':'))
                     .unwrap_or_default();
@@ -705,10 +685,7 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         || matches!(name, b"IFS" | b"BASH_ARGV0" | b"BASH_XTRACEFD")
         || (ctx.state.policy.dialect == osh_core::DialectId::Bash
             && bash_special::is_bash_noassign_var(name))
-        || !ctx
-            .state
-            .scopes
-            .is_plain_scalar_slot(*sym, ctx.state.policy.scope_mode)
+        || !ctx.state.scopes.is_plain_scalar_slot(*sym)
     {
         return Ok(false);
     }

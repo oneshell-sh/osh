@@ -88,11 +88,7 @@ fn bash_compat_level(state: &ShellState) -> u32 {
     let Some(sym) = state.interner.lookup(b"BASH_COMPAT") else {
         return 53;
     };
-    let Some(val) = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.as_ref())
-    else {
+    let Some(val) = state.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
         return 53;
     };
     let raw = val.to_scalar_bytes(b' ');
@@ -136,18 +132,13 @@ pub(super) fn unset_array_element<W: OsWorld>(
             _ => {}
         }
     }
-    let Some((is_readonly, mut val)) =
-        state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| {
-                let v = s.value.clone().or_else(|| {
-                    (is_bash && s.flags.contains(VarFlags::ARRAY))
-                        .then(|| Value::SparseArray(Box::default()))
-                })?;
-                Some((s.flags.contains(VarFlags::READONLY), v))
-            })
-    else {
+    let Some((is_readonly, mut val)) = state.scopes.get(sym).and_then(|s| {
+        let v = s.value.clone().or_else(|| {
+            (is_bash && s.flags.contains(VarFlags::ARRAY))
+                .then(|| Value::SparseArray(Box::default()))
+        })?;
+        Some((s.flags.contains(VarFlags::READONLY), v))
+    }) else {
         return Ok(true);
     };
     if is_bash && matches!(key, b"@" | b"*") && !matches!(val, Value::AssocArray(_)) {
@@ -251,9 +242,7 @@ pub(super) fn resolve_unset_array_sym(state: &ShellState, sym: Symbol) -> Symbol
     }
     let mut cur = sym;
     for _ in 0..=osh_state::MAX_NAMEREF_HOPS {
-        if let Some((_, _, target, None, _)) = state
-            .scopes
-            .lookup_nameref_cell(cur, state.policy.scope_mode)
+        if let Some((_, _, target, None, _)) = state.scopes.lookup_nameref_cell(cur)
             && !state.scopes.is_empty_nameref_target(target)
         {
             cur = target;
@@ -300,10 +289,7 @@ fn unset_whole<W: OsWorld>(
     world: &mut W,
 ) -> Result<bool, VmError> {
     let reveal_outer = !state.get_bash_shopt("localvar_unset").unwrap_or(false);
-    if let Err(err) = state
-        .scopes
-        .unset_var_bash(sym, state.policy.scope_mode, reveal_outer)
-    {
+    if let Err(err) = state.scopes.unset_var_bash(sym, reveal_outer) {
         report_unset_err(state, world, "unset", &err);
         return Ok(false);
     }

@@ -20,8 +20,8 @@ pub use ids::{
 pub use int_constant::{IntConstantError, int_constant_len, parse_int_constant};
 pub use nul_free::{NulByteError, NulFreeBytes};
 pub use policy::{
-    AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, ScopeLookupMode,
-    SemanticsPolicy, SyntaxOptions,
+    AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, SemanticsPolicy,
+    SyntaxOptions,
 };
 pub use var_name::{is_ident_cont, is_ident_start, is_valid_ident, split_subscript};
 

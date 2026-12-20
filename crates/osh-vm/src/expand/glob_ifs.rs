@@ -32,7 +32,7 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> SmallBytes {
     let lookup_scalar = |name: &[u8]| -> Option<SmallBytes> {
         let sym = ctx.state.interner.lookup(name)?;
-        let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
+        let slot = ctx.state.scopes.get(sym)?;
         slot.value.as_ref().map(|v| v.to_scalar_bytes(b' '))
     };
 
@@ -82,7 +82,7 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ctx.state
                 .scopes
-                .get(*sym, ctx.state.policy.scope_mode)
+                .get(*sym)
                 .and_then(|s| s.value.as_ref())
                 .map(|v| v.to_scalar_bytes(b' '))
                 .unwrap_or_else(|| {
@@ -116,7 +116,7 @@ pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W,
         .state
         .interner
         .lookup(b"IFS")
-        .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+        .and_then(|sym| ctx.state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '));
     let utf8 =
@@ -321,7 +321,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state
                 .interner
                 .lookup(b"GLOBIGNORE")
-                .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+                .and_then(|sym| ctx.state.scopes.get(sym))
                 .and_then(|slot| slot.value.as_ref())
                 .map(|v| v.to_scalar_bytes(b' '))
         })
@@ -371,9 +371,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             AssignScope::Default,
             &policy,
         );
-        let _ = state
-            .scopes
-            .unset_var(sym_reply_lower, state.policy.scope_mode);
+        let _ = state.scopes.unset_var(sym_reply_lower);
         let status = match host.eval_bytes(state, world, dialect, cmd) {
             Ok(st) => st,
             Err(_) => return Ok(None),
@@ -381,14 +379,14 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         if !status.is_success() {
             return Ok(None);
         }
-        if let Some(slot) = state.scopes.get(sym_reply_lower, state.policy.scope_mode)
+        if let Some(slot) = state.scopes.get(sym_reply_lower)
             && let Some(val) = slot.value.as_ref()
         {
             return Ok(Some(val.as_slice_elements()));
         }
         let next = state
             .scopes
-            .get(sym_reply_upper, state.policy.scope_mode)
+            .get(sym_reply_upper)
             .and_then(|s| s.value.as_ref())
             .map_or_else(|| cand.clone(), |v| v.to_scalar_bytes(b' '));
         Ok(Some(vec![next]))

@@ -476,7 +476,7 @@ print -r -- "$acc"
     let mut state = osh_state::ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
     let mut vm = osh_vm::ShellVm::new_lazy_jit(true);
-    vm.set_runtime_parser(|_| osh_parse_zsh::RUNTIME_PARSER);
+    vm.set_runtime_parser(|_| osh_parse::zsh::RUNTIME_PARSER);
     let mut builtins = osh_builtins::BuiltinRegistry::new();
     struct Host;
     impl osh_vm::EvalHost<MockWorld> for Host {
@@ -508,8 +508,8 @@ print -r -- "$acc"
             Ok(ExitStatus::FAILURE)
         }
     }
-    let view = osh_frontend::SyntaxView::with_options(&state.syntax);
-    let units = osh_parse_zsh::parse_zsh_all(
+    let view = osh_parse::SyntaxView::with_options(&state.syntax);
+    let units = osh_parse::zsh::parse_zsh_all(
         script.as_bytes(),
         osh_core::SourceId(0),
         &view,

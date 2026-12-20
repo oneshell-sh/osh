@@ -107,7 +107,10 @@ fn dialect_from_argv0(raw_arg0: &[u8]) -> Result<DialectId, CliError> {
     match name {
         b"sh" | b"dash" => Ok(DialectId::Posix),
         b"bash" | b"rbash" => Ok(DialectId::Bash),
-        b"fish" => Err(no_fish(2)),
+        b"fish" => Err(CliError {
+            message: "the fish dialect is not supported".to_owned(),
+            exit_code: 2,
+        }),
         _ => Ok(DialectId::Zsh),
     }
 }
@@ -539,20 +542,11 @@ where
     })
 }
 
-/// `osh` has no Fish parser, and reading Fish code as Zsh would give wrong results.
-fn no_fish(exit_code: i32) -> CliError {
-    CliError {
-        message: "the fish dialect is not supported yet".to_owned(),
-        exit_code,
-    }
-}
-
 fn parse_dialect(raw: &[u8], exit_code: i32) -> Result<DialectId, CliError> {
     match raw {
         b"zsh" => Ok(DialectId::Zsh),
         b"posix" | b"sh" => Ok(DialectId::Posix),
         b"bash" => Ok(DialectId::Bash),
-        b"fish" => Err(no_fish(exit_code)),
         _ => Err(CliError {
             message: format!("unknown dialect: {}", String::from_utf8_lossy(raw)),
             exit_code,
@@ -579,7 +573,7 @@ pub const fn help_text() -> &'static str {
        -e / +e            Enable/disable errexit\n\
        -u / +u            Enable/disable nounset\n\
        -o <opt> / +o <opt> Enable/disable named Zsh option\n\
-       --dialect <name>   Select dialect (zsh|posix|bash|fish)\n\
+       --dialect <name>   Select dialect (zsh|posix|bash)\n\
        --no-jit           Disable Tier-2 JIT\n\
        --version          Show version\n"
 }

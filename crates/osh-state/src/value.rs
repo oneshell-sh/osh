@@ -75,7 +75,7 @@ bitflags! {
 /// Runtime value stored in a shell variable slot.
 ///
 /// Supports Zsh binary-safe scalars (`SmallBytes`), unboxed integers and floats,
-/// dense arrays (Zsh/Fish), sparse indexed arrays (Bash), and associative arrays
+/// dense arrays (Zsh), sparse indexed arrays (Bash), and associative arrays
 /// (`typeset -A` / `declare -A`).
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {

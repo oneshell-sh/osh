@@ -153,14 +153,13 @@ pub struct JitProtectorKey {
 }
 
 pub(crate) fn compute_jit_protector_key(state: &crate::ShellState) -> JitProtectorKey {
-    use osh_core::{ArrayBase, DialectId, NulPolicy, ScopeLookupMode};
+    use osh_core::{ArrayBase, DialectId, NulPolicy};
 
     let p = &state.policy;
     let dialect = match p.dialect {
         DialectId::Zsh => 0u16,
         DialectId::Posix => 1,
         DialectId::Bash => 2,
-        DialectId::Fish => 3,
     };
     let nul = match p.nul_in_scalar {
         NulPolicy::Allow => 0u16,
@@ -170,7 +169,6 @@ pub(crate) fn compute_jit_protector_key(state: &crate::ShellState) -> JitProtect
         | (u16::from(p.array_base == ArrayBase::OneBased) << 2)
         | (u16::from(p.word_split_default) << 3)
         | (u16::from(p.glob_on_expansion) << 4)
-        | (u16::from(p.scope_mode == ScopeLookupMode::Lexical) << 5)
         | (u16::from(p.glob_nocase) << 6)
         | (u16::from(state.syntax.posix_identifiers) << 7)
         | (u16::from(p.nounset) << 8)

@@ -199,7 +199,7 @@ fn is_protected_param(state: &ShellState, name: &[u8]) -> bool {
         return true;
     }
     if let Some(sym) = state.interner.lookup(name)
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && slot.tied_peer.is_some()
     {
         return true;

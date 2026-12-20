@@ -235,7 +235,7 @@ pub(crate) fn utf8_char_count(bytes: &[u8]) -> usize {
 
 fn lookup_nonempty_locale_var(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     let scalar = val.to_scalar_bytes(b' ');
     if scalar.is_empty() {

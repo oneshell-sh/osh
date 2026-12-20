@@ -403,7 +403,7 @@ fn load_pcre_spec(state: &ShellState) -> Option<(u8, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
-    use osh_core::{DialectId, ExitStatus, ScopeLookupMode, SmallBytes};
+    use osh_core::{DialectId, ExitStatus, SmallBytes};
     use osh_hir::AssignScope;
     use osh_state::{ShellState, Value};
     use osh_sys::MockWorld;
@@ -433,11 +433,7 @@ mod tests {
 
     fn get_scalar(state: &mut ShellState, name: &str) -> Option<Vec<u8>> {
         let sym = state.intern_str(name);
-        match state
-            .scopes
-            .get(sym, ScopeLookupMode::Dynamic)
-            .and_then(|slot| slot.value.as_ref())
-        {
+        match state.scopes.get(sym).and_then(|slot| slot.value.as_ref()) {
             Some(Value::Scalar(s)) => Some(s.as_bytes().to_vec()),
             _ => None,
         }
@@ -445,11 +441,7 @@ mod tests {
 
     fn get_array(state: &mut ShellState, name: &str) -> Option<Vec<Vec<u8>>> {
         let sym = state.intern_str(name);
-        match state
-            .scopes
-            .get(sym, ScopeLookupMode::Dynamic)
-            .and_then(|slot| slot.value.as_ref())
-        {
+        match state.scopes.get(sym).and_then(|slot| slot.value.as_ref()) {
             Some(Value::DenseArray(arr)) => {
                 Some(arr.iter().map(|s| s.as_bytes().to_vec()).collect())
             }

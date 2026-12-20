@@ -388,7 +388,7 @@ fn expand_bash_replace_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             .state
             .interner
             .lookup(b"HOME")
-            .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+            .and_then(|s| ctx.state.scopes.get(s))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '))?;
         let mut out = home.as_bytes().to_vec();

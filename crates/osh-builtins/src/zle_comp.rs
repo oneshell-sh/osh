@@ -124,10 +124,7 @@ fn zle_invoke_widget<W: OsWorld>(
         Some(WidgetKind::User(func_name)) => {
             let saved_widget = if set_widget_name {
                 let sym = state.intern(b"WIDGET");
-                let prev = state
-                    .scopes
-                    .get(sym, state.policy.scope_mode)
-                    .and_then(|s| s.value.clone());
+                let prev = state.scopes.get(sym).and_then(|s| s.value.clone());
                 let policy = std::sync::Arc::clone(&state.policy);
                 let _ = state.scopes.set_var(
                     sym,
@@ -149,7 +146,7 @@ fn zle_invoke_widget<W: OsWorld>(
                             .set_var(sym, val, AssignScope::Default, &policy);
                     }
                     None => {
-                        let _ = state.scopes.unset_var(sym, policy.scope_mode);
+                        let _ = state.scopes.unset_var(sym);
                     }
                 }
             }
@@ -427,11 +424,7 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
         let Some(sym) = state.interner.lookup(name.as_bytes()) else {
             continue;
         };
-        let Some(val) = state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| s.value.clone())
-        else {
+        let Some(val) = state.scopes.get(sym).and_then(|s| s.value.clone()) else {
             continue;
         };
         let quoted = match val {

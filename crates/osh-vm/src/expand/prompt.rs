@@ -87,7 +87,7 @@ fn expand_prompt_into(
             b'v' => {
                 let idx = num.unwrap_or(1).max(1) as i64;
                 if let Some(sym) = state.interner.lookup(b"psvar")
-                    && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+                    && let Some(slot) = state.scopes.get(sym)
                     && let Some(ref val) = slot.value
                     && let Some(elem) = val.get_indexed(idx, osh_core::ArrayBase::OneBased)
                 {
@@ -242,7 +242,7 @@ fn term_supports_sgr(state: &ShellState) -> bool {
     let Some(sym) = state.interner.lookup(b"TERM") else {
         return false;
     };
-    let Some(slot) = state.scopes.get(sym, state.policy.scope_mode) else {
+    let Some(slot) = state.scopes.get(sym) else {
         return false;
     };
     let Some(ref val) = slot.value else {
@@ -560,7 +560,7 @@ fn find_passwd_entry(pred: impl Fn(&[&[u8]]) -> bool) -> Option<[SmallBytes; 2]>
 fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
     for key in [b"USERNAME".as_slice(), b"USER".as_slice()] {
         if let Some(sym) = state.interner.lookup(key)
-            && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+            && let Some(slot) = state.scopes.get(sym)
             && let Some(ref val) = slot.value
         {
             let s = val.to_scalar_bytes(b' ');
@@ -574,7 +574,7 @@ fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
 
 fn resolve_prompt_host(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
     if let Some(sym) = state.interner.lookup(b"HOST")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let s = val.to_scalar_bytes(b' ');
@@ -589,7 +589,7 @@ fn resolve_shlvl(state: &ShellState) -> i32 {
     state
         .interner
         .lookup(b"SHLVL")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .and_then(|val| val.to_scalar_bytes(b' ').as_str().ok()?.parse::<i32>().ok())
         .unwrap_or(1)
@@ -634,7 +634,7 @@ pub(crate) fn abbreviate_dir<'a>(
         return Some((SmallBytes::from(out), &path[prefix_len..]));
     }
     if let Some(sym) = state.interner.lookup(b"HOME")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let home = val.to_scalar_bytes(b' ');

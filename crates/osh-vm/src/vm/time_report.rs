@@ -94,7 +94,7 @@ impl Stopwatch {
 
 fn format_parameter(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     Some(slot.value.as_ref()?.to_scalar_bytes(b' '))
 }
 

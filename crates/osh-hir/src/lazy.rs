@@ -22,7 +22,6 @@ const fn archived_dialect_matches(archived: ArchivedDialectId, expected: Dialect
         (ArchivedDialectId::Zsh, DialectId::Zsh)
             | (ArchivedDialectId::Posix, DialectId::Posix)
             | (ArchivedDialectId::Bash, DialectId::Bash)
-            | (ArchivedDialectId::Fish, DialectId::Fish)
     )
 }
 

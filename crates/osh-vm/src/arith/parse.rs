@@ -227,11 +227,10 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    let mode = ctx.state.policy.scope_mode;
     let slot = ctx
         .state
         .scopes
-        .try_get(sym, mode)?
+        .try_get(sym)?
         .map(|s| (s.flags, s.value.as_ref().map(scalar_operand)));
     let Some((flags, value)) = slot else {
         if let Some(value) = read_special_param(ctx, sym, depth)? {
@@ -358,7 +357,7 @@ pub(super) fn read_char_code_var<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> i64 {
-    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
+    let Some(slot) = ctx.state.scopes.get(sym) else {
         return 0;
     };
     let Some(ref val) = slot.value else {
@@ -411,10 +410,8 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     format: Option<&ArithNumberFormat>,
 ) -> Result<ArithVal, VmError> {
     if ctx.state.policy.dialect == osh_core::DialectId::Bash
-        && let Some((_, _, nr_target, None, nr_flags)) = ctx
-            .state
-            .scopes
-            .lookup_nameref_cell(target, ctx.state.policy.scope_mode)
+        && let Some((_, _, nr_target, None, nr_flags)) =
+            ctx.state.scopes.lookup_nameref_cell(target)
         && ctx.state.scopes.is_empty_nameref_target(nr_target)
     {
         if nr_flags.contains(osh_state::VarFlags::READONLY) {

@@ -423,7 +423,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
         || state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
             state
                 .scopes
-                .get(sym, state.policy.scope_mode)
+                .get(sym)
                 .is_some_and(|slot| slot.value.is_some())
         });
     let in_fn = state.in_function();

@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, SourceId};
-use osh_frontend::SyntaxView;
 use osh_jit_forge::{ArenaTraceEvent, ForgeJitBackend, JitBackend};
-use osh_parse_zsh::{RUNTIME_PARSER, parse_zsh_all};
+use osh_parse::SyntaxView;
+use osh_parse::zsh::{RUNTIME_PARSER, parse_zsh_all};
 use osh_state::ShellState;
 use osh_sys::MockWorld;
 use osh_vm::{NoopEvalHost, ShellVm};

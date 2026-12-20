@@ -20,8 +20,6 @@ pub enum DialectId {
     Posix,
     /// Bash semantics (additive frontend).
     Bash,
-    /// Fish semantics (additive frontend).
-    Fish,
 }
 
 /// Lex-time alias expansion behavior.
@@ -30,7 +28,7 @@ pub enum DialectId {
 )]
 #[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum AliasMode {
-    /// No lex-time alias expansion (Fish, or non-interactive Bash by default).
+    /// No lex-time alias expansion (non-interactive Bash by default).
     Disabled,
     /// Expand aliases only in command position (POSIX `sh`, interactive Bash).
     CommandPosition,
@@ -154,27 +152,6 @@ impl SyntaxOptions {
                 ksh_typeset: false,
                 posix_identifiers: true,
             },
-            DialectId::Fish => Self {
-                dialect,
-                alias_mode: AliasMode::Disabled,
-                extended_glob: false,
-                ksh_glob: false,
-                rc_quotes: false,
-                short_loops: false,
-                interactive_comments: true,
-                ignore_braces: false,
-                process_subst: false,
-                sh_glob: false,
-                posix_aliases: false,
-                posix_strings: false,
-                alias_func_def: false,
-                ignore_close_braces: false,
-                csh_junkie_loops: false,
-                csh_junkie_quotes: false,
-                short_repeat: false,
-                ksh_typeset: false,
-                posix_identifiers: true,
-            },
         }
     }
 }
@@ -191,7 +168,7 @@ impl Default for SyntaxOptions {
 pub enum ArrayBase {
     /// 0-based indexing (`KSH_ARRAYS`, POSIX, Bash).
     ZeroBased,
-    /// 1-based indexing (Zsh default, Fish).
+    /// 1-based indexing (Zsh default).
     OneBased,
 }
 
@@ -203,18 +180,8 @@ pub enum ArrayBase {
 pub enum ConcatMode {
     /// Splice adjacent parts onto the first/last elements (Zsh default, POSIX, Bash).
     Splice,
-    /// Distribute across every element: Zsh `RC_EXPAND_PARAM` (`empty_annihilates = false`)
-    /// or Fish list expansion (`empty_annihilates = true`).
-    Cartesian { empty_annihilates: bool },
-}
-
-/// Variable scope resolution rule.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum ScopeLookupMode {
-    /// Dynamic scoping across call frames (Zsh, POSIX, Bash).
-    Dynamic,
-    /// Lexical block scoping (Fish).
-    Lexical,
+    /// Distribute across every element (Zsh `RC_EXPAND_PARAM` / `${^name}`).
+    Cartesian,
 }
 
 /// Behavior when a filename glob matches zero paths.
@@ -224,7 +191,7 @@ pub enum NoMatchPolicy {
     KeepLiteral,
     /// Expand to zero words (`NULL_GLOB`).
     NullGlob,
-    /// Raise an error (Zsh `NOMATCH` default, Fish).
+    /// Raise an error (Zsh `NOMATCH` default).
     Error,
 }
 
@@ -260,7 +227,6 @@ pub struct SemanticsPolicy {
     /// `false` in Zsh unless `GLOB_SUBST`.
     pub glob_on_expansion: bool,
     pub concat_mode: ConcatMode,
-    pub scope_mode: ScopeLookupMode,
     pub glob_nomatch: NoMatchPolicy,
     pub glob_dot: bool,
     pub glob_star: bool,
@@ -289,7 +255,6 @@ impl SemanticsPolicy {
             word_split_default: false,
             glob_on_expansion: false,
             concat_mode: ConcatMode::Splice,
-            scope_mode: ScopeLookupMode::Dynamic,
             glob_nomatch: NoMatchPolicy::Error,
             glob_dot: false,
             glob_star: false,
@@ -314,7 +279,6 @@ impl SemanticsPolicy {
             word_split_default: true,
             glob_on_expansion: true,
             concat_mode: ConcatMode::Splice,
-            scope_mode: ScopeLookupMode::Dynamic,
             glob_nomatch: NoMatchPolicy::KeepLiteral,
             glob_dot: false,
             glob_star: false,
@@ -339,7 +303,6 @@ impl SemanticsPolicy {
             word_split_default: true,
             glob_on_expansion: true,
             concat_mode: ConcatMode::Splice,
-            scope_mode: ScopeLookupMode::Dynamic,
             glob_nomatch: NoMatchPolicy::KeepLiteral,
             glob_dot: false,
             glob_star: false,
@@ -354,33 +317,6 @@ impl SemanticsPolicy {
         }
     }
 
-    /// Default Fish runtime semantics.
-    #[must_use]
-    pub const fn fish() -> Self {
-        Self {
-            dialect: DialectId::Fish,
-            array_base: ArrayBase::OneBased,
-            sparse_arrays: false,
-            word_split_default: false,
-            glob_on_expansion: false,
-            concat_mode: ConcatMode::Cartesian {
-                empty_annihilates: true,
-            },
-            scope_mode: ScopeLookupMode::Lexical,
-            glob_nomatch: NoMatchPolicy::Error,
-            glob_dot: false,
-            glob_star: true,
-            glob_nocase: false,
-            multios: false,
-            nounset: false,
-            lastpipe: false,
-            local_options: false,
-            local_traps: false,
-            nul_in_scalar: NulPolicy::StripSilent,
-            sh_nullcmd: false,
-        }
-    }
-
     /// Returns the default runtime semantics preset for `dialect`.
     #[must_use]
     pub const fn for_dialect(dialect: DialectId) -> Self {
@@ -388,7 +324,6 @@ impl SemanticsPolicy {
             DialectId::Zsh => Self::zsh(),
             DialectId::Posix => Self::posix(),
             DialectId::Bash => Self::bash(),
-            DialectId::Fish => Self::fish(),
         }
     }
 }
@@ -414,7 +349,6 @@ mod tests {
         assert!(!zsh.word_split_default);
         assert!(!zsh.glob_on_expansion);
         assert_eq!(zsh.concat_mode, ConcatMode::Splice);
-        assert_eq!(zsh.scope_mode, ScopeLookupMode::Dynamic);
         assert_eq!(zsh.glob_nomatch, NoMatchPolicy::Error);
         assert!(!zsh.glob_star);
         assert!(zsh.multios);
@@ -428,7 +362,6 @@ mod tests {
         assert!(!posix.sparse_arrays);
         assert!(posix.word_split_default);
         assert!(posix.glob_on_expansion);
-        assert_eq!(posix.scope_mode, ScopeLookupMode::Dynamic);
         assert_eq!(posix.glob_nomatch, NoMatchPolicy::KeepLiteral);
         assert!(!posix.multios);
         assert!(!posix.lastpipe);
@@ -441,30 +374,11 @@ mod tests {
         assert!(bash.sparse_arrays);
         assert!(bash.word_split_default);
         assert!(bash.glob_on_expansion);
-        assert_eq!(bash.scope_mode, ScopeLookupMode::Dynamic);
         assert_eq!(bash.glob_nomatch, NoMatchPolicy::KeepLiteral);
         assert!(!bash.multios);
         assert!(!bash.lastpipe);
         assert_eq!(bash.nul_in_scalar, NulPolicy::StripSilent);
         assert!(bash.sh_nullcmd);
-
-        let fish = SemanticsPolicy::for_dialect(DialectId::Fish);
-        assert_eq!(fish, SemanticsPolicy::fish());
-        assert_eq!(fish.array_base, ArrayBase::OneBased);
-        assert!(!fish.sparse_arrays);
-        assert!(!fish.word_split_default);
-        assert!(!fish.glob_on_expansion);
-        assert_eq!(
-            fish.concat_mode,
-            ConcatMode::Cartesian {
-                empty_annihilates: true
-            }
-        );
-        assert_eq!(fish.scope_mode, ScopeLookupMode::Lexical);
-        assert_eq!(fish.glob_nomatch, NoMatchPolicy::Error);
-        assert!(fish.glob_star);
-        assert!(!fish.multios);
-        assert_eq!(fish.nul_in_scalar, NulPolicy::StripSilent);
     }
 
     #[test]
@@ -504,10 +418,5 @@ mod tests {
 
         let bash_interactive = SyntaxOptions::for_dialect(DialectId::Bash, true);
         assert_eq!(bash_interactive.alias_mode, AliasMode::CommandPosition);
-
-        let fish = SyntaxOptions::for_dialect(DialectId::Fish, true);
-        assert_eq!(fish.alias_mode, AliasMode::Disabled);
-        assert!(!fish.process_subst);
-        assert!(fish.interactive_comments);
     }
 }

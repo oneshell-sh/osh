@@ -2,7 +2,7 @@
 
 //! Composition root and CLI library for the `osh` shell binary.
 //!
-//! Wires `osh-state`, `osh-parse-zsh`, `osh-vm`, `osh-builtins`, and `osh-sys` into
+//! Wires `osh-state`, `osh-parse`, `osh-vm`, `osh-builtins`, and `osh-sys` into
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
 mod alias_snapshot;
@@ -16,7 +16,6 @@ mod histfile_io;
 mod histfile_lock;
 pub mod histfile_trace;
 pub mod interactive;
-mod parse_diag;
 pub mod session;
 mod session_host;
 mod session_host_batch;

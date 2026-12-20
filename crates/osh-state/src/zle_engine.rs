@@ -71,11 +71,7 @@ impl ShellState {
     pub fn resolve_zle_line(&self) -> (String, usize) {
         let read = |name: &[u8]| {
             let sym = self.interner.lookup(name)?;
-            self.scopes
-                .get(sym, self.policy.scope_mode)?
-                .value
-                .as_ref()
-                .cloned()
+            self.scopes.get(sym)?.value.as_ref().cloned()
         };
         let text = |name: &[u8]| {
             read(name).map(|v| {

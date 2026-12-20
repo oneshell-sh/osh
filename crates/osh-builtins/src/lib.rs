@@ -84,7 +84,7 @@ pub use registry::{BuiltinFn, BuiltinRegistry};
 
 #[cfg(test)]
 mod tests {
-    use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, ScopeLookupMode, SmallBytes};
+    use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
     use osh_hir::HirUnit;
     use osh_state::{ShellState, TrapAction, TrapTrigger, Value};
     use osh_sys::{MockWorld, OsWorld};
@@ -271,11 +271,7 @@ mod tests {
         assert!(world.stdout_bytes().is_empty());
         let sym = state.interner.lookup(b"outvar").unwrap();
         assert_eq!(
-            state
-                .scopes
-                .get(sym, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(sym).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("k=9")))
         );
 
@@ -300,19 +296,11 @@ mod tests {
         let first_sym = state.interner.lookup(b"first").unwrap();
         let rest_sym = state.interner.lookup(b"rest").unwrap();
         assert_eq!(
-            state
-                .scopes
-                .get(first_sym, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(first_sym).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("alpha")))
         );
         assert_eq!(
-            state
-                .scopes
-                .get(rest_sym, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(rest_sym).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("beta gamma")))
         );
     }
@@ -339,19 +327,11 @@ mod tests {
         let sym_s = state.interner.lookup(b"FOO").unwrap();
         let sym_a = state.interner.lookup(b"foo").unwrap();
         assert_eq!(
-            state
-                .scopes
-                .get(sym_s, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(sym_s).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("a:b")))
         );
         assert_eq!(
-            state
-                .scopes
-                .get(sym_a, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(sym_a).unwrap().value,
             Some(Value::DenseArray(sb(&["a", "b"])))
         );
 
@@ -412,29 +392,17 @@ mod tests {
         assert!(host.evals.is_empty());
         let sym_i = state.interner.lookup(b"EMPTY_I").unwrap();
         assert_eq!(
-            state
-                .scopes
-                .get(sym_i, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(sym_i).unwrap().value,
             Some(Value::Integer(0))
         );
         let sym_f = state.interner.lookup(b"EMPTY_F").unwrap();
         assert_eq!(
-            state
-                .scopes
-                .get(sym_f, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(sym_f).unwrap().value,
             Some(Value::Float(0.0))
         );
         let sym_e = state.interner.lookup(b"EMPTY_E").unwrap();
         assert_eq!(
-            state
-                .scopes
-                .get(sym_e, ScopeLookupMode::Dynamic)
-                .unwrap()
-                .value,
+            state.scopes.get(sym_e).unwrap().value,
             Some(Value::Float(0.0))
         );
 

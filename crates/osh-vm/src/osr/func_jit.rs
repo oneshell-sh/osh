@@ -462,7 +462,6 @@ impl EntryGuardCache {
         let footprint = &layout.footprint;
         let needs_ascii = footprint.has_bytes_len && state.hot_opt(HotOptions::MULTIBYTE);
         let literals_ascii_ok = !needs_ascii || literals.iter().all(|t| t.as_bytes().is_ascii());
-        let mode = state.policy.scope_mode;
         let allow_nul = state.policy.nul_in_scalar == NulPolicy::Allow;
 
         let mut int_slots = SmallVec::with_capacity(footprint.int_vars.len());
@@ -479,7 +478,6 @@ impl EntryGuardCache {
             int_slots.push(cache_global_slot(
                 state,
                 sym,
-                mode,
                 missing_ok,
                 true,
                 FAST_STORE_REJECT_INT,
@@ -496,7 +494,6 @@ impl EntryGuardCache {
             bytes_slots.push(cache_global_slot(
                 state,
                 sym,
-                mode,
                 missing_ok,
                 allow_nul,
                 FAST_STORE_REJECT_BYTES,
@@ -504,14 +501,14 @@ impl EntryGuardCache {
         }
 
         let array_slots =
-            collect_container_slots(state, mode, footprint.array_vars.iter().map(|v| v.sym))?;
+            collect_container_slots(state, footprint.array_vars.iter().map(|v| v.sym))?;
         let assoc_slots =
-            collect_container_slots(state, mode, footprint.assoc_vars.iter().map(|v| v.sym))?;
+            collect_container_slots(state, footprint.assoc_vars.iter().map(|v| v.sym))?;
 
         Some(Self {
             key,
             max_call_depth: state.max_call_depth,
-            funcnest: resolve_funcnest_cache(state, mode),
+            funcnest: resolve_funcnest_cache(state),
             check_ifs: footprint.unquoted_args == Some(true),
             needs_ascii,
             literals_ascii_ok,

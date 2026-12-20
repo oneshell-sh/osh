@@ -306,20 +306,6 @@ pub enum Subscript {
         raw_key: Option<WordId>,
     },
     Key(WordId),
-    Fish(SmallVec<[FishIndex; 2]>),
-}
-
-/// Fish-style 1-based index or `start..end` range selector.
-#[derive(
-    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
-pub enum FishIndex {
-    Single(ArithId),
-    Range {
-        start: Option<ArithId>,
-        end: Option<ArithId>,
-    },
 }
 
 /// Parameter expansion operator applied to the resolved value.

@@ -225,10 +225,7 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     if let Some(fd) = wfd {
         let _ = world.close_fd(fd);
     }
-    if let Err(err) = state
-        .scopes
-        .unset_var_bash(name_sym, state.policy.scope_mode, true)
-    {
+    if let Err(err) = state.scopes.unset_var_bash(name_sym, true) {
         if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
             let text = String::from_utf8_lossy(state.interner.resolve(name_sym)).into_owned();
             write_shell_stderr(

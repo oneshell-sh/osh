@@ -102,16 +102,9 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     let concat_mode = match param.rc_expand_override {
-        Some(true) => ConcatMode::Cartesian {
-            empty_annihilates: true,
-        },
+        Some(true) => ConcatMode::Cartesian,
         Some(false) => ConcatMode::Splice,
-        None => match ctx.state.policy.concat_mode {
-            ConcatMode::Cartesian { .. } => ConcatMode::Cartesian {
-                empty_annihilates: true,
-            },
-            other => other,
-        },
+        None => ctx.state.policy.concat_mode,
     };
 
     match eval.val {
@@ -170,9 +163,9 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn wrap_concat_items(items: Vec<Vec<Segment>>, mode: ConcatMode) -> WordFragment {
     match mode {
         ConcatMode::Splice => WordFragment::Splice(items),
-        ConcatMode::Cartesian { empty_annihilates } => WordFragment::Cartesian {
+        ConcatMode::Cartesian => WordFragment::Cartesian {
             items,
-            empty_annihilates,
+            empty_annihilates: true,
         },
     }
 }
@@ -353,7 +346,7 @@ impl ParamEval<'_> {
                     param.target,
                     ParamTarget::Named(sym)
                         if matches!(
-                            ctx.state.scopes.get(sym, ctx.state.policy.scope_mode).and_then(|s| s.value.as_ref()),
+                            ctx.state.scopes.get(sym).and_then(|s| s.value.as_ref()),
                             Some(osh_state::Value::DenseArray(_))
                         )
                 ) {
@@ -487,7 +480,7 @@ impl ParamEval<'_> {
             let is_sub_nameref = matches!(param.target, ParamTarget::Named(sym) if ctx
                 .state
                 .scopes
-                .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
+                .resolve_nameref_subscript(sym)
                 .ok()
                 .flatten()
                 .is_some());
@@ -636,7 +629,7 @@ impl ParamEval<'_> {
             && matches!(param.target, ParamTarget::Named(sym) if ctx
                 .state
                 .scopes
-                .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
+                .resolve_nameref_subscript(sym)
                 .ok()
                 .flatten()
                 .is_some_and(|(_, sub)| sub.as_bytes() == b"@"));

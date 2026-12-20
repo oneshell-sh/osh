@@ -16,7 +16,7 @@ pub(super) fn prompt<W: OsWorld>(
     let Some(raw) = state
         .interner
         .lookup(b"PS4")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
     else {
