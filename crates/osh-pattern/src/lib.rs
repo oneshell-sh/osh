@@ -35,6 +35,7 @@
 pub mod compiled;
 pub mod glob_fs;
 pub mod matcher;
+pub mod regex;
 
 pub use compiled::{
     CompiledPattern, GlobProgram, Pattern, PatternCompileFlags, PatternEnv, PatternOpts,
@@ -45,6 +46,7 @@ pub use glob_fs::{
     GlobFsOpts, Recursion, expand_pathname_glob, expand_pathname_glob_with_eval,
     has_inline_qualifiers, strip_inline_qualifiers_prefix,
 };
+pub use regex::MatchCaptures;
 
 #[cfg(test)]
 mod tests {

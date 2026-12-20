@@ -226,6 +226,9 @@ fn approx_costs(
             }
             costs
         }
+        GlobNode::Capture { inner, .. } => {
+            approx_costs(inner, full_text, start, end, budget, nocase, multibyte)
+        }
         GlobNode::Alt(branches) => {
             for branch in branches {
                 let sub = approx_costs(branch, full_text, start, end, budget, nocase, multibyte);

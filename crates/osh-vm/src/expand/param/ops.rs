@@ -405,8 +405,6 @@ fn has_trim_pattern_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -> b
     })
 }
 
-pub(crate) use super::backref::glob_to_capture_regex;
-
 /// Returns `true` when `word_id` has an unquoted `WordPart::Brace`, unquoted leading `=`,
 /// or unquoted `CmdSubst` requiring field expansion in `${var:-word}`.
 pub(super) fn default_word_needs_field_expand(

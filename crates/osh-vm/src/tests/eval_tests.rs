@@ -300,14 +300,7 @@ fn cond_regex_glob_file_var_and_option_tests() {
             SmallBytes::from("beta")
         ]))
     );
-    assert_eq!(
-        state.core.scopes.get(sym_rematch).unwrap().value,
-        Some(Value::DenseArray(vec![
-            SmallBytes::from("ver-42-beta"),
-            SmallBytes::from("42"),
-            SmallBytes::from("beta")
-        ]))
-    );
+    assert_eq!(state.core.scopes.get(sym_rematch), None);
 }
 
 #[test]

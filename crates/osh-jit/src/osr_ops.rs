@@ -34,115 +34,11 @@ pub(crate) fn match_compiled_pattern(pat: &CompiledPattern, bytes: &[u8]) -> boo
         CompiledPattern::PrefixWildcard { suffix } => bytes.ends_with(suffix.as_bytes()),
         CompiledPattern::SuffixWildcard { prefix } => bytes.starts_with(prefix.as_bytes()),
         CompiledPattern::Contains(mid) => find_subslice(bytes, mid.as_bytes()).is_some(),
-        CompiledPattern::Glob(raw) => match_basic_glob(raw.as_bytes(), bytes),
-    }
-}
-
-/// Iterative linear-backtracking glob matcher supporting `*`, `?`, `[...]` (ranges & negation),
-/// and backslash escapes (used when no external `osh-pattern` callback is attached).
-fn match_basic_glob(pat: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < text.len() {
-        if pi < pat.len() {
-            match pat[pi] {
-                b'*' => {
-                    while pi < pat.len() && pat[pi] == b'*' {
-                        pi += 1;
-                    }
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    continue;
-                }
-                b'?' => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                b'\\' if pi + 1 < pat.len() => {
-                    if text[ti] == pat[pi + 1] {
-                        pi += 2;
-                        ti += 1;
-                        continue;
-                    }
-                }
-                b'[' => {
-                    if let Some((matched, next_pi)) = match_char_class(pat, pi, text[ti]) {
-                        if matched {
-                            pi = next_pi;
-                            ti += 1;
-                            continue;
-                        }
-                    } else if text[ti] == b'[' {
-                        pi += 1;
-                        ti += 1;
-                        continue;
-                    }
-                }
-                b => {
-                    if text[ti] == b {
-                        pi += 1;
-                        ti += 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp;
-        } else {
-            return false;
+        CompiledPattern::Glob(raw) => {
+            osh_pattern::compile_pattern_bytes(raw.as_bytes(), osh_pattern::PatternOpts::default())
+                .is_match(bytes)
         }
     }
-
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-fn match_char_class(pat: &[u8], open: usize, ch: u8) -> Option<(bool, usize)> {
-    let mut i = open + 1;
-    if i >= pat.len() {
-        return None;
-    }
-    let negated = matches!(pat[i], b'!' | b'^');
-    if negated {
-        i += 1;
-    }
-    let start = i;
-    let mut matched = false;
-    while i < pat.len() {
-        if pat[i] == b']' && i > start {
-            return Some((if negated { !matched } else { matched }, i + 1));
-        }
-        let lo = if pat[i] == b'\\' && i + 1 < pat.len() {
-            i += 1;
-            pat[i]
-        } else {
-            pat[i]
-        };
-        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
-            i += 2;
-            let hi = if pat[i] == b'\\' && i + 1 < pat.len() {
-                i += 1;
-                pat[i]
-            } else {
-                pat[i]
-            };
-            if lo <= ch && ch <= hi {
-                matched = true;
-            }
-        } else if ch == lo {
-            matched = true;
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Returns `Some((start_offset, new_len))` within `bytes` if prefix trim modifies `bytes`,

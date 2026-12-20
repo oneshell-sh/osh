@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use osh_core::SmallBytes;
+use osh_pattern::regex::{PcreSpec, RegexCache};
 use rustc_hash::FxHashMap;
 
 use crate::comp_state::CompletionState;
@@ -40,6 +41,10 @@ pub struct SessionState {
     /// Ephemeral associative-array keys referenced by `__oshk_<idx>` during Bash dynamic
     /// arithmetic evaluation.
     pub bash_arith_keys: Vec<SmallBytes>,
+    /// Compiled `zsh/pcre` pattern state for `pcre_compile`/`pcre_study`/`pcre_match`.
+    pub pcre_spec: Option<PcreSpec>,
+    /// Bounded per-session LRU cache for compiled `[[ =~ ]]` and PCRE regular expressions.
+    pub regex_cache: RegexCache,
 }
 
 impl SessionState {

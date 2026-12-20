@@ -149,7 +149,9 @@ fn node_bounds(node: &GlobNode, multibyte: bool) -> (usize, Option<usize>) {
             };
             (min, max)
         }
-        GlobNode::Exclude { include, .. } => node_bounds(include, multibyte),
+        GlobNode::Capture { inner, .. } | GlobNode::Exclude { include: inner, .. } => {
+            node_bounds(inner, multibyte)
+        }
     }
 }
 
@@ -191,7 +193,9 @@ fn leading_literal(node: &GlobNode) -> Vec<u8> {
             common
         }
         GlobNode::Repeat { inner, min, .. } if *min >= 1 => leading_literal(inner),
-        GlobNode::Exclude { include, .. } => leading_literal(include),
+        GlobNode::Capture { inner, .. } | GlobNode::Exclude { include: inner, .. } => {
+            leading_literal(inner)
+        }
         GlobNode::AnyByte
         | GlobNode::LiteralCase { .. }
         | GlobNode::CharClass(_)
@@ -255,7 +259,9 @@ fn trailing_literal(node: &GlobNode) -> Vec<u8> {
             common
         }
         GlobNode::Repeat { inner, min, .. } if *min >= 1 => trailing_literal(inner),
-        GlobNode::Exclude { include, .. } => trailing_literal(include),
+        GlobNode::Capture { inner, .. } | GlobNode::Exclude { include: inner, .. } => {
+            trailing_literal(inner)
+        }
         GlobNode::AnyByte
         | GlobNode::LiteralCase { .. }
         | GlobNode::CharClass(_)
@@ -287,7 +293,9 @@ fn possible_first_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
         GlobNode::CharClass(set) => Some(*set),
         GlobNode::NumericRange { .. } => Some(ByteSet::ascii_digits()),
         GlobNode::StartAnchor | GlobNode::EndAnchor => Some(ByteSet::empty()),
-        GlobNode::Exclude { include, .. } => possible_first_bytes(include, nocase),
+        GlobNode::Capture { inner, .. } | GlobNode::Exclude { include: inner, .. } => {
+            possible_first_bytes(inner, nocase)
+        }
         GlobNode::Repeat { inner, max, .. } => {
             if *max == Some(0) {
                 Some(ByteSet::empty())
@@ -331,7 +339,9 @@ fn possible_last_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
         GlobNode::CharClass(set) => Some(*set),
         GlobNode::NumericRange { .. } => Some(ByteSet::ascii_digits()),
         GlobNode::StartAnchor | GlobNode::EndAnchor => Some(ByteSet::empty()),
-        GlobNode::Exclude { include, .. } => possible_last_bytes(include, nocase),
+        GlobNode::Capture { inner, .. } | GlobNode::Exclude { include: inner, .. } => {
+            possible_last_bytes(inner, nocase)
+        }
         GlobNode::Repeat { inner, max, .. } => {
             if *max == Some(0) {
                 Some(ByteSet::empty())

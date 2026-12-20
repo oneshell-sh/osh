@@ -11,7 +11,13 @@ use crate::scope::{
 use crate::value::VarFlags;
 
 /// Lookup metadata returned by [`ScopeStack::lookup_nameref_cell`].
-pub type NamerefCellInfo<'a> = (usize, usize, Option<Symbol>, Option<&'a SmallBytes>, VarFlags);
+pub type NamerefCellInfo<'a> = (
+    usize,
+    usize,
+    Option<Symbol>,
+    Option<&'a SmallBytes>,
+    VarFlags,
+);
 
 impl ScopeStack {
     /// Declares an uninitialized nameref (`declare -n name`) in the active local frame (or

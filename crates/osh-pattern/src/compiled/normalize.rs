@@ -8,42 +8,48 @@ fn can_fast_path(bytes: &[u8], nocase: bool) -> bool {
     !nocase || !bytes.iter().any(u8::is_ascii_alphabetic)
 }
 
-pub(super) fn classify_node(root: GlobNode, nocase: bool) -> Pattern {
-    match &root {
-        GlobNode::Literal(lit) if can_fast_path(lit.as_bytes(), nocase) => {
-            return Pattern::Literal(lit.clone());
-        }
-        GlobNode::Star => {
-            return Pattern::PrefixWildcard {
-                suffix: SmallBytes::empty(),
-            };
-        }
-        GlobNode::Seq(nodes) => match nodes.as_slice() {
-            [] => return Pattern::Literal(SmallBytes::empty()),
-            [GlobNode::Star, GlobNode::Literal(suffix)]
-                if can_fast_path(suffix.as_bytes(), nocase) =>
-            {
+pub(super) fn classify_node(root: GlobNode, nocase: bool, capture_count: u16) -> Pattern {
+    if capture_count == 0 {
+        match &root {
+            GlobNode::Literal(lit) if can_fast_path(lit.as_bytes(), nocase) => {
+                return Pattern::Literal(lit.clone());
+            }
+            GlobNode::Star => {
                 return Pattern::PrefixWildcard {
-                    suffix: suffix.clone(),
+                    suffix: SmallBytes::empty(),
                 };
             }
-            [GlobNode::Literal(prefix), GlobNode::Star]
-                if can_fast_path(prefix.as_bytes(), nocase) =>
-            {
-                return Pattern::SuffixWildcard {
-                    prefix: prefix.clone(),
-                };
-            }
-            [GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]
-                if can_fast_path(mid.as_bytes(), nocase) =>
-            {
-                return Pattern::Contains(mid.clone());
-            }
+            GlobNode::Seq(nodes) => match nodes.as_slice() {
+                [] => return Pattern::Literal(SmallBytes::empty()),
+                [GlobNode::Star, GlobNode::Literal(suffix)]
+                    if can_fast_path(suffix.as_bytes(), nocase) =>
+                {
+                    return Pattern::PrefixWildcard {
+                        suffix: suffix.clone(),
+                    };
+                }
+                [GlobNode::Literal(prefix), GlobNode::Star]
+                    if can_fast_path(prefix.as_bytes(), nocase) =>
+                {
+                    return Pattern::SuffixWildcard {
+                        prefix: prefix.clone(),
+                    };
+                }
+                [GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]
+                    if can_fast_path(mid.as_bytes(), nocase) =>
+                {
+                    return Pattern::Contains(mid.clone());
+                }
+                _ => {}
+            },
             _ => {}
-        },
-        _ => {}
+        }
     }
-    Pattern::Glob(GlobProgram::from_node(root, nocase))
+    Pattern::Glob(GlobProgram::from_node_with_captures(
+        root,
+        nocase,
+        capture_count,
+    ))
 }
 
 fn push_normalized_seq_item(node: GlobNode, lit_buf: &mut Vec<u8>, flat: &mut Vec<GlobNode>) {
@@ -117,6 +123,10 @@ pub(super) fn normalize_node(node: GlobNode) -> GlobNode {
                 GlobNode::Alt(normalized)
             }
         }
+        GlobNode::Capture { slot, inner } => GlobNode::Capture {
+            slot,
+            inner: Box::new(normalize_node(*inner)),
+        },
         GlobNode::Repeat { inner, min, max } => GlobNode::Repeat {
             inner: Box::new(normalize_node(*inner)),
             min,
@@ -168,6 +178,7 @@ fn collect_linear(node: &GlobNode, out: &mut Vec<LinearAtom>) -> Option<()> {
             Some(())
         }
         GlobNode::Alt(_)
+        | GlobNode::Capture { .. }
         | GlobNode::LiteralCase { .. }
         | GlobNode::UnicodeClass(_)
         | GlobNode::Repeat { .. }

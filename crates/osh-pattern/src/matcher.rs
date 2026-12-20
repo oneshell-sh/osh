@@ -1,6 +1,7 @@
 //! Pattern matching, zero-copy prefix/suffix trimming, and substitution APIs.
 
 mod approx;
+mod capture;
 mod engine;
 mod linear;
 mod repeat;
