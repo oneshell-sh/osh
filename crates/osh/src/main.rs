@@ -7,7 +7,7 @@ use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
-use osh_state::{CommandSource, EmulationMode, HotOptions, ShellState};
+use osh_state::{CommandSource, EmulationMode, OptId, ShellState};
 use osh_sys::{FsOps, TtyOps, UnixWorld, os_environ_count, visit_os_environ};
 
 #[derive(Copy, Clone)]
@@ -278,7 +278,7 @@ fn main() {
             && !interactive
             && !config.login
             && !config.restricted
-            && !session.state.extra_option("posix", false)
+            && !session.state.options.get(osh_core::OptId::BashPosix)
             && let Some(bash_env) = lookup_non_empty_var(&session.state, b"BASH_ENV")
         {
             session.source_rc_if_exists(&bash_env);
@@ -408,7 +408,7 @@ fn source_rc_stage(
     login: bool,
     interactive: bool,
 ) {
-    if no_rcs || !stage.enabled_for(login, interactive) || !session.state.hot_opt(HotOptions::RCS) {
+    if no_rcs || !stage.enabled_for(login, interactive) || !session.state.options.get(OptId::Rcs) {
         return;
     }
     if let Some(dir) = rc_dir(&session.state) {

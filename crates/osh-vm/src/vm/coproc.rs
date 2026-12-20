@@ -34,7 +34,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(&(Stmt::Coproc { name, body }, _)) = unit.stmt(stmt) else {
         return Ok(ctx.state.last_status);
     };
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let text = name
         .and_then(|name| ctx.state.interner.try_resolve(name))
         .map(String::from_utf8_lossy);
@@ -144,7 +144,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let mut map = BTreeMap::new();
                 map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
                 map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
-                let policy = ctx.state.policy.clone();
+                let policy = ctx.state.options;
                 if let Some((nr_fi, _, target, None, _)) =
                     ctx.state.scopes.lookup_nameref_cell(arr_sym)
                     && ctx.state.scopes.is_empty_nameref_target(target)
@@ -197,7 +197,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 );
                 ctx.state
                     .jobs
-                    .set_job_control(id, ctx.state.hot_opt(osh_state::HotOptions::MONITOR));
+                    .set_job_control(id, ctx.state.options.get(osh_core::OptId::Monitor));
                 ctx.state
                     .jobs
                     .push_bash_coproc(arr_sym, pid_sym, child, from_child_r, to_child_w);

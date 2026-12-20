@@ -54,7 +54,8 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 /// 16-byte aligned trailing `body_blob` for lazy function-body deserialization. Version `5` drops
 /// what older parsers made of words that start with `(`, and adds operators of Zsh arithmetic.
 /// Version `7` compacts HIR arena node layouts (`WordExpr`, `Stmt`, `GlobPart`, `AssignRhs`).
-pub const BYTECODE_CACHE_VERSION: u32 = 7;
+/// Version `8` removes unused `Op::PushLexicalScope`, `Op::PopLexicalScope`, and `BlockScopeKind::Lexical`.
+pub const BYTECODE_CACHE_VERSION: u32 = 8;
 
 /// Compile-time 64-bit FNV-1a fingerprint over the archived IR and bytecode schema source files.
 ///

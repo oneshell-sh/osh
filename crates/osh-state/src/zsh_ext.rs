@@ -391,6 +391,7 @@ pub struct HistoryStore {
     next_id: u64,
     max_entries: usize,
     last_subst: Option<(SmallBytes, SmallBytes)>,
+    bash_hist_cursor: usize,
 }
 
 impl HistoryStore {
@@ -409,7 +410,21 @@ impl HistoryStore {
             next_id: 0,
             max_entries,
             last_subst: None,
+            bash_hist_cursor: 0,
         }
+    }
+
+    /// Reads the Bash history-file sync cursor (`history -a/-n/-r/-w`).
+    #[inline]
+    #[must_use]
+    pub const fn bash_hist_cursor(&self) -> usize {
+        self.bash_hist_cursor
+    }
+
+    /// Updates the Bash history-file sync cursor (`history -a/-n/-r/-w`).
+    #[inline]
+    pub fn set_bash_hist_cursor(&mut self, val: usize) {
+        self.bash_hist_cursor = val;
     }
 
     /// Updates the maximum retained entry limit (`0` = unbounded), trimming oldest entries if needed.

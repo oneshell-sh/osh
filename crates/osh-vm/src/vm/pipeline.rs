@@ -67,7 +67,7 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
             );
         }
-        let statuses = if !ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        let statuses = if !ctx.state.options.get(osh_core::OptId::Restricted)
             && let Some(sts) =
                 try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
         {
@@ -86,7 +86,7 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         ctx.state.pipestatus = statuses.clone();
-        let raw = if ctx.state.hot_opt(osh_state::HotOptions::PIPE_FAIL) {
+        let raw = if ctx.state.options.get(osh_core::OptId::PipeFail) {
             statuses.iter().rev().find(|st| !st.is_success())
         } else {
             statuses.last()
@@ -103,7 +103,7 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state.last_status = final_st;
     if let Some(stopwatch) = stopwatch
-        && (ctx.state.policy.dialect != DialectId::Zsh
+        && (ctx.state.options.dialect != DialectId::Zsh
             || stages.len() > 1
             || is_zsh_job(ctx, unit, time_stmt))
     {
@@ -215,7 +215,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     pipes: &mut [(Option<Fd>, Option<Fd>)],
 ) -> Result<Option<Vec<ExitStatus>>, VmError> {
     let n = stages.len();
-    let run_last_in_parent = ctx.state.policy.lastpipe;
+    let run_last_in_parent = ctx.state.options.lastpipe();
     let fork_count = if run_last_in_parent { n - 1 } else { n };
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let mut child_pids: Vec<Pid> = Vec::with_capacity(fork_count);
@@ -354,7 +354,7 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
 
-        let is_last_parent = i + 1 == n && ctx.state.policy.lastpipe;
+        let is_last_parent = i + 1 == n && ctx.state.options.lastpipe();
         let saved_pipe_stdin = ctx.state.stdin_from_pipeline;
         if i > 0 {
             ctx.state.stdin_from_pipeline = true;
@@ -505,7 +505,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.last_status = run_res?;
             return Ok(strip_trailing_newlines(raw));
         }
-        let reparse_src = (ctx.state.policy.dialect == DialectId::Zsh
+        let reparse_src = (ctx.state.options.dialect == DialectId::Zsh
             && cmd_subst_needs_alias_reparse(unit, body, ctx.state))
         .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
         if reparse_src.is_none()
@@ -529,7 +529,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 fn clear_bash_cmd_subst_errexit(state: &mut osh_state::ShellState) {
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && !state.get_bash_shopt("inherit_errexit").unwrap_or(false)
         && !state.get_bash_option("posix").unwrap_or(false)
     {
@@ -558,7 +558,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             let run_res = match reparse_src {
                 Some(src) => {
                     ctx.host
-                        .eval_bytes(ctx.state, ctx.world, ctx.state.policy.dialect, src)
+                        .eval_bytes(ctx.state, ctx.world, ctx.state.options.dialect, src)
                 }
                 None => ctx.exec_substatement_in_current_shell(unit, body),
             };
@@ -576,14 +576,14 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let mut child = c.state.fork_logical();
                     child.reset_subshell_exit_traps();
                     clear_bash_cmd_subst_errexit(&mut child);
-                    let dialect = child.policy.dialect;
+                    let dialect = child.options.dialect;
                     c.host.eval_bytes(&mut child, c.world, dialect, src)
                 }
                 None => {
-                    let had_errexit = c.state.hot_opt(osh_state::HotOptions::ERR_EXIT);
+                    let had_errexit = c.state.options.get(osh_core::OptId::ErrExit);
                     clear_bash_cmd_subst_errexit(c.state);
                     let res = c.exec_substatement_isolated(unit, body);
-                    if had_errexit && !c.state.hot_opt(osh_state::HotOptions::ERR_EXIT) {
+                    if had_errexit && !c.state.options.get(osh_core::OptId::ErrExit) {
                         let _ = c.state.set_zsh_option("errexit", true);
                     }
                     res
@@ -651,7 +651,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.set_cloexec(exposed, false);
             let id = ctx.state.private_fds.register_proc_sub(exposed);
             ctx.vm.record_proc_sub((id, child));
-            if ctx.state.policy.dialect == DialectId::Bash {
+            if ctx.state.options.dialect == DialectId::Bash {
                 ctx.state.last_bg_pid = Some(child);
             }
             Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))

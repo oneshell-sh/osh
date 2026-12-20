@@ -240,7 +240,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
         "/plugins/myplugin.zsh myplugin.zsh"
     );
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     let sym_home = state.intern_str("HOME");
     let sym_user = state.intern_str("USER");
     state
@@ -590,7 +590,7 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_x = state.intern_str("x");
     let sym_out = state.intern_str("out");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym_x, Value::Integer(25), AssignScope::Default, &policy)

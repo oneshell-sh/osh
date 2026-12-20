@@ -219,7 +219,7 @@ fn sync_terminal_size<W: OsWorld>(state: &mut ShellState, world: &W) {
 }
 
 fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, default_if_unset: bool) {
-    let policy = state.policy.clone();
+    let policy = state.options;
     if let Some((cols, rows)) = world
         .term_size(Fd::STDOUT)
         .or_else(|| world.term_size(Fd::STDIN))

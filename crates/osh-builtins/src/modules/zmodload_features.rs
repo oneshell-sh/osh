@@ -367,7 +367,7 @@ fn list_module_features<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         state
             .scopes
             .set_var(sym, Value::DenseArray(items), AssignScope::Default, &policy)?;
@@ -487,7 +487,7 @@ fn enable_module_param<W: OsWorld>(
     };
 
     let sym = state.intern(name);
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym, val, AssignScope::Global, &policy)?;

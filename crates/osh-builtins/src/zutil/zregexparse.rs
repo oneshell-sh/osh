@@ -641,7 +641,7 @@ fn eval_action<W: OsWorld>(
     if code.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
-    let dialect = state.policy.dialect;
+    let dialect = state.options.dialect;
     host.eval_bytes(state, world, dialect, code)
 }
 
@@ -652,7 +652,7 @@ fn set_pos_vars(
     p1: usize,
     p2: usize,
 ) -> Result<(), VmError> {
-    let policy = state.policy.clone();
+    let policy = state.options;
     let s1 = state.intern(var1);
     let s2 = state.intern(var2);
     state.scopes.set_var(
@@ -671,7 +671,7 @@ fn set_pos_vars(
 }
 
 fn set_match_vars(state: &mut ShellState, matched: &[u8]) -> Result<(), VmError> {
-    let policy = state.policy.clone();
+    let policy = state.options;
     let char_len = std::str::from_utf8(matched).map_or(matched.len(), |s| s.chars().count());
     let match_sym = state.intern_str("match");
     let mbegin_sym = state.intern_str("mbegin");

@@ -224,7 +224,7 @@ impl<'a> FlagParser<'a> {
         flag: u8,
     ) -> Result<Fd, ExitStatus> {
         let raw = self.take_arg_or_err(state, world, cmd, flag)?;
-        let is_bash = state.policy.dialect == osh_core::DialectId::Bash;
+        let is_bash = state.options.dialect == osh_core::DialectId::Bash;
         let Some(n) = parse_int_arg(raw) else {
             let s = String::from_utf8_lossy(raw);
             let msg = if is_bash {

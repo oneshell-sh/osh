@@ -369,7 +369,7 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
         } else {
             (false, raw)
         };
-        let compiled = compile_pattern_bytes(pat_b, PatternOpts::of(&state.syntax, false));
+        let compiled = compile_pattern_bytes(pat_b, PatternOpts::of(&state.syntax_view(), false));
         (invert, compiled)
     });
 
@@ -394,7 +394,7 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
     let matched_any = !matches.is_empty();
     if let Some(ref target) = spec.var_target {
         let sym = state.intern(target.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         state.scopes.set_var(
             sym,
             Value::indexed(matches, true),

@@ -27,12 +27,12 @@ pub(crate) fn check_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    let name = split_target(target, state.policy.dialect).map_or(target, |(name, _)| name);
+    let name = split_target(target, state.options.dialect).map_or(target, |(name, _)| name);
     if is_valid_ident(name) {
         return true;
     }
     let text = String::from_utf8_lossy(target);
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         write_shell_stderr(state, world, &format!("not an identifier: {text}"));
     } else {
         write_builtin_stderr(
@@ -54,7 +54,7 @@ pub(crate) fn assign_target<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    let policy = state.policy.clone();
+    let policy = state.options;
     let Some((name, subscript)) = split_target(target, policy.dialect) else {
         let sym = state.intern(target);
         store_text(sym, text, state, world, host)?;
@@ -72,17 +72,17 @@ pub(crate) fn assign_target<W: OsWorld>(
         if flags.contains(VarFlags::ASSOC) {
             Value::AssocArray(Arc::default())
         } else {
-            Value::indexed(Vec::new(), policy.sparse_arrays)
+            Value::indexed(Vec::new(), policy.sparse_arrays())
         }
     });
     if matches!(container, Value::AssocArray(_)) {
         container.set_assoc(SmallBytes::from_slice(subscript), text);
     } else {
-        if state.policy.dialect == DialectId::Bash && matches!(subscript, b"@" | b"*") {
+        if state.options.dialect == DialectId::Bash && matches!(subscript, b"@" | b"*") {
             return report_bad_element(StateError::BadSubscript, name, subscript, state, world);
         }
         let index = eval_arith_int_arg(subscript, state, world, host)?;
-        if let Err(err) = container.set_indexed(index, policy.array_base, text) {
+        if let Err(err) = container.set_indexed(index, policy.array_base(), text) {
             return report_bad_element(err, name, subscript, state, world);
         }
     }

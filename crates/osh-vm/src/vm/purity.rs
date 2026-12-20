@@ -10,7 +10,7 @@ pub(super) fn cmd_subst_needs_alias_reparse(
     body: StmtId,
     state: &osh_state::ShellState,
 ) -> bool {
-    if state.aliases.is_empty() || state.syntax.alias_mode == osh_core::AliasMode::Disabled {
+    if state.aliases.is_empty() || state.options.alias_mode() == osh_core::AliasMode::Disabled {
         return false;
     }
     stmt_matches_live_alias(unit, body, state)

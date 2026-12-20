@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, RedirFd, RedirKind, Stmt, StmtId};
-use osh_state::{HotOptions, TrapTrigger};
+use osh_state::{OptId, TrapTrigger};
 use osh_sys::{FdAction, OpenFlags, OsWorld};
 
 use crate::error::VmError;
@@ -111,7 +111,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
         return None;
     }
     let mut stage_envp = Vec::new();
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
         let pgid = fg.as_deref().map(FgJobControl::next_spawn_pgid);
@@ -181,7 +181,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
     if n < 2
         || ctx.vm.pipe_multio_in
         || ctx.vm.pipe_multio_out
-        || ctx.state.hot_opt(HotOptions::XTRACE)
+        || ctx.state.options.get(OptId::Xtrace)
         || ctx.state.traps.get(TrapTrigger::Debug).is_some()
         || !pipes.iter().all(|&(r, w)| r.as_raw() > 2 && w.as_raw() > 2)
     {
@@ -194,7 +194,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         pipes,
     };
     let mut prepared = Vec::with_capacity(n);
-    let lastpipe = ctx.state.policy.lastpipe;
+    let lastpipe = ctx.state.options.lastpipe();
     for (i, &stage_id) in stages.iter().enumerate() {
         let in_subshell = i + 1 < n || !lastpipe;
         let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
@@ -218,7 +218,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         return Ok(None);
     };
 
-    if ctx.state.policy.lastpipe
+    if ctx.state.options.lastpipe()
         && let Some(arg) = last_arg
     {
         let sym_underscore = *ctx
@@ -227,7 +227,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
             .get_or_insert_with(|| ctx.state.intern_str("_"));
         ctx.state
             .scopes
-            .set_global_underscore(sym_underscore, arg, &ctx.state.policy);
+            .set_global_underscore(sym_underscore, arg, &ctx.state.options);
     }
 
     let statuses = match fg.as_mut() {
@@ -258,7 +258,7 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
 ) -> Result<Option<SmallBytes>, VmError> {
     let n = stages.len();
     if n < 2
-        || ctx.state.hot_opt(HotOptions::XTRACE)
+        || ctx.state.options.get(OptId::Xtrace)
         || ctx.state.traps.get(TrapTrigger::Debug).is_some()
         || ctx.state.traps.get(TrapTrigger::Zerr).is_some()
         || !stages.iter().all(|&sid| {
@@ -308,7 +308,7 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let start_idx = usize::from(inproc_stage0.is_some());
 
-    let lastpipe = ctx.state.policy.lastpipe;
+    let lastpipe = ctx.state.options.lastpipe();
     for (i, &stage_id) in stages.iter().enumerate().skip(1) {
         let in_subshell = i + 1 < n || !lastpipe;
         let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
@@ -368,7 +368,7 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     }
 
-    let final_st = if ctx.state.hot_opt(HotOptions::PIPE_FAIL) {
+    let final_st = if ctx.state.options.get(OptId::PipeFail) {
         statuses.iter().rev().find(|st| !st.is_success())
     } else {
         statuses.last()
@@ -470,7 +470,7 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym)
             }))
         || ctx.state.disabled_builtins.contains(cmd)
-        || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        || !ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
     {
         return None;
     }
@@ -588,7 +588,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                     RedirFd::Explicit(fd) => fd,
                     RedirFd::VarAlloc(_) => return None,
                 };
-                if *mode != OpenMode::Read && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+                if *mode != OpenMode::Read && ctx.state.options.get(osh_core::OptId::Restricted) {
                     return None;
                 }
                 if !claim_fd(&mut seen_fds, dst) {
@@ -596,7 +596,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 let mut flags = match mode {
                     OpenMode::Read => OpenFlags::READ_ONLY,
-                    OpenMode::Write if !ctx.state.hot_opt(HotOptions::CLOBBER) => return None,
+                    OpenMode::Write if !ctx.state.options.get(OptId::Clobber) => return None,
                     OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
                     OpenMode::ReadWrite => OpenFlags {
@@ -625,8 +625,8 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
             } => {
                 let both_mask = (1u64 << Fd::STDOUT.as_raw()) | (1u64 << Fd::STDERR.as_raw());
                 if (seen_fds & both_mask) != 0
-                    || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
-                    || (!*clobber && !*append && !ctx.state.hot_opt(HotOptions::CLOBBER))
+                    || ctx.state.options.get(osh_core::OptId::Restricted)
+                    || (!*clobber && !*append && !ctx.state.options.get(OptId::Clobber))
                 {
                     return None;
                 }
@@ -720,7 +720,7 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
             });
         if shadowed
             || (!ctx.state.disabled_builtins.contains(cmd)
-                && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+                && ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
                 && ctx.state.modules.is_builtin_enabled(cmd))
         {
             return None;
@@ -728,7 +728,7 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let program = if !cmd.contains(&b'/') {
         resolve_command_path(ctx, cmd)?
-    } else if ctx.state.hot_opt(HotOptions::RESTRICTED) {
+    } else if ctx.state.options.get(OptId::Restricted) {
         return None;
     } else {
         let nfb = NulFreeBytes::new(cmd).ok()?;

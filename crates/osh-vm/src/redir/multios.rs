@@ -128,7 +128,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let pipe_in = std::mem::replace(&mut ctx.vm.pipe_multio_in, false);
     let pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
-    let glob_redirs = ctx.state.policy.dialect == DialectId::Zsh;
+    let glob_redirs = ctx.state.options.dialect == DialectId::Zsh;
 
     let mut out_counts: BTreeMap<Fd, usize> = BTreeMap::new();
     let mut in_counts: BTreeMap<Fd, usize> = BTreeMap::new();

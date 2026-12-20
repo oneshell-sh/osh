@@ -172,7 +172,7 @@ pub fn is_unquoted_expansion(parts: &[WordPart]) -> bool {
 
 /// Returns `true` when unquoted expansions undergo field splitting or globbing.
 pub fn args_split(state: &ShellState) -> bool {
-    state.policy.word_split_default || state.policy.glob_on_expansion
+    state.options.word_split_default() || state.options.glob_on_expansion()
 }
 
 /// Checks on every OSR entry that unquoted call arguments still expand as compiled.

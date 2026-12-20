@@ -38,7 +38,7 @@ impl SessionHost {
             |r| chunk_is_noop(&r.chunk),
             |vm, state, rec| {
                 if track_eval_lineno
-                    && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+                    && !state.options.get(osh_core::OptId::EvalLineno)
                     && let Some(&line) = rec.chunk.pc_lines.first()
                     && line > 0
                 {
@@ -65,7 +65,7 @@ impl SessionHost {
             |e| matches!(e, CachedEntry::Chunk(c) if chunk_is_noop(&c.chunk)),
             |vm, state, entry| {
                 if let Some(src) = eval_lineno_source
-                    && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+                    && !state.options.get(osh_core::OptId::EvalLineno)
                     && let Some(line) = cached_entry_start_line(src, &entry)
                 {
                     state.current_lineno = line;
@@ -190,7 +190,7 @@ impl SessionHost {
         origin: ParseOrigin,
     ) -> Result<ExitStatus, VmError> {
         // Only Zsh parses the whole text before it runs the first command.
-        if state.policy.dialect != DialectId::Zsh {
+        if state.options.dialect != DialectId::Zsh {
             return self.eval_incremental_with_origin(
                 state,
                 world,
@@ -205,8 +205,8 @@ impl SessionHost {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let track_eval_lineno =
-            origin == ParseOrigin::Eval && state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
-        let mut syntax_opts = state.syntax;
+            origin == ParseOrigin::Eval && state.options.get(osh_core::OptId::EvalLineno);
+        let mut syntax_opts = state.syntax_view();
         if force_comments {
             syntax_opts.interactive_comments = true;
         }
@@ -321,7 +321,7 @@ impl SessionHost {
     ) -> Result<ExitStatus, VmError> {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
-        let mut syntax_opts = state.syntax;
+        let mut syntax_opts = state.syntax_view();
         syntax_opts.interactive_comments = true;
         let init_alias_fp = self.current_alias_content_fp(state);
         let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);

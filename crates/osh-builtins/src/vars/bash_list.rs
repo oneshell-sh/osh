@@ -41,7 +41,7 @@ impl Selection {
             "readonly" => attributes |= VarFlags::READONLY,
             _ => {}
         }
-        let posix_cmd = if state.extra_option("posix", false) {
+        let posix_cmd = if state.options.get(osh_core::OptId::BashPosix) {
             match cmd_name {
                 "readonly" => Some("readonly"),
                 "export" => Some("export"),
@@ -184,8 +184,8 @@ pub(super) fn list_declarations<W: OsWorld>(
     }
     let mut out = Vec::new();
     if selection.locals_only
-        && state.policy.dialect == osh_core::DialectId::Bash
-        && state.policy.local_options
+        && state.options.dialect == osh_core::DialectId::Bash
+        && state.options.local_options()
     {
         out.extend_from_slice(b"local -\n");
     }
@@ -294,7 +294,7 @@ fn format_declaration(
 ) {
     match cell {
         ScopeCell::Slot(slot) => {
-            if state.policy.dialect == osh_core::DialectId::Bash
+            if state.options.dialect == osh_core::DialectId::Bash
                 && matches!(name, b"BASHOPTS" | b"SHELLOPTS")
             {
                 let live = super::bash_set::live_bash_opt_var_value(state, name);

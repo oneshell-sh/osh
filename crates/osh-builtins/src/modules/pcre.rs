@@ -212,7 +212,7 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
         submatches.push(val);
     }
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     let var_sym = state.intern(match_var.as_bytes());
     let arr_sym = state.intern(submatch_arr.as_bytes());
     state.scopes.set_var(
@@ -371,7 +371,7 @@ fn store_pcre_spec(state: &mut ShellState, flags: u8, pattern: &[u8]) -> Result<
     let mut encoded = Vec::with_capacity(1 + pattern.len());
     encoded.push(flags);
     encoded.extend_from_slice(pattern);
-    let policy = state.policy.clone();
+    let policy = state.options;
     state.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(encoded)),
@@ -413,7 +413,7 @@ mod tests {
 
     fn make_state(locale: &str) -> ShellState {
         let mut state = ShellState::new(DialectId::Zsh, false);
-        let policy = state.policy.clone();
+        let policy = state.options;
         let sym = state.intern_str("LC_ALL");
         state
             .scopes

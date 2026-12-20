@@ -34,7 +34,7 @@ fn write_match_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
     set_m: bool,
     utf8: bool,
 ) -> Result<(), VmError> {
-    let policy = ctx.state.policy.clone();
+    let policy = ctx.state.options;
     if set_m && let Some(m0) = caps.get(0) {
         let s_byte = offset_base + m0.start();
         let e_byte = offset_base + m0.end();

@@ -24,7 +24,7 @@ pub fn run_trap_text<W: OsWorld>(
     dialect: DialectId,
     source: &SmallBytes,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         let line_base = std::mem::take(&mut state.text_line_base);
         let result = host.eval_bytes(state, world, dialect, source.as_bytes());
         state.text_line_base = line_base;
@@ -83,12 +83,12 @@ pub(super) fn check_err_action<W: OsWorld>(
     }
 
     // 2. Check `ERR_EXIT` (`noerrexit == 0`).
-    if state.hot_opt(osh_state::HotOptions::ERR_EXIT) && state.noerrexit == 0 {
+    if state.options.get(osh_core::OptId::ErrExit) && state.noerrexit == 0 {
         return Ok(ControlFlow::Exit(st));
     }
 
     // 3. Check `ERR_RETURN` (`noerrreturn == 0`, reset on function entry).
-    if state.hot_opt(osh_state::HotOptions::ERR_RETURN) && state.noerrreturn == 0 {
+    if state.options.get(osh_core::OptId::ErrReturn) && state.noerrreturn == 0 {
         return if state.in_function() {
             Ok(ControlFlow::Return(st))
         } else {
@@ -463,7 +463,7 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
         let runs = if sig == Signal::CHLD {
             let jobs = reap_completed_bg_jobs(ctx.state, ctx.world);
             // Bash runs the trap for foreground children as well as completed background jobs.
-            if ctx.state.policy.dialect != DialectId::Zsh {
+            if ctx.state.options.dialect != DialectId::Zsh {
                 if fg_child_exited {
                     jobs + 1
                 } else {

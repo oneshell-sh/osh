@@ -209,7 +209,7 @@ pub(super) fn eval_cond_v_with_bracket<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw: &[u8],
 ) -> Result<bool, VmError> {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return crate::expand::var_ref::is_set_cond(ctx, raw);
     }
     let Some(open) = raw.iter().position(|&b| b == b'[') else {

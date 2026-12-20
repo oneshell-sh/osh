@@ -3,7 +3,7 @@
 use osh_core::{ArrayBase, DialectId, NoMatchPolicy, Pid, SmallBytes, Symbol};
 use osh_hir::SpecialParam;
 use osh_state::{
-    AutoloadSpec, HotOptions, ModuleState, ScopeKind, ShellState, Value, VarFlags, WidgetKind,
+    AutoloadSpec, ModuleState, OptId, ScopeKind, ShellState, Value, VarFlags, WidgetKind,
 };
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
@@ -515,25 +515,25 @@ pub(super) fn shell_pid<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W
 
 /// The value of `$-`: the letters of the options that are on.
 pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
-    if state.policy.dialect != DialectId::Zsh {
+    if state.options.dialect != DialectId::Zsh {
         return state.bash_flag_letters();
     }
     let table: [(char, bool); 15] = [
-        ('5', state.hot_opt(HotOptions::NOTIFY)),
-        ('6', state.hot_opt(HotOptions::BG_NICE)),
-        ('9', state.hot_opt(HotOptions::GLOBAL_RCS)),
-        ('C', !state.hot_opt(HotOptions::CLOBBER)),
-        ('F', !state.hot_opt(HotOptions::GLOB)),
-        ('G', state.policy.glob_nomatch == NoMatchPolicy::NullGlob),
-        ('a', state.hot_opt(HotOptions::ALL_EXPORT)),
-        ('e', state.hot_opt(HotOptions::ERR_EXIT)),
-        ('f', !state.hot_opt(HotOptions::RCS)),
+        ('5', state.options.get(OptId::Notify)),
+        ('6', state.options.get(OptId::BgNice)),
+        ('9', state.options.get(OptId::GlobalRcs)),
+        ('C', !state.options.get(OptId::Clobber)),
+        ('F', !state.options.get(OptId::Glob)),
+        ('G', state.options.glob_nomatch() == NoMatchPolicy::NullGlob),
+        ('a', state.options.get(OptId::AllExport)),
+        ('e', state.options.get(OptId::ErrExit)),
+        ('f', !state.options.get(OptId::Rcs)),
         ('i', state.interactive),
-        ('m', state.hot_opt(HotOptions::MONITOR)),
-        ('u', state.policy.nounset),
-        ('v', state.hot_opt(HotOptions::VERBOSE)),
-        ('x', state.hot_opt(HotOptions::XTRACE)),
-        ('y', state.policy.word_split_default),
+        ('m', state.options.get(OptId::Monitor)),
+        ('u', state.options.nounset()),
+        ('v', state.options.get(OptId::Verbose)),
+        ('x', state.options.get(OptId::Xtrace)),
+        ('y', state.options.word_split_default()),
     ];
     let mut flags = String::with_capacity(12);
     for (ch, on) in table {
@@ -661,8 +661,8 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
         SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(shell_pid(ctx).0.to_string())),
         SpecialParam::LastBgPid => match ctx.state.last_bg_pid {
             Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
-            None if ctx.state.policy.dialect != DialectId::Zsh
-                || ctx.state.emulation == osh_state::EmulationMode::Sh =>
+            None if ctx.state.options.dialect != DialectId::Zsh
+                || ctx.state.options.emulation == osh_state::EmulationMode::Sh =>
             {
                 ParamVal::Unset
             }

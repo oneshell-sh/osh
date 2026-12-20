@@ -84,7 +84,7 @@ impl LaunchError {
         command: &[u8],
         builtin: Option<&str>,
     ) -> ExitStatus {
-        let dialect = state.policy.dialect;
+        let dialect = state.options.dialect;
         let is_zsh = dialect == DialectId::Zsh;
         let command_buf;
         let command = if is_zsh {

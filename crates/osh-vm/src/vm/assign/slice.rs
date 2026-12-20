@@ -62,7 +62,7 @@ pub(super) fn resolve_dense_subscript_plan<W: OsWorld, B: BuiltinDispatcher<W>>(
     key_bytes: &[u8],
     append: bool,
 ) -> Result<DenseSubscriptPlan, VmError> {
-    let base = ctx.state.policy.array_base;
+    let base = ctx.state.options.array_base();
     if matches!(key_bytes, b"@" | b"*") {
         return Ok(DenseSubscriptPlan::All);
     }
@@ -89,7 +89,7 @@ pub(super) fn resolve_dense_subscript_plan<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let mut idx = resolve_array_sub_idx(ctx, var_sym, fallback_elems, key_bytes, base)?;
     if base == ArrayBase::OneBased && idx == 0 {
-        if ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT) {
+        if ctx.state.options.get(osh_core::OptId::KshZeroSubscript) {
             idx = 1;
         } else {
             let var_name = var_sym
@@ -322,7 +322,7 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     rhs: &SmallBytes,
     append: bool,
 ) -> Result<SmallBytes, VmError> {
-    let base = ctx.state.policy.array_base;
+    let base = ctx.state.options.array_base();
     let raw = scalar.as_bytes();
     let mut span = match find_top_level_comma(key_bytes) {
         Some(comma) => {
@@ -347,7 +347,7 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
         return Ok(splice_bytes(raw, end, end, rhs.as_bytes()));
     }
     if base == ArrayBase::OneBased && span == ElementSpan::One(0) {
-        if !ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT) {
+        if !ctx.state.options.get(osh_core::OptId::KshZeroSubscript) {
             return Err(VmError::Runtime(format!(
                 "{var_name}: assignment to invalid subscript range"
             )));
@@ -436,7 +436,10 @@ fn resolve_array_sub_idx<W: OsWorld, B: BuiltinDispatcher<W>>(
             let pat = (!exact).then(|| {
                 osh_pattern::compile_pattern_bytes(
                     pat_bytes,
-                    osh_pattern::PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase),
+                    osh_pattern::PatternOpts::of(
+                        &ctx.state.syntax_view(),
+                        ctx.state.options.glob_nocase(),
+                    ),
                 )
             });
             let elems: &[SmallBytes] = if let Some(sym) = var_sym {

@@ -1,4 +1,4 @@
-use osh_core::{DialectId, Interner, NulFreeBytes, NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
+use osh_core::{Interner, NulFreeBytes, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -179,22 +179,22 @@ impl ScopeStack {
         &mut self,
         frame: usize,
         slot: usize,
-        dialect: DialectId,
+        keeps_assoc: bool,
+        sparse_arrays: bool,
     ) -> Option<Value> {
         let ScopeCell::Slot(slot) = &mut self.frames[frame].slots[slot] else {
             return None;
         };
-        let keeps_assoc = dialect != DialectId::Zsh;
         match &slot.value {
             Some(v) if v.is_indexed_array() => slot.value.take(),
             Some(Value::AssocArray(_)) if keeps_assoc => slot.value.take(),
             None if keeps_assoc && slot.flags.contains(VarFlags::ASSOC) => {
                 Some(Value::AssocArray(Arc::default()))
             }
-            None if slot.flags.contains(VarFlags::ARRAY) => Some(if dialect == DialectId::Zsh {
-                Value::DenseArray(Vec::new())
-            } else {
+            None if slot.flags.contains(VarFlags::ARRAY) => Some(if sparse_arrays {
                 Value::SparseArray(Box::default())
+            } else {
+                Value::DenseArray(Vec::new())
             }),
             _ => None,
         }
@@ -215,13 +215,13 @@ impl ScopeStack {
     ///
     /// Returns [`InPlaceOutcome::Fallback`] without mutating the slot when the target frame has
     /// no initialized `Slot`, when a scalar has the `INTEGER` or `FLOAT` attribute, or when
-    /// `mutate` returns `false`. Callers are responsible for honoring `policy.nul_in_scalar` on
+    /// `mutate` returns `false`. Callers are responsible for honoring `nul_in_scalar` on
     /// any newly inserted bytes so existing container elements are not rescanned.
     pub fn mutate_var_in_place<F>(
         &mut self,
         name: Symbol,
         scope: AssignScope,
-        _policy: &SemanticsPolicy,
+        allexport: bool,
         mutate: F,
     ) -> Result<InPlaceOutcome, StateError>
     where
@@ -247,7 +247,7 @@ impl ScopeStack {
 
         let mut new_flags = old_flags;
         apply_scope_flags(&mut new_flags, scope, target_frame);
-        if self.allexport {
+        if allexport {
             new_flags |= VarFlags::EXPORT;
         }
         if !is_array && new_flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT) {

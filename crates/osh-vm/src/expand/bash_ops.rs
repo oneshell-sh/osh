@@ -25,7 +25,7 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> Option<ParamVal> {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return None;
     }
     let (mut target, mut sub, _) = ctx.state.scopes.lookup_nameref_direct(sym)?;
@@ -80,7 +80,7 @@ pub(crate) fn eval_param_keys<W: OsWorld, B: BuiltinDispatcher<W>>(
     match val {
         ParamVal::Assoc(pairs) => ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect()),
         ParamVal::Array(v) => {
-            let start = usize::from(ctx.state.policy.array_base == ArrayBase::OneBased);
+            let start = usize::from(ctx.state.options.array_base() == ArrayBase::OneBased);
             ParamVal::Array(
                 (start..start + v.len())
                     .map(|i| SmallBytes::from(i.to_string()))
@@ -98,7 +98,7 @@ pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     target_sym: Option<Symbol>,
     val: ParamVal,
 ) -> ParamVal {
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let elems = match val {
         ParamVal::Array(elems) => elems,
         ParamVal::Assoc(pairs) if is_bash => return lookup_assoc_pairs(pairs, b"0"),
@@ -127,7 +127,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
     target_sym: Symbol,
     sub_raw: &[u8],
 ) -> Result<ParamVal, VmError> {
-    let base = ctx.state.policy.array_base;
+    let base = ctx.state.options.array_base();
     if matches!(sub_raw, b"@" | b"*") {
         let val = ctx
             .state
@@ -162,7 +162,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
     match kind {
         None => {
             let expanded;
-            let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+            let eff_sub = if ctx.state.options.dialect == DialectId::Bash
                 && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
                 && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
             {
@@ -190,7 +190,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             .map_or(ParamVal::Unset, ParamVal::Scalar)),
         Some(2) => {
             let expanded;
-            let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+            let eff_sub = if ctx.state.options.dialect == DialectId::Bash
                 && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
                 && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
             {
@@ -220,7 +220,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
         }
         Some(_) => {
             let expanded;
-            let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+            let eff_sub = if ctx.state.options.dialect == DialectId::Bash
                 && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
                 && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
             {
@@ -342,7 +342,7 @@ pub(crate) fn apply_bash_case_mod<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(
             compile_pattern_bytes(
                 pat_bytes.as_bytes(),
-                PatternOpts::of(&ctx.state.syntax, false),
+                PatternOpts::of(&ctx.state.syntax_view(), false),
             )
             .with_multibyte(indexing.is_utf8()),
         )
@@ -477,7 +477,7 @@ pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return crate::expand::expand_word_scalar(ctx, unit, word_id);
     }
     let Some((word, _)) = unit.word(word_id) else {
@@ -592,7 +592,7 @@ pub(crate) fn expand_bash_trim_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return expand_word_pattern(ctx, unit, word_id);
     }
     let Some((word, _)) = unit.word(word_id) else {
@@ -636,7 +636,7 @@ pub(crate) fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
         osh_hir::ParamOp::Slice { offset, length } => {
             let mut eval = |id| match crate::arith::eval_arith(ctx, unit, id) {
                 Ok(val) => Ok(val.to_int()),
-                Err(VmError::Arith(msg)) if ctx.state.policy.dialect != DialectId::Zsh => {
+                Err(VmError::Arith(msg)) if ctx.state.options.dialect != DialectId::Zsh => {
                     let label =
                         crate::expand::param::label::param_label(ctx.state, unit, None, param)
                             .unwrap_or_default();

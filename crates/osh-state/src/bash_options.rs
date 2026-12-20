@@ -1,288 +1,255 @@
-//! Bash 5.x `shopt` option storage and synchronization on [`ShellState`].
-//!
-//! Stores Bash-only `shopt` flags inside `ShellState::extra_options` under a dedicated
-//! `bash_shopt:` key prefix so `ShellState` gains zero cold-startup overhead, inherits O(1)
-//! copy-on-write subshell cloning (`fork_logical`), and never leaks keys into Zsh `$options`.
+//! Bash 5.x `shopt` option storage backed directly by fixed-width [`OptId`] bits in
+//! [`osh_core::ShellOptions`] (word 3: never leaks into Zsh `$options` or `emulate`).
 
-use std::sync::Arc;
+use osh_core::OptId;
 
-use osh_core::{AliasMode, DialectId, NoMatchPolicy, SmallBytes};
-
-use crate::hot_options::HotOptions;
 use crate::shell_state::ShellState;
-
-const SHOPT_KEY_PREFIX: &[u8] = b"bash_shopt:";
-
-/// Backing mechanism for a Bash 5.x `shopt` option.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum ShoptBacking {
-    ExtGlob,
-    NullGlob,
-    FailGlob,
-    DotGlob,
-    GlobStar,
-    NoCaseGlob,
-    NoCaseMatch,
-    ExpandAliases,
-    LastPipe,
-    InteractiveComments,
-    XpgEcho,
-    InheritErrexit,
-    Tracked(bool),
-}
 
 #[derive(Copy, Clone)]
 struct ShoptSpec {
     name: &'static str,
-    backing: ShoptBacking,
+    opt: OptId,
 }
 
 /// Supported Bash 5.x `shopt` options in strictly sorted ASCII order.
 const BASH_SHOPT_SPECS: &[ShoptSpec] = &[
     ShoptSpec {
         name: "array_expand_once",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptArrayExpandOnce,
     },
     ShoptSpec {
         name: "assoc_expand_once",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptAssocExpandOnce,
     },
     ShoptSpec {
         name: "autocd",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptAutocd,
     },
     ShoptSpec {
         name: "bash_source_fullpath",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptBashSourceFullpath,
     },
     ShoptSpec {
         name: "cdable_vars",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCdableVars,
     },
     ShoptSpec {
         name: "cdspell",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCdspell,
     },
     ShoptSpec {
         name: "checkhash",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCheckhash,
     },
     ShoptSpec {
         name: "checkjobs",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCheckjobs,
     },
     ShoptSpec {
         name: "checkwinsize",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptCheckwinsize,
     },
     ShoptSpec {
         name: "cmdhist",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptCmdhist,
     },
     ShoptSpec {
         name: "compat31",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat31,
     },
     ShoptSpec {
         name: "compat32",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat32,
     },
     ShoptSpec {
         name: "compat40",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat40,
     },
     ShoptSpec {
         name: "compat41",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat41,
     },
     ShoptSpec {
         name: "compat42",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat42,
     },
     ShoptSpec {
         name: "compat43",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat43,
     },
     ShoptSpec {
         name: "compat44",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptCompat44,
     },
     ShoptSpec {
         name: "complete_fullquote",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptCompleteFullquote,
     },
     ShoptSpec {
         name: "direxpand",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptDirexpand,
     },
     ShoptSpec {
         name: "dirspell",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptDirspell,
     },
     ShoptSpec {
         name: "dotglob",
-        backing: ShoptBacking::DotGlob,
+        opt: OptId::GlobDots,
     },
     ShoptSpec {
         name: "execfail",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptExecfail,
     },
     ShoptSpec {
         name: "expand_aliases",
-        backing: ShoptBacking::ExpandAliases,
+        opt: OptId::Aliases,
     },
     ShoptSpec {
         name: "extdebug",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptExtdebug,
     },
     ShoptSpec {
         name: "extglob",
-        backing: ShoptBacking::ExtGlob,
+        opt: OptId::KshGlob,
     },
     ShoptSpec {
         name: "extquote",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptExtquote,
     },
     ShoptSpec {
         name: "failglob",
-        backing: ShoptBacking::FailGlob,
+        opt: OptId::ShoptFailglob,
     },
     ShoptSpec {
         name: "force_fignore",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptForceFignore,
     },
     ShoptSpec {
         name: "globasciiranges",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptGlobasciiranges,
     },
     ShoptSpec {
         name: "globskipdots",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptGlobskipdots,
     },
     ShoptSpec {
         name: "globstar",
-        backing: ShoptBacking::GlobStar,
+        opt: OptId::GlobStar,
     },
     ShoptSpec {
         name: "gnu_errfmt",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptGnuErrfmt,
     },
     ShoptSpec {
         name: "histappend",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptHistappend,
     },
     ShoptSpec {
         name: "histreedit",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptHistreedit,
     },
     ShoptSpec {
         name: "histverify",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptHistverify,
     },
     ShoptSpec {
         name: "hostcomplete",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptHostcomplete,
     },
     ShoptSpec {
         name: "huponexit",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptHuponexit,
     },
     ShoptSpec {
         name: "inherit_errexit",
-        backing: ShoptBacking::InheritErrexit,
+        opt: OptId::ShoptInheritErrexit,
     },
     ShoptSpec {
         name: "interactive_comments",
-        backing: ShoptBacking::InteractiveComments,
+        opt: OptId::InteractiveComments,
     },
     ShoptSpec {
         name: "lastpipe",
-        backing: ShoptBacking::LastPipe,
+        opt: OptId::LastPipe,
     },
     ShoptSpec {
         name: "lithist",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptLithist,
     },
     ShoptSpec {
         name: "localvar_inherit",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptLocalvarInherit,
     },
     ShoptSpec {
         name: "localvar_unset",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptLocalvarUnset,
     },
     ShoptSpec {
         name: "login_shell",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptLoginShell,
     },
     ShoptSpec {
         name: "mailwarn",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptMailwarn,
     },
     ShoptSpec {
         name: "no_empty_cmd_completion",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptNoEmptyCmdCompletion,
     },
     ShoptSpec {
         name: "nocaseglob",
-        backing: ShoptBacking::NoCaseGlob,
+        opt: OptId::CaseGlob,
     },
     ShoptSpec {
         name: "nocasematch",
-        backing: ShoptBacking::NoCaseMatch,
+        opt: OptId::ShoptNocasematch,
     },
     ShoptSpec {
         name: "noexpand_translation",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptNoexpandTranslation,
     },
     ShoptSpec {
         name: "nullglob",
-        backing: ShoptBacking::NullGlob,
+        opt: OptId::ShoptNullglob,
     },
     ShoptSpec {
         name: "patsub_replacement",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptPatsubReplacement,
     },
     ShoptSpec {
         name: "progcomp",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptProgcomp,
     },
     ShoptSpec {
         name: "progcomp_alias",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptProgcompAlias,
     },
     ShoptSpec {
         name: "promptvars",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptPromptvars,
     },
     ShoptSpec {
         name: "restricted_shell",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptRestrictedShell,
     },
     ShoptSpec {
         name: "shift_verbose",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptShiftVerbose,
     },
     ShoptSpec {
         name: "sourcepath",
-        backing: ShoptBacking::Tracked(true),
+        opt: OptId::ShoptSourcepath,
     },
     ShoptSpec {
         name: "varredir_close",
-        backing: ShoptBacking::Tracked(false),
+        opt: OptId::ShoptVarredirClose,
     },
     ShoptSpec {
         name: "xpg_echo",
-        backing: ShoptBacking::XpgEcho,
+        opt: OptId::ShoptXpgEcho,
     },
 ];
-
-fn shopt_key(name: &str) -> SmallBytes {
-    let mut buf = Vec::with_capacity(SHOPT_KEY_PREFIX.len() + name.len());
-    buf.extend_from_slice(SHOPT_KEY_PREFIX);
-    buf.extend_from_slice(name.as_bytes());
-    SmallBytes::from(buf)
-}
 
 fn lookup_shopt(name: &str) -> Option<&'static ShoptSpec> {
     BASH_SHOPT_SPECS
@@ -292,31 +259,18 @@ fn lookup_shopt(name: &str) -> Option<&'static ShoptSpec> {
 }
 
 impl ShellState {
-    fn get_shopt_raw(&self, name: &str, default_val: bool) -> bool {
-        if self.extra_options.is_empty() {
-            return default_val;
-        }
-        let key = shopt_key(name);
-        self.extra_options.get(&key).copied().unwrap_or(default_val)
-    }
-
-    fn set_shopt_raw(&mut self, name: &str, value: bool) {
-        let key = shopt_key(name);
-        Arc::make_mut(&mut self.extra_options).insert(key, value);
-    }
-
     /// Returns `true` when Bash `shopt -s nocasematch` is enabled.
     #[inline]
     #[must_use]
-    pub fn bash_nocasematch(&self) -> bool {
-        self.get_shopt_raw("nocasematch", false)
+    pub const fn bash_nocasematch(&self) -> bool {
+        self.options.bash_nocasematch()
     }
 
     /// Returns `true` when Bash `shopt -s xpg_echo` is enabled.
     #[inline]
     #[must_use]
-    pub fn bash_xpg_echo(&self) -> bool {
-        self.get_shopt_raw("xpg_echo", false)
+    pub const fn bash_xpg_echo(&self) -> bool {
+        self.options.bash_xpg_echo()
     }
 
     /// Every `shopt` option name in sorted order.
@@ -328,29 +282,15 @@ impl ShellState {
     #[must_use]
     pub fn get_bash_shopt(&self, name: &str) -> Option<bool> {
         let spec = lookup_shopt(name)?;
-        Some(match spec.backing {
-            ShoptBacking::ExtGlob => self.syntax.ksh_glob,
-            ShoptBacking::NullGlob => self.get_shopt_raw(
-                "nullglob",
-                self.policy.glob_nomatch == NoMatchPolicy::NullGlob,
-            ),
-            ShoptBacking::FailGlob => {
-                self.get_shopt_raw("failglob", self.policy.glob_nomatch == NoMatchPolicy::Error)
-            }
-            ShoptBacking::DotGlob => self.policy.glob_dot,
-            ShoptBacking::GlobStar => self.policy.glob_star,
-            ShoptBacking::NoCaseGlob => self.policy.glob_nocase,
-            ShoptBacking::NoCaseMatch => self.get_shopt_raw("nocasematch", false),
-            ShoptBacking::ExpandAliases => self.syntax.alias_mode != AliasMode::Disabled,
-            ShoptBacking::LastPipe => self.policy.lastpipe,
-            ShoptBacking::InteractiveComments => self.syntax.interactive_comments,
-            ShoptBacking::XpgEcho => self.get_shopt_raw("xpg_echo", false),
-            ShoptBacking::InheritErrexit => self.get_shopt_raw("inherit_errexit", false),
-            ShoptBacking::Tracked(def) => self.get_shopt_raw(spec.name, def),
+        let raw = self.options.get(spec.opt);
+        Some(if spec.opt == OptId::CaseGlob {
+            !raw
+        } else {
+            raw
         })
     }
 
-    /// Sets a Bash `shopt` option, synchronizing `syntax`, `policy`, and `hot_opts`.
+    /// Sets a Bash `shopt` option directly inside [`ShellState::options`].
     ///
     /// # Errors
     ///
@@ -359,79 +299,20 @@ impl ShellState {
         let Some(spec) = lookup_shopt(name) else {
             return Err(format!("{name}: invalid shell option name"));
         };
-        match spec.backing {
-            ShoptBacking::ExtGlob => {
-                self.syntax.ksh_glob = value;
+        match spec.opt {
+            OptId::CaseGlob => self.options.set_explicit(OptId::CaseGlob, !value),
+            OptId::ShoptNocasematch => {
+                self.options.set_explicit(OptId::ShoptNocasematch, value);
+                self.options.set_explicit(OptId::CaseMatch, !value);
             }
-            ShoptBacking::NullGlob => {
-                self.set_shopt_raw("nullglob", value);
-                self.sync_bash_nomatch_policy();
+            OptId::ShoptExtdebug => {
+                self.options.set_explicit(OptId::ShoptExtdebug, value);
+                self.options.set_explicit(OptId::BashErrTrace, value);
+                self.options.set_explicit(OptId::BashFuncTrace, value);
             }
-            ShoptBacking::FailGlob => {
-                self.set_shopt_raw("failglob", value);
-                self.sync_bash_nomatch_policy();
-            }
-            ShoptBacking::DotGlob => {
-                self.policy_mut().glob_dot = value;
-            }
-            ShoptBacking::GlobStar => {
-                self.policy_mut().glob_star = value;
-            }
-            ShoptBacking::NoCaseGlob => {
-                self.policy_mut().glob_nocase = value;
-            }
-            ShoptBacking::NoCaseMatch => {
-                self.set_shopt_raw("nocasematch", value);
-                self.hot_opts.set(HotOptions::CASE_MATCH, !value);
-            }
-            ShoptBacking::ExpandAliases => {
-                self.syntax.alias_mode = if value {
-                    if self.policy.dialect == DialectId::Zsh {
-                        AliasMode::GlobalAndSuffix
-                    } else {
-                        AliasMode::CommandPosition
-                    }
-                } else {
-                    AliasMode::Disabled
-                };
-            }
-            ShoptBacking::LastPipe => {
-                self.policy_mut().lastpipe = value;
-            }
-            ShoptBacking::InteractiveComments => {
-                self.syntax.interactive_comments = value;
-            }
-            ShoptBacking::XpgEcho => {
-                self.set_shopt_raw("xpg_echo", value);
-            }
-            ShoptBacking::InheritErrexit => {
-                self.set_shopt_raw("inherit_errexit", value);
-            }
-            ShoptBacking::Tracked(_) => {
-                self.set_shopt_raw(spec.name, value);
-                if spec.name == "extdebug" {
-                    self.set_extra_option("errtrace", value);
-                    self.set_extra_option("functrace", value);
-                }
-            }
+            opt => self.options.set_explicit(opt, value),
         }
         Ok(())
-    }
-
-    fn sync_bash_nomatch_policy(&mut self) {
-        // In Bash 5.x, `failglob` takes precedence over `nullglob` when both are enabled.
-        let failglob = self.get_shopt_raw("failglob", false);
-        let nullglob = self.get_shopt_raw("nullglob", false);
-        let nomatch = if failglob {
-            NoMatchPolicy::Error
-        } else if nullglob {
-            NoMatchPolicy::NullGlob
-        } else {
-            NoMatchPolicy::KeepLiteral
-        };
-        self.policy_mut().glob_nomatch = nomatch;
-        self.hot_opts
-            .set(HotOptions::NO_MATCH, nomatch != NoMatchPolicy::KeepLiteral);
     }
 
     /// Returns all Bash `shopt` options and their current boolean states in sorted order.
@@ -456,13 +337,13 @@ impl ShellState {
                 ..
             } = frame.kind
             {
-                *saved_options = options;
+                **saved_options = options;
                 found = true;
                 break;
             }
         }
         if found {
-            self.policy_mut().local_options = true;
+            self.options.set_explicit(OptId::LocalOptions, true);
         }
         found
     }
@@ -470,6 +351,8 @@ impl ShellState {
 
 #[cfg(test)]
 mod tests {
+    use osh_core::{DialectId, NoMatchPolicy};
+
     use super::*;
 
     #[test]
@@ -478,18 +361,19 @@ mod tests {
         let mut st = ShellState::new(DialectId::Bash, false);
         assert_eq!(st.get_bash_shopt("extglob"), Some(false));
         st.set_bash_shopt("extglob", true).unwrap();
-        assert!(st.syntax.ksh_glob);
+        assert!(st.options.get(OptId::KshGlob));
         assert_eq!(st.get_bash_shopt("extglob"), Some(true));
 
         st.set_bash_shopt("nullglob", true).unwrap();
-        assert_eq!(st.policy.glob_nomatch, NoMatchPolicy::NullGlob);
+        assert_eq!(st.options.glob_nomatch(), NoMatchPolicy::NullGlob);
         st.set_bash_shopt("failglob", true).unwrap();
-        assert_eq!(st.policy.glob_nomatch, NoMatchPolicy::Error);
+        assert_eq!(st.options.glob_nomatch(), NoMatchPolicy::Error);
         st.set_bash_shopt("failglob", false).unwrap();
-        assert_eq!(st.policy.glob_nomatch, NoMatchPolicy::NullGlob);
+        assert_eq!(st.options.glob_nomatch(), NoMatchPolicy::NullGlob);
 
         st.set_bash_shopt("nocasematch", true).unwrap();
         assert!(st.bash_nocasematch());
+        assert!(!st.options.get(OptId::CaseMatch));
         assert!(st.set_bash_shopt("not_a_real_opt", true).is_err());
     }
 }

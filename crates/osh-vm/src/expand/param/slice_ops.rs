@@ -2,7 +2,7 @@
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
-use osh_state::{HotOptions, Value, VarFlags};
+use osh_state::{OptId, Value, VarFlags};
 
 use crate::expand::bash_params::resolve_bash_param;
 use osh_sys::OsWorld;
@@ -134,12 +134,12 @@ fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         .clone();
     let split_unquoted = match split_override {
         Some(v) => v,
-        None => !in_double_quotes && ctx.state.policy.word_split_default,
+        None => !in_double_quotes && ctx.state.options.word_split_default(),
     };
     let mut quals = Vec::new();
     let mut frags = Vec::with_capacity(word.parts.len());
     let join_unquoted_at = !in_double_quotes
-        && ctx.state.policy.dialect == DialectId::Bash
+        && ctx.state.options.dialect == DialectId::Bash
         && !read_ifs(ctx).is_empty();
     for part in &word.parts {
         let part_dquotes = in_double_quotes && split_override != Some(true);
@@ -304,7 +304,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let (offset, length, _) = crate::expand::bash_ops::eval_colon_slice_args(ctx, unit, param)?;
         return crate::expand::bash_ops::slice_sparse_offset_len(ctx, sparse_sym, offset, length);
-    } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
+    } else if ctx.state.options.array_base() == ArrayBase::ZeroBased
         && param.subscript.is_none()
         && matches!(param.target, ParamTarget::Named(_))
     {
@@ -318,7 +318,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let (offset, length, len_raw) =
         crate::expand::bash_ops::eval_colon_slice_args(ctx, unit, param)?;
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && let Some(neg) = length.filter(|&l| l < 0)
         && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
     {
@@ -416,12 +416,12 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     wants_keys: bool,
     wants_values: bool,
 ) -> Result<ParamVal, VmError> {
-    let base = ctx.state.policy.array_base;
-    let ksh_zero = ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT);
+    let base = ctx.state.options.array_base();
+    let ksh_zero = ctx.state.options.get(OptId::KshZeroSubscript);
     // Bash treats a scalar as an array with one element; elsewhere subscripts select characters.
     let val = match val {
         ParamVal::Scalar(s)
-            if ctx.state.policy.dialect == DialectId::Bash
+            if ctx.state.options.dialect == DialectId::Bash
                 && !matches!(sub, Subscript::At | Subscript::Star) =>
         {
             ParamVal::Array(vec![s])
@@ -539,7 +539,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     let Some(sub) = &param.subscript else {
         return Ok(None);
     };
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let container = match ctx.state.scopes.try_get(sym)? {
         Some(slot) => match slot.value.as_ref() {
             Some(Value::AssocArray(_)) => {
@@ -602,7 +602,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         return Ok(Some(found.map_or(ParamVal::Unset, ParamVal::Scalar)));
     }
 
-    if ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
+    if ctx.state.options.get(OptId::KshZeroSubscript) {
         return Ok(None);
     }
     let idx = match sub {
@@ -615,7 +615,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         }
         _ => return Ok(None),
     };
-    let base = ctx.state.policy.array_base;
+    let base = ctx.state.options.array_base();
     let value = ctx.state.scopes.try_get(sym)?;
     let (is_valid, found) = match value.and_then(|slot| slot.value.as_ref()) {
         Some(Value::DenseArray(elems)) => {

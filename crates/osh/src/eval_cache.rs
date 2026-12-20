@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, SmallBytes, SyntaxOptions};
-use osh_state::{HotOptions, ShellState};
+use osh_state::{OptId, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::bytecode::codec::CachedEntry;
 use osh_vm::bytecode::{BytecodeChunk, Op};
@@ -47,12 +47,12 @@ impl SmallEvalKey {
         source: &[u8],
     ) -> Self {
         Self {
-            dialect: state.policy.dialect,
+            dialect: state.options.dialect,
             syntax_opts,
             alias_fp,
             disabled_reswords_fp,
             force_comments,
-            eval_lineno: state.hot_opt(HotOptions::EVAL_LINENO),
+            eval_lineno: state.options.get(OptId::EvalLineno),
             text_line_base: state.text_line_base,
             content_hash: fast_hash64(source),
         }
@@ -84,7 +84,7 @@ impl SmallEvalCache {
     pub(crate) fn is_eligible(state: &ShellState, source: &[u8]) -> bool {
         !source.is_empty()
             && source.len() < MIN_CACHE_SOURCE_LEN
-            && !state.no_exec
+            && !state.options.no_exec()
             && !state.interactive
     }
 
@@ -98,7 +98,7 @@ impl SmallEvalCache {
         if !Self::is_eligible(state, source) {
             return None;
         }
-        let mut syntax_opts = state.syntax;
+        let mut syntax_opts = state.syntax_view();
         if force_comments {
             syntax_opts.interactive_comments = true;
         }
@@ -189,7 +189,7 @@ pub(crate) fn exec_cached_chunks<W: OsWorld>(
     for (idx, chunk) in chunks.iter().enumerate() {
         vm.tail_exit_eligible = allow_tail && last_exec == Some(idx);
         if track_eval_lineno
-            && !state.hot_opt(HotOptions::EVAL_LINENO)
+            && !state.options.get(OptId::EvalLineno)
             && let Some(&line) = chunk.pc_lines.first()
             && line > 0
         {
@@ -227,7 +227,7 @@ pub(crate) fn resume_after_discard(
     result: Result<ExitStatus, VmError>,
 ) -> Result<ExitStatus, VmError> {
     match result {
-        Err(VmError::Aborted(status)) if state.policy.dialect != DialectId::Zsh => {
+        Err(VmError::Aborted(status)) if state.options.dialect != DialectId::Zsh => {
             if state.subshell_depth > 0 {
                 Err(VmError::Exit(status))
             } else {
@@ -279,8 +279,10 @@ mod tests {
         let mut st_on = ShellState::new(DialectId::Zsh, false);
         st_off.set_zsh_option("eval_lineno", false).unwrap();
         st_on.set_zsh_option("eval_lineno", true).unwrap();
-        let k_off = super::SmallEvalKey::new(&st_off, st_off.syntax, 0, 0, false, b"echo $LINENO");
-        let k_on = super::SmallEvalKey::new(&st_on, st_on.syntax, 0, 0, false, b"echo $LINENO");
+        let k_off =
+            super::SmallEvalKey::new(&st_off, st_off.syntax_view(), 0, 0, false, b"echo $LINENO");
+        let k_on =
+            super::SmallEvalKey::new(&st_on, st_on.syntax_view(), 0, 0, false, b"echo $LINENO");
         assert_ne!(k_off, k_on);
     }
 

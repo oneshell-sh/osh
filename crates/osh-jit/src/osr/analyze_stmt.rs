@@ -248,7 +248,7 @@ impl Analyzer<'_> {
             _ => false,
         });
         if is_pure_lit
-            && !self.state.policy.glob_nocase
+            && !self.state.options.glob_nocase()
             && let Some(lit) = literal_text(&word.parts)
         {
             return Some(CasePattern::Literal(lit));
@@ -402,7 +402,7 @@ impl Analyzer<'_> {
         if force_int || self.hints.ints.contains(&sym) {
             let dst = self.declare_local_int(sym)?;
             // A valueless `local -i x` reads as `0` in Zsh but as unset text in Bash.
-            if force_int && self.state.policy.dialect == DialectId::Zsh {
+            if force_int && self.state.options.dialect == DialectId::Zsh {
                 self.int_assigned.insert(dst);
             }
             return Some(NativeStmt::IntAssign {

@@ -19,14 +19,14 @@ pub(in crate::expand) fn param_label(
     param: &ParamExpand,
 ) -> Option<String> {
     let mut name = match &param.target {
-        ParamTarget::Indirect(inner) if state.policy.dialect != DialectId::Zsh => {
+        ParamTarget::Indirect(inner) if state.options.dialect != DialectId::Zsh => {
             let sym = match inner.target {
                 ParamTarget::Named(sym) => Some(sym),
                 _ => None,
             };
             format!("!{}", param_label(state, unit, sym, inner)?)
         }
-        ParamTarget::Positional(n) if state.policy.dialect == DialectId::Bash && !param.braced => {
+        ParamTarget::Positional(n) if state.options.dialect == DialectId::Bash && !param.braced => {
             format!("${n}")
         }
         ParamTarget::Positional(n) => n.to_string(),
@@ -44,7 +44,7 @@ pub(in crate::expand) fn param_label(
         target => {
             let sym = match target {
                 ParamTarget::Named(named) => {
-                    if state.policy.dialect != DialectId::Zsh {
+                    if state.options.dialect != DialectId::Zsh {
                         Some(*named)
                     } else {
                         sym.or(Some(*named))
@@ -70,7 +70,7 @@ pub(in crate::expand) fn evaluated_label(
     param: (&HirUnit, &ParamExpand),
     sym: Option<Symbol>,
 ) -> Option<String> {
-    let (unit, shown) = match state.policy.dialect {
+    let (unit, shown) = match state.options.dialect {
         DialectId::Zsh => param,
         _ => written,
     };

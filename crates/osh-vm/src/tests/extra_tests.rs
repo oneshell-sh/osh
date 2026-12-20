@@ -225,7 +225,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     let mut builtins = TestBuiltins;
     let mut host = NoopEvalHost;
     let mut vm = ShellVm::new(None);
-    let policy = state.policy.clone();
+    let policy = state.options;
 
     let sym_comps = state.intern_str("_comps");
     let sym_arr = state.intern_str("arr");

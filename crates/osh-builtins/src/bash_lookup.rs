@@ -1,6 +1,6 @@
 //! `type`, `command -v`, `alias` and `unalias` in the Bash dialect.
 
-use osh_core::{AliasMode, DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{AliasMode, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{Message, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
@@ -82,7 +82,7 @@ impl Search<'_> {
         let mut found = Vec::new();
         let symbol = state.interner.lookup(name);
         if !self.files_only {
-            if state.syntax.alias_mode != AliasMode::Disabled
+            if state.options.alias_mode() != AliasMode::Disabled
                 && let Some(value) = symbol.and_then(|s| state.aliases.get_normal(s))
             {
                 found.push(Meaning::Alias(value.as_bytes()));
@@ -90,7 +90,7 @@ impl Search<'_> {
             if KEYWORDS.binary_search(&name).is_ok() {
                 found.push(Meaning::Keyword);
             }
-            let builtin_ok = is_builtin_for_world(name, state.policy.dialect, world)
+            let builtin_ok = is_builtin_for_world(name, state.options.dialect, world)
                 && !state.disabled_builtins.contains(name);
             let posix_special =
                 builtin_ok && is_posix(state) && SPECIAL_BUILTINS.binary_search(&name).is_ok();
@@ -170,7 +170,7 @@ impl Meaning<'_> {
 }
 
 fn is_posix(state: &ShellState) -> bool {
-    state.policy.dialect == DialectId::Posix || state.extra_option("posix", false)
+    state.options.posix_mode()
 }
 
 /// Prints an alias as the command that defines it.

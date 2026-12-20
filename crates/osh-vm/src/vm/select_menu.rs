@@ -1,7 +1,7 @@
 //! The menu that `select` prints.
 
 use osh_core::{DialectId, SmallBytes};
-use osh_state::{HotOptions, ShellState};
+use osh_state::{OptId, ShellState};
 
 use crate::expand::locale::decode_first_utf8_char;
 
@@ -23,9 +23,9 @@ pub(super) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Ve
     let screen = Screen {
         columns: dimension(b"COLUMNS").unwrap_or(80),
         lines: dimension(b"LINES").unwrap_or(24),
-        utf8: state.hot_opt(HotOptions::MULTIBYTE) && state.is_utf8_locale(),
+        utf8: state.options.get(OptId::Multibyte) && state.is_utf8_locale(),
     };
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         zsh_menu(&screen, items)
     } else {
         bash_menu(&screen, items)

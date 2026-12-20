@@ -508,7 +508,8 @@ print -r -- "$acc"
             Ok(ExitStatus::FAILURE)
         }
     }
-    let view = osh_parse::SyntaxView::with_options(&state.syntax);
+    let syntax = state.syntax_view();
+    let view = osh_parse::SyntaxView::with_options(&syntax);
     let units = osh_parse::zsh::parse_zsh_all(
         script.as_bytes(),
         osh_core::SourceId(0),

@@ -44,7 +44,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamOp::None => Ok(val),
         ParamOp::Length => {
             let indexing = active_str_indexing(ctx);
-            let count = if ctx.state.policy.dialect == DialectId::Bash
+            let count = if ctx.state.options.dialect == DialectId::Bash
                 && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
                 && matches!(val, ParamVal::Scalar(_))
             {
@@ -75,7 +75,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             if !in_double_quotes && ops::word_has_unquoted_glob_token(unit, *word) {
                 *default_glob_token = true;
             }
-            let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
+            let equals_opt = ctx.state.options.get(osh_core::OptId::Equals);
             if !in_double_quotes && ops::default_word_needs_field_expand(unit, *word, equals_opt) {
                 let fields = expand_word_fields_with_glob(ctx, unit, *word, GlobMode::Disabled)?;
                 return Ok(if fields.len() == 1 {
@@ -101,7 +101,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             ops::apply_assign_default_op(ctx, unit, place, val, None, *word, param)
         }
         ParamOp::ErrorIfUnset { colon_null, msg } => {
-            let is_sh_empty_all = ctx.state.emulation == osh_state::EmulationMode::Sh
+            let is_sh_empty_all = ctx.state.options.emulation == osh_state::EmulationMode::Sh
                 && matches!(
                     param.target,
                     osh_hir::ParamTarget::Special(
@@ -114,7 +114,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let message = match msg {
                 Some(w) => expand_word_scalar(ctx, unit, *w)?,
-                None if *colon_null && ctx.state.policy.dialect != DialectId::Zsh => {
+                None if *colon_null && ctx.state.options.dialect != DialectId::Zsh => {
                     SmallBytes::from("parameter null or not set")
                 }
                 None => SmallBytes::from("parameter not set"),
@@ -135,7 +135,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             if ops::is_missing(&val, *colon_null) {
                 // `"${@+word}"` without parameters is no word at all in Bash.
                 let is_list = matches!(val, ParamVal::Unset)
-                    && ctx.state.policy.dialect == DialectId::Bash
+                    && ctx.state.options.dialect == DialectId::Bash
                     && keeps_elements_in_dquotes(unit, param);
                 Ok(if is_list {
                     ParamVal::Array(Vec::new())
@@ -197,7 +197,7 @@ pub(super) fn bad_subst_error(state: &osh_state::ShellState, msg: &SmallBytes) -
     } else {
         String::from_utf8_lossy(msg.as_bytes()).into_owned()
     };
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && !state.interactive
         && state.eval_context.is_empty()
     {

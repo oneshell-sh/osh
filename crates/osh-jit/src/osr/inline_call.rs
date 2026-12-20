@@ -39,7 +39,7 @@ pub(super) fn try_analyze_inline_call(
         || entry.trace_local
         || entry.sticky_emulation.is_some()
         || entry.warn_nested_var
-        || entry.dialect != analyzer.state.policy.dialect
+        || entry.dialect != analyzer.state.options.dialect
         || analyzer.active_callees.contains(&entry.id)
     {
         return None;
@@ -77,7 +77,7 @@ pub(super) fn try_analyze_inline_call(
     }
 
     let callee = &callee_plan.footprint;
-    if analyzer.state.policy.nounset && call_args.len() < callee.max_pos_arg {
+    if analyzer.state.options.nounset() && call_args.len() < callee.max_pos_arg {
         return None;
     }
 
@@ -411,7 +411,7 @@ pub fn inlined_funcs_allow_osr(inlined: &[(Symbol, u64)], state: &osh_state::She
                 && !e.trace_local
                 && !e.warn_nested_var
                 && e.sticky_emulation.is_none()
-                && e.dialect == state.policy.dialect
+                && e.dialect == state.options.dialect
         })
     })
 }

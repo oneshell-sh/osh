@@ -391,7 +391,7 @@ fn seed_completion_params(
         let sym = state.intern(name);
         let prev = state.scopes.get(sym).and_then(|s| s.value.clone());
         saved.push((sym, prev));
-        let policy = Arc::clone(&state.policy);
+        let policy = state.options;
         let _ = state
             .scopes
             .set_var(sym, val, AssignScope::Default, &policy);
@@ -492,7 +492,7 @@ fn restore_completion_params(
     state: &mut ShellState,
     saved: Vec<(osh_core::Symbol, Option<Value>)>,
 ) {
-    let policy = Arc::clone(&state.policy);
+    let policy = state.options;
     for (sym, prev) in saved {
         match prev {
             Some(val) => {
@@ -560,7 +560,7 @@ pub(crate) fn set_compstate_entry(state: &mut ShellState, key: &[u8], value: Sma
         _ => Arc::default(),
     };
     Arc::make_mut(&mut map).insert(SmallBytes::from_slice(key), value);
-    let policy = Arc::clone(&state.policy);
+    let policy = state.options;
     let _ = state
         .scopes
         .set_var(sym, Value::AssocArray(map), AssignScope::Default, &policy);
@@ -609,7 +609,7 @@ pub(crate) fn read_comp_array(state: &ShellState, name: &[u8]) -> Vec<SmallBytes
 
 pub(crate) fn set_comp_scalar(state: &mut ShellState, name: &[u8], val: SmallBytes) {
     let sym = state.intern(name);
-    let policy = Arc::clone(&state.policy);
+    let policy = state.options;
     let _ = state
         .scopes
         .set_var(sym, Value::Scalar(val), AssignScope::Default, &policy);
@@ -617,7 +617,7 @@ pub(crate) fn set_comp_scalar(state: &mut ShellState, name: &[u8], val: SmallByt
 
 pub(crate) fn set_comp_int(state: &mut ShellState, name: &[u8], val: i64) {
     let sym = state.intern(name);
-    let policy = Arc::clone(&state.policy);
+    let policy = state.options;
     let _ = state
         .scopes
         .set_var(sym, Value::Integer(val), AssignScope::Default, &policy);
@@ -625,7 +625,7 @@ pub(crate) fn set_comp_int(state: &mut ShellState, name: &[u8], val: i64) {
 
 pub(crate) fn set_comp_array(state: &mut ShellState, name: &[u8], elems: Vec<SmallBytes>) {
     let sym = state.intern(name);
-    let policy = Arc::clone(&state.policy);
+    let policy = state.options;
     let _ = state
         .scopes
         .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy);

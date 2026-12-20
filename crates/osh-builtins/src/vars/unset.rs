@@ -114,7 +114,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     if is_bash {
         match state.interner.try_resolve(sym) {
             Some(b"BASH_ALIASES") => {
@@ -157,7 +157,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
         match &mut val {
             Value::SparseArray(map) => {
                 map.clear();
-                let policy = state.policy.clone();
+                let policy = state.options;
                 let _ = state
                     .scopes
                     .set_var(sym, val, AssignScope::Default, &policy);
@@ -165,7 +165,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
             }
             Value::DenseArray(elems) => {
                 elems.clear();
-                let policy = state.policy.clone();
+                let policy = state.options;
                 let _ = state
                     .scopes
                     .set_var(sym, val, AssignScope::Default, &policy);
@@ -197,18 +197,18 @@ pub(super) fn unset_array_element<W: OsWorld>(
         Value::SparseArray(_) | Value::DenseArray(_) => {
             let idx = eval_arith_int_arg(key, state, world, host)?;
             if let Value::SparseArray(map) = &val
-                && resolve_sparse_index(idx, map, state.policy.array_base).is_none()
+                && resolve_sparse_index(idx, map, state.options.array_base()).is_none()
             {
                 let key = String::from_utf8_lossy(key);
                 let message = format!("[{key}]: bad array subscript");
                 write_builtin_stderr(state, world, "unset", &message);
                 return Ok(false);
             }
-            val.unset_indexed(idx, state.policy.array_base);
+            val.unset_indexed(idx, state.options.array_base());
             true
         }
         // A scalar is element 0 of an array in Bash.
-        _ if state.policy.dialect == DialectId::Bash => {
+        _ if state.options.dialect == DialectId::Bash => {
             if eval_arith_int_arg(key, state, world, host)? == 0 {
                 return unset_whole(sym, state, world);
             }
@@ -223,7 +223,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
         _ => false,
     };
     if changed {
-        let policy = state.policy.clone();
+        let policy = state.options;
         if let Err(err) = state
             .scopes
             .set_var(sym, val, AssignScope::Default, &policy)
@@ -237,7 +237,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
 
 /// Resolves nameref chain for `unset 'n[0]'` -> `unset 'v[0]'`.
 pub(super) fn resolve_unset_array_sym(state: &ShellState, sym: Symbol) -> Symbol {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return sym;
     }
     let mut cur = sym;
@@ -259,7 +259,7 @@ pub(super) fn report_unset_err<W: OsWorld>(
     cmd_name: &str,
     err: &osh_state::StateError,
 ) {
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && let osh_state::StateError::ReadonlyVariable { name } = err
     {
         let vname = state
@@ -293,7 +293,7 @@ fn unset_whole<W: OsWorld>(
         report_unset_err(state, world, "unset", &err);
         return Ok(false);
     }
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && state.interner.try_resolve(sym) == Some(b"IGNOREEOF")
     {
         state.set_bash_option("ignoreeof", false);
@@ -402,16 +402,14 @@ pub(super) fn unset_func_arg<W: OsWorld>(
         }
         return !(empty && strict_unfunc);
     }
-    if raw == b"TRAPEXIT"
-        && state.in_function()
-        && !state.hot_opt(osh_state::HotOptions::POSIX_TRAPS)
+    if raw == b"TRAPEXIT" && state.in_function() && !state.options.get(osh_core::OptId::PosixTraps)
     {
         state.func_exit_trap = None;
         return true;
     }
     let mut existed = false;
     if let Some(sym) = state.interner.lookup(raw) {
-        if state.policy.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
+        if state.options.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
             write_builtin_stderr(
                 state,
                 world,

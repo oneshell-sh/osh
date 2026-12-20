@@ -28,7 +28,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_zsh = state.policy.dialect == DialectId::Zsh;
+    let is_zsh = state.options.dialect == DialectId::Zsh;
     match args.first().map(SmallBytes::as_bytes) {
         Some(b"-l") => return list_signals(&args[1..], state, world),
         Some(b"-L") if is_zsh => {
@@ -130,7 +130,7 @@ fn parse_options(args: &[SmallBytes], is_zsh: bool) -> Result<(Signal, &[SmallBy
 }
 
 fn report_bad_option<W: OsWorld>(problem: &BadOption, state: &ShellState, world: &mut W) {
-    let is_zsh = state.policy.dialect == DialectId::Zsh;
+    let is_zsh = state.options.dialect == DialectId::Zsh;
     let message = match problem {
         BadOption::MissingName => "-: signal name expected".to_owned(),
         BadOption::MissingArgument(option) if is_zsh => format!("{option}: argument expected"),
@@ -155,7 +155,7 @@ fn send_to<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> bool {
-    let is_zsh = state.policy.dialect == DialectId::Zsh;
+    let is_zsh = state.options.dialect == DialectId::Zsh;
     let text = String::from_utf8_lossy(operand.as_bytes());
     let target = if let Some(name) = text.strip_prefix('%') {
         let job_id = resolve_jobs_spec(state, operand.as_bytes());
@@ -226,7 +226,7 @@ fn list_signals<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let dialect = state.policy.dialect;
+    let dialect = state.options.dialect;
     let is_zsh = dialect == DialectId::Zsh;
     if specs.is_empty() {
         let list = if is_zsh {

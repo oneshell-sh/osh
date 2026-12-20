@@ -75,7 +75,7 @@ pub(crate) fn report_usage<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> ExitStatus {
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         return ExitStatus::FAILURE;
     }
     if let Ok(at) = ARGUMENTS.binary_search_by_key(&builtin, |entry| entry.0) {

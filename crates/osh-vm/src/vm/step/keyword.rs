@@ -72,7 +72,7 @@ pub(crate) fn apply_keyword_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state
         .scopes
-        .set_var(sym, Value::Scalar(val), scope, &ctx.state.policy)
+        .set_var(sym, Value::Scalar(val), scope, &ctx.state.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(true)
 }
@@ -193,7 +193,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
         let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
         ctx.state.scopes.push_frame(frame);
     }
-    let outcome = if outlive_command && ctx.state.policy.dialect == DialectId::Bash {
+    let outcome = if outlive_command && ctx.state.options.dialect == DialectId::Bash {
         let patched: smallvec::SmallVec<[osh_hir::Assignment; 4]> = assigns
             .iter()
             .cloned()
@@ -232,7 +232,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(PrefixEnv::Aborted)
         }
         Err(VmError::Runtime(msg))
-            if !outlive_command && ctx.state.policy.dialect == DialectId::Bash =>
+            if !outlive_command && ctx.state.options.dialect == DialectId::Bash =>
         {
             if let Some(f) = frame {
                 ctx.state.scopes.recycle_frame(f);
@@ -242,7 +242,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(PrefixEnv::Aborted)
         }
         Err(VmError::State(se))
-            if !outlive_command && ctx.state.policy.dialect == DialectId::Bash =>
+            if !outlive_command && ctx.state.options.dialect == DialectId::Bash =>
         {
             if let Some(f) = frame {
                 ctx.state.scopes.recycle_frame(f);
@@ -293,7 +293,7 @@ fn propagate_posix_special_out_of_tempenv(
                 temp_frames.push((idx, state.scopes.frames.remove(idx)));
             }
         }
-        let policy = state.policy.clone();
+        let policy = state.options;
         let _ = state.scopes.set_var(sym, val, AssignScope::Export, &policy);
         for (idx, frame) in temp_frames.into_iter().rev() {
             state.scopes.frames.insert(idx, frame);

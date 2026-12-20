@@ -13,7 +13,7 @@ pub(crate) fn sync_bash_history_toggle<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return;
     }
     let now_on = state.get_bash_option("history") == Some(true);
@@ -48,7 +48,7 @@ pub(crate) fn skip_bash_ws_and_comments<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) -> usize {
-    if state.policy.dialect != DialectId::Bash || remaining.is_empty() {
+    if state.options.dialect != DialectId::Bash || remaining.is_empty() {
         return 0;
     }
     let mut offset = 0usize;
@@ -91,7 +91,7 @@ pub(crate) fn maybe_expand_bash_next_line<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> BashHistExpStep {
-    if state.policy.dialect != DialectId::Bash
+    if state.options.dialect != DialectId::Bash
         || state.get_bash_option("histexpand") != Some(true)
         || remaining.is_empty()
     {
@@ -222,7 +222,7 @@ pub(crate) fn record_bash_unit_source<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) {
-    if state.policy.dialect != DialectId::Bash || state.get_bash_option("history") != Some(true) {
+    if state.options.dialect != DialectId::Bash || state.get_bash_option("history") != Some(true) {
         return;
     }
     let trimmed = raw_unit.trim_ascii();

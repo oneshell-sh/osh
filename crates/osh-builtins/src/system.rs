@@ -42,13 +42,15 @@ pub(crate) fn builtin_cd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.extra_option("restricted", false) || state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+    if state.options.get(osh_core::OptId::Restricted)
+        || state.options.get(osh_core::OptId::Restricted)
+    {
         write_builtin_stderr(state, world, "cd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let mut opts = CdOpts {
-        physical: state.extra_option("chaselinks", false),
+        physical: state.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
     let mut fp = FlagParser::new(args);
@@ -132,7 +134,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
     };
 
     let status = change_directory(&target, opts, state, world, host)?;
-    if status.is_success() && state.extra_option("autopushd", false) {
+    if status.is_success() && state.options.get(osh_core::OptId::AutoPushd) {
         push_dir_stack(state, current_pwd);
     }
     Ok(status)
@@ -167,7 +169,7 @@ fn resolve_cdpath<W: OsWorld>(
 }
 
 pub(super) fn push_dir_stack(state: &mut ShellState, dir: SmallBytes) {
-    if state.extra_option("pushdignoredups", false) {
+    if state.options.get(osh_core::OptId::PushdIgnoreDups) {
         state.dir_stack.retain(|d| d != &dir);
     }
     state.dir_stack.push(dir);
@@ -193,7 +195,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let old_pwd = logical_cwd(state, world);
     let mut resolved_target = target.clone();
-    let chase_dots = state.extra_option("chasedots", false)
+    let chase_dots = state.options.get(osh_core::OptId::ChaseDots)
         && target.as_bytes().split(|&b| b == b'/').any(|c| c == b"..");
     let physical = opts.physical || chase_dots;
     let logical_candidate = normalize_logical_path(old_pwd.as_bytes(), resolved_target.as_bytes());
@@ -220,7 +222,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
     };
     if let Err(err) = world.chdir(&nfb) {
         let mut cdable_ok = false;
-        if state.extra_option("cdablevars", false)
+        if state.options.get(osh_core::OptId::CdableVars)
             && !target.as_bytes().starts_with(b"/")
             && !target.as_bytes().starts_with(b".")
             && is_valid_ident(target.as_bytes())
@@ -233,7 +235,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
             cdable_ok = true;
         }
         if !cdable_ok {
-            let subject = if state.policy.dialect == DialectId::Bash {
+            let subject = if state.options.dialect == DialectId::Bash {
                 state.bash_quoter().ansi_c_if_unprintable(target.as_bytes())
             } else {
                 String::from_utf8_lossy(target.as_bytes())
@@ -261,7 +263,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         final_logical
     };
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     let sym_old = state.intern_str("OLDPWD");
     let sym_pwd = state.intern_str("PWD");
     let mut assign_err = false;
@@ -270,7 +272,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         Value::Scalar(old_pwd),
         AssignScope::Default,
         &policy,
-    ) && state.policy.dialect == DialectId::Bash
+    ) && state.options.dialect == DialectId::Bash
     {
         crate::util::write_shell_stderr(state, world, &state.describe_error(&err));
         assign_err = true;
@@ -280,7 +282,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         Value::Scalar(new_pwd.clone()),
         AssignScope::Default,
         &policy,
-    ) && state.policy.dialect == DialectId::Bash
+    ) && state.options.dialect == DialectId::Bash
     {
         crate::util::write_shell_stderr(state, world, &state.describe_error(&err));
         assign_err = true;

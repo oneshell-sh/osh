@@ -4,7 +4,7 @@
 use osh_core::{DialectId, ExitStatus, Fd, JobId, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
-use osh_state::{HotOptions, JobEntry, JobState, ShellState};
+use osh_state::{JobEntry, JobState, OptId, ShellState};
 use osh_sys::{
     ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, WaitOpts, WaitStatus, write_all_fd,
 };
@@ -62,7 +62,7 @@ impl FgJobControl {
         world: &W,
         observer: Option<&FgJobObserver>,
     ) -> Option<Self> {
-        if !state.interactive || state.subshell_depth > 0 || !state.hot_opt(HotOptions::MONITOR) {
+        if !state.interactive || state.subshell_depth > 0 || !state.options.get(OptId::Monitor) {
             return None;
         }
         let tty_fd = [Fd::STDIN, Fd::STDERR, Fd::STDOUT]
@@ -219,8 +219,8 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt: StmtId,
     disown: bool,
 ) -> Result<ExitStatus, VmError> {
-    let monitor = ctx.state.hot_opt(HotOptions::MONITOR);
-    let cmd_text = if ctx.state.policy.dialect == DialectId::Bash {
+    let monitor = ctx.state.options.get(OptId::Monitor);
+    let cmd_text = if ctx.state.options.dialect == DialectId::Bash {
         SmallBytes::from(format_bash_command(
             unit,
             CommandPart::Whole(stmt),
@@ -425,7 +425,7 @@ fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         state.interactive && monitor && state.subshell_depth == 0
     } else {
         monitor && state.subshell_depth == 0

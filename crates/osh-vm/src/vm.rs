@@ -598,7 +598,7 @@ impl ShellVm {
         host: &mut dyn EvalHost<W>,
         root_chunk: Arc<BytecodeChunk>,
     ) -> Result<ExitStatus, VmError> {
-        if state.no_exec {
+        if state.options.no_exec() {
             step::report_no_exec_bad_subst(&root_chunk.unit, state, world);
             return Ok(state.last_status);
         }
@@ -617,14 +617,14 @@ impl ShellVm {
                 };
                 state.eval_context.push(SmallBytes::from(base));
             }
-            state.trap_run.names_command |= state.policy.dialect != DialectId::Zsh
+            state.trap_run.names_command |= state.options.dialect != DialectId::Zsh
                 && state.interner.lookup(b"BASH_COMMAND").is_some();
             let mut cur_chunk = Arc::clone(&root_chunk);
             let in_eval_no_lineno = state
                 .eval_context
                 .last()
                 .is_some_and(|tok| tok.as_bytes() == b"eval")
-                && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
+                && !state.options.get(osh_core::OptId::EvalLineno);
             let preserve_root_lineno = in_eval_no_lineno
                 || self
                     .lookup_sym_cached(0, &state.interner, b"ZSH_DEBUG_CMD")
@@ -639,7 +639,7 @@ impl ShellVm {
             frames.push(root_frame);
 
             loop {
-                if state.no_exec {
+                if state.options.no_exec() {
                     step::report_no_exec_bad_subst(&cur_chunk.unit, state, world);
                     self.drain_all_frames(&mut frames, state, world, host);
                     return Ok(state.last_status);
@@ -687,7 +687,7 @@ impl ShellVm {
                     self.tail_exit_eligible && unwind::is_tail_exit_op(op, &frames, state);
                 let mut op_res =
                     self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
-                if state.policy.dialect != osh_core::DialectId::Zsh {
+                if state.options.dialect != osh_core::DialectId::Zsh {
                     op_res = op_res.map_err(|err| diag::report_sh_error(err, state, world));
                 }
                 self.in_tail_exec = false;

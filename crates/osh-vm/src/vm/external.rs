@@ -38,7 +38,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         if cmd.starts_with(b"/")
             || cmd.starts_with(b"./")
             || cmd.starts_with(b"../")
-            || !ctx.state.hot_opt(osh_state::HotOptions::PATH_DIRS)
+            || !ctx.state.options.get(osh_core::OptId::PathDirs)
         {
             return None;
         }
@@ -52,7 +52,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_some_and(|f| matches!(f.kind, ScopeKind::TempEnv) && f.find_slot(ps).is_some())
     });
     let sym = (!has_slash && !path_in_temp_env).then(|| ctx.state.intern(cmd));
-    let checkhash = ctx.state.policy.dialect == DialectId::Bash
+    let checkhash = ctx.state.options.dialect == DialectId::Bash
         && ctx.state.get_bash_shopt("checkhash") == Some(true);
     if let Some(s) = sym
         && let Some(cached) = ctx.state.path_cache.get(&s).cloned()
@@ -105,7 +105,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     let has_slash = cmd.contains(&b'/');
-    if has_slash && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+    if has_slash && ctx.state.options.get(osh_core::OptId::Restricted) {
         return Ok(LaunchError::Restricted.report(ctx.state, ctx.world, cmd, None));
     }
     let program = if has_slash {
@@ -115,7 +115,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         let try_pathdirs = !cmd.starts_with(b"/")
             && !cmd.starts_with(b"./")
             && !cmd.starts_with(b"../")
-            && ctx.state.hot_opt(osh_state::HotOptions::PATH_DIRS);
+            && ctx.state.options.get(osh_core::OptId::PathDirs);
         if try_pathdirs {
             if let Some(found) = resolve_command_path(ctx, cmd) {
                 found
@@ -139,7 +139,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(found) = resolve_command_path(ctx, cmd) {
         found
     } else {
-        let cnf_name: &[u8] = if ctx.state.policy.dialect == DialectId::Bash {
+        let cnf_name: &[u8] = if ctx.state.options.dialect == DialectId::Bash {
             b"command_not_found_handle"
         } else {
             b"command_not_found_handler"
@@ -150,7 +150,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         {
             return ctx.host.call_function(ctx.state, ctx.world, cnf_name, argv);
         }
-        let error = LaunchError::unresolved(ctx.state.policy.dialect, cmd);
+        let error = LaunchError::unresolved(ctx.state.options.dialect, cmd);
         return Ok(error.report(ctx.state, ctx.world, cmd, None));
     };
 
@@ -161,7 +161,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         .export_env_pairs_cached(&ctx.state.interner);
     let (argv0_env, mut custom_envp) =
         crate::vm::unwind::prepare_child_env_and_argv0(ctx.state, &base_envp, ctx.vm.in_tail_exec);
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && let Ok(under) =
             NulFreeBytes::new([b"_=".as_slice(), program.as_bytes()].concat().as_slice())
     {
@@ -205,7 +205,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(err) if crate::redir::is_enosys(err) => {}
             Err(err) => {
                 if err.is_not_found()
-                    && ctx.state.policy.dialect == DialectId::Zsh
+                    && ctx.state.options.dialect == DialectId::Zsh
                     && is_exec_file(ctx.world, &spec.program)
                     && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
                         ctx,
@@ -224,7 +224,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv),
         Err(err) => {
             if err.is_not_found()
-                && ctx.state.policy.dialect == DialectId::Zsh
+                && ctx.state.options.dialect == DialectId::Zsh
                 && is_exec_file(ctx.world, &spec.program)
                 && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
                     ctx,
@@ -251,7 +251,7 @@ fn report_launch_failure<W: OsWorld, B: BuiltinDispatcher<W>>(
     program: &NulFreeBytes,
     error: SysError,
 ) -> ExitStatus {
-    LaunchError::new(ctx.state.policy.dialect, ctx.world, program, error)
+    LaunchError::new(ctx.state.options.dialect, ctx.world, program, error)
         .report(ctx.state, ctx.world, cmd, None)
 }
 

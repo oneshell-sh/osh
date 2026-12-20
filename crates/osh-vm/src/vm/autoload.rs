@@ -3,7 +3,7 @@
 use osh_sys::{FileMeta, OpenFlags, OsWorld, absolutize_path};
 use std::sync::Arc;
 
-use osh_core::{AliasMode, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{ExitStatus, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, FunctionEntry};
 
 use crate::error::{ControlFlow, VmError};
@@ -52,19 +52,19 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         .as_ref()
         .and_then(|s| crate::vm::sticky::enter_sticky_emulation(ctx.state, Some(s)));
 
-    let saved_alias_mode = ctx.state.syntax.alias_mode;
+    let saved_aliases = ctx.state.options.get(osh_core::OptId::Aliases);
     let saved_source_file = ctx.state.current_source_file.clone();
     let saved_lineno = ctx.state.current_lineno;
     if spec.unaliased {
-        ctx.state.syntax.alias_mode = AliasMode::Disabled;
+        ctx.state.options.set(osh_core::OptId::Aliases, false);
     }
     ctx.state.current_source_file = Some(found_path.clone());
     ctx.state
         .eval_context
         .push(SmallBytes::from("loadautofunc"));
 
-    let load_dialect = ctx.state.policy.dialect;
-    let ksh_style = spec.ksh_style || ctx.state.hot_opt(osh_state::HotOptions::KSH_AUTOLOAD);
+    let load_dialect = ctx.state.options.dialect;
+    let ksh_style = spec.ksh_style || ctx.state.options.get(osh_core::OptId::KshAutoload);
     let is_sole_fn_def = !ksh_style && looks_like_sole_fn_def(cmd_name, &file_bytes);
     let eval_res = if is_sole_fn_def {
         ctx.host.eval_autoload_bytes(
@@ -114,7 +114,9 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     ctx.state.eval_context.pop();
-    ctx.state.syntax.alias_mode = saved_alias_mode;
+    ctx.state
+        .options
+        .set(osh_core::OptId::Aliases, saved_aliases);
     ctx.state.current_source_file = saved_source_file;
     ctx.state.current_lineno = saved_lineno;
     if let Some(saved) = saved_sticky {

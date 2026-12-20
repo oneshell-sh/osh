@@ -312,7 +312,7 @@ fn compset_unquote(state: &mut ShellState) -> bool {
         }
     }
     let sym_p = state.intern(b"PREFIX");
-    let policy = std::sync::Arc::clone(&state.policy);
+    let policy = state.options;
     let _ = state.scopes.set_var(
         sym_p,
         Value::Scalar(SmallBytes::from(new_pre)),

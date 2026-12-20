@@ -11,7 +11,7 @@ use std::sync::Arc;
 use osh_core::ExitStatus;
 use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeFrame, ScopeKind, ShellState};
+use osh_state::ShellState;
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -97,21 +97,6 @@ impl ShellVm {
                     }
                     Ok(ControlFlow::Normal)
                 }
-                Op::PushLexicalScope => {
-                    state
-                        .scopes
-                        .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
-                    frames.last_mut().expect("active frame").lexical_scopes += 1;
-                    Ok(ControlFlow::Normal)
-                }
-                Op::PopLexicalScope => {
-                    let frame = frames.last_mut().expect("active frame");
-                    if frame.lexical_scopes > 0 {
-                        frame.lexical_scopes -= 1;
-                        let _ = state.scopes.pop_frame();
-                    }
-                    Ok(ControlFlow::Normal)
-                }
                 Op::ExecSimple(stmt_id) => {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
@@ -179,7 +164,7 @@ impl ShellVm {
                                 state.last_status = ExitStatus::SUCCESS;
                             }
                             let prev_xt = (
-                                state.hot_opt(osh_state::HotOptions::XTRACE),
+                                state.options.get(osh_core::OptId::Xtrace),
                                 state.xtrace_local,
                             );
                             let saved_xtrace = if (entry.traced || prev_xt.1)
@@ -222,7 +207,7 @@ impl ShellVm {
                                 (saved_xtrace, Some(state.current_lineno), saved_source_file);
                             (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
                                 (fn_last_arg, saved_sticky, saved_optind);
-                            if state.policy.dialect == osh_core::DialectId::Bash
+                            if state.options.dialect == osh_core::DialectId::Bash
                                 && !state.traps.is_empty()
                             {
                                 cf.uninherited_traps = state.take_uninherited_traps(entry.traced);
@@ -273,7 +258,7 @@ impl ShellVm {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     run_arith_cmd(&mut ctx, unit, arith_id)?;
-                    if state.policy.dialect == osh_core::DialectId::Bash {
+                    if state.options.dialect == osh_core::DialectId::Bash {
                         state.record_single_pipestatus();
                     }
                     check_err_action(self, state, world, host)
@@ -292,7 +277,7 @@ impl ShellVm {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
-                    if state.policy.dialect == osh_core::DialectId::Bash {
+                    if state.options.dialect == osh_core::DialectId::Bash {
                         state.record_single_pipestatus();
                     }
                     check_err_action(self, state, world, host)
@@ -597,7 +582,7 @@ impl ShellVm {
             .and_then(|f| f.case_stack.last())
             .map(|c| c.scrutinee.clone())
             .unwrap_or_default();
-        let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+        let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
         let mut matched = false;
         {
             let mut ctx = ExecCtx::new(state, world, builtins, host, self);
@@ -637,7 +622,7 @@ pub(super) fn current_function_depth(state: &ShellState) -> usize {
 }
 
 pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
-    let min_nest = i64::from(state.policy.dialect == osh_core::DialectId::Bash);
+    let min_nest = i64::from(state.options.dialect == osh_core::DialectId::Bash);
     vm.lookup_funcnest_sym(&state.interner)
         .and_then(|s| state.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
@@ -726,7 +711,7 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
 /// Records the status of a simple command in `$pipestatus`. Zsh leaves out plain assignments.
 fn record_simple_pipestatus(state: &mut ShellState, unit: &HirUnit, stmt_id: StmtId) {
     let only_assigns = matches!(unit.stmt(stmt_id), Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty());
-    if !only_assigns || state.policy.dialect == osh_core::DialectId::Bash {
+    if !only_assigns || state.options.dialect == osh_core::DialectId::Bash {
         state.record_single_pipestatus();
     }
 }

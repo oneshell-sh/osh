@@ -10,7 +10,7 @@ use osh_jit::osr::inline_call::{inlined_funcs_allow_osr, inlined_funcs_ids_match
 use osh_jit::osr::int_text::int_text_is_exact;
 use osh_jit::osr::layout::SlotLayout;
 use osh_jit::osr::plan::{BytesOrigin, IntOrigin};
-use osh_state::{HotOptions, JitProtectorKey, ShellState, Value};
+use osh_state::{JitProtectorKey, OptId, ShellState, Value};
 use smallvec::SmallVec;
 
 use crate::arith::store::creates_number;
@@ -107,9 +107,9 @@ impl EntryGuardCache {
         state: &ShellState,
     ) -> Option<Self> {
         let footprint = &layout.footprint;
-        let needs_ascii = footprint.has_bytes_len && state.hot_opt(HotOptions::MULTIBYTE);
+        let needs_ascii = footprint.has_bytes_len && state.options.get(OptId::Multibyte);
         let literals_ascii_ok = !needs_ascii || literals.iter().all(|t| t.as_bytes().is_ascii());
-        let allow_nul = state.policy.nul_in_scalar == NulPolicy::Allow;
+        let allow_nul = state.options.nul_in_scalar() == NulPolicy::Allow;
 
         let mut int_slots = SmallVec::with_capacity(footprint.int_vars.len());
         for var in &footprint.int_vars {
@@ -121,7 +121,7 @@ impl EntryGuardCache {
             let is_ambiguous = var.uses.written_as_arith && var.uses.written_as_scalar;
             let missing_ok = (!var.uses.str_read || int_text_is_exact(None, var.uses.str_entry))
                 && !((takes_new_base || is_ambiguous) && creates_number(state, None))
-                && (!state.policy.nounset || !var.uses.read_before_write);
+                && (!state.options.nounset() || !var.uses.read_before_write);
             int_slots.push(cache_global_slot(
                 state,
                 sym,
@@ -137,7 +137,7 @@ impl EntryGuardCache {
                 bytes_slots.push(CachedGlobalSlot::NON_GLOBAL);
                 continue;
             };
-            let missing_ok = !(state.policy.nounset && var.read_before_write);
+            let missing_ok = !(state.options.nounset() && var.read_before_write);
             bytes_slots.push(cache_global_slot(
                 state,
                 sym,
@@ -202,7 +202,7 @@ impl EntryGuardCache {
             }
             FuncnestCache::Unset | FuncnestCache::Dynamic => {}
         }
-        if state.policy.nounset && argc < layout.footprint.max_pos_arg {
+        if state.options.nounset() && argc < layout.footprint.max_pos_arg {
             return CachedLoadStatus::ValueRejected;
         }
         if self.check_ifs && !unquoted_args_allow_osr(layout.footprint.unquoted_args, state) {
@@ -373,7 +373,7 @@ pub(super) fn store_frame_cached(
             let text = Value::Scalar(std::mem::take(&mut frame.bytes_vars[var.init_bytes_idx]));
             state
                 .scopes
-                .set_var(sym, text, AssignScope::Default, &state.policy)?;
+                .set_var(sym, text, AssignScope::Default, &state.options)?;
         }
     }
     Ok(())

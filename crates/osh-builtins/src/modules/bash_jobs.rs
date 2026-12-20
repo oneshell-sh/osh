@@ -1,7 +1,7 @@
 //! Bash-mode `fg`, `bg`, `disown`, and `suspend` builtins.
 
 use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
-use osh_state::{HotOptions, JobState, ShellState};
+use osh_state::{JobState, OptId, ShellState};
 use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::VmError;
 
@@ -264,7 +264,7 @@ fn resume_bash_bg_job<W: OsWorld>(
             }
         }
     }
-    if !state.hot_opt(HotOptions::MONITOR) {
+    if !state.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "bg", "no job control");
         return Ok(ExitStatus::FAILURE);
     }
@@ -312,7 +312,7 @@ pub(crate) fn bash_bg<W: OsWorld>(
         write_builtin_stderr(state, world, "bg", "no current jobs");
         return Ok(ExitStatus::FAILURE);
     }
-    if !state.hot_opt(HotOptions::MONITOR) {
+    if !state.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "bg", "no job control");
         return Ok(ExitStatus::FAILURE);
     }
@@ -348,7 +348,7 @@ pub(crate) fn bash_fg<W: OsWorld>(
         write_builtin_stderr(state, world, "fg", "no current jobs");
         return Ok(ExitStatus::FAILURE);
     }
-    if !state.hot_opt(HotOptions::MONITOR) {
+    if !state.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "fg", "no job control");
         return Ok(ExitStatus::FAILURE);
     }
@@ -459,11 +459,11 @@ pub(crate) fn builtin_suspend<W: OsWorld>(
         }
     }
 
-    if !state.hot_opt(HotOptions::MONITOR) {
+    if !state.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "suspend", "cannot suspend: no job control");
         return Ok(ExitStatus::FAILURE);
     }
-    if !force && state.extra_option("login", false) {
+    if !force && state.options.get(osh_core::OptId::Login) {
         write_builtin_stderr(state, world, "suspend", "cannot suspend a login shell");
         return Ok(ExitStatus::FAILURE);
     }

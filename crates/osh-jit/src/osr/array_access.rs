@@ -118,7 +118,7 @@ impl Analyzer<'_> {
         let ParamTarget::Named(var) = p.target else {
             return None;
         };
-        let allow_bare = self.state.policy.array_base == ArrayBase::OneBased;
+        let allow_bare = self.state.options.array_base() == ArrayBase::OneBased;
         if !has_no_param_mods_in(p, allow_bare) {
             return None;
         }

@@ -130,7 +130,7 @@ fn eval_bash_subscript_idx<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<i64, VmError> {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         if state.get_bash_shopt("array_expand_once") == Some(true)
             && (key.windows(2).any(|w| w == b"$(") || key.contains(&b'`'))
         {
@@ -166,7 +166,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let sym = state.intern(name_b);
-    let is_global = opts.global_flag == Some(true) && state.policy.dialect == DialectId::Bash;
+    let is_global = opts.global_flag == Some(true) && state.options.dialect == DialectId::Bash;
     let existing_readonly = if make_local {
         find_slot_location(state, sym, true).is_some_and(|(fi, si)| {
             matches!(&state.scopes.frames[fi].slots[si], ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY))
@@ -217,7 +217,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
         let mut effective_add = non_ro_add;
         let mut inherited_val = None;
         if loc.is_none()
-            && state.policy.dialect == DialectId::Bash
+            && state.options.dialect == DialectId::Bash
             && let Some((ov, oflags)) = super::inherit::inherited_slot_for_local(sym, opts, state)
         {
             inherited_val = ov;
@@ -322,7 +322,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    if state.policy.dialect == DialectId::Bash && key.is_empty() {
+    if state.options.dialect == DialectId::Bash && key.is_empty() {
         write_shell_stderr(
             state,
             world,
@@ -330,8 +330,8 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         );
         return Ok(false);
     }
-    let base_idx = state.policy.array_base;
-    if state.policy.dialect == DialectId::Bash
+    let base_idx = state.options.array_base();
+    if state.options.dialect == DialectId::Bash
         && let Some(base_sym) = state.interner.lookup(base)
     {
         let nr = if make_local && opts.global_flag != Some(true) && state.in_function() {
@@ -387,12 +387,12 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             _ => VarFlags::empty(),
         }
     });
-    let attr = StoreAttr::of_elements(opts.applied_to(old_flags), state.policy.dialect);
+    let attr = StoreAttr::of_elements(opts.applied_to(old_flags), state.options.dialect);
     let val = attr.element(SmallBytes::from_slice(val), |raw| {
         host.eval_arith(state, world, raw)
     })?;
     let Some((fi, si)) = existing_loc else {
-        if make_local && state.policy.dialect != DialectId::Bash {
+        if make_local && state.options.dialect != DialectId::Bash {
             write_builtin_stderr(
                 state,
                 world,
@@ -414,8 +414,8 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             let n = match eval_bash_subscript_idx(key, state, world, host) {
                 Ok(n) => n,
                 Err(err) => {
-                    if state.policy.dialect == DialectId::Bash && !make_local {
-                        let policy = state.policy.clone();
+                    if state.options.dialect == DialectId::Bash && !make_local {
+                        let policy = state.options;
                         let _ = state.scopes.set_var(
                             sym,
                             Value::SparseArray(Box::default()),
@@ -434,7 +434,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                     return Err(err);
                 }
             };
-            let mut arr = if state.policy.dialect == DialectId::Bash {
+            let mut arr = if state.options.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
@@ -457,7 +457,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             }
             return Ok(true);
         }
-        let policy = state.policy.clone();
+        let policy = state.options;
         if let Err(err) = state
             .scopes
             .set_var(sym, new_val, AssignScope::Global, &policy)
@@ -475,7 +475,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                 Some(Value::AssocArray(_)) => 0u8,
                 Some(Value::DenseArray(_) | Value::SparseArray(_)) => 1u8,
                 Some(Value::Scalar(_)) => 2u8,
-                Some(_) if state.policy.dialect == DialectId::Bash => 2u8,
+                Some(_) if state.options.dialect == DialectId::Bash => 2u8,
                 None if opts.assoc || slot.flags.contains(VarFlags::ASSOC) => 0u8,
                 None => 1u8,
                 _ => 3u8,
@@ -497,7 +497,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         let n = match eval_bash_subscript_idx(key, state, world, host) {
             Ok(n) => n,
             Err(err) => {
-                if state.policy.dialect == DialectId::Bash
+                if state.options.dialect == DialectId::Bash
                     && let ScopeCell::Slot(slot) = &mut state.scopes.frames[fi].slots[si]
                 {
                     slot.flags = opts.applied_to(slot.flags);
@@ -523,13 +523,13 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         Some(old) => attr.join(old, &val, |raw| host.eval_arith(state, world, raw))?,
         None => val,
     };
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let mut stored = Ok(());
     if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
         let cur = slot.value.get_or_insert_with(|| {
             if kind == 0 {
                 Value::AssocArray(Arc::default())
-            } else if state.policy.dialect == DialectId::Bash {
+            } else if state.options.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())

@@ -3,7 +3,7 @@
 use osh_sys::{OpenFlags, OsWorld, absolutize_path};
 use std::io;
 
-use osh_core::{AliasMode, DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, MathFuncSpec, ScopeKind, ShellState};
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
@@ -230,14 +230,14 @@ pub(crate) fn eager_load_autoload<W: OsWorld>(
     }
     def.extend_from_slice(b"}\n");
 
-    let saved_alias = state.syntax.alias_mode;
+    let saved_aliases = state.options.get(osh_core::OptId::Aliases);
     let saved_src = state.current_source_file.clone();
     if spec.unaliased {
-        state.syntax.alias_mode = AliasMode::Disabled;
+        state.options.set(osh_core::OptId::Aliases, false);
     }
     state.current_source_file = Some(abs_path.clone());
     let eval_res = host.eval_bytes(state, world, DialectId::Zsh, &def);
-    state.syntax.alias_mode = saved_alias;
+    state.options.set(osh_core::OptId::Aliases, saved_aliases);
     state.current_source_file = saved_src;
     let _ = eval_res?;
     let _ = state.functions_mut().set_source(sym, Some(abs_path), 1);

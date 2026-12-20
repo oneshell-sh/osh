@@ -170,7 +170,8 @@ fn eval_script(vm: &mut ShellVm, state: &mut ShellState, script: &str) -> (ExitS
     let mut world = MockWorld::new();
     let mut builtins = BuiltinRegistry::new();
     let mut host = NoopEvalHost;
-    let view = SyntaxView::with_options(&state.syntax);
+    let syntax = state.syntax_view();
+    let view = SyntaxView::with_options(&syntax);
     let units = parse_zsh_all(
         script.as_bytes(),
         SourceId(0),

@@ -93,7 +93,7 @@ pub(crate) fn should_record_bash_history(cmd: &[u8], state: &mut ShellState) -> 
     }
     if let Some(hi) = get_var_scalar(state, b"HISTIGNORE") {
         let prev = state.history.entries().last().map(|e| e.command.as_bytes());
-        let opts = PatternOpts::of(&state.syntax, false);
+        let opts = PatternOpts::of(&state.syntax_view(), false);
         for pat in hi.as_bytes().split(|&b| b == b':') {
             if pat.is_empty() {
                 continue;
@@ -381,7 +381,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
 }
 
 pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return;
     }
     apply_bash_histsize(state);
@@ -401,7 +401,7 @@ pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: 
 }
 
 pub fn save_bash_histfile_on_exit<W: OsWorld>(state: &ShellState, world: &mut W) {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return;
     }
     let Some(path) = get_var_scalar(state, b"HISTFILE").filter(|v| !v.is_empty()) else {

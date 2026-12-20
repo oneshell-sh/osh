@@ -32,7 +32,7 @@ pub(super) fn initial_loop_body_status(
     break_pc: u32,
     state: &osh_state::ShellState,
 ) -> ExitStatus {
-    if state.policy.dialect == osh_core::DialectId::Bash && is_cfor_loop(chunk, break_pc) {
+    if state.options.dialect == osh_core::DialectId::Bash && is_cfor_loop(chunk, break_pc) {
         state.last_status
     } else {
         ExitStatus::SUCCESS
@@ -137,7 +137,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = status;
         return Ok(Some(status));
     }
-    if ctx.state.hot_opt(osh_state::HotOptions::CSH_NULL_CMD) {
+    if ctx.state.options.get(osh_core::OptId::CshNullCmd) {
         crate::vm::diag::write_diag_stderr(
             ctx.state,
             ctx.world,
@@ -211,9 +211,9 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         .is_some_and(|s| ctx.state.functions.contains(s))
         || ctx
             .builtins
-            .is_builtin(null_cmd.as_bytes(), ctx.state.policy.dialect);
+            .is_builtin(null_cmd.as_bytes(), ctx.state.options.dialect);
     let run_res: Result<ExitStatus, VmError> = if is_fn_or_builtin {
-        let dialect = ctx.state.policy.dialect;
+        let dialect = ctx.state.options.dialect;
         ctx.host
             .eval_bytes(ctx.state, ctx.world, dialect, null_cmd.as_bytes())
     } else if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
@@ -309,7 +309,7 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             cmd,
             b":" | b"true" | b"false" | b"type" | b"whence" | b"which"
         ))
-        || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        || !ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
         || !ctx.state.modules.is_builtin_enabled(cmd)
         || (!forced && ctx.state.disabled_builtins.contains(cmd))
     {
@@ -378,7 +378,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .eval_context
                     .iter()
                     .any(|c| c.as_bytes() == b"file");
-            if ctx.state.policy.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+            if ctx.state.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
                 crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
@@ -407,7 +407,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(n) = raw_levels
                 && n <= 0
             {
-                if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                if ctx.state.options.dialect == osh_core::DialectId::Bash {
                     let msg = format!("{n}: loop count out of range");
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -427,7 +427,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                 || (ctx.state.eval_context.len() == 1
                     && ctx.state.eval_context[0].as_bytes() == b"file");
             if !frames.iter().any(|f| !f.loop_stack.is_empty()) && at_top_level {
-                if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+                if ctx.state.options.dialect == osh_core::DialectId::Zsh {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
                         ctx.world,
@@ -437,8 +437,8 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.last_status = ExitStatus::FAILURE;
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
-                if ctx.state.policy.dialect == osh_core::DialectId::Bash
-                    && !ctx.state.extra_option("posix", false)
+                if ctx.state.options.dialect == osh_core::DialectId::Bash
+                    && !ctx.state.options.get(osh_core::OptId::BashPosix)
                 {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -468,7 +468,7 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
     world: &mut W,
     flow: crate::error::ControlFlow,
 ) -> Option<crate::error::ControlFlow> {
-    if state.policy.dialect != osh_core::DialectId::Bash
+    if state.options.dialect != osh_core::DialectId::Bash
         || !matches!(
             flow,
             crate::error::ControlFlow::Break(_) | crate::error::ControlFlow::Continue(_)
@@ -487,7 +487,7 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
     } else {
         "continue"
     };
-    if !state.extra_option("posix", false) {
+    if !state.options.get(osh_core::OptId::BashPosix) {
         crate::vm::diag::write_diag_stderr(
             state,
             world,

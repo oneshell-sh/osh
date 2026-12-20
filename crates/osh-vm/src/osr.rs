@@ -467,7 +467,7 @@ fn load_iterator(
         (Some(IterState::Repeat { remaining }), None) => (i64::try_from(*remaining), None),
         (Some(IterState::ForIn { items, idx }), Some(len_slot)) => {
             let needs_ascii = layout.slots.footprint.has_bytes_len
-                && state.hot_opt(osh_state::HotOptions::MULTIBYTE);
+                && state.options.get(osh_core::OptId::Multibyte);
             if needs_ascii && items.iter().any(|e| !e.as_bytes().is_ascii()) {
                 return false;
             }

@@ -55,7 +55,7 @@ impl EvalHost<MockWorld> for EvalRecorder {
         self.evals.push(source.to_vec());
         if let Some(ref vals) = self.reply_override {
             let sym = state.intern_str("reply");
-            let policy = state.policy.clone();
+            let policy = state.options;
             state.scopes.set_var(
                 sym,
                 Value::DenseArray(vals.clone()),
@@ -186,7 +186,7 @@ fn print_dash_p_expands_prompt_escapes() {
         .unwrap();
     world.set_hostname("devbox.local");
     state.current_source_file = Some(SmallBytes::from("init.zsh"));
-    let policy = state.policy.clone();
+    let policy = state.options;
     let u = state.intern_str("USER");
     let h = state.intern_str("HOME");
     state

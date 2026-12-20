@@ -47,7 +47,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let ParamOp::BadSubst(ref msg) = param.op {
         return Err(bad_subst_error(ctx.state, msg));
     }
-    if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+    if ctx.state.options.array_base() == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
         let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
         let suf = Segment {
             bytes: suffix,
@@ -68,11 +68,11 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let split_eligible = !assign_array_consumed_split
         && param
             .split_override
-            .unwrap_or(!in_double_quotes && ctx.state.policy.word_split_default);
+            .unwrap_or(!in_double_quotes && ctx.state.options.word_split_default());
     let glob_eligible = !in_double_quotes
         && param
             .glob_override
-            .unwrap_or(ctx.state.policy.glob_on_expansion);
+            .unwrap_or(ctx.state.options.glob_on_expansion());
 
     let mut eval = eval_param_value_full(
         ctx,
@@ -104,7 +104,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let concat_mode = match param.rc_expand_override {
         Some(true) => ConcatMode::Cartesian,
         Some(false) => ConcatMode::Splice,
-        None => ctx.state.policy.concat_mode,
+        None => ctx.state.options.concat_mode(),
     };
 
     match eval.val {
@@ -203,7 +203,7 @@ pub(crate) fn expand_param_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
 ) -> Result<SmallBytes, VmError> {
     let eval = eval_param_value_full(ctx, unit, param, true, false, false, false)?;
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && (eval.preserve_dquote_arr || keeps_elements_in_dquotes(unit, param))
     {
         return Ok(eval.val.to_scalar(b" "));
@@ -314,7 +314,7 @@ impl ParamEval<'_> {
             base_split_eligible,
             keep_word_quoting,
         } = self;
-        if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+        if ctx.state.options.array_base() == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
             let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
             let ev = eval_param_value_full(
                 ctx,
@@ -370,7 +370,8 @@ impl ParamEval<'_> {
         }
 
         if known.is_none()
-            && !(ctx.state.policy.dialect == DialectId::Bash && matches!(param.op, ParamOp::Length))
+            && !(ctx.state.options.dialect == DialectId::Bash
+                && matches!(param.op, ParamOp::Length))
             && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
         {
             return Ok(ParamEvalFull::plain(fast_val));
@@ -382,7 +383,7 @@ impl ParamEval<'_> {
         let is_slice = matches!(param.op, ParamOp::Slice { .. } | ParamOp::SliceText(_));
         // A slice and the flags see the elements; they are joined afterwards if the quotes demand it.
         // Bash applies any operator to each element of `${a[*]}` before joining.
-        let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
+        let is_zsh = ctx.state.options.dialect == DialectId::Zsh;
         let join_at_subscript = in_double_quotes
             && !is_slice
             && param.zsh_flags.is_none()
@@ -504,7 +505,7 @@ impl ParamEval<'_> {
                 && param.subscript.is_none()
                 && !skip_decay_for_meta
                 && matches!(param.target, ParamTarget::Named(_))
-                && ctx.state.policy.array_base == ArrayBase::ZeroBased
+                && ctx.state.options.array_base() == ArrayBase::ZeroBased
             {
                 val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, val);
             }
@@ -518,7 +519,7 @@ impl ParamEval<'_> {
                 | ParamOp::Transform(BashTransform::Assignment | BashTransform::Attributes)
         );
         if matches!(val, ParamVal::Unset)
-            && ctx.state.policy.dialect == DialectId::Bash
+            && ctx.state.options.dialect == DialectId::Bash
             && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
             && reads_elements
         {

@@ -126,11 +126,11 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let dialect = state.policy.dialect;
+    let dialect = state.options.dialect;
     let is_bash = dialect == DialectId::Bash;
     let assoc_noexpand = is_bash && state.get_bash_shopt("assoc_expand_once") == Some(true);
-    let typeset_to_unset = state.hot_opt(osh_state::HotOptions::TYPESET_TO_UNSET) || is_bash;
-    let typeset_silent = state.hot_opt(osh_state::HotOptions::TYPESET_SILENT);
+    let typeset_to_unset = state.options.get(osh_core::OptId::TypesetToUnset) || is_bash;
+    let typeset_silent = state.options.get(osh_core::OptId::TypesetSilent);
     let mut status = ExitStatus::SUCCESS;
 
     for arg in rest {
@@ -236,8 +236,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             super::nameref::report_invalid_ident(state, world, cmd_name, tb, name_b);
             if is_bash
                 && matches!(cmd_name, "readonly" | "export")
-                && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                    || state.extra_option("posix", false))
+                && (state.options.get(osh_core::OptId::PosixBuiltins)
+                    || state.options.get(osh_core::OptId::BashPosix))
             {
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
@@ -292,8 +292,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     super::nameref::report_invalid_ident(state, world, cmd_name, name_b, name_b);
                     if is_bash
                         && matches!(cmd_name, "readonly" | "export")
-                        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                            || state.extra_option("posix", false))
+                        && (state.options.get(osh_core::OptId::PosixBuiltins)
+                            || state.options.get(osh_core::OptId::BashPosix))
                     {
                         return Err(VmError::Exit(ExitStatus::FAILURE));
                     }
@@ -327,7 +327,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             && opts.remove_flags.is_empty()
             && opts.global_flag.is_none()
             && !typeset_silent
-            && state.policy.dialect != osh_core::DialectId::Bash
+            && state.options.dialect != osh_core::DialectId::Bash
             && matches!(cmd_name, "typeset" | "declare" | "local")
             && let Some(slot) = existing_in_target
         {
@@ -408,8 +408,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             );
             if is_bash
                 && matches!(cmd_name, "readonly" | "export")
-                && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                    || state.extra_option("posix", false))
+                && (state.options.get(osh_core::OptId::PosixBuiltins)
+                    || state.options.get(osh_core::OptId::BashPosix))
             {
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
@@ -503,7 +503,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             joined
                 .and_then(|text| attr.scalar(text, eval))
                 .map_err(|err| match err {
-                    VmError::Arith(msg) if state.policy.dialect != DialectId::Zsh => {
+                    VmError::Arith(msg) if state.options.dialect != DialectId::Zsh => {
                         VmError::Arith(format!("{cmd_name}: {msg}"))
                     }
                     err => err,
@@ -561,8 +561,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 if !st.is_success() {
                     if is_bash
                         && matches!(cmd_name, "readonly" | "export")
-                        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                            || state.extra_option("posix", false))
+                        && (state.options.get(osh_core::OptId::PosixBuiltins)
+                            || state.options.get(osh_core::OptId::BashPosix))
                     {
                         return Err(VmError::Exit(st));
                     }
@@ -629,8 +629,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             }
         } else {
             let already_exists = state.scopes.get(sym).is_some();
-            let is_global_explicit =
-                opts.global_flag == Some(true) && state.policy.dialect == osh_core::DialectId::Bash;
+            let is_global_explicit = opts.global_flag == Some(true)
+                && state.options.dialect == osh_core::DialectId::Bash;
             if is_bash
                 && let Some(st) = super::inherit::promote_own_tempenv_for_non_local(
                     cmd_name,
@@ -645,8 +645,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 if !st.is_success() {
                     if is_bash
                         && matches!(cmd_name, "readonly" | "export")
-                        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                            || state.extra_option("posix", false))
+                        && (state.options.get(osh_core::OptId::PosixBuiltins)
+                            || state.options.get(osh_core::OptId::BashPosix))
                     {
                         return Err(VmError::Exit(st));
                     }
@@ -658,7 +658,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             let effective_add = opts.add_flags | fmt_add;
             let mut skip_flag_update = false;
             if let Some(val) = initial_val {
-                let policy = state.policy.clone();
+                let policy = state.options;
                 let scope = if is_global_explicit {
                     AssignScope::Global
                 } else {
@@ -668,8 +668,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     report_var_state_err(state, world, cmd_name, &err);
                     if is_bash
                         && matches!(cmd_name, "readonly" | "export")
-                        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                            || state.extra_option("posix", false))
+                        && (state.options.get(osh_core::OptId::PosixBuiltins)
+                            || state.options.get(osh_core::OptId::BashPosix))
                     {
                         return Err(VmError::Exit(ExitStatus::FAILURE));
                     }
@@ -689,14 +689,14 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 } else if opts.add_flags.contains(VarFlags::FLOAT) {
                     Some(Value::Float(0.0))
                 } else if opts.add_flags.contains(VarFlags::READONLY)
-                    && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+                    && state.options.get(osh_core::OptId::PosixBuiltins)
                 {
                     None
                 } else {
                     Some(Value::Scalar(SmallBytes::empty()))
                 };
                 if let Some(v) = default_val {
-                    let policy = state.policy.clone();
+                    let policy = state.options;
                     let _ = state.scopes.set_var(sym, v, AssignScope::Global, &policy);
                 } else {
                     let mut slot =

@@ -373,7 +373,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
     let s_blk = u.alloc_stmt(
         Stmt::Block {
             body: s_sub,
-            scope: BlockScopeKind::Lexical,
+            scope: BlockScopeKind::Shared,
             redirs: smallvec![],
         },
         sp(4, 24),

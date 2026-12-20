@@ -309,7 +309,7 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
 
     // Magic, version, schema hash, and wire_bundle_len header field sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
-    assert_eq!(BYTECODE_CACHE_VERSION, 7);
+    assert_eq!(BYTECODE_CACHE_VERSION, 8);
     assert_ne!(BYTECODE_SCHEMA_HASH, 0);
     assert_eq!(&encoded[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     let wire_len = u64::from_le_bytes(encoded[72..80].try_into().unwrap()) as usize;
@@ -484,7 +484,7 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
             // Mutate a probe variable to verify whether execution shared the parent ShellState
             // (in-process zero-fork) vs an isolated logical subshell fork.
             let probe = state.intern_str("__zstat_probe");
-            let pol = state.policy.clone();
+            let pol = state.options;
             let val = osh_state::Value::Scalar(SmallBytes::from(self.calls.len().to_string()));
             let _ = state
                 .scopes

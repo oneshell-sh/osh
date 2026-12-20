@@ -16,7 +16,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         return builtin_hash_bash(args, state, world);
     }
     let mut dir_mode = false;
@@ -53,7 +53,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     }
 
     if pattern_mode {
-        let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+        let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
         let mut status = ExitStatus::SUCCESS;
         for pat_arg in rest {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), opts);
@@ -72,7 +72,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
         if let Some(eq) = b.iter().position(|&c| c == b'=') {
             let key = &b[..eq];
             let val = &b[eq + 1..];
-            if !dir_mode && state.extra_option("restricted", false) && val.contains(&b'/') {
+            if !dir_mode && state.options.get(osh_core::OptId::Restricted) && val.contains(&b'/') {
                 write_builtin_stderr(
                     state,
                     world,
@@ -262,7 +262,7 @@ fn builtin_hash_bash<W: OsWorld>(
                 status = ExitStatus::FAILURE;
             }
         } else if let Some(ref p) = custom_path {
-            if state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+            if state.options.get(osh_core::OptId::Restricted) {
                 if p.as_bytes().contains(&b'/') {
                     write_builtin_stderr(
                         state,
@@ -404,7 +404,7 @@ pub(crate) fn builtin_unhash<W: OsWorld>(
         }
     }
 
-    let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+    let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
 
     for arg in fp.rest() {
         let raw = arg.as_bytes();

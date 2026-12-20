@@ -92,7 +92,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                 let new_cur = current.saturating_sub(s).max(1);
                 set_comp_array(state, b"words", sliced);
                 let cur_sym = state.intern(b"CURRENT");
-                let policy = Arc::clone(&state.policy);
+                let policy = state.options;
                 let _ = state.scopes.set_var(
                     cur_sym,
                     Value::Integer(new_cur as i64),
@@ -179,7 +179,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                 assoc.insert(k, joined);
             }
             let sym = state.intern(opt_args_var.as_bytes());
-            let policy = Arc::clone(&state.policy);
+            let policy = state.options;
             let _ = state.scopes.set_var(
                 sym,
                 Value::AssocArray(Arc::new(assoc)),
@@ -223,7 +223,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                     .and_then(|st| st.normarg_idx)
                     .map_or(-1i64, |i| i as i64);
                 let sym = state.intern(var.as_bytes());
-                let policy = Arc::clone(&state.policy);
+                let policy = state.options;
                 let _ =
                     state
                         .scopes

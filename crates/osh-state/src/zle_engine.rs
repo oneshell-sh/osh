@@ -48,7 +48,7 @@ impl ShellState {
     /// Writes a line split at the cursor to `$BUFFER`, `$LBUFFER`, `$RBUFFER`, and `$CURSOR`.
     pub fn publish_zle_line(&mut self, lbuffer: &str, rbuffer: &str) {
         let vars = ZleLineVars::new(lbuffer, rbuffer);
-        let policy = Arc::clone(&self.policy);
+        let policy = self.options;
         for (name, val) in [
             (b"LBUFFER".as_slice(), Value::Scalar(lbuffer.into())),
             (b"RBUFFER".as_slice(), Value::Scalar(rbuffer.into())),

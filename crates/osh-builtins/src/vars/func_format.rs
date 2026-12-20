@@ -94,7 +94,7 @@ pub(crate) fn format_function_entry(
     state: &ShellState,
     out: &mut Vec<u8>,
 ) {
-    if state.policy.dialect != DialectId::Zsh {
+    if state.options.dialect != DialectId::Zsh {
         if let Ok(hir) = entry.try_hir() {
             let text = format_bash_function(name, hir, entry.root, &state.interner);
             if is_bash_assignment_func_name(name) && !text.starts_with(b"function ") {

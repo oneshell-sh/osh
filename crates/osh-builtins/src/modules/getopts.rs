@@ -22,7 +22,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let args = if state.policy.dialect == DialectId::Bash {
+    let args = if state.options.dialect == DialectId::Bash {
         let mut fp = FlagParser::new(args);
         if let Some((_, c)) = fp.next_flag() {
             return Ok(fp.bad_option(state, world, "getopts", c));
@@ -32,7 +32,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         args
     };
     if args.len() < 2 {
-        if state.policy.dialect == DialectId::Zsh {
+        if state.options.dialect == DialectId::Zsh {
             write_builtin_stderr(state, world, "getopts", "not enough arguments");
             return Ok(ExitStatus::FAILURE);
         }
@@ -58,10 +58,10 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         .filter(|&n| n >= 1)
         .map_or(1, |n| n as usize);
 
-    let posix_builtins =
-        state.policy.dialect != DialectId::Zsh || state.extra_option("posixbuiltins", false);
+    let posix_builtins = state.options.dialect != DialectId::Zsh
+        || state.options.get(osh_core::OptId::PosixBuiltins);
     let opterr_enabled = get_var_scalar(state, b"OPTERR").is_none_or(|s| s.as_bytes() != b"0");
-    let policy = state.policy.clone();
+    let policy = state.options;
     let optind_sym = state.intern_str("OPTIND");
     let optarg_sym = state.intern_str("OPTARG");
     let mut char_off = read_getopts_offset(state, optind_sym, optind);
@@ -94,7 +94,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    let allow_plus = state.policy.dialect == DialectId::Zsh;
+    let allow_plus = state.options.dialect == DialectId::Zsh;
     let is_opt_word = arg_b.len() >= 2 && (arg_b[0] == b'-' || (allow_plus && arg_b[0] == b'+'));
     if !is_opt_word {
         set_optind(state, optind_sym, optind as i64)?;
@@ -117,7 +117,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
         if !silent {
             unset_getopts_optarg(state, optarg_sym);
-            if state.policy.dialect == DialectId::Zsh {
+            if state.options.dialect == DialectId::Zsh {
                 write_shell_stderr(
                     state,
                     world,
@@ -195,7 +195,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
             return Ok(st);
         }
         unset_getopts_optarg(state, optarg_sym);
-        if state.policy.dialect == DialectId::Zsh {
+        if state.options.dialect == DialectId::Zsh {
             write_shell_stderr(
                 state,
                 world,
@@ -221,10 +221,10 @@ fn store_getopts_var<W: OsWorld>(
     world: &mut W,
     var_name: &[u8],
     val: SmallBytes,
-    policy: &std::sync::Arc<osh_core::SemanticsPolicy>,
+    policy: &osh_core::ShellOptions,
 ) -> Result<Option<ExitStatus>, VmError> {
     if !is_valid_ident(var_name) {
-        if state.policy.dialect == DialectId::Zsh {
+        if state.options.dialect == DialectId::Zsh {
             write_builtin_stderr(state, world, "getopts", "invalid identifier");
         } else {
             write_builtin_stderr(
@@ -240,7 +240,7 @@ fn store_getopts_var<W: OsWorld>(
         return Ok(Some(ExitStatus::FAILURE));
     }
     let var_sym = state.intern(var_name);
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && let Ok((_, None, true, _)) = state
             .scopes
             .resolve_nameref_for_declare(var_sym, false, false)
@@ -262,7 +262,7 @@ fn store_getopts_var<W: OsWorld>(
             .scopes
             .set_var(var_sym, Value::Scalar(val), AssignScope::Default, policy)
     {
-        if state.policy.dialect == DialectId::Bash {
+        if state.options.dialect == DialectId::Bash {
             write_shell_stderr(state, world, &state.describe_error(&err));
             return Ok(Some(ExitStatus::FAILURE));
         }
@@ -276,14 +276,14 @@ fn set_getopts_optarg<W: OsWorld>(
     world: &mut W,
     optarg_sym: osh_core::Symbol,
     val: SmallBytes,
-    policy: &std::sync::Arc<osh_core::SemanticsPolicy>,
+    policy: &osh_core::ShellOptions,
 ) -> Result<(), VmError> {
     if let Err(err) =
         state
             .scopes
             .set_var(optarg_sym, Value::Scalar(val), AssignScope::Default, policy)
     {
-        if state.policy.dialect == DialectId::Bash {
+        if state.options.dialect == DialectId::Bash {
             write_shell_stderr(state, world, &state.describe_error(&err));
             return Ok(());
         }
@@ -293,7 +293,7 @@ fn set_getopts_optarg<W: OsWorld>(
 }
 
 fn unset_getopts_optarg(state: &mut ShellState, optarg_sym: osh_core::Symbol) {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         for frame in state.scopes.frames.iter_mut().rev() {
             if let Some(idx) = frame.find_slot(optarg_sym)
                 && let osh_state::ScopeCell::Slot(slot) = &mut frame.slots[idx]
@@ -341,7 +341,7 @@ fn set_optind(
     optind_sym: osh_core::Symbol,
     val: i64,
 ) -> Result<(), VmError> {
-    let policy = state.policy.clone();
+    let policy = state.options;
     state.scopes.set_var(
         optind_sym,
         Value::Integer(val),

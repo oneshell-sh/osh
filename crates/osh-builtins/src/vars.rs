@@ -73,7 +73,7 @@ pub(crate) fn builtin_local<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect == DialectId::Bash && !is_in_function(state) {
+    if state.options.dialect == DialectId::Bash && !is_in_function(state) {
         write_builtin_stderr(state, world, "local", "can only be used in a function");
         return Ok(ExitStatus::FAILURE);
     }
@@ -163,10 +163,10 @@ fn run_typeset<W: OsWorld>(
             break;
         };
         let adding = !is_plus;
-        if state.policy.dialect != DialectId::Zsh && !bash_options_of(cmd_name).contains(&c) {
+        if state.options.dialect != DialectId::Zsh && !bash_options_of(cmd_name).contains(&c) {
             return Ok(fp.bad_option(state, world, cmd_name, c));
         }
-        if state.policy.dialect == DialectId::Bash
+        if state.options.dialect == DialectId::Bash
             && matches!(
                 c,
                 b'a' | b'A' | b'c' | b'g' | b'i' | b'I' | b'l' | b'u' | b'n'
@@ -182,12 +182,12 @@ fn run_typeset<W: OsWorld>(
                 opts.global_flag = Some(adding);
                 opts.has_attr_flags = true;
             }
-            b'x' if opts.functions && state.policy.dialect == DialectId::Zsh => {
+            b'x' if opts.functions && state.options.dialect == DialectId::Zsh => {
                 if let Some(n) = fp.take_opt_num(0, 1024) {
                     opts.func_tab_spaces = Some(n as usize);
                 }
             }
-            b'l' | b'u' | b'c' if state.policy.dialect == DialectId::Bash => {
+            b'l' | b'u' | b'c' if state.options.dialect == DialectId::Bash => {
                 set_case_flag(&mut opts, c, adding);
                 opts.has_attr_flags = true;
             }
@@ -216,7 +216,7 @@ fn run_typeset<W: OsWorld>(
                     opts.int_base = Some(base as u8);
                 }
             }
-            b'F' if state.policy.dialect != DialectId::Zsh => {
+            b'F' if state.options.dialect != DialectId::Zsh => {
                 opts.functions = true;
                 opts.functions_names_only = true;
             }
@@ -250,15 +250,15 @@ fn run_typeset<W: OsWorld>(
             b'T' if opts.functions => opts.func_trace_local = Some(adding),
             b'T' if adding => opts.tied = true,
             b'T' => opts.untie_error = true,
-            b'n' if cmd_name == "export" && state.policy.dialect == DialectId::Bash => {
+            b'n' if cmd_name == "export" && state.options.dialect == DialectId::Bash => {
                 opts.unexport = adding;
                 if adding {
                     opts.add_flags.remove(VarFlags::EXPORT);
                     opts.remove_flags |= VarFlags::EXPORT;
                 }
             }
-            b'n' if cmd_name == "readonly" && state.policy.dialect == DialectId::Bash => {}
-            b'n' if state.policy.dialect == DialectId::Bash => {
+            b'n' if cmd_name == "readonly" && state.options.dialect == DialectId::Bash => {}
+            b'n' if state.options.dialect == DialectId::Bash => {
                 opts.nameref = adding;
                 opts.remove_nameref = !adding;
             }
@@ -280,7 +280,7 @@ fn run_typeset<W: OsWorld>(
                     opts.unexport = true;
                 }
             }
-            b'I' if state.policy.dialect == DialectId::Bash => opts.inherit = adding,
+            b'I' if state.options.dialect == DialectId::Bash => opts.inherit = adding,
             b'm' => {
                 opts.pattern_mode = true;
                 if !adding {
@@ -321,7 +321,7 @@ fn run_typeset<W: OsWorld>(
     let rest = fp.rest();
     let local_dash_filtered: Vec<SmallBytes>;
     let rest = if cmd_name == "local"
-        && state.policy.dialect == DialectId::Bash
+        && state.options.dialect == DialectId::Bash
         && rest.iter().any(|a| a.as_bytes() == b"-")
     {
         if !state.enable_bash_local_options() {
@@ -341,7 +341,7 @@ fn run_typeset<W: OsWorld>(
         rest
     };
     if opts.functions {
-        if state.policy.dialect == DialectId::Bash
+        if state.options.dialect == DialectId::Bash
             && let Some((adding, bad_c)) = var_only_flag
         {
             write_builtin_stderr(
@@ -388,7 +388,7 @@ fn run_typeset<W: OsWorld>(
         if cmd_name == "export" {
             return export_bash_functions(rest, opts.unexport, opts.print_mode, state, world);
         }
-        if state.policy.dialect != DialectId::Zsh {
+        if state.options.dialect != DialectId::Zsh {
             return list_bash_functions(cmd_name, rest, &opts, state, world);
         }
         return list_functions(
@@ -427,7 +427,7 @@ fn run_typeset<W: OsWorld>(
         };
         return print_vars_with_mode(state, world, opts.add_flags, Some(&pats), "typeset ", mode);
     }
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         if rest.is_empty() {
             let selection = Selection::from_options(cmd_name, &opts, state);
             return if selection.is_everything() && !opts.print_mode {
@@ -442,7 +442,7 @@ fn run_typeset<W: OsWorld>(
     }
     if rest.is_empty() {
         if cmd_name == "export" || cmd_name == "readonly" {
-            let posix = state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
+            let posix = state.options.get(osh_core::OptId::PosixBuiltins);
             let req = if cmd_name == "export" {
                 VarFlags::EXPORT
             } else {
@@ -479,9 +479,9 @@ fn run_typeset<W: OsWorld>(
         };
         return print_vars_with_mode(state, world, opts.add_flags, None, "typeset ", mode);
     }
-    if opts.print_mode && state.policy.dialect == DialectId::Zsh {
+    if opts.print_mode && state.options.dialect == DialectId::Zsh {
         if (cmd_name == "export" || cmd_name == "readonly")
-            && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            && state.options.get(osh_core::OptId::PosixBuiltins)
         {
             return apply_typeset_args(cmd_name, rest, &opts, make_local, state, world, host);
         }
@@ -524,12 +524,12 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         None => {
             !opts.force_local
                 && (cmd_name == "export"
-                    || (state.policy.dialect == DialectId::Bash && cmd_name == "readonly")
+                    || (state.options.dialect == DialectId::Bash && cmd_name == "readonly")
                     || (opts.add_flags.contains(VarFlags::EXPORT)
-                        && state.policy.dialect != DialectId::Bash
-                        && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
+                        && state.options.dialect != DialectId::Bash
+                        && state.options.get(osh_core::OptId::GlobalExport))
                     || (cmd_name == "readonly"
-                        && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)))
+                        && state.options.get(osh_core::OptId::PosixBuiltins)))
         }
     }
 }

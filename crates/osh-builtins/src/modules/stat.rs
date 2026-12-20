@@ -114,7 +114,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
             map.insert(SmallBytes::from(field), SmallBytes::from(val));
         }
         let sym = state.intern(hash_name.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         state.scopes.set_var(
             sym,
             Value::AssocArray(Arc::new(map)),
@@ -183,7 +183,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         } else {
             Value::DenseArray(arr_out)
         };
-        let policy = state.policy.clone();
+        let policy = state.options;
         state
             .scopes
             .set_var(sym, value, AssignScope::Default, &policy)?;

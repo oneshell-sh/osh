@@ -118,7 +118,7 @@ pub(crate) fn is_unshadowed_builtin_cmd(state: &ShellState) -> bool {
 /// Returns `true` when the Zsh `-` precommand modifier is active and unshadowed.
 #[inline]
 pub(crate) fn is_unshadowed_dash_precommand(state: &ShellState) -> bool {
-    state.policy.dialect == DialectId::Zsh
+    state.options.dialect == DialectId::Zsh
         && !state.disabled_builtins.contains(b"-".as_slice())
         && state
             .interner
@@ -264,9 +264,9 @@ pub(crate) fn define_function_from_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
     body: &[u8],
 ) {
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     if let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) {
-        let opts = ctx.state.syntax;
+        let opts = ctx.state.syntax_view();
         let interner = Arc::make_mut(&mut ctx.state.interner);
         if let Err(error) = (parser.commands)(interner, &opts, body) {
             for message in [error.as_str(), "invalid function definition"] {
@@ -321,7 +321,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
     val: &Value,
 ) -> bool {
     let is_euid = name == b"EUID";
-    if state.policy.dialect != DialectId::Zsh || (name != b"UID" && !is_euid) {
+    if state.options.dialect != DialectId::Zsh || (name != b"UID" && !is_euid) {
         return true;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -400,8 +400,8 @@ pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
     sym: Symbol,
     kind_label: &str,
 ) {
-    let warn_nested_opt = state.hot_opt(osh_state::HotOptions::WARN_NESTED_VAR);
-    let warn_global = state.hot_opt(osh_state::HotOptions::WARN_CREATE_GLOBAL);
+    let warn_nested_opt = state.options.get(osh_core::OptId::WarnNestedVar);
+    let warn_global = state.options.get(osh_core::OptId::WarnCreateGlobal);
     if !warn_nested_opt && !warn_global && !state.functions.has_warn_nested() {
         return;
     }
@@ -500,8 +500,8 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     val: &mut Value,
 ) {
     if name != b"IFS"
-        || state.policy.dialect != DialectId::Zsh
-        || !state.hot_opt(osh_state::HotOptions::MULTIBYTE)
+        || state.options.dialect != DialectId::Zsh
+        || !state.options.get(osh_core::OptId::Multibyte)
     {
         return;
     }
@@ -537,7 +537,7 @@ mod ifs_tests {
 
     fn set_locale(state: &mut ShellState, name: &str, val: &str) {
         let sym = state.intern_str(name);
-        let policy = state.policy.clone();
+        let policy = state.options;
         state
             .scopes
             .set_var(

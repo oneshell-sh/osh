@@ -405,7 +405,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
     host: &mut dyn EvalHost<W>,
     group: &CachedLazyFuncGroup,
 ) -> Result<ExitStatus, VmError> {
-    if state.no_exec || has_debug_trap(state) {
+    if state.options.no_exec() || has_debug_trap(state) {
         let unit = group
             .archive
             .try_get()
@@ -418,7 +418,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
         .eval_context
         .last()
         .is_some_and(|tok| tok.as_bytes() == b"eval")
-        && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
+        && !state.options.get(osh_core::OptId::EvalLineno);
     let preserve_root_lineno = in_eval_no_lineno
         || state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
             state
@@ -432,7 +432,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
         if !preserve_root_lineno && item.source_line != u32::MAX {
             state.current_lineno = item.source_line;
         }
-        let dialect = item.sticky_emulation.unwrap_or(state.policy.dialect);
+        let dialect = item.sticky_emulation.unwrap_or(state.options.dialect);
         let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
         let (src_file, src_line) = if has_source {
             (state.current_source_file.clone(), state.current_lineno)
@@ -512,8 +512,6 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
             Op::Nop
             | Op::SetStatus(_)
             | Op::PopRedirs
-            | Op::PushLexicalScope
-            | Op::PopLexicalScope
             | Op::RecordSinglePipeStatus
             | Op::NegateStatus
             | Op::SuppressErrEnter

@@ -39,7 +39,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut candidates: Vec<JobId> = Vec::new();
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     if args.is_empty() {
         candidates.extend(state.jobs.iter().map(|(&id, _)| id));
     } else {
@@ -213,7 +213,7 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     world: &mut W,
     pid: Pid,
 ) {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return;
     }
     let Some((name_sym, pid_sym, rfd, wfd)) = state.jobs.take_bash_coproc_by_pid(pid) else {

@@ -16,7 +16,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         return builtin_bash_trap(args, state, world);
     }
     if args.is_empty() || (args.len() == 1 && args[0].as_bytes() == b"-p") {
@@ -35,7 +35,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
                 }
             }
             out.push(b' ');
-            out.extend_from_slice(format_trigger(trigger, state.policy.dialect).as_bytes());
+            out.extend_from_slice(format_trigger(trigger, state.options.dialect).as_bytes());
             out.push(b'\n');
         }
         if let Some(ref func_exit) = state.func_exit_trap {
@@ -85,7 +85,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         (Some(args[0].as_bytes()), &args[1..])
     };
 
-    let posix_traps = state.hot_opt(osh_state::HotOptions::POSIX_TRAPS);
+    let posix_traps = state.options.get(osh_core::OptId::PosixTraps);
     let in_fn = state.in_function();
 
     for sig_arg in sig_args {
@@ -97,7 +97,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         if trigger == TrapTrigger::Exit && in_fn && !posix_traps {
             state.func_exit_trap = action_opt.map(|code| osh_state::FuncExitTrap::Cmd {
                 source: SmallBytes::from_slice(code),
-                dialect: state.policy.dialect,
+                dialect: state.options.dialect,
             });
             continue;
         }
@@ -113,7 +113,7 @@ pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
     world: &W,
 ) {
     if state.interactive
-        || state.policy.dialect == DialectId::Zsh
+        || state.options.dialect == DialectId::Zsh
         || state.traps.is_startup_probed(sig)
     {
         return;
@@ -126,7 +126,7 @@ pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
 
 /// Lazily probes signals `1..=31` when listing traps in non-interactive POSIX/Bash shells.
 pub(crate) fn probe_all_startup_signals_ignored<W: OsWorld>(state: &mut ShellState, world: &W) {
-    if state.interactive || state.policy.dialect == DialectId::Zsh {
+    if state.interactive || state.options.dialect == DialectId::Zsh {
         return;
     }
     for s in 1..=31 {
@@ -150,7 +150,7 @@ pub(crate) fn install_trap<W: OsWorld>(
     if let TrapTrigger::Signal(sig) = trigger {
         state.remove_trap_fn(sig);
     } else {
-        let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.policy.dialect));
+        let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.options.dialect));
         if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {
             state.functions_mut().remove(sym);
             state.unrecord_trap_fn(sym);
@@ -170,7 +170,7 @@ pub(crate) fn install_trap<W: OsWorld>(
                 trigger,
                 TrapAction::Run {
                     source: SmallBytes::from_slice(code),
-                    dialect: state.policy.dialect,
+                    dialect: state.options.dialect,
                 },
             );
             SigDisp::Catch

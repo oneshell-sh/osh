@@ -116,7 +116,7 @@ fn apply_bash_assoc_init<W: OsWorld, B: BuiltinDispatcher<W>>(
             sym,
             Value::AssocArray(Arc::default()),
             target_scope,
-            &ctx.state.policy,
+            &ctx.state.options,
         )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
 
@@ -149,7 +149,7 @@ fn apply_bash_assoc_init<W: OsWorld, B: BuiltinDispatcher<W>>(
             sym,
             Value::AssocArray(Arc::new(map)),
             target_scope,
-            &ctx.state.policy,
+            &ctx.state.options,
         )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(if aborted {
@@ -196,7 +196,7 @@ fn apply_bash_indexed_init<W: OsWorld, B: BuiltinDispatcher<W>>(
             sym,
             Value::SparseArray(Box::default()),
             target_scope,
-            &ctx.state.policy,
+            &ctx.state.options,
         )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
 
@@ -302,7 +302,7 @@ fn apply_bash_indexed_init<W: OsWorld, B: BuiltinDispatcher<W>>(
             sym,
             Value::SparseArray(Box::new(map)),
             target_scope,
-            &ctx.state.policy,
+            &ctx.state.options,
         )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if let Some(msg) = fatal_bad_sub {

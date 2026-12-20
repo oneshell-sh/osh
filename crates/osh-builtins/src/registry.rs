@@ -450,9 +450,9 @@ pub(crate) fn dispatch_builtin<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    match lookup_builtin::<W>(name, state.policy.dialect) {
+    match lookup_builtin::<W>(name, state.options.dialect) {
         Some(handler) => handler(args, state, world, host),
-        None if state.policy.dialect == DialectId::Bash && world.has_loaded_builtin(name) => {
+        None if state.options.dialect == DialectId::Bash && world.has_loaded_builtin(name) => {
             crate::bash_enable::run_loaded_builtin(name, args, state, world)
         }
         None => Err(VmError::Runtime(format!(

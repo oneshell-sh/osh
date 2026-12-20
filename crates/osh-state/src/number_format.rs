@@ -1,6 +1,6 @@
 //! How a variable shows the number it holds, kept in the upper bits of [`VarFlags`].
 
-use osh_core::{Interner, NulFreeBytes, SemanticsPolicy, SmallBytes, Symbol};
+use osh_core::{Interner, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 
 use crate::scope::{GLOBAL_FRAME_IDX, ScopeCell, ScopeStack, StateError, VarSlot};
@@ -73,7 +73,7 @@ impl ScopeStack {
         name: Symbol,
         value: Value,
         format: VarFlags,
-        _policy: &SemanticsPolicy,
+        allexport: bool,
     ) -> Result<(), StateError> {
         let (name, frame, existing) = self.locate_assign_target(name, AssignScope::Default)?;
         let mut flags = format;
@@ -84,7 +84,7 @@ impl ScopeStack {
         if frame > GLOBAL_FRAME_IDX {
             flags |= VarFlags::LOCAL;
         }
-        if self.allexport {
+        if allexport {
             flags |= VarFlags::EXPORT;
         }
         if let Some(ScopeCell::Slot(old)) = existing.map(|idx| &self.frames[frame].slots[idx]) {
@@ -98,7 +98,7 @@ impl ScopeStack {
     }
 
     /// Gives an integer without a base the one that its new value was written in.
-    pub fn adopt_int_base(&mut self, name: Symbol, base: u8, _policy: &SemanticsPolicy) {
+    pub fn adopt_int_base(&mut self, name: Symbol, base: u8) {
         let target = self.locate_assign_target(name, AssignScope::Default);
         let Ok((_, frame, Some(idx))) = target else {
             return;

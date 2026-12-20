@@ -24,7 +24,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     let ParamTarget::Named(sym) = param.target else {
         return Ok(None);
     };
-    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+    if ctx.state.options.dialect == osh_core::DialectId::Bash
         && matches!(
             ctx.state.interner.try_resolve(sym),
             Some(b"BASHOPTS" | b"SHELLOPTS")
@@ -36,7 +36,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(Some(s)) => s,
         Ok(None) => return Ok(None),
         Err(osh_state::StateError::NamerefCycle { .. })
-            if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+            if ctx.state.options.dialect == osh_core::DialectId::Bash =>
         {
             return Ok(None);
         }
@@ -46,7 +46,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !is_array && slot.flags.intersects(FORMAT_FLAGS) {
         return Ok(None);
     }
-    if is_array && ctx.state.policy.array_base == osh_core::ArrayBase::ZeroBased {
+    if is_array && ctx.state.options.array_base() == osh_core::ArrayBase::ZeroBased {
         // The name stands for one element.
         return Ok(None);
     }

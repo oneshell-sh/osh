@@ -7,9 +7,7 @@ use osh_jit::osr::inline_args::unquoted_args_allow_osr;
 use osh_jit::osr::int_text::parse_canonical_decimal;
 use osh_jit::osr::layout::SlotLayout;
 use osh_jit::osr::plan::{AssocVar, BytesVar, IntVar, JUSTIFY_FLAGS};
-use osh_state::{
-    HotOptions, ScopeCell, ScopeStack, ShellState, TrapTrigger, Value, VarFlags, VarSlot,
-};
+use osh_state::{OptId, ScopeCell, ScopeStack, ShellState, TrapTrigger, Value, VarFlags, VarSlot};
 use smallvec::SmallVec;
 
 use crate::arith::stored_int;
@@ -62,12 +60,14 @@ pub(super) fn parse_funcnest_slot(slot: &VarSlot, max_call_depth: u32) -> usize 
 
 /// Returns `false` when an option or trap observes single commands.
 pub(super) fn settings_allow_native(state: &ShellState) -> bool {
-    let observed = HotOptions::XTRACE
-        | HotOptions::ERR_EXIT
-        | HotOptions::ERR_RETURN
-        | HotOptions::WARN_NESTED_VAR
-        | HotOptions::WARN_CREATE_GLOBAL;
-    !state.hot_opt_any(observed)
+    const OBSERVED: osh_core::OptionBits = osh_core::OptionBits::of(&[
+        OptId::Xtrace,
+        OptId::ErrExit,
+        OptId::ErrReturn,
+        OptId::WarnNestedVar,
+        OptId::WarnCreateGlobal,
+    ]);
+    !state.options.any_mask(OBSERVED)
         && [TrapTrigger::Debug, TrapTrigger::Err, TrapTrigger::Zerr]
             .into_iter()
             .all(|trigger| state.traps.get(trigger).is_none())
@@ -90,9 +90,9 @@ pub(super) fn state_allows_layout(state: &ShellState, layout: &SlotLayout, argc:
         || footprint.has_local_decl
         || footprint.array_vars.iter().any(|a| a.written);
     (layout.match_pat_raws.is_empty() || state.disabled_patterns.is_empty())
-        && !(footprint.has_array_index_get && state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT))
-        && !(state.policy.nounset && reads_may_fail)
-        && !(state.scopes.allexport && writes_export)
+        && !(footprint.has_array_index_get && state.options.get(OptId::KshZeroSubscript))
+        && !(state.options.nounset() && reads_may_fail)
+        && !(state.options.allexport() && writes_export)
         && unquoted_args_allow_osr(footprint.unquoted_args, state)
         && !footprint
             .checked_builtins
@@ -178,7 +178,7 @@ impl NativeFrame {
                 let text = Value::Scalar(std::mem::take(&mut self.bytes_vars[var.init_bytes_idx]));
                 state
                     .scopes
-                    .set_var(sym, text, AssignScope::Default, &state.policy)?;
+                    .set_var(sym, text, AssignScope::Default, &state.options)?;
             }
         }
         Ok(())
@@ -369,7 +369,7 @@ pub(super) fn cache_global_slot(
             missing_ok: false,
             direct_store_ok: allow_direct
                 && loc.0 == 0
-                && !state.scopes.allexport
+                && !state.options.allexport()
                 && slot.tied_peer.is_none()
                 && !slot.flags.intersects(reject_flags),
         }),
@@ -489,7 +489,7 @@ pub(super) fn store_int_direct(
     var: &IntVar,
     val: i64,
 ) -> bool {
-    let posix_ids = state.syntax.posix_identifiers;
+    let posix_ids = state.options.get(osh_core::OptId::PosixIdentifiers);
     let Some(slot) = get_slot_mut(&mut state.scopes, loc) else {
         return false;
     };

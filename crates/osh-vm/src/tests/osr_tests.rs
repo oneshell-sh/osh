@@ -217,7 +217,7 @@ fn get_val(state: &ShellState, name: &str) -> Option<Value> {
 
 fn set_val(state: &mut ShellState, name: &str, val: Value) -> Symbol {
     let sym = state.intern_str(name);
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym, val, AssignScope::Default, &policy)
@@ -234,8 +234,14 @@ fn run_diff(
         ShellState::new(DialectId::Zsh, false),
         ShellState::new(DialectId::Zsh, false),
     );
-    std::sync::Arc::make_mut(&mut s_jit.policy).array_base = base;
-    std::sync::Arc::make_mut(&mut s_t1.policy).array_base = base;
+    s_jit.options.set(
+        osh_core::OptId::KshArrays,
+        base == osh_core::ArrayBase::ZeroBased,
+    );
+    s_t1.options.set(
+        osh_core::OptId::KshArrays,
+        base == osh_core::ArrayBase::ZeroBased,
+    );
 
     let (u_jit, u_t1) = (build(&mut s_jit), build(&mut s_t1));
     let (mut w1, mut w2) = (MockWorld::new(), MockWorld::new());

@@ -272,7 +272,7 @@ fn zpty_spawn_handshake_and_fork_failures_clean_up_fds_and_reap_child() {
 fn readonly_shell_variables_cannot_break_zpty() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym = state.intern_str("__osh_zpty_table");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(

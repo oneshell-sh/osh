@@ -1,6 +1,6 @@
 //! Zsh `typeset -T` tied scalar/array declarations and special tied parameter rules.
 
-use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -25,7 +25,7 @@ pub(super) const SPECIAL_TIED_PAIRS: &[(&[u8], &[u8])] = &[
 /// Looks up whether `name` is one side of a built-in special tied pair, which only Zsh has.
 /// Returns `(peer_name, is_scalar)`.
 pub(super) fn special_tied_peer(state: &ShellState, name: &[u8]) -> Option<(&'static [u8], bool)> {
-    if state.policy.dialect != DialectId::Zsh {
+    if !state.options.supports_tied_vars() {
         return None;
     }
     for &(scalar, array) in SPECIAL_TIED_PAIRS {
@@ -54,10 +54,10 @@ pub(super) fn is_hidden_special(state: &ShellState, name: &[u8]) -> bool {
 /// (`--dialect posix` or `--emulate sh` before entering a function with `emulate -L sh`),
 /// where Zsh does not tie special scalar parameters like `PATH` to lowercase array peers.
 pub(super) fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
-    state.policy.dialect == osh_core::DialectId::Posix
-        || (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-            && state.policy.word_split_default
-            && !state.policy.local_options
+    state.options.dialect == osh_core::DialectId::Posix
+        || (state.options.get(osh_core::OptId::PosixBuiltins)
+            && state.options.word_split_default()
+            && !state.options.local_options()
             && !is_in_function(state))
 }
 
@@ -265,7 +265,7 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         } else {
             AssignScope::Global
         };
-        let policy = state.policy.clone();
+        let policy = state.options;
         state.scopes.set_var(
             scalar_sym,
             Value::Scalar(SmallBytes::from_slice(val)),
@@ -291,7 +291,7 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
             } else {
                 AssignScope::Global
             };
-            let policy = state.policy.clone();
+            let policy = state.options;
             state.scopes.set_var(scalar_sym, existing, scope, &policy)?;
         }
     }
