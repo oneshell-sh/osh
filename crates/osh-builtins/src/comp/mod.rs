@@ -486,7 +486,7 @@ fn seed_completion_params(
     save_and_set(state, b"ISUFFIX", Value::Scalar(analysis.isuffix.clone()));
     save_and_set(state, b"QIPREFIX", Value::Scalar(analysis.qiprefix.clone()));
     save_and_set(state, b"QISUFFIX", Value::Scalar(analysis.qisuffix.clone()));
-    save_and_set(state, b"compstate", Value::AssocArray(Box::new(compstate)));
+    save_and_set(state, b"compstate", Value::AssocArray(Arc::new(compstate)));
     save_and_set(state, b"BUFFERLINES", Value::Integer(1));
     saved
 }
@@ -564,9 +564,9 @@ pub(crate) fn set_compstate_entry(state: &mut ShellState, key: &[u8], value: Sma
         .and_then(|s| s.value.clone())
     {
         Some(Value::AssocArray(m)) => m,
-        _ => Box::new(FxHashMap::default()),
+        _ => Arc::default(),
     };
-    map.insert(SmallBytes::from_slice(key), value);
+    Arc::make_mut(&mut map).insert(SmallBytes::from_slice(key), value);
     let policy = Arc::clone(&state.policy);
     let _ = state
         .scopes

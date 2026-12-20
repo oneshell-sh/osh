@@ -10,6 +10,7 @@ use osh_hir::{
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{MockWorld, OsWorld};
 use smallvec::smallvec;
+use std::sync::Arc;
 
 use crate::tests::{TestBuiltins, lit_word, span};
 use crate::traits::NoopEvalHost;
@@ -291,7 +292,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .scopes
         .set_var(
             sym_comps,
-            Value::AssocArray(Box::default()),
+            Value::AssocArray(Arc::default()),
             AssignScope::Assoc,
             &policy,
         )
@@ -421,7 +422,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .scopes
         .set_var(
             sym_assoc,
-            Value::AssocArray(Box::default()),
+            Value::AssocArray(Arc::default()),
             AssignScope::Assoc,
             &policy,
         )

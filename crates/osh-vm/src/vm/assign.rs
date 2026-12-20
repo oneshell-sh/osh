@@ -11,6 +11,7 @@ use osh_core::{SmallBytes, Symbol};
 use osh_hir::{AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit};
 use osh_state::{Message, ScopeCell, Value, VarFlags, check_dense_subscript};
 use osh_sys::OsWorld;
+use std::sync::Arc;
 
 use crate::arith::coerce_scalar_to_arith;
 use crate::arith::store::adopt_text_base;
@@ -162,7 +163,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         let (val, _) =
             eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
-            apply_alias_table_assign(ctx, alias_kind, *pairs, assign.append);
+            apply_alias_table_assign(ctx, alias_kind, Arc::unwrap_or_clone(pairs), assign.append);
         }
         return Ok(AssignOutcome::Ok);
     }
@@ -179,7 +180,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         let (val, _) =
             eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
-            apply_functions_table_assign(ctx, *pairs, assign.append);
+            apply_functions_table_assign(ctx, Arc::unwrap_or_clone(pairs), assign.append);
         }
         return Ok(AssignOutcome::Ok);
     }
@@ -196,7 +197,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         let (val, _) =
             eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
-            apply_options_table_assign(ctx, *pairs);
+            apply_options_table_assign(ctx, Arc::unwrap_or_clone(pairs));
         }
         return Ok(AssignOutcome::Ok);
     }

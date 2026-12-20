@@ -2,6 +2,7 @@
 //! `$options`, `$parameters`, `$commands`, `$functions`, `$funcstack`, `$fpath`, etc.).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 pub(super) mod history;
 
@@ -182,11 +183,11 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else if is_sysparams {
             let mut owned = val.clone();
             if let Value::AssocArray(ref mut map) = owned {
-                map.insert(
+                Arc::make_mut(map).insert(
                     SmallBytes::from("pid"),
                     SmallBytes::from(ctx.world.pid().0.to_string()),
                 );
-                map.insert(
+                Arc::make_mut(map).insert(
                     SmallBytes::from("ppid"),
                     SmallBytes::from(ctx.world.ppid().0.to_string()),
                 );

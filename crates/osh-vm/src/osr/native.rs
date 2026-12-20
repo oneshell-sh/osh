@@ -233,7 +233,7 @@ impl NativeCode {
     }
 }
 
-type AssocMap = Box<FxHashMap<SmallBytes, SmallBytes>>;
+type AssocMap = Arc<FxHashMap<SmallBytes, SmallBytes>>;
 
 fn take_assoc_maps(locs: &[ScopeLoc], scopes: &mut ScopeStack) -> SmallVec<[AssocMap; 4]> {
     locs.iter()

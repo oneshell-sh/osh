@@ -75,7 +75,7 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
     let mut map = FxHashMap::default();
     map.insert(SmallBytes::from("b"), SmallBytes::from("World"));
     map.insert(SmallBytes::from("a"), SmallBytes::from("Hello"));
-    let assoc = Value::AssocArray(Box::new(map));
+    let assoc = Value::AssocArray(Arc::new(map));
     assert_eq!(assoc.get_assoc(b"a"), Some("Hello".into()));
     assert_eq!(assoc.to_scalar_bytes(b','), "Hello,World");
 
@@ -620,7 +620,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     sh.scopes
         .set_var(
             sym_comps,
-            Value::AssocArray(Box::default()),
+            Value::AssocArray(Arc::default()),
             AssignScope::Assoc,
             &policy,
         )
