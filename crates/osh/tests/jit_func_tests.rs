@@ -201,8 +201,8 @@ while (( i < 20 )); do
 done
 print -r -- "$mid $acc"
 "#;
-    // Both definitions reach >= 16 calls -> 2 distinct `entry.id` compiled functions.
-    let out = run_vm_expect_func_jit("redefinition_invalidation", script, 2);
+    // Redefinition prunes the first compiled entry and compiles the replacement -> 1 live entry.
+    let out = run_vm_expect_func_jit("redefinition_invalidation", script, 1);
     assert_eq!(out, b"20 220\n");
 }
 

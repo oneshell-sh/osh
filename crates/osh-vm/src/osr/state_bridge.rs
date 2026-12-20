@@ -2,7 +2,11 @@
 
 use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes, Symbol};
 use osh_hir::AssignScope;
-use osh_mir::LocalSlot;
+use osh_jit::mir::LocalSlot;
+use osh_jit::osr::inline_args::unquoted_args_allow_osr;
+use osh_jit::osr::int_text::parse_canonical_decimal;
+use osh_jit::osr::layout::SlotLayout;
+use osh_jit::osr::plan::{AssocVar, BytesVar, IntVar, JUSTIFY_FLAGS};
 use osh_state::{
     HotOptions, ScopeCell, ScopeKind, ScopeStack, ShellState, TrapTrigger, Value, VarFlags, VarSlot,
 };
@@ -10,11 +14,7 @@ use smallvec::SmallVec;
 
 use crate::arith::stored_int;
 use crate::error::VmError;
-use crate::osr::inline_args::unquoted_args_allow_osr;
-use crate::osr::int_slot::{JUSTIFY_FLAGS, store_int};
-use crate::osr::int_text::parse_canonical_decimal;
-use crate::osr::layout::SlotLayout;
-use crate::osr::plan::{AssocVar, BytesVar, IntVar};
+use crate::osr::int_slot::store_int;
 
 /// Attributes that change text when it is stored.
 pub(super) const CONVERT_FLAGS: VarFlags = VarFlags::READONLY
@@ -444,7 +444,7 @@ pub(super) fn load_int_cached(
         return Err(CachedLoadStatus::Stale);
     }
     let uses = var.uses;
-    if uses.str_read && !crate::osr::int_text::int_text_is_exact(Some(slot), uses.str_entry) {
+    if uses.str_read && !osh_jit::osr::int_text::int_text_is_exact(Some(slot), uses.str_entry) {
         return Err(CachedLoadStatus::ValueRejected);
     }
     let takes_new_base = uses.literal_base && uses.written_as_arith;

@@ -1,6 +1,6 @@
 //! Sole OS syscall, process, file descriptor, and async-signal-safe signal boundary for `osh`.
 //!
-//! All other crates outside `osh-sys` and `osh-jit-forge` enforce `#![forbid(unsafe_code)]`
+//! All other crates outside `osh-sys` and `osh-jit` enforce `#![forbid(unsafe_code)]`
 //! and interact with the operating system strictly through [`OsWorld`].
 
 pub mod dir_trust;

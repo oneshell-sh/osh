@@ -10,8 +10,7 @@ use osh::ShellSession;
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, SourceId};
 use osh_frontend::SyntaxView;
-use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
-use osh_mir::{MirFuncId, MirFunction};
+use osh_jit::{ForgeJitBackend, JitCompileError};
 use osh_parse_zsh::{RUNTIME_PARSER, parse_zsh_all};
 use osh_state::ShellState;
 use osh_sys::MockWorld;
@@ -52,67 +51,16 @@ fn eval_on_vm(vm: &mut ShellVm, state: &mut ShellState, script: &str) -> (ExitSt
     (status, world.stdout_bytes().to_vec())
 }
 
-#[derive(Debug)]
-struct ExecMemDeniedMock {
+fn make_fault_backend(
     calls: Arc<AtomicUsize>,
-}
-
-impl JitBackend for ExecMemDeniedMock {
-    fn compile_function(
-        &mut self,
-        _id: MirFuncId,
-        _mir: &MirFunction,
-        _opt_tier: JitOptTier,
-    ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Err(JitCompileError::MprotectFailed { errno: 13 })
-    }
-}
-
-#[derive(Debug)]
-struct BudgetExhaustOnceMock {
-    inner: ForgeJitBackend,
-    calls: Arc<AtomicUsize>,
-    fail_on_call: usize,
-}
-
-impl JitBackend for BudgetExhaustOnceMock {
-    fn compile_function(
-        &mut self,
-        id: MirFuncId,
-        mir: &MirFunction,
-        opt_tier: JitOptTier,
-    ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError> {
-        let idx = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-        if idx == self.fail_on_call {
-            return Err(JitCompileError::BudgetExhausted {
-                mapped: 65_536,
-                budget: 65_536,
-            });
-        }
-        self.inner.compile_function(id, mir, opt_tier)
-    }
-
-    fn mapped_bytes(&self) -> usize {
-        self.inner.mapped_bytes()
-    }
-}
-
-#[derive(Debug)]
-struct AlwaysCodegenErrorMock {
-    calls: Arc<AtomicUsize>,
-}
-
-impl JitBackend for AlwaysCodegenErrorMock {
-    fn compile_function(
-        &mut self,
-        _id: MirFuncId,
-        _mir: &MirFunction,
-        _opt_tier: JitOptTier,
-    ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Err(JitCompileError::Codegen("synthetic backend failure".into()))
-    }
+    fault: impl Fn(usize) -> Option<JitCompileError> + Send + Sync + 'static,
+) -> ForgeJitBackend {
+    let mut backend = ForgeJitBackend::new_with_runtime().expect("supported host ISA");
+    backend.set_fault_hook(Some(Arc::new(move || {
+        let idx = calls.fetch_add(1, Ordering::Relaxed) + 1;
+        fault(idx)
+    })));
+    backend
 }
 
 #[test]
@@ -161,7 +109,7 @@ fn two_hundred_one_shot_eval_loops_match_no_jit_and_drop_slots() {
     assert_eq!(jit_out, vm_out);
     assert_eq!(jit_out, b"8000\n");
 
-    // Verify dropping a compiled FunctionEntry releases its inline jit_slot handle.
+    // Verify unsetting a compiled function prunes its entry from SharedJitRuntime.
     let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
     assert_eq!(
         sess.eval_source(
@@ -169,17 +117,12 @@ fn two_hundred_one_shot_eval_loops_match_no_jit_and_drop_slots() {
         ),
         ExitStatus::SUCCESS
     );
-    let sym = sess
-        .state
-        .interner
-        .lookup(b"tmp_fn")
-        .expect("tmp_fn exists");
-    let weak_slot = Arc::downgrade(&sess.state.functions.get(sym).expect("entry").jit_slot);
-    assert!(weak_slot.upgrade().is_some());
+    assert_eq!(sess.func_jit_compiled_count(), 1);
     assert_eq!(sess.eval_source(b"unset -f tmp_fn\n"), ExitStatus::SUCCESS);
-    assert!(
-        weak_slot.upgrade().is_none(),
-        "SharedJitRuntime must not keep dropped FunctionEntry::jit_slot alive"
+    assert_eq!(
+        sess.func_jit_compiled_count(),
+        0,
+        "SharedJitRuntime must prune unset functions immediately"
     );
 }
 
@@ -198,19 +141,6 @@ done
 "#;
     assert_eq!(sess.eval_source(script.as_bytes()), ExitStatus::SUCCESS);
     assert_eq!(sess.func_jit_compiled_count(), 1);
-    let sym = sess
-        .state
-        .interner
-        .lookup(b"hot_outer")
-        .expect("hot_outer exists");
-    let before = sess
-        .state
-        .functions
-        .get(sym)
-        .expect("entry")
-        .jit_slot
-        .load_full()
-        .expect("compiled slot present");
 
     let nested = r#"
 eval 'fn=hot_outer; integer n=0; while (( n < 30 )); do (( n += 1 )); $fn 2; done'
@@ -219,22 +149,13 @@ print -r -- "$sum"
     assert_eq!(sess.eval_source(nested.as_bytes()), ExitStatus::SUCCESS);
     assert_eq!(sess.world.stdout_bytes(), b"80\n");
     assert_eq!(sess.func_jit_compiled_count(), 1);
-    let after = sess
-        .state
-        .functions
-        .get(sym)
-        .expect("entry")
-        .jit_slot
-        .load_full()
-        .expect("compiled slot still present");
-    assert!(Arc::ptr_eq(&before, &after));
 }
 
 #[test]
 fn exec_mem_denied_disables_jit_once_and_falls_back_to_tier1() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut vm = ShellVm::new(Some(Box::new(ExecMemDeniedMock {
-        calls: Arc::clone(&calls),
+    let mut vm = ShellVm::new(Some(make_fault_backend(Arc::clone(&calls), |_| {
+        Some(JitCompileError::MprotectFailed { errno: 13 })
     })));
     vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut state = ShellState::new(DialectId::Zsh, false);
@@ -281,11 +202,11 @@ print -r -- "$acc"
 #[test]
 fn budget_exhausted_flushes_live_slots_and_retries_once() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let inner = ForgeJitBackend::new_with_runtime().expect("supported host ISA");
-    let mut vm = ShellVm::new(Some(Box::new(BudgetExhaustOnceMock {
-        inner,
-        calls: Arc::clone(&calls),
-        fail_on_call: 2,
+    let mut vm = ShellVm::new(Some(make_fault_backend(Arc::clone(&calls), |idx| {
+        (idx == 2).then_some(JitCompileError::BudgetExhausted {
+            mapped: 65_536,
+            budget: 65_536,
+        })
     })));
     vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut state = ShellState::new(DialectId::Zsh, false);
@@ -301,15 +222,8 @@ while (( k < 20 )); do (( k += 1 )); $fn; done
     assert_eq!(st1, ExitStatus::SUCCESS);
     assert_eq!(vm.func_jit_compiled_count(), 1);
     let sym_first = state.interner.lookup(b"f_first").expect("f_first");
-    assert!(
-        state
-            .functions
-            .get(sym_first)
-            .expect("entry")
-            .jit_slot
-            .load_full()
-            .is_some()
-    );
+    let first_id = state.functions.get(sym_first).expect("entry").id;
+    assert!(vm.has_compiled_func(first_id));
 
     let second = r#"
 integer b=0
@@ -325,13 +239,7 @@ print -r -- "$a:$b"
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(vm.jit_flush_count(), 1);
     assert!(
-        state
-            .functions
-            .get(sym_first)
-            .expect("entry")
-            .jit_slot
-            .load_full()
-            .is_none(),
+        !vm.has_compiled_func(first_id),
         "budget flush must clear prior live slot"
     );
     assert_eq!(vm.func_jit_compiled_count(), 1);
@@ -366,8 +274,8 @@ fn oversized_loop_exceeding_mir_budget_skips_jit_with_parity() {
 #[test]
 fn compile_error_circuit_breaker_trips_after_16_backend_failures() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut vm = ShellVm::new(Some(Box::new(AlwaysCodegenErrorMock {
-        calls: Arc::clone(&calls),
+    let mut vm = ShellVm::new(Some(make_fault_backend(Arc::clone(&calls), |_| {
+        Some(JitCompileError::Codegen("synthetic backend failure".into()))
     })));
     vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut state = ShellState::new(DialectId::Zsh, false);

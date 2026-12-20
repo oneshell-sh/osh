@@ -1,4 +1,4 @@
-//! Explicit heap-stack Tier-1 bytecode VM with static unwinding and `JitBackend` integration hook.
+//! Explicit heap-stack Tier-1 bytecode VM with static unwinding and `osh-jit` integration.
 
 pub(crate) mod assign;
 mod autoload;
@@ -39,8 +39,8 @@ use std::time::Instant;
 
 use osh_core::{DialectId, ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RuntimeParser, StmtId};
-use osh_jit_forge::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier};
-use osh_mir::{MirFuncId, MirFunction};
+use osh_jit::mir::{MirFuncId, MirFunction};
+use osh_jit::{CompiledCode, ForgeJitBackend, JitCompileError, JitOptTier};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
@@ -263,9 +263,11 @@ pub struct ShellVm {
     reusable_frames: Vec<CallFrame>,
     /// Of the chunk that runs.
     func_line_base: Option<u32>,
-    compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
+    compiled_jit: FxHashMap<u64, Arc<CompiledCode>>,
+    pub(crate) func_jit_cache: FxHashMap<u64, crate::osr::CachedFuncJit>,
+    pub(crate) func_jit_cache_epoch: u64,
     pub(crate) native_frame_scratch: Option<crate::osr::NativeFrame>,
-    pub(crate) osr_scratch: osh_jit_forge::OsrScratch,
+    pub(crate) osr_scratch: osh_jit::OsrScratch,
     pub(crate) proc_sub_scopes: Vec<Vec<fd_ops::ProcSubEntry>>,
     pub(crate) temp_file_scopes: Vec<Vec<tempfile::OwnedTempFile>>,
     pub(crate) redir_target_scopes: Vec<smallvec::SmallVec<[Fd; 4]>>,
@@ -314,9 +316,9 @@ impl Default for ShellVm {
 }
 
 impl ShellVm {
-    /// Creates a new `ShellVm` with an optional pre-built Tier-2 [`JitBackend`].
+    /// Creates a new `ShellVm` with an optional pre-built Tier-2 [`ForgeJitBackend`].
     #[must_use]
-    pub fn new(jit: Option<Box<dyn JitBackend>>) -> Self {
+    pub fn new(jit: Option<ForgeJitBackend>) -> Self {
         let jit_runtime = match jit {
             Some(backend) => SharedJitRuntime::with_backend(backend),
             None => SharedJitRuntime::new(false),
@@ -332,8 +334,10 @@ impl ShellVm {
             reusable_frames: Vec::new(),
             func_line_base: None,
             compiled_jit: FxHashMap::default(),
+            func_jit_cache: FxHashMap::default(),
+            func_jit_cache_epoch: 0,
             native_frame_scratch: None,
-            osr_scratch: osh_jit_forge::OsrScratch::default(),
+            osr_scratch: osh_jit::OsrScratch::default(),
             proc_sub_scopes: Vec::new(),
             temp_file_scopes: Vec::new(),
             redir_target_scopes: Vec::new(),
@@ -428,7 +432,7 @@ impl ShellVm {
         self.jit_runtime.is_enabled()
     }
 
-    /// Returns `true` when a Tier-2 [`JitBackend`] has been instantiated or attached.
+    /// Returns `true` when a Tier-2 [`ForgeJitBackend`] has been instantiated or attached.
     #[inline]
     #[must_use]
     pub fn has_jit(&self) -> bool {
@@ -471,11 +475,13 @@ impl ShellVm {
 
     /// Flushes all live JIT slots and releases the active arena chunk.
     #[inline]
-    pub fn flush_jit_code_cache(&self) {
+    pub fn flush_jit_code_cache(&mut self) {
+        self.func_jit_cache.clear();
         self.jit_runtime.flush_code_cache();
+        self.func_jit_cache_epoch = self.jit_runtime.func_cache_epoch();
     }
 
-    /// Compiles and caches a Tier-2 native entry via the attached [`JitBackend`].
+    /// Compiles and caches a Tier-2 native entry via the attached [`ForgeJitBackend`].
     ///
     /// # Errors
     /// Returns [`JitCompileError`] on JIT failure, or `Ok(None)` if no backend is attached.
@@ -484,7 +490,7 @@ impl ShellVm {
         func_id: u64,
         mir: &MirFunction,
         tier: JitOptTier,
-    ) -> Result<Option<Arc<dyn CompiledJitEntry>>, JitCompileError> {
+    ) -> Result<Option<Arc<CompiledCode>>, JitCompileError> {
         let Some(compiled) =
             self.jit_runtime
                 .compile_direct(MirFuncId(func_id as u32), mir, tier)?
@@ -736,6 +742,7 @@ impl ShellVm {
         if self.reusable_frames.capacity() < frames.capacity() {
             self.reusable_frames = frames;
         }
+        self.sync_func_jit_cache(&state.functions);
         res
     }
 }

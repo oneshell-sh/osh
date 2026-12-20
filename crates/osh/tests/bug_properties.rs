@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_hir::{ArithBinOp, ArithExpr, HirUnit, Stmt};
-use osh_mir::{LocalSlotMeta, MirBuilder, MirTy, MirVerifyError, verify_mir};
+use osh_jit::mir::{LocalSlotMeta, MirBuilder, MirTy, MirVerifyError, verify_mir};
 use osh_sys::FileMeta;
 use osh_vm::{
     CachedChunkRef, FileStamp, compile_hir, decode_bytecode_bundle, encode_bytecode_bundle,
@@ -618,9 +618,6 @@ proptest! {
                 MirTy::Bool,
                 MirTy::Status,
                 MirTy::Bytes,
-                MirTy::Fields,
-                MirTy::RedirPlan,
-                MirTy::DynVal,
             ]),
             1..=8,
         ),

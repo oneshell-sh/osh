@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use osh_core::{ArrayBase, NulPolicy, SmallBytes};
-use osh_jit_forge::{
-    CompiledJitEntry, JitOptTier, OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv,
+use osh_jit::mir::{MirFuncId, MirFunction, optimize_mir};
+use osh_jit::osr::array_access::{restore_owned_arrays, take_owned_arrays};
+use osh_jit::osr::layout::SlotLayout;
+use osh_jit::{
+    CompiledCode, JitOptTier, OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv,
     OsrScratch, invoke_osr_ext_with_scratch, is_fast_trim_pattern,
 };
-use osh_mir::{MirFuncId, MirFunction, optimize_mir};
 use osh_pattern::{
     Pattern, PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_full,
 };
@@ -16,9 +18,7 @@ use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::osr::array_access::{restore_owned_arrays, take_owned_arrays};
-use crate::osr::layout::SlotLayout;
-use crate::osr::runtime::WeakJitSlot;
+use crate::osr::runtime::JitSlotTarget;
 use crate::osr::state_bridge::{NativeFrame, ScopeLoc};
 use crate::vm::ShellVm;
 
@@ -49,7 +49,7 @@ impl CodeSettings {
 /// Native code with the literals and patterns it refers to.
 #[derive(Debug)]
 pub(super) struct NativeCode {
-    entry: Arc<dyn CompiledJitEntry>,
+    entry: Arc<CompiledCode>,
     pub(super) settings: CodeSettings,
     literals: Vec<SmallBytes>,
     bytes_var_local_slots: Box<[u16]>,
@@ -65,7 +65,7 @@ impl NativeCode {
         layout: &SlotLayout,
         settings: CodeSettings,
         tier: JitOptTier,
-        slot: WeakJitSlot,
+        slot: JitSlotTarget,
     ) -> Option<Self> {
         let _stats = optimize_mir(&mut mir);
         if mir.blocks.len() > MAX_JIT_MIR_BLOCKS {
@@ -169,7 +169,7 @@ impl NativeCode {
             pending_signals: world.pending_signals_atomic(),
             scope_epoch: &scope_epoch,
         };
-        invoke_osr_ext_with_scratch(&*self.entry, &mut env, borrowed_bytes, scratch)
+        invoke_osr_ext_with_scratch(&self.entry, &mut env, borrowed_bytes, scratch)
     }
 
     /// Runs the code. `items` are the words of a `for x in ...` loop, which follow the arrays.
@@ -222,7 +222,7 @@ impl NativeCode {
                 pending_signals: world.pending_signals_atomic(),
                 scope_epoch: &scope_epoch,
             };
-            invoke_osr_ext_with_scratch(&*self.entry, &mut env, &[], scratch)
+            invoke_osr_ext_with_scratch(&self.entry, &mut env, &[], scratch)
         };
 
         restore_owned_arrays(owned_arrays, &frame.array_locs, &mut state.scopes);

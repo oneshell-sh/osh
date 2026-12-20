@@ -407,7 +407,20 @@ $fn 3
 $fn 4
 print -r -- "acc=$acc"
 "#;
-    assert_jit_parity_compiled("function_redefinition", script);
+    let (vm_jit, out_jit, err_jit, st_jit) = eval_on_vm(script, true);
+    let (_vm_no, out_no, err_no, st_no) = eval_on_vm(script, false);
+    assert!(
+        vm_jit.jit_mapped_bytes() > 0,
+        "function_redefinition: expected initial Whole-Function JIT compilation"
+    );
+    assert_eq!(
+        vm_jit.func_jit_compiled_count(),
+        0,
+        "function_redefinition: redefining f must prune the old live JIT entry"
+    );
+    assert_eq!(st_jit, st_no, "function_redefinition: exit status mismatch");
+    assert_eq!(out_jit, out_no, "function_redefinition: stdout mismatch");
+    assert_eq!(err_jit, err_no, "function_redefinition: stderr mismatch");
 }
 
 #[test]

@@ -11,7 +11,7 @@ use std::process::Command;
 
 use osh_core::{DialectId, ExitStatus, Interner, Signal, SourceId, Span, SyntaxOptions};
 use osh_hir::{HirUnit, Stmt, StmtId};
-use osh_mir::{
+use osh_jit::mir::{
     CmpOp, DeoptPoint, LocalSlotMeta, MirBuilder, MirInst, MirTy, optimize_mir, verify_mir,
 };
 use osh_state::TrapTrigger;
