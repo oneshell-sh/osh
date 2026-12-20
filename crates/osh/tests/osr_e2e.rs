@@ -182,6 +182,21 @@ print -r -- "${+x}:$x ${+s}:$s ${+u}:$u $sc"
 "#,
     );
     assert_eq!(out7, b"1:7 1:hit 1:5 9\n");
+
+    let out8 = run_session_expect_osr(
+        "branch_fact_prop_sum_10000",
+        r#"
+i=0; s=0
+while (( i < 10000 )); do
+  if (( i >= 0 )); then
+    (( s += i ))
+  fi
+  (( i += 1 ))
+done
+print $s
+"#,
+    );
+    assert_eq!(out8, b"49995000\n");
 }
 
 fn run_session_compare_no_jit(name: &str, script: &str) -> (ExitStatus, Vec<u8>, Vec<u8>) {

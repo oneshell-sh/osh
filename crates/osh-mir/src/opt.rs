@@ -5,6 +5,7 @@
 //! `GuardEpoch` hoisting, static `LocalSlot` promotion, and pattern specialization.
 
 pub mod const_fold;
+pub mod fact_prop;
 pub mod loop_opt;
 
 #[cfg(test)]
@@ -36,6 +37,10 @@ pub struct OptStats {
     pub subshells_inlined: usize,
     /// Promoted local slots whose `escapes_to_dynamic` narrowed to `false`.
     pub locals_promoted: usize,
+    /// `ICmp` instructions folded via dominator-scoped integer fact propagation.
+    pub facts_folded: usize,
+    /// Redundant `LoadLocalInt` / `LoadLocalBytes` instructions forwarded.
+    pub loads_forwarded: usize,
 }
 
 impl OptStats {
@@ -50,6 +55,8 @@ impl OptStats {
         self.patterns_specialized += other.patterns_specialized;
         self.subshells_inlined += other.subshells_inlined;
         self.locals_promoted += other.locals_promoted;
+        self.facts_folded += other.facts_folded;
+        self.loads_forwarded += other.loads_forwarded;
     }
 
     /// Returns the total number of transformations recorded across all passes.
@@ -64,6 +71,8 @@ impl OptStats {
             + self.patterns_specialized
             + self.subshells_inlined
             + self.locals_promoted
+            + self.facts_folded
+            + self.loads_forwarded
     }
 }
 
@@ -95,7 +104,15 @@ pub fn optimize_mir(func: &mut MirFunction) -> OptStats {
     stats.locals_promoted += loop_opt::update_local_slot_escapes(func);
     debug_verify(func, "update_local_slot_escapes");
 
-    if eliminated > 0 {
+    let fact_stats = fact_prop::run(func);
+    stats.facts_folded += fact_stats.facts_folded;
+    stats.loads_forwarded += fact_stats.loads_forwarded;
+    debug_verify(func, "fact_prop");
+
+    if fact_stats.any_change() {
+        stats.merge(const_fold::run(func));
+        debug_verify(func, "post_fact_prop_const_fold");
+    } else if eliminated > 0 {
         stats.insts_eliminated += const_fold::eliminate_dead_code(func);
         debug_verify(func, "post_hoist_dce");
     }

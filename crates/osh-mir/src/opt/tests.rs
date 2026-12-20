@@ -548,9 +548,69 @@ fn verify_rejects_non_dominating_deopt_live_mapping() {
 
 fn tv_proptest_config() -> proptest::prelude::ProptestConfig {
     proptest::prelude::ProptestConfig {
-        cases: if cfg!(miri) { 4 } else { 256 },
+        cases: if cfg!(miri) { 4 } else { 512 },
         failure_persistence: None,
         ..proptest::prelude::ProptestConfig::default()
+    }
+}
+
+#[test]
+fn pure_sub_func_preserves_promoted_slots_while_impure_and_unknown_escape() {
+    let s = span();
+    let mut interner = Interner::new();
+    let sym_x = interner.intern_str("x");
+    let sym_pure = interner.intern_str("pure_helper");
+    let sym_imp = interner.intern_str("impure_helper");
+    let sym_miss = interner.intern_str("missing_helper");
+    let mk_sub = |name, dynamic_eval, mutates_process_state| {
+        let mut sb = MirBuilder::new(Some(name), DialectId::Zsh);
+        sb.set_effects(crate::EffectSummary {
+            dynamic_eval,
+            mutates_process_state,
+            ..crate::EffectSummary::default()
+        });
+        let bb = sb.create_block();
+        sb.switch_to_block(bb);
+        let z = sb.const_int(0, s);
+        let st = sb.int_to_status(z, s);
+        sb.ret(st);
+        sb.build_verified().expect("valid sub")
+    };
+    let mk_caller = |callee, subs| {
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        b.add_local(LocalSlotMeta {
+            name: sym_x,
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: true,
+        });
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let argv = b.word_build(0, MirTy::Fields, s);
+        let st = b.call_shell_func(callee, argv, s);
+        b.ret(st);
+        let mut f = b.build_verified().expect("valid caller");
+        f.sub_funcs = subs;
+        f
+    };
+
+    let mut f_pure = mk_caller(sym_pure, vec![mk_sub(sym_pure, false, false)]);
+    assert_eq!(optimize_mir(&mut f_pure).locals_promoted, 1);
+    assert!(!f_pure.local_slots[0].escapes_to_dynamic);
+
+    for f in &mut [
+        mk_caller(sym_imp, vec![mk_sub(sym_imp, true, false)]),
+        mk_caller(sym_imp, vec![mk_sub(sym_imp, false, true)]),
+        mk_caller(sym_miss, vec![mk_sub(sym_pure, false, false)]),
+        mk_caller(
+            sym_pure,
+            vec![
+                mk_sub(sym_pure, false, false),
+                mk_sub(sym_pure, false, true),
+            ],
+        ),
+    ] {
+        optimize_mir(f);
+        assert!(f.local_slots[0].escapes_to_dynamic);
     }
 }
 

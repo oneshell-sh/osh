@@ -62,6 +62,19 @@ const fn is_glob_meta(b: u8) -> bool {
     )
 }
 
+fn call_escapes_locals(func: &MirFunction, target: osh_core::Symbol) -> bool {
+    let mut found = false;
+    for callee in &func.sub_funcs {
+        if callee.name == Some(target) {
+            found = true;
+            if callee.effects.dynamic_eval || callee.effects.mutates_process_state {
+                return true;
+            }
+        }
+    }
+    !found
+}
+
 /// Updates [`crate::LocalSlotMeta::escapes_to_dynamic`] for every local slot based on
 /// whether reachable code performs dynamic evaluation or dynamic-scope calls.
 ///
@@ -77,15 +90,16 @@ pub(crate) fn update_local_slot_escapes(func: &mut MirFunction) -> usize {
     if !escapes {
         'scan: for bb in rpo {
             for (inst, _) in &func.blocks[bb.index()].insts {
-                if matches!(
-                    inst,
-                    MirInst::CallShellFunc { .. }
-                        | MirInst::ExecSimple { .. }
-                        | MirInst::ExecBuiltinFast {
-                            builtin: BuiltinId::Eval | BuiltinId::Source,
-                            ..
-                        }
-                ) {
+                let triggers_escape = match *inst {
+                    MirInst::CallShellFunc { target, .. } => call_escapes_locals(func, target),
+                    MirInst::ExecSimple { .. }
+                    | MirInst::ExecBuiltinFast {
+                        builtin: BuiltinId::Eval | BuiltinId::Source,
+                        ..
+                    } => true,
+                    _ => false,
+                };
+                if triggers_escape {
                     escapes = true;
                     break 'scan;
                 }
