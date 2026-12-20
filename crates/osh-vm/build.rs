@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Build script computing a deterministic 64-bit FNV-1a compile-time schema fingerprint
-//! (`OSH_BYTECODE_SCHEMA_HASH`) over the archived IR, parser, bytecode compiler/codec sources,
-//! target ABI attributes, and the locked `rkyv` crate version.
+//! (`OSH_BYTECODE_SCHEMA_HASH`) over the archived IR and bytecode compiler/codec sources plus
+//! target ABI attributes. Parser sources and `Cargo.lock` are fingerprinted separately in
+//! `crates/osh/build.rs` so parser or unrelated lockfile edits do not rebuild `osh-vm`.
 
 use std::env;
 use std::error::Error;
@@ -20,20 +21,13 @@ const FIXED_SCHEMA_FILES: &[&str] = &[
     "src/bytecode.rs",
 ];
 
-const SCHEMA_DIRS: &[&str] = &[
-    "../osh-hir/src",
-    "../osh-parse-bash/src",
-    "../osh-parse-zsh/src",
-    "src/bytecode",
-];
+const SCHEMA_DIRS: &[&str] = &["../osh-hir/src", "src/bytecode"];
 
 const TARGET_ENV_KEYS: &[&str] = &[
     "TARGET",
     "CARGO_CFG_TARGET_ENDIAN",
     "CARGO_CFG_TARGET_POINTER_WIDTH",
 ];
-
-const CARGO_LOCK_REL: &str = "../../Cargo.lock";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(
@@ -72,16 +66,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rerun-if-env-changed={key}");
         let val = env::var(key).unwrap_or_default();
         hash = fnv1a_record(hash, key.as_bytes(), val.as_bytes());
-    }
-
-    let lock_path = manifest_dir.join(CARGO_LOCK_REL);
-    if lock_path.is_file() {
-        println!("cargo:rerun-if-changed={CARGO_LOCK_REL}");
-        if let Ok(lock_text) = fs::read_to_string(&lock_path) {
-            for entry in extract_lock_pkg_versions(&lock_text, "rkyv") {
-                hash = fnv1a_record(hash, b"cargo-lock:rkyv", entry.as_bytes());
-            }
-        }
     }
 
     for (rel_path, full_path) in &files {
@@ -134,55 +118,6 @@ fn is_schema_rs_file(name: &str) -> bool {
         && name != "tests.rs"
         && !name.starts_with("tests_")
         && !name.ends_with("_tests.rs")
-}
-
-fn extract_lock_pkg_versions(lock_text: &str, pkg_name: &str) -> Vec<String> {
-    let target = format!("name = \"{pkg_name}\"");
-    let mut found = Vec::new();
-    let mut in_pkg = false;
-    let mut matched = false;
-    let mut version: Option<&str> = None;
-    let mut checksum: Option<&str> = None;
-
-    let flush =
-        |found: &mut Vec<String>, matched: bool, version: Option<&str>, checksum: Option<&str>| {
-            if matched && let Some(ver) = version {
-                match checksum {
-                    Some(sum) => found.push(format!("{ver}:{sum}")),
-                    None => found.push(ver.to_owned()),
-                }
-            }
-        };
-
-    for raw_line in lock_text.lines() {
-        let line = raw_line.trim();
-        if line == "[[package]]" {
-            flush(&mut found, matched, version, checksum);
-            in_pkg = true;
-            matched = false;
-            version = None;
-            checksum = None;
-            continue;
-        }
-        if !in_pkg {
-            continue;
-        }
-        if line == target {
-            matched = true;
-        } else if let Some(rest) = line.strip_prefix("version = \"")
-            && let Some(ver) = rest.strip_suffix('"')
-        {
-            version = Some(ver);
-        } else if let Some(rest) = line.strip_prefix("checksum = \"")
-            && let Some(sum) = rest.strip_suffix('"')
-        {
-            checksum = Some(sum);
-        }
-    }
-    flush(&mut found, matched, version, checksum);
-    found.sort();
-    found.dedup();
-    found
 }
 
 fn fnv1a_record(mut hash: u64, key: &[u8], value: &[u8]) -> u64 {

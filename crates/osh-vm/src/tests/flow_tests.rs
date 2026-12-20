@@ -591,3 +591,59 @@ fn recursive_shell_function_2000_deep_on_default_stack() {
         Some(Value::Integer(2000))
     );
 }
+
+#[test]
+fn last_err_aborted_is_isolated_per_shell_vm() {
+    let mut vm_a = ShellVm::new(None);
+    let vm_b = ShellVm::new(None);
+    assert!(!vm_a.last_err_aborted);
+    assert!(!vm_b.last_err_aborted);
+
+    vm_a.last_err_aborted = true;
+    assert!(vm_a.last_err_aborted);
+    assert!(!vm_b.last_err_aborted);
+
+    // A `try { ... } always { ... }` runtime error in `vm_a` must not leak into `vm_b`.
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    let ro = state.intern_str("RO");
+    state
+        .scopes
+        .declare_local(
+            ro,
+            Some(Value::Scalar("init".into())),
+            osh_state::VarFlags::READONLY,
+        )
+        .unwrap();
+    let w_boom = lit_word(&mut unit, "boom");
+    let assign = unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: vec![Assignment {
+                scope: AssignScope::Default,
+                target: AssignTarget::Var(ro),
+                append: false,
+                rhs: AssignRhs::Scalar(w_boom),
+            }],
+            args: smallvec![],
+            redirs: smallvec![],
+        }),
+        span(),
+    );
+    let always_body = unit.alloc_stmt(Stmt::Empty, span());
+    let root = unit.alloc_stmt(
+        Stmt::TryAlways {
+            try_body: assign,
+            always_body,
+        },
+        span(),
+    );
+    unit.set_root(root);
+
+    let mut world = MockWorld::new();
+    let mut builtins = NoopBuiltins;
+    let mut host = NoopEvalHost;
+    vm_a.last_err_aborted = false;
+    let _ = vm_a.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit);
+    assert!(vm_a.last_err_aborted);
+    assert!(!vm_b.last_err_aborted);
+}

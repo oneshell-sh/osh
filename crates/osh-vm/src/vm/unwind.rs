@@ -1,7 +1,5 @@
 //! Static PC-range unwind engine for `osh-vm` (`return`, `break`, `continue`, `exit`, `always`).
 
-use std::cell::Cell;
-
 use osh_core::ExitStatus;
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
@@ -12,22 +10,6 @@ use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
 use crate::vm::traps::{check_err_action, has_zerr_trap, run_func_exit_trap, try_run_zerr_trap};
 use crate::vm::{CallFrame, PendingAlways, ShellVm};
-
-thread_local! {
-    static LAST_ERR_ABORTED: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(super) fn set_last_err_aborted(val: bool) {
-    LAST_ERR_ABORTED.with(|c| c.set(val));
-}
-
-pub(super) fn take_last_err_aborted() -> bool {
-    LAST_ERR_ABORTED.with(|c| c.replace(false))
-}
-
-fn peek_last_err_aborted() -> bool {
-    LAST_ERR_ABORTED.with(Cell::get)
-}
 
 pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> Vec<u8> {
     if matches!(err, VmError::Aborted(_)) {
@@ -100,7 +82,7 @@ impl ShellVm {
                     let msg = format_vm_err(state, err);
                     let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                     pending_err = Some(VmError::Aborted(ExitStatus::FAILURE));
-                    set_last_err_aborted(true);
+                    self.last_err_aborted = true;
                 }
                 self.unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
                 let saved_status = state.last_status;
@@ -239,7 +221,7 @@ impl ShellVm {
                         && !state.zerr_already_fired
                         && has_zerr_trap(state)
                     {
-                        let zerr_res = try_run_zerr_trap(state, world, host, effective_st);
+                        let zerr_res = try_run_zerr_trap(self, state, world, host, effective_st);
                         match zerr_res {
                             Err(err) => {
                                 let _ = self.cleanup_finished_frame(finished, state, world, host);
@@ -270,7 +252,7 @@ impl ShellVm {
                     state.last_status = effective_st;
                     if was_fn {
                         if !frames.is_empty() {
-                            let err_flow = check_err_action(state, world, host)?;
+                            let err_flow = check_err_action(self, state, world, host)?;
                             if !matches!(err_flow, ControlFlow::Normal) {
                                 flow = err_flow;
                                 continue;
@@ -281,7 +263,7 @@ impl ShellVm {
                     continue;
                 }
                 ControlFlow::Exit(st) => {
-                    set_last_err_aborted(false);
+                    self.last_err_aborted = false;
                     let finished = frames.pop().expect("active frame");
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     state.last_status = st;
@@ -311,7 +293,7 @@ impl ShellVm {
                         let msg = format_vm_err(state, err);
                         let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                         pending_err = Some(VmError::Aborted(ExitStatus::FAILURE));
-                        set_last_err_aborted(true);
+                        self.last_err_aborted = true;
                     }
                     let finished = frames.pop().expect("active frame");
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
@@ -320,9 +302,9 @@ impl ShellVm {
                         ran_err_zerr = true;
                         state.last_status = ExitStatus::FAILURE;
                         if state.noerrexit == 0 && !state.zerr_already_fired {
-                            let saved_abort = peek_last_err_aborted();
+                            let saved_abort = self.last_err_aborted;
                             if let Some(tf) =
-                                try_run_zerr_trap(state, world, host, ExitStatus::FAILURE)?
+                                try_run_zerr_trap(self, state, world, host, ExitStatus::FAILURE)?
                                 && matches!(tf, ControlFlow::Exit(_))
                             {
                                 flow = tf;
@@ -333,7 +315,7 @@ impl ShellVm {
                                 }
                                 continue;
                             }
-                            set_last_err_aborted(saved_abort);
+                            self.last_err_aborted = saved_abort;
                             state.last_status = ExitStatus::FAILURE;
                         }
                     }

@@ -448,24 +448,29 @@ impl ScopeStack {
     /// to match POSIX `execve` C-string semantics.
     #[must_use]
     pub fn export_env_pairs(&self, interner: &Interner) -> Vec<NulFreeBytes> {
-        let has_global_exported_nr = self.frames[GLOBAL_FRAME_IDX].slots.iter().any(
-            |c| matches!(c, ScopeCell::Nameref { flags, .. } if flags.contains(VarFlags::EXPORT)),
-        );
-        let mut envp = if self.frames.len() == GLOBAL_FRAME_IDX + 1
-            && self.frames[0].slots.is_empty()
-            && !has_global_exported_nr
-        {
+        let mut envp = if self.frames.len() == GLOBAL_FRAME_IDX + 1 {
             let global_slots = &self.frames[GLOBAL_FRAME_IDX].slots;
             let mut out = Vec::with_capacity(global_slots.len());
+            let mut has_exported_nr = false;
             for cell in global_slots {
-                if let ScopeCell::Slot(slot) = cell
-                    && slot.flags.contains(VarFlags::EXPORT)
-                    && let Some(entry) = format_exported_slot(slot, interner)
-                {
-                    out.push(entry);
+                match cell {
+                    ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
+                        if let Some(entry) = format_exported_slot(slot, interner) {
+                            out.push(entry);
+                        }
+                    }
+                    ScopeCell::Nameref { flags, .. } if flags.contains(VarFlags::EXPORT) => {
+                        has_exported_nr = true;
+                        break;
+                    }
+                    _ => {}
                 }
             }
-            out
+            if has_exported_nr {
+                self.export_env_pairs_slow(interner)
+            } else {
+                out
+            }
         } else {
             self.export_env_pairs_slow(interner)
         };

@@ -24,9 +24,34 @@ use osh_hir::pack_syntax_options;
 use osh_sys::{FileMeta, TrustedDir};
 use osh_vm::bytecode::codec::{CachedEntry, decode_bytecode_bundle_lazy, read_aligned_bundle};
 use osh_vm::{
-    BYTECODE_CACHE_VERSION, BytecodeChunk, CachedChunkRef, FileStamp, encode_bytecode_bundle,
-    fast_hash64,
+    BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeChunk, CachedChunkRef, FileStamp,
+    encode_bytecode_bundle, fast_hash64,
 };
+
+/// Compile-time 64-bit FNV-1a fingerprint over `osh-parse-bash`, `osh-parse-zsh`, and locked
+/// `rkyv` version/checksum, kept out of `osh-vm/build.rs` for incremental build isolation.
+const PARSER_SCHEMA_HASH: u64 = parse_hex_u64(env!("OSH_PARSER_SCHEMA_HASH"));
+
+const fn parse_hex_u64(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    assert!(
+        bytes.len() == 16,
+        "OSH_PARSER_SCHEMA_HASH must be 16 hex digits"
+    );
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let digit = match bytes[i] {
+            b'0'..=b'9' => (bytes[i] - b'0') as u64,
+            b'a'..=b'f' => (bytes[i] - b'a' + 10) as u64,
+            b'A'..=b'F' => (bytes[i] - b'A' + 10) as u64,
+            _ => panic!("invalid hex digit in OSH_PARSER_SCHEMA_HASH"),
+        };
+        acc = (acc << 4) | digit;
+        i += 1;
+    }
+    acc
+}
 
 use crate::alias_snapshot::mix64;
 
@@ -498,6 +523,7 @@ fn hash_cache_prefix(
 ) -> u64 {
     let packed = pack_syntax_options(initial_syntax_opts);
     let mut h = mix64(u64::from(BYTECODE_CACHE_VERSION));
+    h ^= mix64(BYTECODE_SCHEMA_HASH ^ PARSER_SCHEMA_HASH);
     h ^= mix64(
         u64::from(mode as u8)
             | (u64::from(u8::from(force_comments)) << 8)
