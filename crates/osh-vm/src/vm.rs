@@ -284,6 +284,7 @@ pub struct ShellVm {
     pub(crate) xtrace: xtrace::Recorder,
     pub(crate) runtime_parser: Option<fn(DialectId) -> RuntimeParser>,
     pub(crate) arith_str_depth: u8,
+    pub(crate) last_err_aborted: bool,
     pub(crate) rng_state: u64,
     start_instant: Instant,
 }
@@ -346,6 +347,7 @@ impl ShellVm {
             xtrace: xtrace::Recorder::default(),
             runtime_parser: None,
             arith_str_depth: 0,
+            last_err_aborted: false,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -639,7 +641,7 @@ impl ShellVm {
                     if let Some(flow) = trap_flow {
                         self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
                     } else if was_fn && !frames.is_empty() {
-                        let err_flow = traps::check_err_action(state, world, host)?;
+                        let err_flow = traps::check_err_action(self, state, world, host)?;
                         if !matches!(err_flow, ControlFlow::Normal) {
                             self.unwind_or_drain(&mut frames, err_flow, None, state, world, host)?;
                         }

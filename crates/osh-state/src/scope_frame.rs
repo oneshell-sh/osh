@@ -481,4 +481,74 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, [nameref, later]);
     }
+
+    #[test]
+    fn export_env_pairs_fast_path_matches_slow_path() {
+        let assert_eq_slow = |scopes: &ScopeStack, interner: &Interner| {
+            let mut slow = scopes.export_env_pairs_slow(interner);
+            if !scopes.bash_exported_funcs.is_empty() {
+                scopes.append_exported_bash_funcs(interner, &mut slow);
+            }
+            slow.sort_unstable();
+            assert_eq!(scopes.export_env_pairs(interner), slow);
+        };
+
+        // 1. Single global frame (fast path): exported scalar, PATH_SPLIT array, unset value,
+        //    non-exported slot, UnsetShadow, and non-exported nameref.
+        let mut sh = crate::ShellState::new(osh_core::DialectId::Bash, false);
+        let policy = sh.policy.clone();
+        let (exp, path, none, priv_v, gone, nr, func) = (
+            sh.intern_str("EXP"),
+            sh.intern_str("MYPATH"),
+            sh.intern_str("EXP_NONE"),
+            sh.intern_str("PRIV"),
+            sh.intern_str("GONE"),
+            sh.intern_str("NR"),
+            sh.intern_str("f"),
+        );
+
+        sh.scopes
+            .set_var(
+                exp,
+                Value::Scalar("v1".into()),
+                AssignScope::Export,
+                &policy,
+            )
+            .unwrap();
+        sh.scopes
+            .declare_local(
+                path,
+                Some(Value::DenseArray(vec!["/a".into(), "/b".into()])),
+                VarFlags::EXPORT | VarFlags::PATH_SPLIT,
+            )
+            .unwrap();
+        sh.scopes
+            .declare_local(none, None, VarFlags::EXPORT)
+            .unwrap();
+        sh.scopes
+            .set_var(
+                priv_v,
+                Value::Scalar("secret".into()),
+                AssignScope::Global,
+                &policy,
+            )
+            .unwrap();
+        sh.scopes.frames[GLOBAL_FRAME_IDX].set_non_slot_cell(gone, ScopeCell::UnsetShadow);
+        sh.scopes.declare_nameref(nr, exp, VarFlags::empty());
+        assert_eq!(sh.scopes.frames.len(), 1);
+        assert_eq_slow(&sh.scopes, &sh.interner);
+
+        // 2. Local shadow in a function frame (slow path).
+        sh.push_function_frame(func, osh_core::DialectId::Bash, Vec::new());
+        sh.scopes
+            .declare_local(exp, Some(Value::Scalar("shadow".into())), VarFlags::LOCAL)
+            .unwrap();
+        assert_eq_slow(&sh.scopes, &sh.interner);
+        let _ = sh.pop_function_frame();
+        assert_eq_slow(&sh.scopes, &sh.interner);
+
+        // 3. Global exported nameref (slow path).
+        sh.scopes.declare_nameref(nr, exp, VarFlags::EXPORT);
+        assert_eq_slow(&sh.scopes, &sh.interner);
+    }
 }

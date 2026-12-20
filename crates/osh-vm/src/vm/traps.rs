@@ -6,6 +6,7 @@ use osh_sys::OsWorld;
 
 use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
+use crate::vm::ShellVm;
 
 /// Runs the text of the trap for `trigger`.
 ///
@@ -61,6 +62,7 @@ pub fn run_trap_text<W: OsWorld>(
 
 /// Evaluates `ZERR` trap + `ERR_EXIT` + `ERR_RETURN` after a command or function finishes.
 pub(super) fn check_err_action<W: OsWorld>(
+    vm: &mut ShellVm,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -75,7 +77,7 @@ pub(super) fn check_err_action<W: OsWorld>(
     if state.noerrexit == 0
         && !state.zerr_already_fired
         && !state.trap_run.is_running(TrapTrigger::Err)
-        && let Some(flow) = try_run_zerr_trap(state, world, host, st)?
+        && let Some(flow) = try_run_zerr_trap(vm, state, world, host, st)?
     {
         return Ok(flow);
     }
@@ -107,6 +109,7 @@ pub(super) fn has_zerr_trap(state: &ShellState) -> bool {
 }
 
 pub(super) fn try_run_zerr_trap<W: OsWorld>(
+    vm: &mut ShellVm,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -131,14 +134,14 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
     let prev_noerrret = state.noerrreturn;
     state.noerrexit += 1;
     state.noerrreturn += 1;
-    let _ = crate::vm::unwind::take_last_err_aborted();
+    let _ = std::mem::take(&mut vm.last_err_aborted);
 
     let res = if let Some(TrapAction::Run { source, dialect }) = trap_cmd {
         match run_trap_text(state, world, host, TrapTrigger::Err, dialect, &source) {
             Ok(_) => Ok(None),
             Err(VmError::Control(ControlFlow::Return(r))) => Ok(Some(ControlFlow::Return(r))),
             Err(VmError::Exit(e)) => {
-                if crate::vm::unwind::take_last_err_aborted() {
+                if std::mem::take(&mut vm.last_err_aborted) {
                     Ok(None)
                 } else {
                     Ok(Some(ControlFlow::Exit(e)))
@@ -168,7 +171,7 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
                 }
             }
             Err(VmError::Exit(e)) => {
-                if crate::vm::unwind::take_last_err_aborted() {
+                if std::mem::take(&mut vm.last_err_aborted) {
                     Ok(None)
                 } else {
                     Ok(Some(ControlFlow::Exit(e)))

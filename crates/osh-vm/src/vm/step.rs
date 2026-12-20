@@ -80,7 +80,7 @@ impl ShellVm {
                             ferr?;
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
-                            return check_err_action(state, world, host);
+                            return check_err_action(self, state, world, host);
                         }
                     };
                     saved.extend_proc_subs(psubs);
@@ -117,7 +117,7 @@ impl ShellVm {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
                         record_simple_pipestatus(state, unit, stmt_id);
-                        return check_err_action(state, world, host);
+                        return check_err_action(self, state, world, host);
                     }
                     let outcome = match exec_simple_cmd(&mut ctx, unit, stmt_id) {
                         Ok(o) => o,
@@ -134,7 +134,7 @@ impl ShellVm {
                     match outcome {
                         SimpleOutcome::Done(_st) => {
                             record_simple_pipestatus(state, unit, stmt_id);
-                            check_err_action(state, world, host)
+                            check_err_action(self, state, world, host)
                         }
                         SimpleOutcome::PushFunctionCall {
                             entry,
@@ -238,14 +238,14 @@ impl ShellVm {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     decl::exec_decl_cmd(&mut ctx, unit, stmt_id)?;
                     state.record_single_pipestatus();
-                    check_err_action(state, world, host)
+                    check_err_action(self, state, world, host)
                 }
                 Op::ExecPipeline(stmt_id) => {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     announce_children(&mut ctx, unit, stmt_id, false)?;
                     let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
-                    check_err_action(state, world, host)
+                    check_err_action(self, state, world, host)
                 }
                 Op::RecordSinglePipeStatus => {
                     state.record_single_pipestatus();
@@ -256,7 +256,7 @@ impl ShellVm {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     let _ = exec_subshell(&mut ctx, unit, body)?;
                     state.record_single_pipestatus();
-                    check_err_action(state, world, host)
+                    check_err_action(self, state, world, host)
                 }
                 Op::ExecAsync { stmt, disown } => {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
@@ -276,7 +276,7 @@ impl ShellVm {
                     if state.policy.dialect == osh_core::DialectId::Bash {
                         state.record_single_pipestatus();
                     }
-                    check_err_action(state, world, host)
+                    check_err_action(self, state, world, host)
                 }
                 Op::ForArith {
                     expr,
@@ -295,7 +295,7 @@ impl ShellVm {
                     if state.policy.dialect == osh_core::DialectId::Bash {
                         state.record_single_pipestatus();
                     }
-                    check_err_action(state, world, host)
+                    check_err_action(self, state, world, host)
                 }
                 Op::DefFunc(stmt_id) => {
                     exec_def_func(self, unit, stmt_id, state, world, builtins, host)?;
@@ -557,7 +557,7 @@ impl ShellVm {
                         return Ok(tf);
                     }
                     if was_fn && !frames.is_empty() {
-                        return check_err_action(state, world, host);
+                        return check_err_action(self, state, world, host);
                     }
                     Ok(ControlFlow::Normal)
                 }
