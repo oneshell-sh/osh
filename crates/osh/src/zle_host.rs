@@ -132,7 +132,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         let fd_arg = SmallBytes::from(fd.as_raw().to_string());
         let target = if is_callable_function(state, handler) {
             SmallBytes::from_slice(handler)
-        } else if let Some(WidgetKind::User(func_name)) = state.widgets.get(handler) {
+        } else if let Some(WidgetKind::User(func_name)) = state.zle.widgets.get(handler) {
             func_name.clone()
         } else {
             SmallBytes::from_slice(handler)
@@ -168,9 +168,9 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
             return self.complete_command_with_builtins(state, world, line, cursor, word_bytes);
         }
 
-        // Argument position: check `state.compdefs` before falling back to path completion.
+        // Argument position: check `state.completion.defs` before falling back to path completion.
         if let Some(cmd_name) = extract_command_name(line, word_start)
-            && let Some(handler) = state.compdefs.get(cmd_name).cloned()
+            && let Some(handler) = state.completion.defs.get(cmd_name).cloned()
             && let Some(items) = self.complete_via_compdef(
                 state,
                 world,

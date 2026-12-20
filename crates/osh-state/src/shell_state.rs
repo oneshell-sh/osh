@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -9,26 +9,26 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::comp_state::CompletionRuntime;
+use crate::comp_state::CompletionState;
+use crate::emulation::{EmulationMode, StickyEmulation};
 use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
-    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
-    TrapTrigger, ZshHookTable,
+    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
+    ZshHookTable,
 };
 use crate::value::Value;
+use crate::zle_state::ZleState;
 use crate::zpty::ZptyEntry;
-use crate::zsh_ext::{
-    AutoloadTable, CompDefTable, HistoryStore, KeymapTable, MathFuncSpec, WidgetTable, ZStyleTable,
-};
+use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
 pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
 
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1000;
 
-fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
+pub(crate) fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
     static EMPTY: OnceLock<Arc<FxHashMap<SmallBytes, bool>>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(FxHashMap::default())))
 }
@@ -72,18 +72,10 @@ pub struct ShellState {
     pub max_call_depth: u32,
     pub interactive: bool,
     pub prompt_subst: bool,
-    pub zle_active: bool,
-    pub zle_accept_line: bool,
-    pub zle_send_break: bool,
-    pub zle_fd_handlers: BTreeMap<i32, SmallBytes>,
-    pub zle_unread_keys: VecDeque<u8>,
-    pub zle_status_msg: Option<SmallBytes>,
-    pub zle_invalidate_requested: bool,
-    pub zle_redraw_requested: bool,
-    pub zle_clear_list_requested: bool,
-    /// Editor lent by `osh-zle` while a user widget runs.
-    pub zle_engine: Option<crate::SharedZleEngine>,
-    pub zle_line: Option<crate::ZleLineVars>,
+    /// The line editor, shared with logical subshells until written to.
+    pub zle: Arc<ZleState>,
+    /// Programmable completion, shared with logical subshells until written to.
+    pub completion: Arc<CompletionState>,
     pub cmd_closed_stdout: bool,
     pub arg0: SmallBytes,
     pub arg0_explicit: bool,
@@ -102,16 +94,17 @@ pub struct ShellState {
     pub next_arg0: Option<SmallBytes>,
     pub autoloads: AutoloadTable,
     pub zstyles: ZStyleTable,
-    pub widgets: WidgetTable,
-    pub keymaps: KeymapTable,
-    pub compdefs: CompDefTable,
     pub history: HistoryStore,
     pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
     pub disabled_builtins: EpochSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub disabled_patterns: EpochSet<SmallBytes>,
+    /// Options that a command set and that have no bit in [`HotOptions`].
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
+    pub emulation: EmulationMode,
+    /// Which bits of `hot_opts` a command set, as opposed to the defaults of the dialect.
+    pub(crate) explicit_hot_opts: HotOptions,
     pub xtrace_local: bool,
     /// Preserved pre-redirection stderr sink used for `XTRACE` inside redirected builtins.
     pub xtrace_fd: TraceSink,
@@ -135,8 +128,6 @@ pub struct ShellState {
     pub has_tty: Option<bool>,
     pub seconds_start: Instant,
     pub private_fds: PrivateFdTable,
-    pub comp: Option<Box<CompletionRuntime>>,
-    pub bash_completions: Option<Box<crate::BashCompletions>>,
 }
 
 impl Default for ShellState {
@@ -185,17 +176,8 @@ impl ShellState {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             interactive,
             prompt_subst: false,
-            zle_active: false,
-            zle_accept_line: false,
-            zle_send_break: false,
-            zle_fd_handlers: BTreeMap::new(),
-            zle_unread_keys: VecDeque::new(),
-            zle_status_msg: None,
-            zle_invalidate_requested: false,
-            zle_redraw_requested: false,
-            zle_clear_list_requested: false,
-            zle_engine: None,
-            zle_line: None,
+            zle: Arc::default(),
+            completion: Arc::default(),
             cmd_closed_stdout: false,
             arg0: SmallBytes::empty(),
             arg0_explicit: false,
@@ -209,9 +191,6 @@ impl ShellState {
             next_arg0: None,
             autoloads: AutoloadTable::new(),
             zstyles: ZStyleTable::new(),
-            widgets: WidgetTable::new(),
-            keymaps: KeymapTable::new(),
-            compdefs: CompDefTable::new(),
             history: HistoryStore::new(),
             named_dirs: FxHashMap::default(),
             disabled_builtins: EpochSet::new(),
@@ -219,6 +198,8 @@ impl ShellState {
             disabled_patterns: EpochSet::new(),
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
+            explicit_hot_opts: HotOptions::empty(),
+            emulation: EmulationMode::for_dialect(dialect),
             xtrace_local: false,
             xtrace_fd: TraceSink::CurrentStderr,
             no_exec: false,
@@ -241,8 +222,6 @@ impl ShellState {
             has_tty: None,
             seconds_start: Instant::now(),
             private_fds: PrivateFdTable::new(),
-            comp: None,
-            bash_completions: None,
         }
     }
 
@@ -303,28 +282,20 @@ impl ShellState {
         }
     }
 
-    pub fn reset_zle_ephemeral(&mut self) {
-        self.zle_accept_line = false;
-        self.zle_send_break = false;
-        self.zle_status_msg = None;
-        self.zle_invalidate_requested = false;
-        self.zle_redraw_requested = false;
-        self.zle_clear_list_requested = false;
-        if let Some(comp) = self.comp.as_deref_mut() {
-            comp.reset_menu();
-        }
+    /// Drops the requests and the completion menu that an earlier edited line left behind.
+    pub fn start_zle_line(&mut self) {
+        self.zle_mut().start_line();
+        self.completion_mut().reset_menu();
     }
 
-    /// Lazily initializes and returns the Zsh programmable completion runtime state.
-    pub fn comp_mut(&mut self) -> &mut CompletionRuntime {
-        self.comp
-            .get_or_insert_with(|| Box::new(CompletionRuntime::default()))
+    /// Returns a copy-on-write mutable handle to the line editor state.
+    pub fn zle_mut(&mut self) -> &mut ZleState {
+        Arc::make_mut(&mut self.zle)
     }
 
-    /// Lazily initializes and returns the Bash programmable completion specification table.
-    pub fn bash_completions_mut(&mut self) -> &mut crate::BashCompletions {
-        self.bash_completions
-            .get_or_insert_with(|| Box::new(crate::BashCompletions::default()))
+    /// Returns a copy-on-write mutable handle to the completion state.
+    pub fn completion_mut(&mut self) -> &mut CompletionState {
+        Arc::make_mut(&mut self.completion)
     }
 
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)
@@ -386,39 +357,16 @@ impl ShellState {
         self.hot_opts.intersects(mask)
     }
 
-    /// Clears extended option overrides and resets `hot_opts` to active dialect defaults.
-    pub fn reset_extra_options(&mut self) {
-        if !self.extra_options.is_empty() {
-            Arc::make_mut(&mut self.extra_options).clear();
-        }
-        self.scopes.allexport = false;
-        self.prompt_subst = false;
-        self.sync_hot_options();
-    }
-
-    /// Recomputes `hot_opts` from `(policy, syntax, interactive, extra_options)` after a
-    /// bulk dialect or emulation mode transition.
+    /// Resets the bits of `hot_opts` that no command set to the defaults of the active policy.
     pub fn sync_hot_options(&mut self) {
         let mut opts = HotOptions::for_dialect(self.policy.dialect, self.interactive);
-        opts.set(HotOptions::CLOBBER, !self.policy.noclobber);
-        opts.set(HotOptions::ERR_EXIT, self.policy.errexit);
-        opts.set(HotOptions::PIPE_FAIL, self.policy.pipefail);
-        opts.set(HotOptions::SHORT_LOOPS, self.syntax.short_loops);
-        opts.set(HotOptions::CSH_JUNKIE_QUOTES, self.syntax.csh_junkie_quotes);
-        opts.set(HotOptions::POSIX_IDENTIFIERS, self.syntax.posix_identifiers);
         opts.set(
             HotOptions::NO_MATCH,
             self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,
         );
-        for (k, &v) in self.extra_options.iter() {
-            if let Ok(s) = std::str::from_utf8(k.as_bytes())
-                && let Some(bit) = HotOptions::from_canonical(s)
-            {
-                opts.set(bit, v);
-            }
-        }
-        self.hot_opts = opts;
-        self.scopes.allexport = opts.contains(HotOptions::ALL_EXPORT);
+        let explicit = self.explicit_hot_opts;
+        self.hot_opts = (opts - explicit) | (self.hot_opts & explicit);
+        self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
     }
 
     /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.
@@ -438,8 +386,6 @@ impl ShellState {
     ) {
         let lexical_barrier =
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
-        let saved_extra_options =
-            (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
         let saved_disabled_patterns = (!self.disabled_patterns.is_empty())
             .then(|| Box::new(self.disabled_patterns.clone_inner()));
         let fn_name = ((name.0 as usize) < self.interner.len())
@@ -470,16 +416,11 @@ impl ShellState {
             name,
             dialect,
             positional,
-            saved_policy: Some(Arc::clone(&self.policy)),
-            saved_syntax: Some(self.syntax),
+            saved_options: self.save_options(),
             saved_traps,
             saved_trap_fns,
             saved_func_exit_trap,
             saved_noerrreturn,
-            saved_prompt_subst: self.prompt_subst,
-            saved_no_exec: self.no_exec,
-            saved_extra_options,
-            saved_hot_opts: self.hot_opts,
             saved_disabled_patterns,
             saved_arg0,
             saved_script_name,
@@ -487,7 +428,7 @@ impl ShellState {
         });
         self.scopes.push_frame(frame);
         if dialect != self.policy.dialect {
-            let _ = self.switch_dialect_runtime(dialect);
+            self.switch_dialect_options(dialect);
         }
     }
 
@@ -496,16 +437,11 @@ impl ShellState {
     pub fn pop_function_frame(&mut self) -> Option<ScopeFrame> {
         let mut popped = self.scopes.pop_frame()?;
         if let ScopeKind::Function {
-            ref mut saved_policy,
-            saved_syntax,
+            ref saved_options,
             ref mut saved_traps,
             ref mut saved_trap_fns,
             ref mut saved_func_exit_trap,
             saved_noerrreturn,
-            saved_prompt_subst,
-            saved_no_exec,
-            ref mut saved_extra_options,
-            saved_hot_opts,
             ref mut saved_disabled_patterns,
             ref mut saved_arg0,
             ref mut saved_script_name,
@@ -518,10 +454,8 @@ impl ShellState {
             }
             self.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
             self.noerrreturn = saved_noerrreturn;
-            let restore_options = self.policy.local_options
-                || saved_policy
-                    .as_ref()
-                    .is_some_and(|p| p.dialect != self.policy.dialect);
+            let restore_options =
+                self.policy.local_options || saved_options.dialect() != self.policy.dialect;
             let restore_traps = self.policy.local_traps;
             let restore_patterns = (!self.disabled_patterns.is_empty()
                 || saved_disabled_patterns.is_some())
@@ -533,23 +467,7 @@ impl ShellState {
                 }
             }
             if restore_options {
-                if let Some(policy) = saved_policy.take() {
-                    self.policy = policy;
-                }
-                if let Some(syntax) = saved_syntax {
-                    self.syntax = syntax;
-                }
-                self.prompt_subst = saved_prompt_subst;
-                self.no_exec = saved_no_exec;
-                match saved_extra_options.take() {
-                    Some(saved) => self.extra_options = saved,
-                    None if !self.extra_options.is_empty() => {
-                        Arc::make_mut(&mut self.extra_options).clear();
-                    }
-                    None => {}
-                }
-                self.hot_opts = saved_hot_opts;
-                self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
+                self.restore_options(saved_options.clone());
             }
             if restore_traps {
                 let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);
@@ -620,6 +538,29 @@ impl ShellState {
         }
     }
 
+    /// Makes `$pipestatus` hold just the status of the last command.
+    pub fn record_single_pipestatus(&mut self) {
+        self.pipestatus.clear();
+        self.pipestatus.push(self.last_status);
+    }
+
+    /// The `TRAP*` function that traps `signal`, under any name of the signal.
+    #[must_use]
+    pub fn trap_fn(&self, signal: osh_core::Signal) -> Option<Symbol> {
+        signal.names().find_map(|name| {
+            let sym = self.interner.lookup(format!("TRAP{name}").as_bytes())?;
+            self.functions.contains(sym).then_some(sym)
+        })
+    }
+
+    /// Removes the function that traps `signal`.
+    pub fn remove_trap_fn(&mut self, signal: osh_core::Signal) {
+        if let Some(sym) = self.trap_fn(signal) {
+            self.functions_mut().remove(sym);
+            self.unrecord_trap_fn(sym);
+        }
+    }
+
     /// Takes out the traps that a Bash function or subshell does not inherit. `declare -ft` makes
     /// a function inherit those of `set -T`.
     pub fn take_uninherited_traps(&mut self, is_traced: bool) -> TrapTable {
@@ -638,7 +579,8 @@ impl ShellState {
         self.traps.remove(TrapTrigger::Exit);
         if self.policy.dialect == DialectId::Bash {
             self.take_uninherited_traps(false);
-            self.traps.remove(TrapTrigger::Signal(osh_core::Signal(17)));
+            self.traps
+                .remove(TrapTrigger::Signal(osh_core::Signal::CHLD));
         }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();

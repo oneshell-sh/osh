@@ -400,7 +400,7 @@ fn real_fg_job_control_trace_conforms_to_tla_spec() {
         .expect("work");
     inner.close_fd(wfd).expect("close");
     let mut statuses = VecDeque::from([
-        WaitStatus::Stopped(Signal(20)),
+        WaitStatus::Stopped(Signal::TSTP),
         WaitStatus::Exited(ExitStatus::SUCCESS),
     ]);
     inner.set_spawn_hook(Box::new(move |_| {
@@ -413,13 +413,13 @@ fn real_fg_job_control_trace_conforms_to_tla_spec() {
     let mut sess = ShellSession::new_fast(TraceWorld::new(inner), DialectId::Zsh, true);
     assert_eq!(
         sess.eval_source(b"setopt monitor\n/bin/work\n"),
-        ExitStatus::from_signal(Signal(20))
+        ExitStatus::from_signal(Signal::TSTP)
     );
     let reg = sess
         .state
         .jobs
         .iter()
-        .any(|(_, j)| matches!(j.state, JobState::Stopped(Signal(20))));
+        .any(|(_, j)| matches!(j.state, JobState::Stopped(Signal::TSTP)));
     assert!(reg);
     assert_eq!(
         sess.world.inner.tcgetpgrp(Fd::STDIN).expect("tty"),
@@ -441,7 +441,7 @@ fn real_fg_job_control_trace_conforms_to_tla_spec() {
         sess.world
             .evs
             .iter()
-            .any(|e| matches!(e, Ev::Wait(WaitStatus::Stopped(Signal(20)))))
+            .any(|e| matches!(e, Ev::Wait(WaitStatus::Stopped(Signal::TSTP))))
     );
 
     assert_eq!(sess.eval_source(b"/bin/work\n"), ExitStatus::SUCCESS);
@@ -543,14 +543,14 @@ fn real_osr_deopt_bridge_trace_conforms_to_tla_spec() {
 fn real_osr_entry_deopt_zero_iter_conforms_to_tla_invariant() {
     let script = "trap 'unset x; typeset sc=\"042\"' USR1\ninteger i=0 x=0\ntypeset sc=\"042\"\nwhile (( i < 32 )); do\n  (( i += 1 ))\n  (( x = i ))\n  (( sc = i ))\ndone\nprint -r -- \"${+x}|$sc|${(t)sc}\"\n";
     let mut tw_vm = TraceWorld::new(MockWorld::new());
-    tw_vm.sig_on_take = Some((96, Signal(10)));
+    tw_vm.sig_on_take = Some((96, Signal::USR1));
     let mut vm = ShellSession::new_fast(tw_vm, DialectId::Zsh, false);
     vm.set_jit_enabled(false);
     assert_eq!(vm.eval_source(script.as_bytes()), ExitStatus::SUCCESS);
 
     let mut tw_jit = TraceWorld::new(MockWorld::new());
-    tw_jit.sig_on_take = Some((96, Signal(10)));
-    tw_jit.sig_on_atomic = Some(Signal(12));
+    tw_jit.sig_on_take = Some((96, Signal::USR1));
+    tw_jit.sig_on_atomic = Some(Signal::USR2);
     let mut jit = ShellSession::new_fast(tw_jit, DialectId::Zsh, false);
     assert_eq!(jit.eval_source(script.as_bytes()), ExitStatus::SUCCESS);
     assert!(jit.osr_compiled_count() >= 1);
@@ -589,14 +589,15 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
     world.set_tty(Fd::STDERR, "/dev/pts/0");
     world.set_term_size(Fd::STDERR, 80, 24);
 
-    let (sigusr1, sigwinch) = (Signal(10), Signal(28));
+    let (sigusr1, sigwinch) = (Signal::USR1, Signal(28));
     world.inject_signal(sigusr1);
     world.inject_signal(sigwinch);
 
     let (fail_r, fail_w) = world.pipe_cloexec().expect("fail pipe");
     world.write_fd(fail_w, b"err").expect("write fail");
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(fail_r.as_raw(), SmallBytes::from("fail_fn"));
 
     let fail_calls = std::rc::Rc::new(std::cell::Cell::new(0u8));
@@ -617,7 +618,7 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
         ReadLineResult::Line(SmallBytes::from("ok"))
     );
     assert_eq!(fail_calls.get(), 4);
-    assert!(!state.zle_fd_handlers.contains_key(&fail_r.as_raw()));
+    assert!(!state.zle.fd_handlers.contains_key(&fail_r.as_raw()));
     let rem = world.take_pending_signals();
     assert!(rem.contains(sigusr1) && !rem.contains(sigwinch));
 
@@ -641,14 +642,15 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
     world.write_fd(noisy_w, b"ready").expect("write noisy");
     world.write_fd(stdin_w, b"\r").expect("write enter");
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(noisy_r.as_raw(), SmallBytes::from("noisy_fn"));
     let noisy_calls = std::rc::Rc::new(std::cell::Cell::new(0u8));
     let noisy_cb = std::rc::Rc::clone(&noisy_calls);
     let mut noisy_host = TestZleHost::<MockWorld> {
         on_fd: Some(Box::new(move |st, _w: &mut MockWorld, _h, _fd, _hup| {
             noisy_cb.set(noisy_cb.get() + 1);
-            st.zle_unread_keys.push_front(b'x');
+            st.zle_mut().unread_keys.push_front(b'x');
             ExitStatus::SUCCESS
         })),
     };
@@ -656,7 +658,7 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
         editor.read_line(&mut state, &mut world, &mut noisy_host),
         ReadLineResult::Line(SmallBytes::empty())
     );
-    assert!(noisy_calls.get() >= 1 && state.zle_fd_handlers.contains_key(&noisy_r.as_raw()));
+    assert!(noisy_calls.get() >= 1 && state.zle.fd_handlers.contains_key(&noisy_r.as_raw()));
 
     let healthy = [
         r#"{"state":{"handlerRegistered":true,"handlerHealthy":true,"fdConsecErrors":0,"fdBurstCycles":0,"fdInjectedUnread":false,"unreadQueued":false,"stdinReady":true,"pendingZleSig":false,"pendingUserSig":false,"userSigLost":false,"healthyEvicted":false,"stdinStarved":false,"lastStep":"Init"}}"#,

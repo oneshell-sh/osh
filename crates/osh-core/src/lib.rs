@@ -9,6 +9,7 @@ pub mod ids;
 mod int_constant;
 mod nul_free;
 pub mod policy;
+mod signal;
 mod var_name;
 
 pub use bash_quote::BashQuoter;

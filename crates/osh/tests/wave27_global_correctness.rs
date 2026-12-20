@@ -80,15 +80,22 @@ fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
         "anon function recursion crashed instead of bounding FUNCNEST"
     );
 
-    let eval_rec = Command::new(OSH_BIN)
-        .args(["-fc", "x='eval \"$x\"'; eval \"$x\""])
-        .output()
-        .expect("run recursive eval cap");
-    assert!(
-        eval_rec.status.code().is_some() && !eval_rec.status.success(),
-        "recursive eval must fail cleanly instead of stack-overflowing: {:?}",
-        eval_rec.status
-    );
+    // The limit follows the size of the stack rather than a fixed number of levels.
+    for stack_kib in [2048, 8192, 32768] {
+        let eval_rec = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "ulimit -s \"$1\" && exec \"$2\" -fc 'x=\"eval \\\"\\$x\\\"\"; eval \"$x\"'",
+            ])
+            .args(["sh", &stack_kib.to_string(), OSH_BIN])
+            .output()
+            .expect("run recursive eval cap");
+        assert!(
+            eval_rec.status.code() == Some(1)
+                && String::from_utf8_lossy(&eval_rec.stderr).contains("maximum nested"),
+            "recursive eval must fail cleanly with a stack of {stack_kib} KiB: {eval_rec:?}"
+        );
+    }
 }
 
 #[test]

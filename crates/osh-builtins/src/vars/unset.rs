@@ -5,6 +5,7 @@ use osh_hir::AssignScope;
 use osh_state::{ShellState, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
+use std::sync::Arc;
 
 use super::opts::report_unset_err;
 use crate::util::{eval_arith_int_arg, write_builtin_stderr};
@@ -117,7 +118,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
             } else {
                 key
             };
-            map.remove(eff_key);
+            Arc::make_mut(map).remove(eff_key);
             true
         }
         Value::SparseArray(_) | Value::DenseArray(_) => {

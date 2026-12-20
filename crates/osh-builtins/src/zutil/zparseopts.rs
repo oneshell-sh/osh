@@ -6,6 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_builtin_stderr};
@@ -526,7 +527,7 @@ fn commit_results<W: OsWorld>(
                     .get(sym, state.policy.scope_mode)
                     .and_then(|s| s.value.clone())
                 {
-                    Some(Value::AssocArray(m)) => *m,
+                    Some(Value::AssocArray(m)) => Arc::unwrap_or_clone(m),
                     _ => FxHashMap::default(),
                 }
             } else {
@@ -537,7 +538,7 @@ fn commit_results<W: OsWorld>(
             }
             state.scopes.set_var(
                 sym,
-                Value::AssocArray(Box::new(merged)),
+                Value::AssocArray(Arc::new(merged)),
                 AssignScope::Default,
                 &policy,
             )?;

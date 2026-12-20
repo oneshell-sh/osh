@@ -479,7 +479,7 @@ fn complete_command<W: OsWorld>(
         }
     }
 
-    for (cmd, _) in state.compdefs.iter() {
+    for (cmd, _) in state.completion.defs.iter() {
         if !cmd.as_bytes().starts_with(b"-")
             && let Ok(s) = cmd.as_str()
             && s.starts_with(prefix)

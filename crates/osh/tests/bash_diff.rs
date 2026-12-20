@@ -21,7 +21,6 @@ const BASH_BIN: &str = if cfg!(target_os = "macos") {
 } else {
     "/usr/bin/bash"
 };
-const SH_BIN: &str = "/bin/sh";
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 fn read_all(world: &mut UnixWorld, fd: Fd) -> Vec<u8> {
@@ -150,11 +149,11 @@ fn assert_bash_parity(category: &str, cases: &[(&str, &str)], cwd: Option<&Path>
 fn assert_posix_parity(category: &str, cases: &[(&str, &str)], cwd: Option<&Path>) {
     let mut failures = Vec::new();
     for &(name, script) in cases {
-        let (s_out, s_err, s_code) = run_ref_shell(SH_BIN, &["-c", script], cwd);
+        let (s_out, s_err, s_code) = run_ref_shell(BASH_BIN, &["--posix", "-c", script], cwd);
         let (o_out, o_err, o_code) = run_osh_dialect(DialectId::Posix, script, cwd);
         if s_out != o_out || s_code != o_code {
             failures.push(format!(
-                "[{category}/{name}]\n  script: {script:?}\n  sh:  code={s_code} stdout={:?} stderr={:?}\n  osh: code={o_code} stdout={:?} stderr={:?}",
+                "[{category}/{name}]\n  script: {script:?}\n  bash --posix: code={s_code} stdout={:?} stderr={:?}\n  osh: code={o_code} stdout={:?} stderr={:?}",
                 String::from_utf8_lossy(&s_out),
                 String::from_utf8_lossy(&s_err),
                 String::from_utf8_lossy(&o_out),

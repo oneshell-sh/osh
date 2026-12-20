@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
 use osh_core::{DialectId, SmallBytes};
+use osh_state::EmulationMode;
 
 /// Primary execution mode selected by CLI arguments.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -26,7 +27,7 @@ pub struct CliConfig {
     pub mode: RunMode,
     pub dialect: DialectId,
     pub dialect_explicit: bool,
-    pub emulate: Option<&'static str>,
+    pub emulate: Option<EmulationMode>,
     pub no_rcs: bool,
     pub interactive: bool,
     /// Explicit `-i` (`Some(true)`) or `+i` (`Some(false)`) passed on the command line.
@@ -70,15 +71,15 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 /// Detects default dialect from `argv[0]` basename for BusyBox-style symlink dispatch
-/// (`-sh`/`/bin/sh` -> POSIX, `-bash`/`bash` -> Bash, `-fish`/`fish` -> Fish, else Zsh).
-fn dialect_from_argv0(raw_arg0: &[u8]) -> DialectId {
+/// (`-sh`/`/bin/sh` -> POSIX, `-bash`/`bash` -> Bash, else Zsh).
+fn dialect_from_argv0(raw_arg0: &[u8]) -> Result<DialectId, CliError> {
     let base = raw_arg0.rsplit(|&b| b == b'/').next().unwrap_or(raw_arg0);
     let name = base.strip_prefix(b"-").unwrap_or(base);
     match name {
-        b"sh" | b"dash" => DialectId::Posix,
-        b"bash" => DialectId::Bash,
-        b"fish" => DialectId::Fish,
-        _ => DialectId::Zsh,
+        b"sh" | b"dash" => Ok(DialectId::Posix),
+        b"bash" => Ok(DialectId::Bash),
+        b"fish" => Err(no_fish(2)),
+        _ => Ok(DialectId::Zsh),
     }
 }
 
@@ -101,9 +102,9 @@ where
         .cloned()
         .unwrap_or_else(|| SmallBytes::from("osh"));
     let mut login = raw_arg0.as_bytes().starts_with(b"-");
-    let mut dialect = dialect_from_argv0(raw_arg0.as_bytes());
+    let mut dialect = dialect_from_argv0(raw_arg0.as_bytes())?;
     let mut dialect_explicit = false;
-    let mut emulate: Option<&'static str> = None;
+    let mut emulate: Option<EmulationMode> = None;
     let base_name = raw_arg0
         .as_bytes()
         .rsplit(|&b| b == b'/')
@@ -181,9 +182,10 @@ where
                     exit_code: 1,
                 });
             };
-            let mode = parse_emulate_arg(val.as_bytes());
+            let name = val.as_bytes();
+            let mode = EmulationMode::from_shell_name(name.strip_prefix(b"-").unwrap_or(name));
             emulate = Some(mode);
-            sh_letters = matches!(mode, "sh" | "ksh");
+            sh_letters = matches!(mode, EmulationMode::Sh | EmulationMode::Ksh);
             idx += 1;
             continue;
         }
@@ -382,13 +384,11 @@ where
     })
 }
 
-fn parse_emulate_arg(raw: &[u8]) -> &'static str {
-    let trimmed = raw.strip_prefix(b"-").unwrap_or(raw);
-    match trimmed.first().copied() {
-        Some(b'k') => "ksh",
-        Some(b's' | b'b') => "sh",
-        Some(b'c') => "csh",
-        _ => "zsh",
+/// `osh` has no Fish parser, and reading Fish code as Zsh would give wrong results.
+fn no_fish(exit_code: i32) -> CliError {
+    CliError {
+        message: "the fish dialect is not supported yet".to_owned(),
+        exit_code,
     }
 }
 
@@ -397,7 +397,7 @@ fn parse_dialect(raw: &[u8], exit_code: i32) -> Result<DialectId, CliError> {
         b"zsh" => Ok(DialectId::Zsh),
         b"posix" | b"sh" => Ok(DialectId::Posix),
         b"bash" => Ok(DialectId::Bash),
-        b"fish" => Ok(DialectId::Fish),
+        b"fish" => Err(no_fish(exit_code)),
         _ => Err(CliError {
             message: format!("unknown dialect: {}", String::from_utf8_lossy(raw)),
             exit_code,

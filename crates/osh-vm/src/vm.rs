@@ -281,7 +281,6 @@ pub struct ShellVm {
     /// being reused by another unit.
     pub(crate) last_line_scan: Option<(std::sync::Weak<HirUnit>, usize, u32)>,
     pub(crate) cmd_subst_ran: bool,
-    pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
     pub(crate) xtrace: xtrace::Recorder,
     pub(crate) runtime_parser: Option<fn(DialectId) -> RuntimeParser>,
     pub(crate) arith_str_depth: u8,
@@ -344,7 +343,6 @@ impl ShellVm {
             sym_cache: [None; 4],
             last_line_scan: None,
             cmd_subst_ran: false,
-            autoload_sticky: FxHashMap::default(),
             xtrace: xtrace::Recorder::default(),
             runtime_parser: None,
             arith_str_depth: 0,

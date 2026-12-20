@@ -5,7 +5,9 @@ mod clone_spawn;
 mod dirfd;
 pub mod dl;
 mod environ;
+mod fork_exec;
 mod spawn;
+mod stack;
 mod tty;
 
 use std::ffi::CStr;
@@ -15,6 +17,7 @@ use std::ptr::NonNull;
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
 pub use environ::{os_environ_count, visit_os_environ};
+pub use stack::stack_bounds;
 
 use crate::signal::{SignalBridge, errno_ptr};
 use crate::types::{

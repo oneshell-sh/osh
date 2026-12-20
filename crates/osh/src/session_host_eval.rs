@@ -4,7 +4,7 @@ use osh_builtins::BuiltinRegistry;
 use osh_core::{AliasMode, DialectId, ExitStatus, SmallBytes};
 use osh_hir::HirUnit;
 use osh_state::ShellState;
-use osh_sys::{FileMeta, OsWorld};
+use osh_sys::{FileMeta, OsWorld, stack_bounds};
 use osh_vm::{ArithVal, ControlFlow, EvalHost, FileStamp, VmError};
 
 use crate::bc_cache::{
@@ -13,9 +13,38 @@ use crate::bc_cache::{
 };
 use crate::session_host::{ParseOrigin, SessionHost};
 
-/// Maximum nested recursive `eval`/`source`/`exec_hir_unit` depth before aborting cleanly
-/// instead of overflowing the native Rust stack.
-const MAX_EVAL_DEPTH: u32 = 200;
+/// How deep `eval`, `source` and trap commands can nest if the stack has room, as in Zsh.
+const MAX_EVAL_DEPTH: u32 = 1000;
+
+/// The depth at which to look up how much stack there is, which takes too long for every `eval`.
+/// A stack of 2 MiB, the default for a thread, has room for more than this in any build.
+const CHECK_STACK_DEPTH: u32 = 24;
+
+/// How much more stack to use if the system does not say how much there is.
+const UNKNOWN_STACK_ROOM: usize = 4 << 20;
+
+impl SessionHost {
+    /// Enters a nested evaluation, or fails if it could overflow the native stack. The caller
+    /// decrements `eval_depth` when it is done.
+    fn enter_eval(&mut self) -> Result<(), VmError> {
+        if self.eval_depth >= CHECK_STACK_DEPTH {
+            let local = 0u8;
+            let here = &raw const local as usize;
+            if self.eval_depth == CHECK_STACK_DEPTH {
+                // A quarter is for whatever runs inside the innermost evaluation.
+                self.eval_stack_floor = stack_bounds().map_or_else(
+                    || here.saturating_sub(UNKNOWN_STACK_ROOM),
+                    |bounds| bounds.start + bounds.len() / 4,
+                );
+            }
+            if self.eval_depth >= MAX_EVAL_DEPTH || here < self.eval_stack_floor {
+                return Err(VmError::MaxCallDepth);
+            }
+        }
+        self.eval_depth += 1;
+        Ok(())
+    }
+}
 
 impl<W: OsWorld> EvalHost<W> for SessionHost {
     fn eval_bytes(
@@ -25,10 +54,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         dialect: DialectId,
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
-        if self.eval_depth >= MAX_EVAL_DEPTH {
-            return Err(VmError::MaxCallDepth);
-        }
-        self.eval_depth += 1;
+        self.enter_eval()?;
         let prev_dialect = state.policy.dialect;
         if prev_dialect != dialect {
             state.policy_mut().dialect = dialect;
@@ -41,7 +67,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             &mut nested_vm,
             &mut builtins,
             source,
-            false,
+            // Only the lines that a user types depend on the option.
+            dialect == DialectId::Zsh,
             ParseOrigin::Eval,
         );
         self.return_vm(nested_vm);
@@ -60,14 +87,10 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         dialect: Option<DialectId>,
         args: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
-        if self.eval_depth >= MAX_EVAL_DEPTH {
-            return Err(VmError::MaxCallDepth);
-        }
         let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
-        self.eval_depth += 1;
+        self.enter_eval()?;
         let zwc_prefix = state.diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
-        let prev_comments = state.syntax.interactive_comments;
         let prev_source = state.current_source_file.replace(path.clone());
         let prev_script_name = state.script_name.replace(path.clone());
         let prev_lineno = state.current_lineno;
@@ -86,12 +109,14 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
-        let saved_runtime = (state.policy.dialect != target_dialect)
-            .then(|| state.switch_dialect_runtime(target_dialect));
+        let saved_options = (state.policy.dialect != target_dialect).then(|| {
+            let saved = state.save_options();
+            state.switch_dialect_options(target_dialect);
+            saved
+        });
         let uninherited_traps = (state.policy.dialect == DialectId::Bash
             && !state.traps.is_empty())
         .then(|| state.take_uninherited_traps(false));
-        state.syntax.interactive_comments = true;
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
         let fctx = meta.map(|m| FileCacheCtx {
@@ -109,10 +134,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             fctx,
         );
         self.return_vm(nested_vm);
-        if let Some(prev) = saved_runtime {
-            state.restore_dialect_runtime(prev);
+        if let Some(saved) = saved_options {
+            state.restore_options(saved);
         }
-        state.syntax.interactive_comments = prev_comments;
         state.eval_context.pop();
         state.current_lineno = prev_lineno;
         state.text_line_base = prev_line_base;
@@ -225,10 +249,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         world: &mut W,
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
-        if self.eval_depth >= MAX_EVAL_DEPTH {
-            return Err(VmError::MaxCallDepth);
-        }
-        self.eval_depth += 1;
+        self.enter_eval()?;
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
         let res = nested_vm.exec_hir(state, world, &mut builtins, self, unit);

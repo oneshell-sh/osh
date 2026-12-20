@@ -87,7 +87,7 @@ r",
             ("x='a[i+1]'; a=(q r); i=1; echo ${(P)x}", "r"),
             ("x='a[$(echo 2)]'; a=(q r); echo ${(P)x}", "r"),
             ("x='a[${i}]'; a=(q r); i=2; echo ${(P)x}", "r"),
-            ("x='commands[ls]'; echo ${(P)x}", "/usr/bin/ls"),
+            ("x='commands[ls]'; echo ${${(P)x}:t}", "ls"),
             ("x=a; a=(1 2); : ${(P)x::=new}; echo $a $x", "new a"),
             (
                 "x='a[1]'; a=(1 2); : ${(P)x::=new}; echo $a $x",
@@ -98,7 +98,7 @@ r",
                 r#"x='a[*]'; a=(q r); IFS=-; echo "${(P)x}" "${(@P)x}""#,
                 "q-r q r",
             ),
-            ("x='-'; echo ${(P)x} | wc -l", "1"),
+            ("x='-'; echo ${(P)x} | wc -l | tr -d ' '", "1"),
             (r#"x='*'; set -- p q; echo "${(P)x}""#, "p q"),
             (
                 "a=(q r); [[ -v a ]]; echo $?; [[ -v a[1] ]]; echo $?; [[ -v a[3] ]]; echo $?; [[ -v 'a[(r)r]' ]]; echo $?; [[ -v 'a[(r)zz]' ]]; echo $?",
@@ -278,11 +278,11 @@ k",
                 "typeset -A h=( [k]=v )",
             ),
             (
-                r"typeset -A h; : ${h[a b]:=v} ${h[1]:=w}; typeset -p h | tr ' ' '\n' | sort",
+                r"typeset -A h; : ${h[a b]:=v} ${h[1]:=w}; typeset -p h | tr ' ' '\n' | LC_ALL=C sort",
                 r")
-[1]=w
-['a
 -A
+['a
+[1]=w
 b']=v
 h=(
 typeset",
@@ -540,7 +540,7 @@ b",
                 r#"r=@; set -- p q; printf '<%s>' "${!r:1}" "${!r#p}""#,
                 "<p><q><><q>",
             ),
-            (r#"r=-; echo "${!r}" | wc -l"#, "1"),
+            (r#"r=-; echo "${!r}" | wc -l | tr -d ' '"#, "1"),
             (": ${a[2]:=v}; declare -p a", r#"declare -a a=([2]="v")"#),
             (
                 "s=abc; : ${s[9]:=v}; declare -p s",

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::{KeyBinding, ShellState, WidgetKind};
+use osh_state::{KeyBinding, LineEnd, ShellState, WidgetKind};
 use osh_sys::{OsWorld, SavedTermios};
 
 use crate::ZleHost;
@@ -95,6 +95,15 @@ pub(crate) enum LoopAction {
     Interrupt,
 }
 
+impl From<LineEnd> for LoopAction {
+    fn from(end: LineEnd) -> Self {
+        match end {
+            LineEnd::Accept => Self::Accept,
+            LineEnd::Interrupt => Self::Interrupt,
+        }
+    }
+}
+
 /// Stateful Zsh Line Editor instance with zero global mutable state and zero threads.
 #[derive(Clone, Default, Debug)]
 pub struct ZleEditor {
@@ -170,11 +179,11 @@ impl ZleEditor {
         self.fd_consec_errors.clear();
         self.fd_burst_cycles.clear();
         self.macro_depth = 0;
-        if state.zle_unread_keys.is_empty() {
+        if state.zle.unread_keys.is_empty() {
             self.fd_injected_unread = false;
         }
-        state.reset_zle_ephemeral();
-        self.active_keymap = SmallBytes::from_slice(state.keymaps.main_target());
+        state.start_zle_line();
+        self.active_keymap = SmallBytes::from_slice(state.zle.keymaps.main_target());
         self.last_widget = SmallBytes::empty();
         if let Some(pushed) = state.buffer_stack.pop() {
             let text = String::from_utf8_lossy(pushed.as_bytes()).into_owned();
@@ -225,16 +234,20 @@ impl ZleEditor {
             // Drain `zle -U` unread keys ahead of buffered type-ahead / raw stdin, while
             // yielding to ready `Fd::STDIN` when unread keys were injected by a `zle -F` handler.
             let defer_fd_unread = self.fd_injected_unread
-                && !state.zle_unread_keys.is_empty()
+                && !state.zle.unread_keys.is_empty()
                 && (self.decoder.pending_len() > 0 || stdin_is_ready(raw_guard.world_mut()));
-            if !defer_fd_unread && !state.zle_unread_keys.is_empty() {
-                self.decoder.prepend_unread(&mut state.zle_unread_keys);
+            if !defer_fd_unread && !state.zle.unread_keys.is_empty() {
+                self.decoder
+                    .prepend_unread(&mut state.zle_mut().unread_keys);
                 self.fd_injected_unread = false;
             }
 
-            let pre_action = if self.decoder.pending_len() == 0
+            // A hook such as `zle-line-init` can end the line before any key is read.
+            let pre_action = if let Some(end) = state.zle_mut().take_line_end() {
+                Some(end.into())
+            } else if self.decoder.pending_len() == 0
                 && !defer_fd_unread
-                && !state.zle_fd_handlers.is_empty()
+                && !state.zle.fd_handlers.is_empty()
             {
                 match self.poll_and_dispatch_fds(state, &mut raw_guard, host, out_fd) {
                     FdPollStep::ContinueLoop => continue,
@@ -313,7 +326,7 @@ impl ZleEditor {
                 };
 
                 // Clear prior ephemeral `zle -M` / `zle -R` status message on next key.
-                state.zle_status_msg = None;
+                state.zle_mut().status_msg = None;
 
                 let act = if literal_mode {
                     if let KeyKind::Char(ch) = event.kind {
@@ -350,8 +363,8 @@ impl ZleEditor {
                     let requested_redraw =
                         self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
                     let coalesce_redraw = !requested_redraw
-                        && state.zle_status_msg.is_none()
-                        && state.zle_unread_keys.is_empty()
+                        && state.zle.status_msg.is_none()
+                        && state.zle.unread_keys.is_empty()
                         && self.decoder.next_pending_is_plain_or_enter()
                         && is_char_event
                         && self.isearch.is_none()
@@ -375,7 +388,7 @@ impl ZleEditor {
                     }
                 }
                 LoopAction::Accept => {
-                    let was_invalidated = state.zle_invalidate_requested;
+                    let was_invalidated = state.zle.display.invalidate;
                     let requested_redraw =
                         self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
                     let full = self.buffer.full_line();
@@ -393,7 +406,7 @@ impl ZleEditor {
                         self.buffer.commit_line_to_prebuffer();
                         self.completion.clear();
                         self.isearch = None;
-                        state.zle_status_msg = None;
+                        state.zle_mut().status_msg = None;
                         self.renderer
                             .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
                         self.expand_continuation_prompt(state, raw_guard.world_mut(), host);
@@ -406,17 +419,17 @@ impl ZleEditor {
                         self.render_current(state, raw_guard.world_mut(), out_fd);
                         continue;
                     }
-                    if requested_redraw && state.zle_status_msg.is_some() {
+                    if requested_redraw && state.zle.status_msg.is_some() {
                         self.render_current(state, raw_guard.world_mut(), out_fd);
                     }
                     let needs_clean_redraw = !self.buffer.postdisplay().is_empty()
                         || self.completion.is_active()
-                        || state.zle_status_msg.is_some();
+                        || state.zle.status_msg.is_some();
                     if needs_clean_redraw || dirty_render {
                         if needs_clean_redraw {
                             self.buffer.clear_postdisplay();
                             self.completion.clear();
-                            state.zle_status_msg = None;
+                            state.zle_mut().status_msg = None;
                         }
                         if dirty_render {
                             self.invoke_lifecycle_widget(
@@ -501,11 +514,11 @@ impl ZleEditor {
         let had_overlay = !self.buffer.postdisplay().is_empty()
             || self.isearch.is_some()
             || self.completion.is_active()
-            || state.zle_status_msg.is_some();
+            || state.zle.status_msg.is_some();
         self.buffer.clear_postdisplay();
         self.isearch = None;
         self.completion.clear();
-        state.zle_status_msg = None;
+        state.zle_mut().status_msg = None;
         if had_overlay {
             self.render_current(state, raw_guard.world_mut(), out_fd);
         }
@@ -578,7 +591,10 @@ impl ZleEditor {
             resolve_widget_kind(state, widget_name.as_bytes())
         };
         let action = match kind {
-            WidgetKind::User(func_name) => {
+            WidgetKind::User(func_name)
+            | WidgetKind::Completion {
+                name: func_name, ..
+            } => {
                 self.invoke_user_widget(
                     widget_name.as_bytes(),
                     func_name.as_bytes(),
@@ -587,30 +603,8 @@ impl ZleEditor {
                     world,
                     host,
                 );
-                if std::mem::take(&mut state.zle_send_break) {
-                    LoopAction::Interrupt
-                } else if std::mem::take(&mut state.zle_accept_line) {
-                    LoopAction::Accept
-                } else {
-                    LoopAction::Continue
-                }
-            }
-            WidgetKind::Completion { name, .. } => {
-                self.invoke_user_widget(
-                    widget_name.as_bytes(),
-                    name.as_bytes(),
-                    event,
-                    state,
-                    world,
-                    host,
-                );
-                if std::mem::take(&mut state.zle_send_break) {
-                    LoopAction::Interrupt
-                } else if std::mem::take(&mut state.zle_accept_line) {
-                    LoopAction::Accept
-                } else {
-                    LoopAction::Continue
-                }
+                let end = state.zle_mut().take_line_end();
+                end.map_or(LoopAction::Continue, LoopAction::from)
             }
             WidgetKind::Builtin(builtin_name) => {
                 self.maybe_remove_comp_auto_suffix(builtin_name.as_bytes(), event, state);
@@ -648,7 +642,7 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) {
-        let Some(WidgetKind::User(func_name)) = state.widgets.get(widget_name).cloned() else {
+        let Some(WidgetKind::User(func_name)) = state.zle.widgets.get(widget_name).cloned() else {
             return;
         };
         let event = KeyEvent::default();
@@ -712,7 +706,8 @@ impl ZleEditor {
         let term_cols = self.current_term_cols(world, out_fd);
         let isearch_status = self.isearch.as_ref().map(ISearchState::status_line);
         let zle_status = state
-            .zle_status_msg
+            .zle
+            .status_msg
             .as_ref()
             .map(|sb| String::from_utf8_lossy(sb.as_bytes()).into_owned());
         let status = isearch_status.or(zle_status);

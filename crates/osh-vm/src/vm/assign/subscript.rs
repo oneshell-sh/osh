@@ -1,5 +1,7 @@
 //! In-place subscript and slice assignment (`_comps[k]=v`, `arr[i]=v`, `arr[i,j]=(...)`, `s[i]=x`).
 
+use std::sync::Arc;
+
 use osh_core::{DialectId, NulPolicy, SmallBytes, Symbol};
 use osh_hir::{
     ArithId, ArrayInitItem, AssignRhs, AssignScope, Assignment, HirUnit, Subscript, WordId,
@@ -510,7 +512,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                     k = strip_nul_bytes(k);
                     v = strip_nul_bytes(v);
                 }
-                insert_assoc_entry(map, k, v, append, attr);
+                insert_assoc_entry(Arc::make_mut(map), k, v, append, attr);
                 true
             })
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
@@ -520,21 +522,16 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let k = key_opt.unwrap_or_default();
     let v = val_opt.unwrap_or_default();
-    let mut map = match ctx
-        .state
-        .scopes
-        .try_get(var, ctx.state.policy.scope_mode)?
+    let slot = ctx.state.scopes.try_get(var, ctx.state.policy.scope_mode)?;
+    let mut map = slot
         .and_then(|s| s.value.as_ref())
-    {
-        Some(Value::AssocArray(old)) => (**old).clone(),
-        _ => FxHashMap::default(),
-    };
+        .map_or_else(FxHashMap::default, Value::to_assoc);
     insert_assoc_entry(&mut map, k, v, append, attr);
     ctx.state
         .scopes
         .set_var(
             var,
-            Value::AssocArray(Box::new(map)),
+            Value::AssocArray(Arc::new(map)),
             scope,
             &ctx.state.policy,
         )

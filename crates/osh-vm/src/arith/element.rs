@@ -4,6 +4,7 @@ use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
 use osh_state::{HotOptions, InPlaceOutcome, StateError, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
+use std::sync::Arc;
 
 use crate::arith::parse::{
     check_declared_only, check_nounset, coerce_scalar_to_arith, eval_assoc_key,
@@ -192,7 +193,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         &ctx.state.policy,
         |container| match (container, &loc) {
             (Value::AssocArray(map), SubscriptLoc::Assoc(k)) => {
-                map.insert(k.clone(), text.clone());
+                Arc::make_mut(map).insert(k.clone(), text.clone());
                 true
             }
             // Zsh prepends when a negative subscript reaches before the first element.

@@ -42,8 +42,8 @@ pub use compiled::{
     escape_pattern_bytes, parse_numeric_range, pattern_disable,
 };
 pub use glob_fs::{
-    GlobFsOpts, expand_pathname_glob, expand_pathname_glob_with_eval, has_inline_qualifiers,
-    strip_inline_qualifiers_prefix,
+    GlobFsOpts, Recursion, expand_pathname_glob, expand_pathname_glob_with_eval,
+    has_inline_qualifiers, strip_inline_qualifiers_prefix,
 };
 
 #[cfg(test)]
@@ -376,7 +376,7 @@ mod tests {
 
         // Globstar ** traverses 0, 1, 2+ levels and skips dot-dirs by default.
         let gs_opts = GlobFsOpts {
-            globstar: true,
+            recursion: Recursion::Component,
             ..GlobFsOpts::default()
         };
         let all_rs = expand_pathname_glob(&world, b"**/*.rs", gs_opts.clone()).unwrap();

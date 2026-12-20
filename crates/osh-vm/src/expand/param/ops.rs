@@ -1,5 +1,7 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(w)`/`(W)`).
 
+use std::sync::Arc;
+
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId};
 use osh_state::ShellState;
@@ -128,19 +130,14 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     });
             if is_assoc_wildcard {
                 let key = osh_core::SmallBytes::from("@");
-                let mut map = match ctx
-                    .state
-                    .scopes
-                    .try_get(sym, ctx.state.policy.scope_mode)?
+                let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+                let mut map = slot
                     .and_then(|s| s.value.as_ref())
-                {
-                    Some(Value::AssocArray(old)) => (**old).clone(),
-                    _ => rustc_hash::FxHashMap::default(),
-                };
+                    .map_or_else(rustc_hash::FxHashMap::default, Value::to_assoc);
                 map.insert(key, eff_val.clone());
                 ctx.state.scopes.set_var(
                     sym,
-                    Value::AssocArray(Box::new(map)),
+                    Value::AssocArray(Arc::new(map)),
                     AssignScope::Default,
                     &ctx.state.policy,
                 )?;

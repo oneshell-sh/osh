@@ -4,12 +4,11 @@ use std::sync::Arc;
 
 use osh_core::{
     ArrayBase, DialectId, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
-    SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::hot_options::HotOptions;
+use crate::option_snapshot::OptionSnapshot;
 use crate::scope_frame::CachedEnvp;
 pub use crate::scope_frame::ScopeFrame;
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
@@ -37,6 +36,8 @@ pub enum StateError {
     BadSubscript,
     /// Unknown Zsh option name passed to `setopt` / `unsetopt`.
     UnknownOption { name: String },
+    /// The option cannot take this value in the running shell.
+    FixedOption { name: &'static str },
 }
 
 impl fmt::Display for StateError {
@@ -59,6 +60,7 @@ impl fmt::Display for StateError {
             Self::SubscriptTooLarge { index } => write!(f, "array subscript too large: {index}"),
             Self::BadSubscript => f.write_str("bad array subscript"),
             Self::UnknownOption { name } => write!(f, "unknown shell option: {name}"),
+            Self::FixedOption { name } => write!(f, "can't change option: {name}"),
         }
     }
 }
@@ -79,7 +81,9 @@ impl StateError {
             Self::InvalidTiedPair { scalar, array } => {
                 format!("cannot tie variable {} to {}", sym(*scalar), sym(*array))
             }
-            Self::SubscriptTooLarge { .. } | Self::BadSubscript => self.to_string(),
+            Self::SubscriptTooLarge { .. } | Self::BadSubscript | Self::FixedOption { .. } => {
+                self.to_string()
+            }
             Self::UnknownOption { name } => format!("unknown shell option: {name}"),
         }
     }
@@ -146,16 +150,11 @@ pub enum ScopeKind {
         name: Symbol,
         dialect: DialectId,
         positional: Vec<SmallBytes>,
-        saved_policy: Option<Arc<SemanticsPolicy>>,
-        saved_syntax: Option<SyntaxOptions>,
+        saved_options: OptionSnapshot,
         saved_traps: Option<Box<TrapTable>>,
         saved_trap_fns: Option<Box<SavedTrapFnSnapshot>>,
         saved_func_exit_trap: Option<Box<FuncExitTrap>>,
         saved_noerrreturn: u32,
-        saved_prompt_subst: bool,
-        saved_no_exec: bool,
-        saved_extra_options: Option<Arc<FxHashMap<SmallBytes, bool>>>,
-        saved_hot_opts: HotOptions,
         saved_disabled_patterns: Option<Box<FxHashSet<SmallBytes>>>,
         saved_arg0: Option<SmallBytes>,
         saved_script_name: Option<SmallBytes>,

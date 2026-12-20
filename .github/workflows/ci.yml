@@ -12,6 +12,7 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: read
@@ -54,6 +55,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
@@ -67,18 +69,40 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      - name: Install control zsh
+      - name: Install build deps and UTF-8 locale
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zsh
+          sudo apt-get install -y -qq autoconf libncurses-dev libpcre2-dev locales
+          sudo locale-gen en_US.UTF-8
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zsh-5.9.2-prefix
+          key: zsh-5.9.2-bin-ubuntu-24.04-ddee3e7a
+      - name: Build control Zsh 5.9.2
+        env:
+          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.2-prefix
+          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.2-src
+        run: |
+          if [[ ! -x "$ZSH_PREFIX/bin/zsh" ]]; then
+            rm -rf "$ZSH_SRC" "$ZSH_PREFIX"
+            git clone --depth 1 --branch zsh-5.9.2 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
+            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb" ]]
+            (cd "$ZSH_SRC" && ./Util/preconfig && ./configure --prefix="$ZSH_PREFIX" --enable-multibyte --enable-pcre --with-tcsetpgrp && make -j"$(nproc)" install.bin install.modules install.fns)
+            rm -rf "$ZSH_SRC"
+          fi
+      - name: Use control Zsh 5.9.2 as /usr/bin/zsh
+        run: |
+          sudo ln -sf "$RUNNER_TEMP/zsh-5.9.2-prefix/bin/zsh" /usr/bin/zsh
+          sudo mkdir -p /usr/share/zsh
+          sudo ln -sfn "$RUNNER_TEMP/zsh-5.9.2-prefix/share/zsh/5.9.2" /usr/share/zsh/5.9.2
+          /usr/bin/zsh -fc '[[ $ZSH_VERSION == 5.9.2 && ${options[rcs]} == off ]]'
+          /usr/bin/bash --version | head -1
       - name: Structural gates
         run: bash scripts/check-structure.sh
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Ensure Homebrew bash 5.x
-        run: test -x /opt/homebrew/bin/bash || brew install bash
       - name: Nextest
         run: cargo nextest run --workspace --locked --no-fail-fast -j num-cpus
       - name: Doctests
@@ -92,6 +116,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
+    timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
@@ -115,6 +140,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
       MIRIFLAGS: "-Zmiri-tree-borrows"
@@ -135,6 +161,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.formal == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
@@ -159,6 +186,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
@@ -178,6 +206,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"

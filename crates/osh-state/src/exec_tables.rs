@@ -6,44 +6,13 @@ use arc_swap::ArcSwapOption;
 
 use osh_core::{DialectId, SmallBytes, Span, Symbol};
 use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
-use osh_mir::MirFunction;
 use rustc_hash::FxHashMap;
 
+use crate::emulation::StickyEmulation;
 pub use crate::jobs::{JobEntry, JobState, JobTable};
 use crate::module_features::{
     ModuleFeatureKind, ModuleFeatureRegistry, module_for_builtin, module_for_param,
 };
-
-/// Emulation mode targeted by Zsh `emulate` and sticky function emulation (`emulate <mode> -c`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum EmulationMode {
-    Zsh,
-    Sh,
-    Ksh,
-    Csh,
-}
-
-impl EmulationMode {
-    /// Returns the underlying parser/runtime [`DialectId`] for this emulation mode.
-    #[inline]
-    #[must_use]
-    pub const fn dialect(self) -> DialectId {
-        match self {
-            Self::Zsh | Self::Csh => DialectId::Zsh,
-            Self::Sh | Self::Ksh => DialectId::Posix,
-        }
-    }
-}
-
-/// Sticky emulation profile attached to functions defined inside `emulate <mode> [-R] [-o opt] -c`.
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
-pub struct StickyEmulation {
-    pub mode: EmulationMode,
-    pub dialect: DialectId,
-    pub reset_all: bool,
-    /// Canonicalized explicit `-o`/`+o` option overrides (sorted for exact equality checks).
-    pub option_overrides: Vec<(SmallBytes, bool)>,
-}
 
 /// Backing HIR storage for a [`FunctionEntry`]: eagerly loaded or lazily deserialized on first use.
 #[derive(Clone, Debug)]
@@ -83,7 +52,6 @@ pub struct FunctionEntry {
     pub root: StmtId,
     /// Optional 1-based function header line in `hir().source` for function-relative `LINENO`.
     pub func_line_base: Option<u32>,
-    pub mir: Option<Arc<MirFunction>>,
     pub call_count: AtomicU32,
     /// Lock-free Tier-2 whole-function JIT slot bound to this entry's lifetime.
     pub jit_slot: Arc<ArcSwapOption<OpaqueJitValue>>,
@@ -107,7 +75,6 @@ impl Clone for FunctionEntry {
             body: self.body.clone(),
             root: self.root,
             func_line_base: self.func_line_base,
-            mir: self.mir.clone(),
             call_count: AtomicU32::new(self.call_count.load(Ordering::Relaxed)),
             jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at: self.defined_at,
@@ -143,7 +110,6 @@ impl FunctionEntry {
             body: FuncBody::Loaded(hir),
             root,
             func_line_base,
-            mir: None,
             call_count: AtomicU32::new(0),
             jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at,
@@ -339,7 +305,6 @@ impl FuncTable {
             body: FuncBody::Lazy(archive),
             root,
             func_line_base,
-            mir: None,
             call_count: AtomicU32::new(0),
             jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at,

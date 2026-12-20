@@ -3,7 +3,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ScopeLookupMode, SmallBytes, SourceId, Span};
 use osh_hir::{AssignScope, HirUnit};
 
-use crate::zsh_options::OPTION_SPECS;
+use crate::option_table::OPTION_SPECS;
 use crate::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryStore, KeymapTable, ResolvedOption,
     ShellState, Value, VarFlags, WidgetKind, WidgetTable, ZStyleTable, ZshOption, resolve_option,
@@ -296,7 +296,7 @@ fn function_entry_source_metadata_and_shell_state_fields() {
     assert_eq!(sh.current_lineno, 0);
     assert!(sh.autoloads.is_empty());
     assert!(sh.zstyles.is_empty());
-    assert!(sh.compdefs.is_empty());
+    assert!(sh.completion.defs.is_empty());
     assert!(sh.history.is_empty());
     assert!(sh.named_dirs.is_empty());
     assert!(sh.disabled_builtins.is_empty());

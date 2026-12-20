@@ -1,5 +1,6 @@
 use osh_core::{ArrayBase, SmallBytes, strip_nul_bytes};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bitflags::bitflags;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -83,7 +84,8 @@ pub enum Value {
     Float(f64),
     DenseArray(Vec<SmallBytes>),
     SparseArray(Box<BTreeMap<usize, SmallBytes>>),
-    AssocArray(Box<FxHashMap<SmallBytes, SmallBytes>>),
+    /// Copied by a logical subshell only when it first writes to it.
+    AssocArray(Arc<FxHashMap<SmallBytes, SmallBytes>>),
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() <= 32);
@@ -260,7 +262,7 @@ impl Value {
                 m.insert(key, val);
             }
             Self::AssocArray(m) => {
-                m.insert(SmallBytes::from(idx.to_string()), val);
+                Arc::make_mut(m).insert(SmallBytes::from(idx.to_string()), val);
             }
             Self::Scalar(_) | Self::Integer(_) | Self::Float(_) => {
                 let existing = self.to_scalar_bytes(b' ');
@@ -310,14 +312,23 @@ impl Value {
         }
     }
 
+    /// Returns a copy of the pairs of an associative array. Any other value has none.
+    #[must_use]
+    pub fn to_assoc(&self) -> FxHashMap<SmallBytes, SmallBytes> {
+        match self {
+            Self::AssocArray(m) => (**m).clone(),
+            _ => FxHashMap::default(),
+        }
+    }
+
     /// Writes a key-value pair into an associative array, promoting non-assoc values.
     pub fn set_assoc(&mut self, key: SmallBytes, val: SmallBytes) {
         if let Self::AssocArray(m) = self {
-            m.insert(key, val);
+            Arc::make_mut(m).insert(key, val);
         } else {
             let mut m = FxHashMap::default();
             m.insert(key, val);
-            *self = Self::AssocArray(Box::new(m));
+            *self = Self::AssocArray(Arc::new(m));
         }
     }
 
@@ -330,7 +341,7 @@ impl Value {
                 m.insert(0, val);
             }
             Self::AssocArray(m) => {
-                m.insert(SmallBytes::from(b"0".as_slice()), val);
+                Arc::make_mut(m).insert(SmallBytes::from(b"0".as_slice()), val);
             }
             Self::Scalar(_) | Self::Integer(_) | Self::Float(_) => *self = Self::Scalar(val),
         }
@@ -378,8 +389,9 @@ impl Value {
                     .map(|(k, v)| (k, strip_nul_bytes(v)))
                     .collect(),
             )),
-            Self::AssocArray(m) => Self::AssocArray(Box::new(
-                (*m).into_iter()
+            Self::AssocArray(m) => Self::AssocArray(Arc::new(
+                Arc::unwrap_or_clone(m)
+                    .into_iter()
                     .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v)))
                     .collect(),
             )),

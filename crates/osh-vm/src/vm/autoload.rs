@@ -47,20 +47,17 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         .sticky_emulation
         .as_deref()
         .cloned()
-        .or_else(|| ctx.vm.autoload_sticky.remove(&sym))
         .or_else(|| ctx.state.active_sticky.as_deref().cloned());
     let saved_sticky = sticky_for_load
         .as_ref()
         .and_then(|s| crate::vm::sticky::enter_sticky_emulation(ctx.state, Some(s)));
 
     let saved_alias_mode = ctx.state.syntax.alias_mode;
-    let saved_comments = ctx.state.syntax.interactive_comments;
     let saved_source_file = ctx.state.current_source_file.clone();
     let saved_lineno = ctx.state.current_lineno;
     if spec.unaliased {
         ctx.state.syntax.alias_mode = AliasMode::Disabled;
     }
-    ctx.state.syntax.interactive_comments = true;
     ctx.state.current_source_file = Some(found_path.clone());
     ctx.state
         .eval_context
@@ -118,7 +115,6 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     ctx.state.eval_context.pop();
     ctx.state.syntax.alias_mode = saved_alias_mode;
-    ctx.state.syntax.interactive_comments = saved_comments;
     ctx.state.current_source_file = saved_source_file;
     ctx.state.current_lineno = saved_lineno;
     if let Some(saved) = saved_sticky {

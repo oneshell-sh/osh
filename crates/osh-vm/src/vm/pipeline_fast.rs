@@ -351,7 +351,7 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     }
 
-    let final_st = if ctx.state.policy.pipefail {
+    let final_st = if ctx.state.hot_opt(HotOptions::PIPE_FAIL) {
         statuses
             .iter()
             .rev()
@@ -590,7 +590,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 let mut flags = match mode {
                     OpenMode::Read => OpenFlags::READ_ONLY,
-                    OpenMode::Write if ctx.state.policy.noclobber => return None,
+                    OpenMode::Write if !ctx.state.hot_opt(HotOptions::CLOBBER) => return None,
                     OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
                     OpenMode::ReadWrite => OpenFlags {
@@ -620,7 +620,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let both_mask = (1u64 << Fd::STDOUT.as_raw()) | (1u64 << Fd::STDERR.as_raw());
                 if (seen_fds & both_mask) != 0
                     || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
-                    || (!*clobber && !*append && ctx.state.policy.noclobber)
+                    || (!*clobber && !*append && !ctx.state.hot_opt(HotOptions::CLOBBER))
                 {
                     return None;
                 }

@@ -1,6 +1,6 @@
 //! `trap`.
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, Signal, SmallBytes};
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SigDisp};
 use osh_vm::{EvalHost, VmError};
@@ -118,8 +118,9 @@ pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
     {
         return;
     }
-    // Skip SIGKILL (9), SIGSTOP (19), and SIGPIPE (13) which Rust `std` sets to SIG_IGN.
-    let ignored = !matches!(sig.0, 9 | 13 | 19) && world.is_signal_ignored(sig);
+    // SIGKILL and SIGSTOP cannot be ignored, and Rust `std` ignores SIGPIPE by itself.
+    let ignored =
+        !matches!(sig, Signal::KILL | Signal::PIPE | Signal::STOP) && world.is_signal_ignored(sig);
     state.traps.record_startup_probe(sig, ignored);
 }
 
@@ -146,10 +147,14 @@ pub(crate) fn install_trap<W: OsWorld>(
             return;
         }
     }
-    let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.policy.dialect));
-    if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {
-        state.functions_mut().remove(sym);
-        state.unrecord_trap_fn(sym);
+    if let TrapTrigger::Signal(sig) = trigger {
+        state.remove_trap_fn(sig);
+    } else {
+        let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.policy.dialect));
+        if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {
+            state.functions_mut().remove(sym);
+            state.unrecord_trap_fn(sym);
+        }
     }
     let disp = match action {
         None => {
@@ -172,7 +177,7 @@ pub(crate) fn install_trap<W: OsWorld>(
         }
     };
     if let TrapTrigger::Signal(sig) = trigger {
-        if sig == osh_core::Signal(17) && matches!(disp, SigDisp::Catch) {
+        if sig == osh_core::Signal::CHLD && matches!(disp, SigDisp::Catch) {
             let _ = osh_vm::reap_completed_bg_jobs(state, world);
         }
         let _ = world.set_signal_disposition(sig, disp);

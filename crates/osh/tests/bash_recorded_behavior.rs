@@ -313,3 +313,54 @@ exit 0"#,
         ),
     ]);
 }
+
+/// The statuses that each command leaves after `true|false`.
+#[test]
+fn pipestatus_after_each_command() {
+    for (command, statuses) in [
+        ("true", "0"),
+        ("false", "1"),
+        ("x=1", "0"),
+        ("x=$(exit 3)", "3"),
+        ("x=$(true|true|false)", "1"),
+        ("[[ a = b ]]", "1"),
+        ("(( 0 ))", "1"),
+        ("if true; then :; fi", "0"),
+        ("if false; then :; fi", "1"),
+        ("for i in 1 2; do false; done", "1"),
+        ("for i in 1 2; do true|false; done", "0 1"),
+        ("for i in; do :; done", "0 1"),
+        ("{ true|false; }", "0 1"),
+        ("{ false; }", "1"),
+        ("{ x=1; }", "0"),
+        ("case a in a) false;; esac", "1"),
+        ("case a in b) false;; esac", "0 1"),
+        ("(exit 4)", "4"),
+        ("(true|false)", "1"),
+        ("f() { return 3; }; f", "3"),
+        ("f() { true|false|true; }; f", "0"),
+        ("while false; do :; done", "1"),
+        ("i=0; while ((i++<2)); do true|false; done", "1"),
+        (r#"eval ":""#, "0"),
+        (r#"eval "true|true|false""#, "1"),
+        ("true && false", "1"),
+        ("false || true", "0"),
+        ("! true", "0"),
+        ("! true|false", "0 1"),
+        ("typeset y=1", "0"),
+        ("f() { :; }", "0 1"),
+        ("x=1 true", "0"),
+        ("true|(exit 4)|{ exit 5; }", "0 4 5"),
+        ("if true|false|false; then :; fi", "0 1 1"),
+        ("if false; then :; else true|true|true; fi", "0 0 0"),
+        ("((1)) && [[ a ]]", "0"),
+        ("x=1 && y=2", "0"),
+        ("until true|false|true; do :; done", "0 1 0"),
+        ("export Z=1", "0"),
+        ("for ((i=0;i<1;i++)); do true|true; done", "0 0"),
+        ("{ true|false; } 2>/dev/null", "0 1"),
+    ] {
+        let script = format!("true|false; {command}\necho \"${{PIPESTATUS[@]}}\"");
+        assert_eq!(run(&script), format!("{statuses}\nexit 0"), "{command}");
+    }
+}

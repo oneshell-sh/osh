@@ -487,26 +487,23 @@ impl ParamEval<'_> {
                 .is_some());
             let skip_decay_for_meta = matches!(
                 param.op,
-                ParamOp::Length
-                    | ParamOp::Keys { .. }
+                ParamOp::Keys { .. }
                     | ParamOp::Transform(
                         osh_hir::BashTransform::Attributes | osh_hir::BashTransform::Assignment
                     )
             ) && match &val {
                 ParamVal::Array(elems) => {
-                    !elems.is_empty() || matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
+                    !elems.is_empty() || matches!(param.op, ParamOp::Keys { .. })
                 }
                 ParamVal::Assoc(pairs) => {
-                    !pairs.is_empty() || matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
+                    !pairs.is_empty() || matches!(param.op, ParamOp::Keys { .. })
                 }
-                _ => matches!(param.op, ParamOp::Length | ParamOp::Keys { .. }),
+                _ => matches!(param.op, ParamOp::Keys { .. }),
             };
             if !skip_sub_for_op_keys
                 && !is_sub_nameref
                 && param.subscript.is_none()
-                && (!skip_decay_for_meta
-                    || (ctx.state.policy.dialect == DialectId::Bash
-                        && matches!(param.op, ParamOp::Length)))
+                && !skip_decay_for_meta
                 && matches!(param.target, ParamTarget::Named(_))
                 && ctx.state.policy.array_base == ArrayBase::ZeroBased
             {

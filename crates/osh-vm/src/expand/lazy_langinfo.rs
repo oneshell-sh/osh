@@ -9,6 +9,13 @@ use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
+/// What the C library calls the character set of the C locale.
+const ASCII: &str = if cfg!(target_os = "macos") {
+    "US-ASCII"
+} else {
+    "ANSI_X3.4-1968"
+};
+
 const STATIC_LANGINFO: &[(&[u8], &[u8])] = &[
     (b"ABDAY_1", b"Sun"),
     (b"ABDAY_2", b"Mon"),
@@ -76,7 +83,7 @@ fn active_codeset<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) 
         Some(loc) => {
             let b = loc.as_bytes();
             if b == b"C" || b == b"POSIX" {
-                return SmallBytes::from("ANSI_X3.4-1968");
+                return SmallBytes::from(ASCII);
             }
             if let Some(dot) = b.iter().position(|&c| c == b'.') {
                 let tail = &b[dot + 1..];
@@ -93,7 +100,7 @@ fn active_codeset<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) 
             }
             SmallBytes::from("UTF-8")
         }
-        None => SmallBytes::from("ANSI_X3.4-1968"),
+        None => SmallBytes::from(ASCII),
     }
 }
 

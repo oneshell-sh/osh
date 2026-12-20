@@ -10,17 +10,28 @@
 
 mod common;
 
-use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::{
+    fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use osh::ShellSession;
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Signal};
-use osh_sys::{FdAction, MockWorld, OsWorld, SigDisp, SignalSet, SpawnSpec, UnixWorld, WaitOpts};
+use osh_core::{DialectId, ExitStatus, Fd};
+#[cfg(target_os = "linux")]
+use osh_core::{NulFreeBytes, Signal};
+#[cfg(target_os = "linux")]
+use osh_sys::{FdAction, SigDisp, SignalSet, SpawnSpec, UnixWorld, WaitOpts};
+use osh_sys::{MockWorld, OsWorld};
 
-use common::{OSH_BIN, assert_batched_parity, assert_single_parity, run_cmd};
+#[cfg(target_os = "linux")]
+use common::run_cmd;
+use common::{OSH_BIN, assert_batched_parity, assert_single_parity};
 
+#[cfg(target_os = "linux")]
 fn make_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -184,7 +195,7 @@ fn posix_spawn_resets_ignored_signals_and_interactive_pty_clears_sigign() {
     // 1. Direct `UnixWorld::spawn_external` check: `reset_signals` with `cwd: None, pgid: None`
     //    takes the `posix_spawn` + `POSIX_SPAWN_SETSIGDEF` fast path.
     let mut world = UnixWorld::new();
-    let sig_usr2 = Signal(12);
+    let sig_usr2 = Signal::USR2;
     world
         .set_signal_disposition(sig_usr2, SigDisp::Ignore)
         .expect("ignore SIGUSR2");

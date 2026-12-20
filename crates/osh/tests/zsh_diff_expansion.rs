@@ -509,3 +509,23 @@ fn diff_zsh_nounset_covers_lengths_and_elements() {
         assert_single_parity("nounset", &script);
     }
 }
+
+#[test]
+fn diff_zsh_double_star_recurses_only_before_a_slash_or_with_globstarshort() {
+    let dir = std::env::temp_dir().join(format!("osh-double-star-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("a/b")).expect("create directories");
+    std::fs::write(dir.join("a/b/x.c"), "").expect("create file");
+    let cases = [
+        "echo ** a/** *** **(/)",
+        "echo **/x.c **/b ***/x.c",
+        "echo **x.c(N)",
+        "setopt globstarshort; echo ** a/** **(/)",
+        "setopt globstarshort; echo **.c ***.c **x.c **b **/x.c",
+        "setopt globstarshort; echo x**(N)",
+        "emulate -L sh; echo **/x.c",
+    ]
+    .map(|body| format!("cd {}; {body}", dir.display()));
+    let named: Vec<(&str, &str)> = cases.iter().map(|c| (c.as_str(), c.as_str())).collect();
+    assert_batched_parity("double_star", &named);
+    std::fs::remove_dir_all(&dir).expect("remove directories");
+}

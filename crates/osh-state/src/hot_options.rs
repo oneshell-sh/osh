@@ -47,7 +47,6 @@ define_hot_options! {
     (FORCE_FLOAT, 18, "forcefloat"),
     (OCTAL_ZEROES, 19, "octalzeroes"),
     (C_BASES, 20, "cbases"),
-    (POSIX_IDENTIFIERS, 21, "posixidentifiers"),
     (REMATCH_PCRE, 22, "rematchpcre"),
     (WARN_NESTED_VAR, 23, "warnnestedvar"),
     (WARN_CREATE_GLOBAL, 24, "warncreateglobal"),
@@ -63,12 +62,10 @@ define_hot_options! {
     (ERR_EXIT, 34, "errexit"),
     (ERR_RETURN, 35, "errreturn"),
     (PIPE_FAIL, 36, "pipefail"),
-    (SHORT_LOOPS, 37, "shortloops"),
     (GLOB_ASSIGN, 38, "globassign"),
     (KSH_AUTOLOAD, 39, "kshautoload"),
     (POSIX_TRAPS, 40, "posixtraps"),
     (ALL_EXPORT, 41, "allexport"),
-    (CSH_JUNKIE_QUOTES, 42, "cshjunkiequotes"),
     (NO_MATCH, 43, "nomatch"),
     (PROMPT_BANG, 44, "promptbang"),
     (PROMPT_PERCENT, 45, "promptpercent"),
@@ -114,9 +111,6 @@ impl HotOptions {
             | Self::CASE_MATCH.bits();
         if matches!(dialect, DialectId::Zsh | DialectId::Fish) {
             bits |= Self::NO_MATCH.bits();
-        }
-        if matches!(dialect, DialectId::Zsh) {
-            bits |= Self::SHORT_LOOPS.bits();
         }
         if matches!(dialect, DialectId::Posix) {
             bits |= Self::SH_FILE_EXPANSION.bits();

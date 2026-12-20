@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use osh_core::{SmallBytes, Symbol};
 use rustc_hash::FxHashMap;
 
@@ -13,7 +15,7 @@ pub struct AutoloadSpec {
     pub silent: bool,
     pub explicit_path: Option<SmallBytes>,
     pub resolve_default_fpath: bool,
-    pub sticky_emulation: Option<Box<crate::tables::StickyEmulation>>,
+    pub sticky_emulation: Option<Box<crate::StickyEmulation>>,
 }
 
 /// User-defined Zsh math function registered via `functions -M [-s] name [min [max [shellfunc]]]`.
@@ -28,7 +30,7 @@ pub struct MathFuncSpec {
 /// Registry of functions marked for lazy autoloading via `autoload`.
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct AutoloadTable {
-    entries: FxHashMap<Symbol, AutoloadSpec>,
+    entries: Arc<FxHashMap<Symbol, AutoloadSpec>>,
 }
 
 impl AutoloadTable {
@@ -40,7 +42,7 @@ impl AutoloadTable {
 
     /// Marks `name` for autoloading with `spec`, returning any previous specification.
     pub fn register(&mut self, name: Symbol, spec: AutoloadSpec) -> Option<AutoloadSpec> {
-        self.entries.insert(name, spec)
+        Arc::make_mut(&mut self.entries).insert(name, spec)
     }
 
     /// Looks up the autoload specification for `name`.
@@ -54,16 +56,20 @@ impl AutoloadTable {
     pub fn set_sticky_emulation(
         &mut self,
         name: Symbol,
-        sticky: Option<Box<crate::tables::StickyEmulation>>,
+        sticky: Option<Box<crate::StickyEmulation>>,
     ) {
-        if let Some(spec) = self.entries.get_mut(&name) {
+        if let Some(spec) = Arc::make_mut(&mut self.entries).get_mut(&name) {
             spec.sticky_emulation = sticky;
         }
     }
 
     /// Removes `name` from the autoload table (for example after loading or `unfunction`).
     pub fn remove(&mut self, name: Symbol) -> Option<AutoloadSpec> {
-        self.entries.remove(&name)
+        // Most removals name a function that is not here. They must not copy a shared table.
+        if !self.contains(name) {
+            return None;
+        }
+        Arc::make_mut(&mut self.entries).remove(&name)
     }
 
     /// Returns `true` if `name` is registered for autoloading.
@@ -94,7 +100,7 @@ impl AutoloadTable {
 
     /// Clears all autoload registrations.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = Arc::default();
     }
 }
 
@@ -109,7 +115,7 @@ pub struct ZStyleRule {
 /// Table of `zstyle` rules preserving definition order without depending on `osh-pattern`.
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct ZStyleTable {
-    rules: Vec<ZStyleRule>,
+    rules: Arc<Vec<ZStyleRule>>,
 }
 
 impl ZStyleTable {
@@ -128,14 +134,14 @@ impl ZStyleTable {
     ) {
         let context_pattern = context_pattern.into();
         let style = style.into();
-        if let Some(existing) = self
-            .rules
+        let rules = Arc::make_mut(&mut self.rules);
+        if let Some(existing) = rules
             .iter_mut()
             .find(|r| r.context_pattern == context_pattern && r.style == style)
         {
             existing.values = values;
         } else {
-            self.rules.push(ZStyleRule {
+            rules.push(ZStyleRule {
                 context_pattern,
                 style,
                 values,
@@ -146,7 +152,7 @@ impl ZStyleTable {
     /// Deletes matching rules (`zstyle -d [pattern [style]]`) and returns how many were removed.
     pub fn delete(&mut self, context_pattern: Option<&[u8]>, style: Option<&[u8]>) -> usize {
         let before = self.rules.len();
-        self.rules.retain(|rule| {
+        Arc::make_mut(&mut self.rules).retain(|rule| {
             let pat_match = context_pattern.is_none_or(|p| rule.context_pattern.as_bytes() == p);
             let style_match = style.is_none_or(|s| rule.style.as_bytes() == s);
             !(pat_match && style_match)
@@ -188,7 +194,7 @@ impl ZStyleTable {
         F: FnMut(&[u8], &[u8]) -> bool,
     {
         let mut best: Option<((usize, usize), &[SmallBytes])> = None;
-        for rule in &self.rules {
+        for rule in self.rules.iter() {
             if rule.style.as_bytes() != style {
                 continue;
             }
@@ -273,7 +279,7 @@ impl ZStyleTable {
 
     /// Removes all `zstyle` rules.
     pub fn clear(&mut self) {
-        self.rules.clear();
+        self.rules = Arc::default();
     }
 }
 
@@ -381,7 +387,7 @@ pub struct HistoryEntry {
 /// In-memory command history store supporting plain and Zsh `EXTENDED_HISTORY` formats.
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct HistoryStore {
-    entries: Vec<HistoryEntry>,
+    entries: Arc<Vec<HistoryEntry>>,
     next_id: u64,
     max_entries: usize,
     last_subst: Option<(SmallBytes, SmallBytes)>,
@@ -399,7 +405,7 @@ impl HistoryStore {
     #[must_use]
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Arc::default(),
             next_id: 0,
             max_entries,
             last_subst: None,
@@ -416,7 +422,7 @@ impl HistoryStore {
     pub fn push(&mut self, timestamp: i64, command: impl Into<SmallBytes>) -> u64 {
         self.next_id = self.next_id.checked_add(1).expect("history id overflow");
         let id = self.next_id;
-        self.entries.push(HistoryEntry {
+        Arc::make_mut(&mut self.entries).push(HistoryEntry {
             id,
             timestamp,
             command: command.into(),
@@ -530,12 +536,12 @@ impl HistoryStore {
 
     /// Removes all retained history entries while preserving monotonic IDs.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = Arc::default();
     }
 
     /// Resets the history store for a fresh local history stack (`fc -p`), restarting IDs at 1.
     pub fn reset_local(&mut self) {
-        self.entries.clear();
+        self.entries = Arc::default();
         self.next_id = 0;
     }
 
@@ -555,7 +561,7 @@ impl HistoryStore {
     fn trim_to_limit(&mut self) {
         if self.max_entries > 0 && self.entries.len() > self.max_entries {
             let excess = self.entries.len() - self.max_entries;
-            self.entries.drain(..excess);
+            Arc::make_mut(&mut self.entries).drain(..excess);
         }
     }
 }

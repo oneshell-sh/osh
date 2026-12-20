@@ -75,7 +75,7 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
     let mut map = FxHashMap::default();
     map.insert(SmallBytes::from("b"), SmallBytes::from("World"));
     map.insert(SmallBytes::from("a"), SmallBytes::from("Hello"));
-    let assoc = Value::AssocArray(Box::new(map));
+    let assoc = Value::AssocArray(Arc::new(map));
     assert_eq!(assoc.get_assoc(b"a"), Some("Hello".into()));
     assert_eq!(assoc.to_scalar_bytes(b','), "Hello,World");
 
@@ -363,7 +363,7 @@ fn zsh_option_normalization_and_toggling() {
     assert_eq!(sh.get_zsh_option("unset"), Some(false));
 
     sh.set_zsh_option("noclobber", true).unwrap();
-    assert!(sh.policy.noclobber);
+    assert_eq!(sh.get_zsh_option("noclobber"), Some(true));
 
     sh.set_zsh_option("errexit", true).unwrap();
     sh.set_zsh_option("pipefail", true).unwrap();
@@ -374,8 +374,8 @@ fn zsh_option_normalization_and_toggling() {
     sh.set_zsh_option("rcexpandparam", true).unwrap();
     sh.set_zsh_option("promptsubst", true).unwrap();
 
-    assert!(sh.policy.errexit);
-    assert!(sh.policy.pipefail);
+    assert!(sh.hot_opt(HotOptions::ERR_EXIT));
+    assert!(sh.hot_opt(HotOptions::PIPE_FAIL));
     assert!(sh.policy.glob_dot);
     assert!(!sh.policy.multios);
     assert!(sh.syntax.rc_quotes);
@@ -477,7 +477,7 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let sym_ll = child.intern_str("ll");
     child.aliases_mut().set_normal(sym_ll, "ls -la".into());
 
-    assert!(!sh.policy.errexit);
+    assert!(!sh.hot_opt(HotOptions::ERR_EXIT));
     assert!(sh.aliases.is_empty());
     assert!(sh.interner.lookup(b"CHILD_ONLY").is_none());
 }
@@ -530,7 +530,7 @@ fn alias_fingerprint_func_job_hook_and_module_tables() {
         sh.jobs
             .update_state(j1, JobState::Done(ExitStatus::SUCCESS))
     );
-    assert!(sh.jobs.update_state(j2, JobState::Stopped(Signal(20))));
+    assert!(sh.jobs.update_state(j2, JobState::Stopped(Signal::TSTP)));
     let reaped = sh.jobs.reap_done();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].id, j1);
@@ -620,7 +620,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     sh.scopes
         .set_var(
             sym_comps,
-            Value::AssocArray(Box::default()),
+            Value::AssocArray(Arc::default()),
             AssignScope::Assoc,
             &policy,
         )

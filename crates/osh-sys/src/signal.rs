@@ -290,3 +290,45 @@ fn create_nonblocking_cloexec_pipe() -> Result<(Fd, Fd), SysError> {
     let w = Fd::new(fds[1]).map_err(|_| SysError::new(libc::EBADF, "pipe"))?;
     Ok((r, w))
 }
+
+#[cfg(test)]
+mod name_tests {
+    use osh_core::Signal;
+
+    #[test]
+    fn named_signals_have_the_numbers_of_the_c_library() {
+        for (signal, number) in [
+            (Signal::HUP, libc::SIGHUP),
+            (Signal::INT, libc::SIGINT),
+            (Signal::QUIT, libc::SIGQUIT),
+            (Signal::KILL, libc::SIGKILL),
+            (Signal::USR1, libc::SIGUSR1),
+            (Signal::USR2, libc::SIGUSR2),
+            (Signal::PIPE, libc::SIGPIPE),
+            (Signal::TERM, libc::SIGTERM),
+            (Signal::CHLD, libc::SIGCHLD),
+            (Signal::CONT, libc::SIGCONT),
+            (Signal::STOP, libc::SIGSTOP),
+            (Signal::TSTP, libc::SIGTSTP),
+            (Signal::TTIN, libc::SIGTTIN),
+            (Signal::TTOU, libc::SIGTTOU),
+            (Signal::WINCH, libc::SIGWINCH),
+            (Signal::IO, libc::SIGIO),
+        ] {
+            assert_eq!(signal.0, number, "{:?}", signal.name());
+        }
+        for (name, number) in [
+            ("BUS", libc::SIGBUS),
+            ("SEGV", libc::SIGSEGV),
+            ("URG", libc::SIGURG),
+            ("XCPU", libc::SIGXCPU),
+            ("SYS", libc::SIGSYS),
+        ] {
+            assert_eq!(
+                Signal::from_name(name.as_bytes()),
+                Some(Signal(number)),
+                "{name}"
+            );
+        }
+    }
+}

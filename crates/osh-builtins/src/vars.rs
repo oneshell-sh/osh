@@ -485,8 +485,8 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         Some(g) => g,
         None => {
             !opts.force_local
-                && ((state.policy.dialect == DialectId::Bash
-                    && matches!(cmd_name, "export" | "readonly"))
+                && (cmd_name == "export"
+                    || (state.policy.dialect == DialectId::Bash && cmd_name == "readonly")
                     || (opts.add_flags.contains(VarFlags::EXPORT)
                         && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
                     || (cmd_name == "readonly"

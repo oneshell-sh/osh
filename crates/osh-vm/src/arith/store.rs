@@ -30,7 +30,7 @@ enum Target {
 /// attribute of its type.
 pub(crate) fn creates_number(state: &ShellState, slot: Option<&VarSlot>) -> bool {
     state.policy.dialect == DialectId::Zsh
-        && !state.hot_opt(HotOptions::POSIX_IDENTIFIERS)
+        && !state.syntax.posix_identifiers
         && slot.is_none_or(|slot| {
             let is_array = match &slot.value {
                 Some(value) => value.is_array(),
@@ -103,10 +103,7 @@ impl NumberStore {
                     let value = Value::DenseArray(vec![number_text(state, val, output)]);
                     return Ok(Self { value, target });
                 }
-                _ => {
-                    output.is_some()
-                        || (flags.is_empty() && state.hot_opt(HotOptions::POSIX_IDENTIFIERS))
-                }
+                _ => output.is_some() || (flags.is_empty() && state.syntax.posix_identifiers),
             };
             if is_text {
                 Value::Scalar(number_text(state, val, output))

@@ -372,14 +372,18 @@ fn diff_bash_expansions_patsub_tilde_braces_printf() {
                 "param_transform_a_nameref_and_array",
                 r#"declare -a arr=(x); declare -n r=arr; echo "${arr@a}|${r@a}""#,
             ),
+            // The Bash of Homebrew takes `~` from the environment, not from an assigned `HOME`.
+            #[cfg(target_os = "linux")]
             (
                 "tilde_assign_colon_separated",
                 r#"HOME=/tmp/fakehome; x=~:a:~; echo "$x""#,
             ),
+            #[cfg(target_os = "linux")]
             (
                 "tilde_assign_path_and_subpath",
                 r#"HOME=/tmp/fh; p=~/bin:/usr/bin:~/sbin; echo "$p""#,
             ),
+            #[cfg(target_os = "linux")]
             (
                 "tilde_assign_quoted_not_expanded",
                 r#"HOME=/tmp/fh; x="~":~:'~'; echo "$x""#,

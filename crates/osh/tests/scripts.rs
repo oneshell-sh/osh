@@ -46,5 +46,9 @@ macro_rules! scripts {
     };
 }
 
-scripts!(bash: functions, lookup, nested_lines, params);
 scripts!(zsh: functions);
+#[cfg(not(target_os = "linux"))]
+scripts!(bash: functions, nested_lines);
+// These name the paths and the platform of the host on which they were recorded.
+#[cfg(target_os = "linux")]
+scripts!(bash: functions, lookup, nested_lines, params);

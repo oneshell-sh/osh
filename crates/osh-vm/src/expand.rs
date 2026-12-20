@@ -291,6 +291,10 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if word.parts.len() == 1 {
         match &word.parts[0] {
             WordPart::Literal { bytes, quoted } => {
+                if ctx.state.syntax.posix_strings {
+                    let bytes = truncate_posix_nul(ctx.state, bytes);
+                    return dyn_dir::expand_scalar_literal(ctx, &bytes, *quoted);
+                }
                 return dyn_dir::expand_scalar_literal(ctx, bytes, *quoted);
             }
             WordPart::Param(p) => return expand_param_scalar(ctx, unit, p),
@@ -459,15 +463,8 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
     match part {
         WordPart::Literal { bytes, quoted } => {
             let is_quoted = *quoted || in_double_quotes;
-            let eff_bytes = if ctx.state.syntax.posix_strings
-                && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
-            {
-                bytes.slice(..nul)
-            } else {
-                bytes.clone()
-            };
             Ok(WordFragment::Single(vec![Segment {
-                bytes: eff_bytes,
+                bytes: truncate_posix_nul(ctx.state, bytes),
                 quoted: is_quoted,
                 split_eligible: false,
                 glob_eligible: !is_quoted,

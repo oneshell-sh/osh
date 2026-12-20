@@ -7,7 +7,7 @@ pub(crate) mod special;
 use std::sync::Arc;
 
 use osh_core::ExitStatus;
-use osh_hir::{LoopStmt, Stmt};
+use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -116,10 +116,14 @@ impl ShellVm {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
+                        record_simple_pipestatus(state, unit, stmt_id);
                         return check_err_action(state, world, host);
                     }
                     match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
-                        SimpleOutcome::Done(_st) => check_err_action(state, world, host),
+                        SimpleOutcome::Done(_st) => {
+                            record_simple_pipestatus(state, unit, stmt_id);
+                            check_err_action(state, world, host)
+                        }
                         SimpleOutcome::PushFunctionCall {
                             entry,
                             args,
@@ -234,6 +238,7 @@ impl ShellVm {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     decl::exec_decl_cmd(&mut ctx, unit, stmt_id)?;
+                    state.record_single_pipestatus();
                     check_err_action(state, world, host)
                 }
                 Op::ExecPipeline(stmt_id) => {
@@ -244,14 +249,14 @@ impl ShellVm {
                     check_err_action(state, world, host)
                 }
                 Op::RecordSinglePipeStatus => {
-                    state.pipestatus.clear();
-                    state.pipestatus.push(state.last_status);
+                    state.record_single_pipestatus();
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecSubshell(body) => {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     let _ = exec_subshell(&mut ctx, unit, body)?;
+                    state.record_single_pipestatus();
                     check_err_action(state, world, host)
                 }
                 Op::ExecAsync { stmt, disown } => {
@@ -269,6 +274,9 @@ impl ShellVm {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     run_arith_cmd(&mut ctx, unit, arith_id)?;
+                    if state.policy.dialect == osh_core::DialectId::Bash {
+                        state.record_single_pipestatus();
+                    }
                     check_err_action(state, world, host)
                 }
                 Op::ForArith {
@@ -285,6 +293,9 @@ impl ShellVm {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
+                    if state.policy.dialect == osh_core::DialectId::Bash {
+                        state.record_single_pipestatus();
+                    }
                     check_err_action(state, world, host)
                 }
                 Op::DefFunc(stmt_id) => {
@@ -708,5 +719,16 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
                 return;
             }
         }
+    }
+}
+
+/// Records the status of a simple command in `$pipestatus`. Zsh leaves out plain assignments.
+fn record_simple_pipestatus(state: &mut ShellState, unit: &HirUnit, stmt_id: StmtId) {
+    let only_assigns = matches!(
+        unit.stmt(stmt_id),
+        Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty()
+    );
+    if !only_assigns || state.policy.dialect == osh_core::DialectId::Bash {
+        state.record_single_pipestatus();
     }
 }

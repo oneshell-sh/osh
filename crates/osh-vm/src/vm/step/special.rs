@@ -560,13 +560,16 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             && let Some(trigger) = crate::vm::traps::parse_trap_fn_trigger(name.as_bytes())
         {
             state.traps.remove(trigger);
-            state.record_trap_fn(sym);
             if let osh_state::TrapTrigger::Signal(sig) = trigger {
-                if sig == osh_core::Signal(17) {
+                if state.trap_fn(sig) != Some(sym) {
+                    state.remove_trap_fn(sig);
+                }
+                if sig == osh_core::Signal::CHLD {
                     let _ = crate::vm::traps::reap_completed_bg_jobs(state, world);
                 }
                 let _ = world.set_signal_disposition(sig, osh_sys::SigDisp::Catch);
             }
+            state.record_trap_fn(sym);
         }
         let prev_trace = state
             .functions

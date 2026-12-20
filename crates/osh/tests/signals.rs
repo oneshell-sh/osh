@@ -46,7 +46,9 @@ const COMMON: &[(&str, &str)] = &[
     ("sleep 5 & kill %1; wait $!", "143"),
     ("sleep 5 & kill %sl; wait $!", "143"),
     ("trap 'echo got' USR1; kill -USR1 $$", "got\n0"),
+    #[cfg(target_os = "linux")]
     ("trap 'echo got' RTMIN+2; kill -RTMIN+2 $$", "got\n0"),
+    #[cfg(target_os = "linux")]
     ("kill -l 2 TERM 130 34 64", "INT\n15\nINT\nRTMIN\nRTMAX\n0"),
     ("kill -s 0 $$", "0"),
 ];
@@ -70,6 +72,7 @@ fn zsh() {
             ("kill -n xx 999999", "invalid signal number: xx\n1"),
             ("kill %", "no current job\n1"),
             ("kill 1x", "illegal pid: 1x\n1"),
+            #[cfg(target_os = "linux")]
             ("kill -l 29", "POLL\n0"),
         ],
     );
@@ -88,6 +91,7 @@ fn bash() {
             ),
             ("kill 999999", "kill: (999999) - No such process\n1"),
             ("kill 1x", "kill: `1x': not a pid or valid job spec\n1"),
+            #[cfg(target_os = "linux")]
             ("kill -l 29", "IO\n0"),
             (
                 "trap 'echo a' TERM EXIT; trap; trap - EXIT",

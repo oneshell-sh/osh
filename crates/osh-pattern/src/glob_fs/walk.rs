@@ -7,20 +7,7 @@ use osh_core::{NulFreeBytes, SmallBytes};
 use osh_sys::{DirEntryKind, OsWorld, SysError};
 
 use super::qualifiers::EffectiveQualifiers;
-use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
-
-pub(super) enum PathSeg {
-    Dot,
-    DotDot,
-    Literal(Vec<u8>),
-    GlobStar {
-        follow_symlinks: bool,
-    },
-    Pattern {
-        compiled: Pattern,
-        explicit_dot: bool,
-    },
-}
+use super::segments::PathSeg;
 
 pub(super) struct WalkCtx {
     pub(super) trailing_slash: bool,
@@ -44,66 +31,6 @@ pub(super) fn trailing_globstar_slash_mode(segments: &[PathSeg], collapsed_globs
         && segments[..segments.len() - 1]
             .iter()
             .all(|s| matches!(s, PathSeg::Dot | PathSeg::DotDot | PathSeg::Literal(_)))
-}
-
-fn has_odd_trailing_backslash(raw: &[u8]) -> bool {
-    raw.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
-}
-
-pub(super) fn split_path_segments(
-    core: &[u8],
-    globstar: bool,
-    pat_opts: PatternOpts,
-    multibyte: bool,
-    bash_mode: bool,
-    dotglob: bool,
-) -> (Vec<PathSeg>, bool) {
-    let mut segs: Vec<PathSeg> = Vec::new();
-    let mut collapsed_globstar = false;
-    for raw in core.split(|&b| b == b'/') {
-        if raw.is_empty() {
-            continue;
-        }
-        if raw == b"." {
-            segs.push(PathSeg::Dot);
-            continue;
-        }
-        if raw == b".." {
-            segs.push(PathSeg::DotDot);
-            continue;
-        }
-        if globstar && (raw == b"**" || raw == b"***") {
-            let follow = raw == b"***";
-            if let Some(PathSeg::GlobStar { follow_symlinks }) = segs.last_mut() {
-                *follow_symlinks |= follow;
-                collapsed_globstar = true;
-            } else {
-                segs.push(PathSeg::GlobStar {
-                    follow_symlinks: follow,
-                });
-            }
-            continue;
-        }
-        let mut compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
-        if bash_mode && !dotglob {
-            compiled = compiled.with_period(true);
-        }
-        if !pat_opts.nocase
-            && let Pattern::Literal(lit) = compiled
-        {
-            let mut bytes = lit.as_bytes().to_vec();
-            if bash_mode && has_odd_trailing_backslash(raw) && bytes.last() == Some(&b'\\') {
-                bytes.pop();
-            }
-            segs.push(PathSeg::Literal(bytes));
-        } else {
-            segs.push(PathSeg::Pattern {
-                compiled,
-                explicit_dot: matches!(raw, [b'.', ..] | [b'\\', b'.', ..]),
-            });
-        }
-    }
-    (segs, collapsed_globstar)
 }
 
 fn limit_reached(ctx: &WalkCtx, out: &[SmallBytes]) -> bool {

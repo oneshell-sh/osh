@@ -160,6 +160,7 @@ fn block_successors(mir: &MirFunction, bb: MirBlockId) -> Vec<MirBlockId> {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
     use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
@@ -210,8 +211,8 @@ mod tests {
             .compile_function(MirFuncId(99), &mir, JitOptTier::FastOsr)
             .expect("compile assoc_exists");
 
-        let mut map = Box::new(FxHashMap::default());
-        map.insert(SmallBytes::from("ls"), SmallBytes::from("hashed"));
+        let mut map = Arc::new(FxHashMap::default());
+        Arc::make_mut(&mut map).insert(SmallBytes::from("ls"), SmallBytes::from("hashed"));
         let mut assocs = [map];
         let pending = AtomicU64::new(0);
         let epoch = 0u64;

@@ -5,6 +5,7 @@ use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, StoreAttr, VmError, adopt_text_base};
+use std::sync::Arc;
 
 use super::format::format_var_assign_only;
 use super::subscript::{
@@ -217,7 +218,7 @@ fn convert_stored(val: &mut Value, flags: VarFlags, dialect: DialectId) {
         if flags.contains(VarFlags::ARRAY) {
             *val = Value::SparseArray(Box::new([(0, text)].into()));
         } else if flags.contains(VarFlags::ASSOC) {
-            *val = Value::AssocArray(Box::new(
+            *val = Value::AssocArray(Arc::new(
                 [(SmallBytes::from("0"), text)].into_iter().collect(),
             ));
         } else if flags.contains(VarFlags::INTEGER) {
@@ -578,11 +579,11 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             }
             Some(v) if opts.assoc && is_bash => {
                 let first = store(element_attr, v)?.to_scalar_bytes(b' ');
-                Some(Value::AssocArray(Box::new(
+                Some(Value::AssocArray(Arc::new(
                     [(SmallBytes::from("0"), first)].into_iter().collect(),
                 )))
             }
-            Some(_) if opts.assoc => Some(Value::AssocArray(Box::default())),
+            Some(_) if opts.assoc => Some(Value::AssocArray(Arc::default())),
             Some(v) if is_local_special_arr && v.is_empty() => Some(Value::DenseArray(Vec::new())),
             Some(v) if opts.array || is_local_special_arr => {
                 let first = store(element_attr, v)?.to_scalar_bytes(b' ');
@@ -590,7 +591,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             }
             Some(v) => Some(store(StoreAttr::of(new_flags, dialect), v)?),
             None if opts.assoc && !existing_is_assoc && !typeset_to_unset => {
-                Some(Value::AssocArray(Box::default()))
+                Some(Value::AssocArray(Arc::default()))
             }
             None if opts.array && !existing_is_arr && !typeset_to_unset => {
                 Some(Value::DenseArray(Vec::new()))

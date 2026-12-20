@@ -1,6 +1,7 @@
 //! Bash 5.3 two-phase compound array assignment (`a=(...)`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use osh_core::{ArrayBase, SmallBytes, Symbol};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
@@ -113,7 +114,7 @@ fn apply_bash_assoc_init<W: OsWorld, B: BuiltinDispatcher<W>>(
         .scopes
         .set_var(
             sym,
-            Value::AssocArray(Box::default()),
+            Value::AssocArray(Arc::default()),
             target_scope,
             &ctx.state.policy,
         )
@@ -146,7 +147,7 @@ fn apply_bash_assoc_init<W: OsWorld, B: BuiltinDispatcher<W>>(
         .scopes
         .set_var(
             sym,
-            Value::AssocArray(Box::new(map)),
+            Value::AssocArray(Arc::new(map)),
             target_scope,
             &ctx.state.policy,
         )

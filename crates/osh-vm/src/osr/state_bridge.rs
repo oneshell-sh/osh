@@ -63,11 +63,11 @@ pub(super) fn parse_funcnest_slot(slot: &VarSlot, max_call_depth: u32) -> usize 
 /// Returns `false` when an option or trap observes single commands.
 pub(super) fn settings_allow_native(state: &ShellState) -> bool {
     let observed = HotOptions::XTRACE
+        | HotOptions::ERR_EXIT
         | HotOptions::ERR_RETURN
         | HotOptions::WARN_NESTED_VAR
         | HotOptions::WARN_CREATE_GLOBAL;
-    !state.policy.errexit
-        && !state.hot_opt_any(observed)
+    !state.hot_opt_any(observed)
         && [TrapTrigger::Debug, TrapTrigger::Err, TrapTrigger::Zerr]
             .into_iter()
             .all(|trigger| state.traps.get(trigger).is_none())
@@ -511,7 +511,7 @@ pub(super) fn store_int_direct(
     var: &IntVar,
     val: i64,
 ) -> bool {
-    let posix_ids = state.hot_opt(HotOptions::POSIX_IDENTIFIERS);
+    let posix_ids = state.syntax.posix_identifiers;
     let Some(slot) = get_slot_mut(&mut state.scopes, loc) else {
         return false;
     };

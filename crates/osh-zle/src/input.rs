@@ -7,10 +7,10 @@ use osh_core::{Fd, Signal, SmallBytes};
 use osh_sys::{OsWorld, SignalSet};
 
 /// POSIX `SIGINT` signal number across Unix targets.
-pub(crate) const SIGINT: Signal = Signal(2);
+pub(crate) const SIGINT: Signal = Signal::INT;
 
 /// POSIX `SIGWINCH` signal number across Linux/macOS targets.
-pub(crate) const SIGWINCH: Signal = Signal(28);
+pub(crate) const SIGWINCH: Signal = Signal::WINCH;
 
 /// Signals actively consumed by ZLE (`SIGINT` and `SIGWINCH`); all other pending
 /// signals remain queued for the shell VM trap dispatcher.

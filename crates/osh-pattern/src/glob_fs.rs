@@ -2,6 +2,7 @@
 
 mod qual_mode;
 mod qualifiers;
+mod segments;
 mod sort;
 mod walk;
 
@@ -16,11 +17,13 @@ use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
 use qualifiers::{
     EffectiveQualifiers, QualParseError, apply_path_modifiers, strip_inline_qualifiers,
 };
+use segments::split_path_segments;
 use sort::{apply_slice, natural_cmp_bytes_delegate, sort_and_dedup, sort_bash_glob};
 use walk::{
-    CandidateOrigin, WalkCtx, split_path_segments, trailing_globstar_slash_mode,
-    try_emit_candidate, walk_segments,
+    CandidateOrigin, WalkCtx, trailing_globstar_slash_mode, try_emit_candidate, walk_segments,
 };
+
+pub use segments::Recursion;
 
 pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
 
@@ -29,8 +32,8 @@ pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
 pub struct GlobFsOpts {
     /// Include entries starting with `.` without requiring an explicit leading `.` in the pattern.
     pub dotglob: bool,
-    /// Enable `**` (and `***`) recursive directory traversal.
-    pub globstar: bool,
+    /// Where `**` (and `***`, which follows symbolic links) searches directories recursively.
+    pub recursion: Recursion,
     /// The syntax of the segments of the path.
     pub pattern: PatternOpts,
     /// Sort matching filenames numerically on embedded digit runs (`NUMERIC_GLOB_SORT` / `(n)`).
@@ -59,7 +62,7 @@ impl Default for GlobFsOpts {
     fn default() -> Self {
         Self {
             dotglob: false,
-            globstar: false,
+            recursion: Recursion::Off,
             pattern: PatternOpts::default(),
             numeric_glob_sort: false,
             qualifiers: Vec::new(),
@@ -73,7 +76,6 @@ impl Default for GlobFsOpts {
         }
     }
 }
-
 /// Expands a pathname glob `pattern` against `world`.
 ///
 /// Traverses directories strictly through [`OsWorld::read_dir`], [`OsWorld::stat`],
@@ -136,7 +138,7 @@ where
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
     let (segments, collapsed_globstar) = split_path_segments(
         include_pat,
-        opts.globstar,
+        opts.recursion,
         pat_opts,
         opts.multibyte,
         opts.bash_mode,
@@ -257,7 +259,7 @@ where
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
     let (segments, collapsed_globstar) = split_path_segments(
         include_pat,
-        opts.globstar,
+        opts.recursion,
         pat_opts,
         opts.multibyte,
         opts.bash_mode,

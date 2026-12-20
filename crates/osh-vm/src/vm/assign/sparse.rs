@@ -1,6 +1,7 @@
 //! Subscripted nameref writes (`declare -n r='a[1]'; r=val`) and Bash sparse-array subscript writes.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use osh_core::{ArrayBase, DialectId, NulPolicy, SmallBytes, Symbol, is_valid_ident};
 use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, HirUnit};
@@ -260,15 +261,13 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
                 || s.flags.contains(osh_state::VarFlags::ASSOC)
         });
     if is_assoc {
-        let mut map = match ctx
+        let slot = ctx
             .state
             .scopes
-            .try_get(target, ctx.state.policy.scope_mode)?
+            .try_get(target, ctx.state.policy.scope_mode)?;
+        let mut map = slot
             .and_then(|s| s.value.as_ref())
-        {
-            Some(Value::AssocArray(old)) => (**old).clone(),
-            _ => FxHashMap::default(),
-        };
+            .map_or_else(FxHashMap::default, Value::to_assoc);
         let k = if strip_nuls {
             strip_nul_bytes(SmallBytes::from_slice(sub_bytes))
         } else {
@@ -285,7 +284,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
             .scopes
             .set_var(
                 target,
-                Value::AssocArray(Box::new(map)),
+                Value::AssocArray(Arc::new(map)),
                 scope,
                 &ctx.state.policy,
             )

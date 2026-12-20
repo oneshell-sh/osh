@@ -95,8 +95,8 @@ fn write_isolated_zshrc(zdotdir: &Path) {
 
 fn run_pty_script(body: &str, args: &[&str]) -> (bool, String, String) {
     let script = format!("{PY_PTY_PREAMBLE}\n{body}");
-    let mut cmd = Command::new("timeout");
-    cmd.args(["15s", "python3", "-c", &script, OSH_BIN]);
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", &script, OSH_BIN]);
     cmd.args(args);
     let output = cmd.output().expect("execute python3 PTY harness");
     (

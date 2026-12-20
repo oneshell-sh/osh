@@ -172,7 +172,7 @@ pub(crate) fn compute_jit_protector_key(state: &crate::ShellState) -> JitProtect
         | (u16::from(p.glob_on_expansion) << 4)
         | (u16::from(p.scope_mode == ScopeLookupMode::Lexical) << 5)
         | (u16::from(p.glob_nocase) << 6)
-        | (u16::from(p.errexit) << 7)
+        | (u16::from(state.syntax.posix_identifiers) << 7)
         | (u16::from(p.nounset) << 8)
         | (nul << 9)
         | (u16::from(state.scopes.allexport) << 11)

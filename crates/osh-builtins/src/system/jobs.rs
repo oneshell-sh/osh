@@ -6,7 +6,6 @@ use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::signals::signal_name;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `jobs [-lprs] [job ...]`
@@ -216,8 +215,6 @@ pub(super) fn resolve_jobs_spec(state: &ShellState, raw: &[u8]) -> Option<JobId>
         .and_then(|v| i32::try_from(v).ok())
         .and_then(|n| state.jobs.find_by_pid(Pid(n)).map(|e| e.id))
 }
-
-const SIG_CHLD: Signal = Signal(17);
 
 fn is_active_job(state: &ShellState, id: JobId) -> bool {
     state
@@ -493,7 +490,7 @@ pub(super) fn finish_wait_chld<W: OsWorld>(
     }
     let saved_status = state.last_status;
     for _ in 0..(completed - chld_fired) {
-        let _ = dispatch_signal_trap(SIG_CHLD, state, world, host)?;
+        let _ = dispatch_signal_trap(Signal::CHLD, state, world, host)?;
     }
     state.last_status = saved_status;
     Ok(())
@@ -534,17 +531,10 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
         )?;
         return Ok(true);
     }
-    if let Some(name) = signal_name(sig, state.policy.dialect) {
-        let fn_name = format!("TRAP{name}");
-        if state
-            .interner
-            .lookup(fn_name.as_bytes())
-            .is_some_and(|sym| state.functions.contains(sym))
-        {
-            let _ =
-                host.call_function(state, world, fn_name.as_bytes(), &[osh_vm::signal_arg(sig)])?;
-            return Ok(true);
-        }
+    if let Some(sym) = state.trap_fn(sig) {
+        let fn_name = state.interner.resolve_small(sym).clone();
+        let _ = host.call_function(state, world, fn_name.as_bytes(), &[osh_vm::signal_arg(sig)])?;
+        return Ok(true);
     }
     Ok(false)
 }
@@ -562,9 +552,9 @@ pub(super) fn poll_wait_interrupt<W: OsWorld>(
     let mut interrupted_by: Option<Signal> = None;
     for sig in pending {
         let ran = dispatch_signal_trap(sig, state, world, host)?;
-        if ran && sig == SIG_CHLD {
+        if ran && sig == Signal::CHLD {
             *chld_fired += 1;
-        } else if ran && sig != SIG_CHLD && interrupted_by.is_none() {
+        } else if ran && sig != Signal::CHLD && interrupted_by.is_none() {
             interrupted_by = Some(sig);
         }
     }

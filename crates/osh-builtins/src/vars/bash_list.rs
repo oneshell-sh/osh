@@ -1,6 +1,7 @@
 //! Variable listings of the Bash dialect: `declare -p`, `export`, `readonly`, `local` and `set`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
 use osh_state::{Message, ScopeCell, ScopeFrame, ShellState, Value, VarFlags, VarSlot};
@@ -160,7 +161,7 @@ pub(super) fn list_declarations<W: OsWorld>(
                 let sym = state.interner.lookup(b"BASH_ALIASES").unwrap_or(Symbol(0));
                 owned_dynamic.push((
                     b"BASH_ALIASES",
-                    VarSlot::new(sym, Some(Value::AssocArray(Box::new(map))), VarFlags::ASSOC),
+                    VarSlot::new(sym, Some(Value::AssocArray(Arc::new(map))), VarFlags::ASSOC),
                 ));
             }
             if !has_name(b"BASH_CMDS") {
@@ -176,7 +177,7 @@ pub(super) fn list_declarations<W: OsWorld>(
                 let sym = state.interner.lookup(b"BASH_CMDS").unwrap_or(Symbol(0));
                 owned_dynamic.push((
                     b"BASH_CMDS",
-                    VarSlot::new(sym, Some(Value::AssocArray(Box::new(map))), VarFlags::ASSOC),
+                    VarSlot::new(sym, Some(Value::AssocArray(Arc::new(map))), VarFlags::ASSOC),
                 ));
             }
         }

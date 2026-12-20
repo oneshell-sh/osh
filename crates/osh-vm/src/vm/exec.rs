@@ -20,28 +20,24 @@ use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::external::spawn_external_command;
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
-use crate::vm::sticky::parse_emulate_c_sticky;
-
-const SIG_INT: Signal = Signal(2);
-const SIG_QUIT: Signal = Signal(3);
-#[cfg(target_os = "linux")]
-const SIG_TSTP: Signal = Signal(20);
-#[cfg(not(target_os = "linux"))]
-const SIG_TSTP: Signal = Signal(18);
-const SIG_TTIN: Signal = Signal(21);
-const SIG_TTOU: Signal = Signal(22);
 
 /// Returns signals to reset to `SIG_DFL` in spawned external children.
 ///
-/// Interactive shells ignore job-control signals (`SIGQUIT`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`)
-/// and catch `SIGINT` for the shell itself, while POSIX requires external children to inherit
+/// Interactive shells ignore job-control signals (`Signal::QUIT`, `Signal::TSTP`, `Signal::TTIN`, `Signal::TTOU`)
+/// and catch `Signal::INT` for the shell itself, while POSIX requires external children to inherit
 /// `SIG_DFL` unless the user explicitly installed `trap '' SIG` (`TrapAction::Ignore`).
 pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
     if !state.interactive {
         return SignalSet::EMPTY;
     }
     let mut set = SignalSet::EMPTY;
-    for sig in [SIG_INT, SIG_QUIT, SIG_TSTP, SIG_TTIN, SIG_TTOU] {
+    for sig in [
+        Signal::INT,
+        Signal::QUIT,
+        Signal::TSTP,
+        Signal::TTIN,
+        Signal::TTOU,
+    ] {
         if !matches!(
             state.traps.get(TrapTrigger::Signal(sig)),
             Some(TrapAction::Ignore)
@@ -605,10 +601,6 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let run_res = {
             let cmd_name = argv[0].as_bytes();
-            let saved_emulate_sticky = (cmd_name == b"emulate")
-                .then(|| parse_emulate_c_sticky(&argv[1..], ctx.state))
-                .flatten()
-                .map(|sticky| ctx.state.active_sticky.replace(Box::new(sticky)));
             let prev_closed_stdout = ctx.state.cmd_closed_stdout;
             ctx.state.cmd_closed_stdout = cmd.redirs.iter().any(|&rid| {
                 unit.redir(rid).is_some_and(|(r, _)| {
@@ -663,9 +655,6 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                             .set_sticky_emulation(sym, Some(Box::new(sticky_clone.clone())));
                     }
                 }
-            }
-            if let Some(prev_sticky) = saved_emulate_sticky {
-                ctx.state.active_sticky = prev_sticky;
             }
             res
         };

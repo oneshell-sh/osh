@@ -2,7 +2,7 @@
 //! display-request handling for [`ZleEditor`].
 
 use osh_core::{ExitStatus, Fd};
-use osh_state::ShellState;
+use osh_state::{DisplayRequest, LineEnd, ShellState};
 use osh_sys::OsWorld;
 
 use crate::ZleHost;
@@ -47,13 +47,13 @@ impl ZleEditor {
         out_fd: Fd,
     ) -> FdPollStep {
         self.fd_consec_errors
-            .retain(|raw_fd, _| state.zle_fd_handlers.contains_key(raw_fd));
+            .retain(|raw_fd, _| state.zle.fd_handlers.contains_key(raw_fd));
         self.fd_burst_cycles
-            .retain(|raw_fd, _| state.zle_fd_handlers.contains_key(raw_fd));
-        let mut poll_fds = Vec::with_capacity(1 + state.zle_fd_handlers.len());
+            .retain(|raw_fd, _| state.zle.fd_handlers.contains_key(raw_fd));
+        let mut poll_fds = Vec::with_capacity(1 + state.zle.fd_handlers.len());
         poll_fds.push(Fd::STDIN);
         let mut throttled_any = false;
-        for &raw_fd in state.zle_fd_handlers.keys() {
+        for &raw_fd in state.zle.fd_handlers.keys() {
             if raw_fd == Fd::STDIN.as_raw() {
                 continue;
             }
@@ -124,18 +124,18 @@ impl ZleEditor {
             }
             let raw_fd = ev.fd.as_raw();
             if ev.error {
-                state.zle_fd_handlers.remove(&raw_fd);
+                state.zle_mut().fd_handlers.remove(&raw_fd);
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
                 continue;
             }
-            let Some(handler) = state.zle_fd_handlers.get(&raw_fd).cloned() else {
+            let Some(handler) = state.zle.fd_handlers.get(&raw_fd).cloned() else {
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
                 continue;
             };
             let is_hup = ev.hangup && !ev.readable;
-            let prev_unread_len = state.zle_unread_keys.len();
+            let prev_unread_len = state.zle.unread_keys.len();
 
             let status = self.invoke_fd_handler_synced(
                 handler.as_bytes(),
@@ -145,12 +145,12 @@ impl ZleEditor {
                 raw_guard.world_mut(),
                 host,
             );
-            if state.zle_unread_keys.len() > prev_unread_len {
+            if state.zle.unread_keys.len() > prev_unread_len {
                 self.fd_injected_unread = true;
             }
-            let same_handler = state.zle_fd_handlers.get(&raw_fd) == Some(&handler);
+            let same_handler = state.zle.fd_handlers.get(&raw_fd) == Some(&handler);
             if is_hup && same_handler {
-                state.zle_fd_handlers.remove(&raw_fd);
+                state.zle_mut().fd_handlers.remove(&raw_fd);
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
             } else if same_handler {
@@ -173,7 +173,7 @@ impl ZleEditor {
                     let errs = self.fd_consec_errors.entry(raw_fd).or_insert(0);
                     *errs = errs.saturating_add(1);
                     if *errs >= MAX_CONSECUTIVE_FD_ERRORS {
-                        state.zle_fd_handlers.remove(&raw_fd);
+                        state.zle_mut().fd_handlers.remove(&raw_fd);
                         self.fd_consec_errors.remove(&raw_fd);
                         self.fd_burst_cycles.remove(&raw_fd);
                     }
@@ -183,11 +183,10 @@ impl ZleEditor {
                 self.fd_burst_cycles.remove(&raw_fd);
             }
             handled_any = true;
-            if std::mem::take(&mut state.zle_send_break) {
-                return FdPollStep::Interrupt;
-            }
-            if std::mem::take(&mut state.zle_accept_line) {
-                return FdPollStep::Accept;
+            match state.zle_mut().take_line_end() {
+                Some(LineEnd::Interrupt) => return FdPollStep::Interrupt,
+                Some(LineEnd::Accept) => return FdPollStep::Accept,
+                None => {}
             }
         }
         if handled_any {
@@ -216,18 +215,20 @@ impl ZleEditor {
         world: &mut W,
         out_fd: Fd,
     ) -> bool {
-        let invalidated = std::mem::take(&mut state.zle_invalidate_requested);
-        let redraw = std::mem::take(&mut state.zle_redraw_requested);
-        let clear_list = std::mem::take(&mut state.zle_clear_list_requested);
+        let DisplayRequest {
+            invalidate,
+            redraw,
+            clear_list,
+        } = std::mem::take(&mut state.zle_mut().display);
         if clear_list {
             self.completion.clear();
         }
-        if invalidated {
+        if invalidate {
             self.renderer.invalidate(world, out_fd);
         } else if redraw {
             self.renderer.invalidate_prompt();
         }
-        invalidated || redraw || clear_list
+        invalidate || redraw || clear_list
     }
 
     fn invoke_fd_handler_synced<W: OsWorld, H: ZleHost<W>>(

@@ -6,6 +6,7 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
+use std::sync::Arc;
 
 use crate::flags::FlagParser;
 use crate::util::{
@@ -417,16 +418,7 @@ pub(crate) fn builtin_set<W: OsWorld>(
             }
             b'o' => match fp.take_arg() {
                 None => {
-                    let mut out = Vec::new();
-                    for (opt, on) in state.list_zsh_options() {
-                        let raw_name = String::from_utf8_lossy(opt.as_bytes());
-                        let (disp_name, disp_on) = format_set_o_option(&raw_name, on, state);
-                        out.extend_from_slice(
-                            format!("{disp_name:<22}{}\n", if disp_on { "on" } else { "off" })
-                                .as_bytes(),
-                        );
-                    }
-                    write_all_fd(world, Fd::STDOUT, &out)?;
+                    write_all_fd(world, Fd::STDOUT, list_set_o(state, enable).as_bytes())?;
                 }
                 Some(name_b) => {
                     let opt_s = String::from_utf8_lossy(name_b);
@@ -507,10 +499,10 @@ fn apply_set_array<W: OsWorld>(
     let new_val = match existing {
         Some(Value::AssocArray(mut map)) => {
             if replace {
-                map.clear();
+                Arc::make_mut(&mut map).clear();
             }
             for [k, v] in vals.as_chunks::<2>().0 {
-                map.insert(k.clone(), v.clone());
+                Arc::make_mut(&mut map).insert(k.clone(), v.clone());
             }
             Value::AssocArray(map)
         }
@@ -565,20 +557,12 @@ fn run_setopt<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
-        let ksh_print = state.hot_opt(osh_state::HotOptions::KSH_OPTION_PRINT);
-        let mut out = Vec::new();
-        for (opt, on) in state.list_zsh_options() {
-            if ksh_print {
-                let name = String::from_utf8_lossy(opt.as_bytes());
-                let shown = if on == enable { "on" } else { "off" };
-                let line = format!("{name:<22}{shown}\n");
-                out.extend_from_slice(line.as_bytes());
-            } else if on == enable {
-                out.extend_from_slice(opt.as_bytes());
-                out.push(b'\n');
-            }
-        }
-        write_all_fd(world, Fd::STDOUT, &out)?;
+        let out = if state.hot_opt(osh_state::HotOptions::KSH_OPTION_PRINT) {
+            list_set_o(state, true)
+        } else {
+            list_setopt(state, enable)
+        };
+        write_all_fd(world, Fd::STDOUT, out.as_bytes())?;
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -604,7 +588,10 @@ fn run_setopt<W: OsWorld>(
                 idx += 1;
                 if let Some(opt_arg) = args.get(idx) {
                     let name = String::from_utf8_lossy(opt_arg.as_bytes());
-                    if let Err(err) = set_option_checked(state, &name, effective) {
+                    if let Err(err) = state
+                        .set_zsh_option(&name, effective)
+                        .map_err(format_opt_err)
+                    {
                         write_builtin_stderr(state, world, cmd_name, &err);
                         status = ExitStatus::FAILURE;
                     }
@@ -633,7 +620,7 @@ fn run_setopt<W: OsWorld>(
         } else {
             let name = String::from_utf8_lossy(b);
             ensure_tty_probed_for_monitor(state, world, &name);
-            if let Err(err) = set_option_checked(state, &name, enable) {
+            if let Err(err) = state.set_zsh_option(&name, enable).map_err(format_opt_err) {
                 write_builtin_stderr(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
             }
@@ -707,44 +694,38 @@ fn format_opt_err(err: osh_state::StateError) -> String {
     }
 }
 
-fn set_option_checked(state: &mut ShellState, name: &str, enable: bool) -> Result<(), String> {
-    let norm: String = name
-        .chars()
-        .filter(|&c| c != '_')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let (base, target_on) = if let Some(rest) = norm.strip_prefix("no") {
-        (rest, !enable)
-    } else {
-        (norm.as_str(), enable)
-    };
-    if base == "restricted" && !target_on && state.hot_opt(osh_state::HotOptions::RESTRICTED) {
-        return Err("can't change option: restricted".to_owned());
+/// What `set -o` prints, or `set +o` if not `enable`. An option that is on by default goes by the
+/// name that turns it off, as in Zsh.
+fn list_set_o(state: &ShellState, enable: bool) -> String {
+    let mut out = String::new();
+    for (name, on, default_on) in state.options_and_defaults() {
+        let name = if default_on {
+            format!("no{name}")
+        } else {
+            name.to_owned()
+        };
+        let changed = on != default_on;
+        if enable {
+            let value = if changed { "on" } else { "off" };
+            out.push_str(&format!("{name:<22}{value}\n"));
+        } else {
+            let sign = if changed { '-' } else { '+' };
+            out.push_str(&format!("set {sign}o {name}\n"));
+        }
     }
-    state.set_zsh_option(name, enable).map_err(format_opt_err)
+    out
 }
 
-/// Formats a `set -o` option line matching Zsh's `options.c` convention: options whose default
-/// state in the active emulation mode is ON are displayed negated (`no<opt>`) with inverted state.
-fn format_set_o_option(name: &str, on: bool, state: &ShellState) -> (String, bool) {
-    let is_sh = state.policy.dialect == DialectId::Posix
-        || state.active_sticky.as_ref().is_some_and(|s| {
-            matches!(
-                s.mode,
-                osh_state::EmulationMode::Sh | osh_state::EmulationMode::Ksh
-            )
-        });
-    let default_on = match name {
-        "aliases" | "badpattern" | "bareglobqual" | "caseglob" | "casematch" | "clobber"
-        | "evallineno" | "exec" | "functionargzero" | "glob" | "multibyte" | "multios"
-        | "nomatch" | "promptpercent" | "shortloops" | "unset" => true,
-        "posixtraps" | "posixbuiltins" | "shwordsplit" | "bsdecho" | "globsubst"
-        | "ignorebraces" | "cprecedences" | "ksharrays" => is_sh,
-        _ => false,
-    };
-    if default_on {
-        (format!("no{name}"), !on)
-    } else {
-        (name.to_owned(), on)
+/// What `setopt` prints, which is the options that differ from their default, or `unsetopt` if not
+/// `enable`, which is the rest. Both write the arguments that would lead to that.
+fn list_setopt(state: &ShellState, enable: bool) -> String {
+    let mut out = String::new();
+    for (name, on, default_on) in state.options_and_defaults() {
+        if (on != default_on) == enable {
+            out.push_str(if on == enable { "" } else { "no" });
+            out.push_str(name);
+            out.push('\n');
+        }
     }
+    out
 }

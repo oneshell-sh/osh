@@ -5,6 +5,7 @@ use osh_hir::AssignScope;
 use osh_state::{ShellState, StateError, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError, element_text, name_element, store_text};
+use std::sync::Arc;
 
 use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
 
@@ -58,7 +59,7 @@ pub(crate) fn assign_target<W: OsWorld>(
         });
     let mut container = value.unwrap_or_else(|| {
         if flags.contains(VarFlags::ASSOC) {
-            Value::AssocArray(Box::default())
+            Value::AssocArray(Arc::default())
         } else {
             Value::indexed(Vec::new(), policy.sparse_arrays)
         }

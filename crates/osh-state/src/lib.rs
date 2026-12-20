@@ -48,12 +48,15 @@ pub mod bash_params;
 mod bash_set;
 pub mod comp_state;
 mod diag;
+mod emulation;
 pub mod epoch_set;
 mod exec_tables;
 pub mod hot_options;
 mod jobs;
 pub mod module_features;
 pub mod number_format;
+mod option_snapshot;
+mod option_table;
 pub mod private_fd;
 pub mod scope;
 mod scope_frame;
@@ -66,6 +69,7 @@ mod trap_run;
 pub mod value;
 mod var_attrs;
 mod zle_engine;
+mod zle_state;
 pub mod zpty;
 pub mod zsh_ext;
 pub mod zsh_options;
@@ -84,9 +88,11 @@ pub use bash_hash::{
     FILENAME_HASH_BUCKETS, hash_string, sort_assoc_pairs_bash, sorted_assoc_entries,
 };
 pub use diag::Message;
+pub use emulation::{EmulationMode, StickyEmulation};
 pub use epoch_set::{EpochSet, JitProtectorKey};
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
+pub use option_snapshot::OptionSnapshot;
 pub use osh_core::strip_nul_bytes;
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{
@@ -99,14 +105,15 @@ pub use shell_state::{
     resolve_option,
 };
 pub use tables::{
-    AliasChangeKind, AliasTable, EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState,
-    JobTable, ModuleRegistry, ModuleState, OpaqueJitValue, StickyEmulation, TrapAction, TrapTable,
-    TrapTrigger, ZshHookKind, ZshHookTable,
+    AliasChangeKind, AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable,
+    ModuleRegistry, ModuleState, OpaqueJitValue, TrapAction, TrapTable, TrapTrigger, ZshHookKind,
+    ZshHookTable,
 };
 pub use trap_run::{RunningTrap, TrapRun};
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};
 pub use var_attrs::{CaseMap, bash_attribute_letters};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
+pub use zle_state::{DisplayRequest, LineEnd, ZleState};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeyBinding, KeymapTable,

@@ -92,8 +92,8 @@ pub(crate) fn eval_param_keys<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-/// Decays a bare reference to a zero-based array (`$a`, `${#a}`) to element 0. Bash also does so
-/// for an associative array, whose element 0 has the key `0`.
+/// Decays a bare reference to a zero-based array (`$a`, `${#a}`) to element 0. For an associative
+/// array that is the value of the key `0` in Bash and the first value in Zsh.
 pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     target_sym: Option<Symbol>,
@@ -103,6 +103,7 @@ pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     let elems = match val {
         ParamVal::Array(elems) => elems,
         ParamVal::Assoc(pairs) if is_bash => return lookup_assoc_pairs(pairs, b"0"),
+        assoc @ ParamVal::Assoc(_) => assoc.into_elements(),
         other => return other,
     };
     if let Some(sym) = target_sym
@@ -137,7 +138,8 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             .and_then(|s| s.value.clone());
         return Ok(match val {
             Some(osh_state::Value::AssocArray(map)) => {
-                let mut pairs: Vec<(SmallBytes, SmallBytes)> = map.into_iter().collect();
+                let mut pairs: Vec<(SmallBytes, SmallBytes)> =
+                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 osh_state::sort_assoc_pairs_bash(&mut pairs);
                 ParamVal::Assoc(pairs)
             }

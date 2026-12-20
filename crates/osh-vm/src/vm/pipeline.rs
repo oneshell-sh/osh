@@ -84,7 +84,7 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         ctx.state.pipestatus = statuses.clone();
-        let raw = if ctx.state.policy.pipefail {
+        let raw = if ctx.state.hot_opt(osh_state::HotOptions::PIPE_FAIL) {
             statuses.iter().rev().find(|st| !st.is_success())
         } else {
             statuses.last()

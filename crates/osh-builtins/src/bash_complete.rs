@@ -1,7 +1,7 @@
 //! Bash programmable completion builtins: `complete` and `compopt`.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::{BashCompletionSpec, ShellState, is_valid_compopt};
+use osh_state::{BashCompletionSpec, BashCompletions, ShellState, is_valid_compopt};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -138,7 +138,7 @@ pub(crate) fn builtin_complete<W: OsWorld>(
         return print_selected_specs(state, world, &targets, names);
     }
     if !names.is_empty() || targets.any() {
-        let table = state.bash_completions_mut();
+        let table = &mut state.completion_mut().bash;
         if targets.default {
             table.default_spec = Some(spec.clone());
         }
@@ -200,7 +200,7 @@ pub(crate) fn builtin_compopt<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     let mut missing: Vec<String> = Vec::new();
     {
-        let table = state.bash_completions_mut();
+        let table = &mut state.completion_mut().bash;
         let apply = |spec: &mut BashCompletionSpec| {
             for (opt, enable) in &updates {
                 if *enable {
@@ -266,18 +266,13 @@ fn remove_specs<W: OsWorld>(
     names: &[SmallBytes],
 ) -> ExitStatus {
     if names.is_empty() && !targets.any() {
-        if let Some(table) = state.bash_completions.as_deref_mut() {
-            table.commands.clear();
-            table.default_spec = None;
-            table.empty_spec = None;
-            table.initial_spec = None;
-        }
+        state.completion_mut().bash = BashCompletions::default();
         return ExitStatus::SUCCESS;
     }
     let mut status = ExitStatus::SUCCESS;
     let mut missing: Vec<String> = Vec::new();
     {
-        let table = state.bash_completions_mut();
+        let table = &mut state.completion_mut().bash;
         if targets.default && table.default_spec.take().is_none() {
             missing.push("-D: no completion specification".to_owned());
         }
@@ -304,9 +299,7 @@ fn remove_specs<W: OsWorld>(
 }
 
 fn print_all_specs<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<ExitStatus, VmError> {
-    let Some(table) = state.bash_completions.as_deref() else {
-        return Ok(ExitStatus::SUCCESS);
-    };
+    let table = &state.completion.bash;
     let mut out = Vec::new();
     for (name, spec) in &table.commands {
         format_spec(&mut out, spec, Some(name.as_bytes()), None);
@@ -337,9 +330,9 @@ fn print_selected_specs<W: OsWorld>(
     }
     let mut out = Vec::new();
     let mut status = ExitStatus::SUCCESS;
-    let table = state.bash_completions.as_deref();
+    let table = &state.completion.bash;
     if targets.default {
-        match table.and_then(|t| t.default_spec.as_ref()) {
+        match table.default_spec.as_ref() {
             Some(spec) => format_spec(&mut out, spec, None, Some(b"-D")),
             None => {
                 write_builtin_stderr(state, world, "complete", "-D: no completion specification");
@@ -348,7 +341,7 @@ fn print_selected_specs<W: OsWorld>(
         }
     }
     if targets.empty {
-        match table.and_then(|t| t.empty_spec.as_ref()) {
+        match table.empty_spec.as_ref() {
             Some(spec) => format_spec(&mut out, spec, None, Some(b"-E")),
             None => {
                 write_builtin_stderr(state, world, "complete", "-E: no completion specification");
@@ -357,7 +350,7 @@ fn print_selected_specs<W: OsWorld>(
         }
     }
     if targets.initial {
-        match table.and_then(|t| t.initial_spec.as_ref()) {
+        match table.initial_spec.as_ref() {
             Some(spec) => format_spec(&mut out, spec, None, Some(b"-I")),
             None => {
                 write_builtin_stderr(state, world, "complete", "-I: no completion specification");
@@ -366,7 +359,7 @@ fn print_selected_specs<W: OsWorld>(
         }
     }
     for name in names {
-        match table.and_then(|t| t.get(name.as_bytes())) {
+        match table.get(name.as_bytes()) {
             Some(spec) => format_spec(&mut out, spec, Some(name.as_bytes()), None),
             None => {
                 let msg = format!(

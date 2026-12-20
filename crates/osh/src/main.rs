@@ -7,7 +7,7 @@ use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
-use osh_state::{CommandSource, HotOptions, ShellState};
+use osh_state::{CommandSource, EmulationMode, HotOptions, ShellState};
 use osh_sys::{OsWorld, UnixWorld, os_environ_count, visit_os_environ};
 
 #[derive(Copy, Clone)]
@@ -81,8 +81,8 @@ fn main() {
             let raw = config.raw_argv0.as_bytes();
             let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
             match base.strip_prefix(b"-").unwrap_or(base) {
-                b"sh" => Some("sh"),
-                b"ksh" => Some("ksh"),
+                b"sh" => Some(EmulationMode::Sh),
+                b"ksh" => Some(EmulationMode::Ksh),
                 _ => None,
             }
         })
@@ -93,7 +93,11 @@ fn main() {
     } else {
         config.dialect
     };
-    let skip_zsh_rcs = config.no_rcs || matches!(effective_emulate, Some("sh" | "ksh"));
+    let skip_zsh_rcs = config.no_rcs
+        || matches!(
+            effective_emulate,
+            Some(EmulationMode::Sh | EmulationMode::Ksh)
+        );
     let mut session = ShellSession::new_fast(world, session_dialect, interactive);
     if interactive {
         session.state.has_tty = Some(true);
@@ -147,9 +151,8 @@ fn main() {
         session.set_raw_argv0(config.raw_argv0);
         session.set_invocation_args(config.arg0, config.positional);
 
-        if let Some(emul_mode) = effective_emulate {
-            let cmd = format!("emulate {emul_mode}");
-            let _ = session.eval_command_string(cmd.as_bytes());
+        if let Some(mode) = effective_emulate {
+            session.state.emulate(mode, false);
         }
         if config.no_rcs {
             let _ = session.state.set_zsh_option("rcs", false);

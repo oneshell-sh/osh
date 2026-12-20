@@ -419,7 +419,7 @@ fn mock_pipeline_lastpipe_and_signal_traps_and_jit_hook() {
         }
     }
 
-    let sig = Signal(10);
+    let sig = Signal::USR1;
     world.set_signal_disposition(sig, SigDisp::Catch).unwrap();
     state.traps.set(
         TrapTrigger::Signal(sig),

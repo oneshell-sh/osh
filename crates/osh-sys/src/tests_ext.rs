@@ -19,11 +19,7 @@ fn unix_stat_populates_extended_metadata_on_bin_true() {
     use std::os::unix::fs::MetadataExt;
 
     let world = UnixWorld::new();
-    let path = if std::path::Path::new("/bin/true").exists() {
-        "/bin/true"
-    } else {
-        "/usr/bin/true"
-    };
+    let path = "/usr/bin/true";
     let std_meta = std::fs::metadata(path).expect("std::fs::metadata on true");
     let meta = world.stat(&nfb(path)).expect("UnixWorld::stat on true");
 
@@ -378,9 +374,11 @@ fn unix_clone_spawn_reuse_enoent_enoexec_and_signals() {
     };
 
     // 1. Repeated spawns reusing the dedicated child stack.
-    let true_spec = spec_for("/bin/true", &["/bin/true"]);
+    let true_spec = spec_for("/usr/bin/true", &["/usr/bin/true"]);
     for _ in 0..20 {
-        let pid = world.spawn_external(&true_spec).expect("spawn /bin/true");
+        let pid = world
+            .spawn_external(&true_spec)
+            .expect("spawn /usr/bin/true");
         assert_eq!(
             world
                 .wait_pid(pid, crate::WaitOpts::default())
@@ -490,7 +488,7 @@ fn unix_clone_spawn_survives_concurrent_signal_flood() {
             world.exit_subshell(ExitStatus::SUCCESS);
         }
         crate::ForkOutcome::Parent { child } => {
-            let spec = simple_spawn_spec("/bin/true");
+            let spec = simple_spawn_spec("/usr/bin/true");
             let wait_reap = |w: &mut UnixWorld, pid: osh_core::Pid| loop {
                 match w.wait_pid(pid, crate::WaitOpts::default()) {
                     Ok(st) => break st,
@@ -531,7 +529,7 @@ fn unix_clone_spawn_survives_concurrent_signal_flood() {
 #[test]
 fn unix_clone_spawn_works_after_fork_subshell_cow_stack() {
     let mut world = UnixWorld::new();
-    let spec = simple_spawn_spec("/bin/true");
+    let spec = simple_spawn_spec("/usr/bin/true");
     let pid = world.spawn_external(&spec).expect("warm spawn stack");
     assert_eq!(
         world
@@ -583,7 +581,7 @@ fn unix_clone_spawn_error_paths_leave_zero_zombies_and_zero_leaked_fds() {
     #[cfg(target_os = "linux")]
     let fds_before = open_fd_count();
 
-    let mut bad_open = simple_spawn_spec("/bin/true");
+    let mut bad_open = simple_spawn_spec("/usr/bin/true");
     bad_open.fd_actions.push(crate::FdAction::Open {
         fd: Fd::STDOUT,
         path: nfb("/nonexistent/osh_missing_dir/file"),
@@ -595,7 +593,7 @@ fn unix_clone_spawn_error_paths_leave_zero_zombies_and_zero_leaked_fds() {
         .expect_err("missing open target must fail");
     assert_eq!(err.errno(), libc::ENOENT);
 
-    let mut bad_cwd = simple_spawn_spec("/bin/true");
+    let mut bad_cwd = simple_spawn_spec("/usr/bin/true");
     bad_cwd.cwd = Some(nfb("/nonexistent/osh_missing_dir"));
     let err = world
         .spawn_external(&bad_cwd)
@@ -619,7 +617,7 @@ fn unix_clone_spawn_error_paths_leave_zero_zombies_and_zero_leaked_fds() {
 #[test]
 fn unix_clone_spawn_handles_dead_pgid_leader_race() {
     let mut world = UnixWorld::new();
-    let mut leader_spec = simple_spawn_spec("/bin/true");
+    let mut leader_spec = simple_spawn_spec("/usr/bin/true");
     leader_spec.pgid = Some(osh_core::Pgid(0));
     let leader_pid = world.spawn_external(&leader_spec).expect("spawn leader");
     assert_eq!(
@@ -629,7 +627,7 @@ fn unix_clone_spawn_handles_dead_pgid_leader_race() {
         crate::WaitStatus::Exited(ExitStatus::SUCCESS)
     );
 
-    let mut member_spec = simple_spawn_spec("/bin/true");
+    let mut member_spec = simple_spawn_spec("/usr/bin/true");
     member_spec.pgid = Some(osh_core::Pgid(leader_pid.0));
     let member_pid = world
         .spawn_external(&member_spec)

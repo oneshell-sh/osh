@@ -11,6 +11,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::{MockWorld, OsWorld};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
+use std::sync::Arc;
 
 use crate::tests::{TestBuiltins, flags, lit_word, span};
 use crate::traits::NoopEvalHost;
@@ -200,8 +201,9 @@ fn subscript_pattern_flags_filtering_and_word_count() {
     state.modules.load("zsh/parameter");
     state.modules.load("zsh/zle");
     state.modules.autoload("zsh/datetime");
-    state.widgets.define_user("zle-line-init", "_my_init");
-    state.widgets.define_user("zle-line-finish", "_my_fin");
+    let widgets = &mut state.zle_mut().widgets;
+    widgets.define_user("zle-line-init", "_my_init");
+    widgets.define_user("zle-line-finish", "_my_fin");
 
     let sym_arr = state.intern_str("arr");
     let sym_words = state.intern_str("words_str");
@@ -238,7 +240,7 @@ fn subscript_pattern_flags_filtering_and_word_count() {
         .scopes
         .set_var(
             sym_pats,
-            Value::AssocArray(Box::new(pat_map)),
+            Value::AssocArray(Arc::new(pat_map)),
             AssignScope::Assoc,
             &policy,
         )
@@ -376,7 +378,7 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
         .scopes
         .set_var(
             sym_m,
-            Value::AssocArray(Box::new(assoc)),
+            Value::AssocArray(Arc::new(assoc)),
             AssignScope::Global,
             &policy,
         )

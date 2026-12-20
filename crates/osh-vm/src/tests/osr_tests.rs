@@ -10,6 +10,7 @@ use osh_state::{ShellState, TrapAction, TrapTrigger, Value, VarFlags};
 use osh_sys::MockWorld;
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
+use std::sync::Arc;
 
 use crate::{EvalHost, NoopBuiltins, NoopEvalHost, ShellVm, VmError};
 
@@ -492,7 +493,7 @@ fn osr_for_in_dense_array_with_assoc_lookup_store_and_array_get() {
             let sym_arr = set_val(state, "arr", Value::DenseArray(elems));
             let mut init_map = FxHashMap::default();
             init_map.insert(SmallBytes::from("k50"), SmallBytes::from("seed50"));
-            let sym_assoc = set_val(state, "assoc", Value::AssocArray(Box::new(init_map)));
+            let sym_assoc = set_val(state, "assoc", Value::AssocArray(Arc::new(init_map)));
             let (sym_x, sym_v) = (state.intern_str("x"), state.intern_str("v"));
             let sym_last = state.intern_str("last_elem");
             let start = i64::from(matches!(base, ArrayBase::OneBased));
@@ -540,7 +541,7 @@ fn osr_for_in_dense_array_with_assoc_lookup_store_and_array_get() {
         .scopes
         .declare_local(
             sym_ro,
-            Some(Value::AssocArray(Box::default())),
+            Some(Value::AssocArray(Arc::default())),
             VarFlags::ASSOC | VarFlags::READONLY,
         )
         .unwrap();
@@ -624,7 +625,7 @@ fn osr_overflow_and_signal_deopt_preserve_slots_and_assoc_writes() {
 
     let mut state2 = ShellState::new(DialectId::Zsh, false);
     state2.traps.set(
-        TrapTrigger::Signal(Signal(10)),
+        TrapTrigger::Signal(Signal::USR1),
         TrapAction::Run {
             source: SmallBytes::from("sig"),
             dialect: DialectId::Zsh,
@@ -634,7 +635,7 @@ fn osr_overflow_and_signal_deopt_preserve_slots_and_assoc_writes() {
         .map(|k| SmallBytes::from(format!("e{k}")))
         .collect();
     let sym_arr = set_val(&mut state2, "arr", Value::DenseArray(elems));
-    let sym_assoc = set_val(&mut state2, "m", Value::AssocArray(Box::default()));
+    let sym_assoc = set_val(&mut state2, "m", Value::AssocArray(Arc::default()));
     let sym_x = state2.intern_str("x");
     let sym_cnt = set_val(&mut state2, "cnt", Value::Integer(0));
     let u2 = H::build(DialectId::Zsh, |h| {
@@ -647,7 +648,7 @@ fn osr_overflow_and_signal_deopt_preserve_slots_and_assoc_writes() {
     });
 
     let mut w2 = MockWorld::new();
-    w2.inject_signal(Signal(10));
+    w2.inject_signal(Signal::USR1);
     let mut trap_host = TrapHost(Vec::new());
     let mut vm2 = ShellVm::new_lazy_jit(true);
     let st2 = vm2
