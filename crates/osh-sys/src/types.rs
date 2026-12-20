@@ -501,6 +501,10 @@ pub trait OsWorld {
 
     /// Reads up to `buf.len()` bytes from `fd`. Returns `0` on EOF.
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
+    /// Adjusts `fd`'s offset by `offset` (`SEEK_CUR`), or `Err(ESPIPE)` if non-seekable.
+    fn seek_fd_rel(&mut self, _fd: Fd, _offset: i64) -> Result<u64, SysError> {
+        Err(SysError::new(libc::ESPIPE, "lseek"))
+    }
 
     /// Writes up to `buf.len()` bytes to `fd`.
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;

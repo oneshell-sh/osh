@@ -230,6 +230,15 @@ impl OsWorld for UnixWorld {
         Ok(n as usize)
     }
 
+    fn seek_fd_rel(&mut self, fd: Fd, offset: i64) -> Result<u64, SysError> {
+        // SAFETY: `lseek` operates solely on the OS fd table entry without touching Rust memory.
+        let pos = unsafe { libc::lseek(fd.as_raw(), offset, libc::SEEK_CUR) };
+        if pos < 0 {
+            return Err(SysError::last_os_error("lseek"));
+        }
+        Ok(pos as u64)
+    }
+
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
         // SAFETY: `buf` is a valid readable byte slice of length `buf.len()`.
         let n = unsafe { libc::write(fd.as_raw(), buf.as_ptr().cast::<libc::c_void>(), buf.len()) };

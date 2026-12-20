@@ -413,13 +413,11 @@ impl OsWorld for MockWorld {
                 if !*readable {
                     return Err(SysError::new(libc::EBADF, "read"));
                 }
-                let Some(data) = self.fs.file_bytes(path) else {
-                    return Err(SysError::new(libc::EBADF, "read"));
-                };
-                if *offset >= data.len() {
-                    return Ok(0);
-                }
-                let avail = &data[*offset..];
+                let data = self
+                    .fs
+                    .file_bytes(path)
+                    .ok_or_else(|| SysError::new(libc::EBADF, "read"))?;
+                let avail = data.get(*offset..).unwrap_or(&[]);
                 let n = buf.len().min(avail.len());
                 buf[..n].copy_from_slice(&avail[..n]);
                 *offset += n;
@@ -430,20 +428,32 @@ impl OsWorld for MockWorld {
                 offset,
                 readable,
                 ..
-            } => {
-                if !*readable {
-                    return Err(SysError::new(libc::EBADF, "read"));
-                }
-                if *offset >= data.len() {
-                    return Ok(0);
-                }
-                let avail = &data[*offset..];
+            } if *readable => {
+                let avail = data.get(*offset..).unwrap_or(&[]);
                 let n = buf.len().min(avail.len());
                 buf[..n].copy_from_slice(&avail[..n]);
                 *offset += n;
                 Ok(n)
             }
+            MockDesc::Buffer { .. } => Err(SysError::new(libc::EBADF, "read")),
         }
+    }
+
+    fn seek_fd_rel(&mut self, fd: Fd, delta: i64) -> Result<u64, SysError> {
+        let slot = *self
+            .fds
+            .get(&fd)
+            .ok_or_else(|| SysError::new(libc::EBADF, "lseek"))?;
+        let offset = match &mut self.descs[slot.desc_id].desc {
+            MockDesc::File { offset, .. } | MockDesc::Buffer { offset, .. } => offset,
+            _ => return Err(SysError::new(libc::ESPIPE, "lseek")),
+        };
+        let next = (*offset as i128)
+            .checked_add(i128::from(delta))
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| SysError::new(libc::EINVAL, "lseek"))?;
+        *offset = next;
+        Ok(next as u64)
     }
 
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {

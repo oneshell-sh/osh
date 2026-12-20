@@ -130,8 +130,6 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
     }
 
-    let policy = state.policy.clone();
-
     if !from_buffer_stack && let Some(ms) = timeout_ms {
         let ready = world.poll_readable(&[in_fd], ms).unwrap_or_default();
         if !ready.iter().any(|r| r.readable || r.hangup || r.error) {
@@ -208,6 +206,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             for field in fields {
                 elements.push(element_text(sym, field, state, world, host)?);
             }
+            let policy = state.policy.clone();
             state.scopes.set_var(
                 sym,
                 Value::indexed(elements, state.policy.sparse_arrays),
@@ -244,7 +243,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
         if !no_assign && !check_target("read", name, state, world) {
             return Ok(ExitStatus::FAILURE);
         }
-        let trimmed = if bash {
+        let trimmed = if ifs.is_empty() {
+            SmallBytes::from(line)
+        } else if bash {
             let mut parts = split_ifs_n(&line, &ifs, 1, utf8, true);
             parts.pop().unwrap_or_default()
         } else {
@@ -427,6 +428,9 @@ fn read_until_delim<W: OsWorld>(
     delim: &[u8],
     raw: bool,
 ) -> Result<(Vec<u8>, bool), SysError> {
+    if delim.len() == 1 && world.seek_fd_rel(fd, 0).is_ok() {
+        return read_until_delim_seekable(world, fd, delim[0], raw);
+    }
     let mut out = Vec::new();
     let mut byte = [0u8; 1];
     let mut escaped = false;
@@ -454,6 +458,60 @@ fn read_until_delim<W: OsWorld>(
             }
             Err(e) if e.is_interrupted() => continue,
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Chunked 4 KiB reader for seekable regular files, rewinding unread bytes via `SEEK_CUR`.
+fn read_until_delim_seekable<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
+    delim: u8,
+    raw: bool,
+) -> Result<(Vec<u8>, bool), SysError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut escaped = false;
+    loop {
+        let n = match world.read_fd(fd, &mut buf) {
+            Ok(0) => return Ok((out, true)),
+            Ok(n) => n,
+            Err(e) if e.is_interrupted() => continue,
+            Err(e) => return Err(e),
+        };
+        let chunk = &buf[..n];
+        if raw {
+            if let Some(pos) = chunk.iter().position(|&b| b == delim) {
+                out.extend_from_slice(&chunk[..pos]);
+                let unread = n - (pos + 1);
+                if unread > 0 {
+                    let _ = world.seek_fd_rel(fd, -(unread as i64));
+                }
+                return Ok((out, false));
+            }
+            out.extend_from_slice(chunk);
+            continue;
+        }
+        for (idx, &b) in chunk.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                if b != b'\n' {
+                    out.push(b);
+                }
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == delim {
+                let unread = n - (idx + 1);
+                if unread > 0 {
+                    let _ = world.seek_fd_rel(fd, -(unread as i64));
+                }
+                return Ok((out, false));
+            }
+            out.push(b);
         }
     }
 }
