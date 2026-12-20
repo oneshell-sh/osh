@@ -16,8 +16,11 @@ use crate::osr::plan::{
     MAX_SCRATCH, NativeStmt,
 };
 
-/// Maximum statement count allowed in an inlined callee body and accumulated per caller.
+/// Maximum statement count allowed in a single inlined callee body.
 const MAX_INLINE_STMTS: usize = 48;
+
+/// Maximum cumulative statement count allowed across all inlined calls in one caller.
+const MAX_TOTAL_INLINE_STMTS: usize = 192;
 
 /// Attempts to analyze a simple command `f arg1 ...` inside an OSR loop or shell function as a
 /// monomorphic inlineable shell function call guarded by `(func_sym, entry.id)`.
@@ -68,7 +71,7 @@ pub(super) fn try_analyze_inline_call(
     }
     let callee_stmts = callee_plan.body.stmt_count();
     if callee_stmts > MAX_INLINE_STMTS
-        || analyzer.inlined_stmts.saturating_add(callee_stmts) > MAX_INLINE_STMTS
+        || analyzer.inlined_stmts.saturating_add(callee_stmts) > MAX_TOTAL_INLINE_STMTS
     {
         return None;
     }

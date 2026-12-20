@@ -564,3 +564,33 @@ print -r -- "$total:${#reply}"
         "expected _dispatch_type compiled with _lookup_type and _classify inlined"
     );
 }
+
+#[test]
+fn multi_call_case_helper_stays_within_total_inline_budget() {
+    let script = r#"
+classify() {
+  case "$1" in
+    alpha) ret=1 ;; bravo) ret=2 ;; charlie) ret=3 ;; delta) ret=4 ;; echo) ret=5 ;;
+    foxtrot) ret=6 ;; golf) ret=7 ;; hotel) ret=8 ;; india) ret=9 ;; juliett) ret=10 ;;
+    kilo) ret=11 ;; lima) ret=12 ;; mike) ret=13 ;; november) ret=14 ;; oscar) ret=15 ;;
+    papa) ret=16 ;; quebec) ret=17 ;; romeo) ret=18 ;; sierra) ret=19 ;; tango) ret=20 ;;
+    *) ret=0 ;;
+  esac
+}
+ret=0; sum=0; i=0
+while (( i < 200 )); do
+  case $(( i % 4 )) in
+    0) classify alpha ;; 1) classify juliett ;; 2) classify oscar ;; *) classify tango ;;
+  esac
+  (( sum += ret ))
+  (( i += 1 ))
+done
+print -r -- "$sum"
+"#;
+    let vm = assert_parity_with_zsh("multi_call_case_helper_budget", script);
+    assert_eq!(
+        vm.osr_compiled_count(),
+        1,
+        "expected hot loop with 4 calls to a 20-arm case helper to stay OSR-compiled"
+    );
+}
