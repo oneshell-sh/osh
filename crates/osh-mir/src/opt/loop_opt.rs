@@ -152,6 +152,35 @@ pub(crate) const fn mutates_scope_epoch(inst: &MirInst) -> bool {
     )
 }
 
+/// Returns `true` if `inst` is observable, may trap/deopt, or may mutate state, preventing a
+/// subsequent `GuardEpoch` in the same loop header from being hoisted ahead of it.
+const fn blocks_epoch_hoist(inst: &MirInst) -> bool {
+    !matches!(
+        inst,
+        MirInst::GuardEpoch { .. }
+            | MirInst::ConstInt { .. }
+            | MirInst::ConstFloat { .. }
+            | MirInst::ConstBytes { .. }
+            | MirInst::IAdd { .. }
+            | MirInst::ISub { .. }
+            | MirInst::IMul { .. }
+            | MirInst::ICmp { .. }
+            | MirInst::BoolNot { .. }
+            | MirInst::IntToStatus { .. }
+            | MirInst::LoadLocalInt { .. }
+            | MirInst::LoadLocalBytes { .. }
+            | MirInst::BytesLen { .. }
+            | MirInst::BytesEq { .. }
+            | MirInst::PatternMatch { .. }
+            | MirInst::TrimFast { .. }
+            | MirInst::ReplaceFast { .. }
+            | MirInst::IntToBytes { .. }
+            | MirInst::BytesConcat { .. }
+            | MirInst::AssocGet { .. }
+            | MirInst::AssocExists { .. }
+    )
+}
+
 fn build_reachable_preds(func: &MirFunction, rpo: &[MirBlockId]) -> Vec<Vec<MirBlockId>> {
     let n = func.blocks.len();
     let mut preds = vec![Vec::new(); n];
@@ -232,6 +261,8 @@ fn hoist_loop_epoch_guards(
             } = *inst
             {
                 candidates.push((expected_epoch_val, deopt, span));
+            } else if blocks_epoch_hoist(inst) {
+                break;
             }
         }
 
@@ -486,4 +517,92 @@ fn eliminate_redundant_epoch_guards(
     }
 
     eliminated
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, Interner, SourceId, Span};
+    use smallvec::smallvec;
+
+    use crate::opt::optimize_mir;
+    use crate::opt::tv::{TvDeoptKind, TvEnv, TvOutcome, interp_mir};
+    use crate::{CmpOp, DeoptPoint, LocalSlotMeta, MirBuilder, MirTy, verify_mir};
+
+    #[test]
+    fn guard_epoch_not_hoisted_past_header_safepoint_or_store() {
+        let sp = Span::new(SourceId(0), 0, 0);
+        let mut interner = Interner::new();
+        let sym_x = interner.intern_str("x");
+
+        let build = |with_store: bool| {
+            let mut b = MirBuilder::new(None, DialectId::Zsh);
+            let slot_x = b.add_local(LocalSlotMeta {
+                name: sym_x,
+                speculated_ty: MirTy::Int64,
+                escapes_to_dynamic: false,
+            });
+            let entry = b.create_block();
+            let header = b.create_loop_header();
+            let body = b.create_block();
+            let exit = b.create_block();
+            let i_phi = b.add_block_param(header, MirTy::Int64);
+            let deopt = b.add_deopt_point(DeoptPoint {
+                tier1_pc: 1,
+                live_mappings: smallvec![(0, i_phi)],
+            });
+
+            b.switch_to_block(entry);
+            let zero = b.const_int(0, sp);
+            let one = b.const_int(1, sp);
+            let limit = b.const_int(3, sp);
+            let epoch = b.const_int(5, sp);
+            b.jump(header, smallvec![zero]);
+
+            b.switch_to_block(header);
+            if with_store {
+                b.store_local_int(slot_x, i_phi, sp);
+            } else {
+                b.safepoint(deopt, sp);
+            }
+            b.guard_epoch(epoch, deopt, sp);
+            let cond = b.icmp(CmpOp::Lt, i_phi, limit, sp);
+            b.branch(cond, body, smallvec![], exit, smallvec![]);
+
+            b.switch_to_block(body);
+            let next_i = b.iadd(i_phi, one, sp);
+            b.jump(header, smallvec![next_i]);
+
+            b.switch_to_block(exit);
+            let st = b.int_to_status(one, sp);
+            b.ret(st);
+            b.build_verified().expect("valid MIR")
+        };
+
+        let before_sp = build(false);
+        let mut after_sp = before_sp.clone();
+        let stats_sp = optimize_mir(&mut after_sp);
+        assert_eq!(verify_mir(&after_sp), Ok(()));
+        assert_eq!(stats_sp.guards_hoisted, 0);
+
+        let env = TvEnv {
+            slots: vec![0],
+            scope_epoch: 6,
+            pending_signals: 1,
+        };
+        let out_before = interp_mir(&before_sp, &env, 64).expect("interp before");
+        let out_after = interp_mir(&after_sp, &env, 64).expect("interp after");
+        assert!(matches!(
+            out_before,
+            TvOutcome::Deopt {
+                kind: TvDeoptKind::SignalPending,
+                ..
+            }
+        ));
+        assert_eq!(out_before, out_after);
+
+        let mut after_store = build(true);
+        let stats_store = optimize_mir(&mut after_store);
+        assert_eq!(verify_mir(&after_store), Ok(()));
+        assert_eq!(stats_store.guards_hoisted, 0);
+    }
 }

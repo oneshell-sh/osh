@@ -229,8 +229,8 @@ fn guard_epoch_hoisted_out_of_pure_loop_and_preserved_after_impure_call() {
     b.jump(header, smallvec![zero]);
 
     b.switch_to_block(header);
-    b.safepoint(deopt, sp);
     b.guard_epoch(epoch, deopt, sp);
+    b.safepoint(deopt, sp);
     let cond = b.icmp(CmpOp::Lt, i_phi, limit, sp);
     b.branch(cond, body, smallvec![], exit, smallvec![]);
 
@@ -663,8 +663,14 @@ proptest::proptest! {
             },
             // Pending signal (with matching epoch).
             super::tv::TvEnv {
-                slots: base_slots,
+                slots: base_slots.clone(),
                 scope_epoch: expected_epoch,
+                pending_signals: 1,
+            },
+            // Simultaneous scope epoch mismatch and pending signal.
+            super::tv::TvEnv {
+                slots: base_slots,
+                scope_epoch: expected_epoch.wrapping_add(1),
                 pending_signals: 1,
             },
         ];
