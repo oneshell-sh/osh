@@ -15,7 +15,7 @@ use osh_sys::OsWorld;
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::expand_word_pattern;
-use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
+use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing, lookup_assoc_pairs};
 use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -180,13 +180,19 @@ pub(crate) fn eval_param_keys<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-/// Decays a bare zero-based array reference (`$a` / `${#a}`) to element 0, returning
-/// `ParamVal::Unset` when key 0 is absent in a Bash `Value::SparseArray`.
+/// Decays a bare reference to a zero-based array (`$a`, `${#a}`) to element 0. Bash also does so
+/// for an associative array, whose element 0 has the key `0`.
 pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     target_sym: Option<Symbol>,
-    elems: Vec<SmallBytes>,
+    val: ParamVal,
 ) -> ParamVal {
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let elems = match val {
+        ParamVal::Array(elems) => elems,
+        ParamVal::Assoc(pairs) if is_bash => return lookup_assoc_pairs(pairs, b"0"),
+        other => return other,
+    };
     if let Some(sym) = target_sym
         && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
         && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
@@ -196,7 +202,11 @@ pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
             .cloned()
             .map_or(ParamVal::Unset, ParamVal::Scalar);
     }
-    ParamVal::Scalar(elems.into_iter().next().unwrap_or_default())
+    match elems.into_iter().next() {
+        Some(first) => ParamVal::Scalar(first),
+        None if is_bash => ParamVal::Unset,
+        None => ParamVal::Scalar(SmallBytes::empty()),
+    }
 }
 
 /// Resolves a subscripted nameref target (`declare -n r='a[1]'`) to its element value.

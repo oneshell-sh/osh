@@ -335,12 +335,18 @@ pub(crate) fn index_param_val(
     match val {
         ParamVal::Unset => ParamVal::Unset,
         ParamVal::Scalar(s) => {
+            // Past the ends of a string there is no text; only `[0]` selects nothing at all.
+            let outside = if base == ArrayBase::OneBased && idx == 0 {
+                ParamVal::Unset
+            } else {
+                ParamVal::Scalar(SmallBytes::empty())
+            };
             if indexing.is_utf8()
                 && let Ok(text) = s.as_str()
             {
                 let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
                 let Some(pos) = resolve_pos(idx, offsets.len(), base) else {
-                    return ParamVal::Unset;
+                    return outside;
                 };
                 let b_start = offsets[pos];
                 let b_end = offsets.get(pos + 1).copied().unwrap_or(text.len());
@@ -348,7 +354,7 @@ pub(crate) fn index_param_val(
             }
             resolve_pos(idx, s.len(), base)
                 .and_then(|pos| s.try_slice(pos..pos + 1))
-                .map_or(ParamVal::Unset, ParamVal::Scalar)
+                .map_or(outside, ParamVal::Scalar)
         }
         ParamVal::Array(v) => resolve_pos(idx, v.len(), base)
             .and_then(|pos| v.get(pos).cloned())

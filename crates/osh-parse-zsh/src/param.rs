@@ -109,10 +109,7 @@ pub(crate) fn parse_braced_param_with_quote(
                     rc_expand_override = Some(true);
                 }
             }
-            b'#' if pos + 1 < body.len()
-                && is_len_param_start(body[pos + 1])
-                && !(body[pos + 1] == b'#' && pos + 2 < body.len()) =>
-            {
+            b'#' if starts_length(&body[pos + 1..]) => {
                 prefix_len = true;
                 pos += 1;
             }
@@ -164,9 +161,7 @@ pub(crate) fn parse_braced_param_with_quote(
     }
 
     let mut modifiers: SmallVec<[ZshModifier; 2]> = SmallVec::new();
-    let mut op = if prefix_len {
-        ParamOp::Length
-    } else if keys {
+    let mut op = if keys {
         ParamOp::Keys {
             splice: matches!(subscript, Some(Subscript::Star)),
         }
@@ -176,14 +171,7 @@ pub(crate) fn parse_braced_param_with_quote(
 
     if pos < body.len() {
         let rest = &body[pos..];
-        if prefix_len {
-            if let Some(pattern) = rest.strip_prefix(b":#") {
-                op = ParamOp::Filter {
-                    pattern: alloc_pattern_subword(pattern, in_double, span, ctx)?,
-                    count: true,
-                };
-            }
-        } else if is_history_modifier_start(rest) {
+        if is_history_modifier_start(rest) {
             if let Err(diag) = parse_modifiers(rest, span, ctx, &mut modifiers) {
                 op = ParamOp::BadSubst(SmallBytes::from(diag.message));
             }
@@ -221,7 +209,7 @@ pub(crate) fn parse_braced_param_with_quote(
         (target, op)
     };
 
-    Ok(ParamExpand {
+    let param = ParamExpand {
         target: final_target,
         subscript,
         bare_subscript: false,
@@ -232,7 +220,34 @@ pub(crate) fn parse_braced_param_with_quote(
         glob_override,
         rc_expand_override,
         exists_test,
-    })
+    };
+    Ok(if prefix_len { length_of(param) } else { param })
+}
+
+/// Wraps `param` in `${#...}`. The count comes after the operators and modifiers and ignores
+/// quotes, so `${#name%pat}` is `${#${(@)name%pat}}`.
+fn length_of(mut param: ParamExpand) -> ParamExpand {
+    if matches!(param.op, ParamOp::None) && param.modifiers.is_empty() {
+        param.op = ParamOp::Length;
+        return param;
+    }
+    let (mut inner_flags, outer_flags) = param.flags().clone().split_for_length();
+    inner_flags.keep_array = true;
+    let zsh_flags = param.zsh_flags.take().map(|_| Box::new(outer_flags));
+    let (split_override, glob_override, rc_expand_override) = (
+        param.split_override.take(),
+        param.glob_override.take(),
+        param.rc_expand_override.take(),
+    );
+    param.zsh_flags = Some(Box::new(inner_flags));
+    ParamExpand {
+        op: ParamOp::Length,
+        zsh_flags,
+        split_override,
+        glob_override,
+        rc_expand_override,
+        ..ParamExpand::of(ParamTarget::Nested(Box::new(param)))
+    }
 }
 
 /// Parses the parameter reference at the start of `text`: a name and at most one subscript.
@@ -332,7 +347,6 @@ fn parse_zsh_param_op(
     if let Some(pattern) = rest.strip_prefix(b":#") {
         return Ok(Some(ParamOp::Filter {
             pattern: alloc_pattern_subword(pattern, in_double, span, ctx)?,
-            count: false,
         }));
     }
     if let Some(pattern) = rest.strip_prefix(b":%") {
@@ -356,6 +370,12 @@ fn parse_zsh_param_op(
     Ok(None)
 }
 
-const fn is_len_param_start(b: u8) -> bool {
-    is_param_start(b) || matches!(b, b'"' | b'\'' | b'`')
+/// Whether a `#` before `rest` asks for a length instead of naming the argument count.
+fn starts_length(rest: &[u8]) -> bool {
+    match rest {
+        [b'#'] | [b':', b'-', ..] | [b'"' | b'\'' | b'`', ..] => true,
+        [b'#' | b'!', ..] => false,
+        [first, ..] => is_param_start(*first),
+        [] => false,
+    }
 }

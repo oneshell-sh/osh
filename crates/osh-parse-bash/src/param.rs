@@ -63,7 +63,7 @@ fn parse_param_body(
         let is_argc_op = matches!(
             body[1],
             b'-' | b'+' | b'=' | b'?' | b':' | b'#' | b'%' | b'/'
-        ) && (body.len() > 2 || body[1] != b'#');
+        ) && !(body.len() == 2 && matches!(body[1], b'#' | b'?' | b'-'));
         if !is_argc_op {
             prefix_len = true;
             pos = 1;

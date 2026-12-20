@@ -4,8 +4,8 @@
 
 use osh_core::{DialectId, Fd, Pid, SmallBytes};
 use osh_hir::{
-    AssignScope, HirUnit, LengthUnit, ParamExpand, ParamOp, SimpleCmd, Stmt, Subscript, WordExpr,
-    WordId, WordPart,
+    AssignScope, HirUnit, LengthUnit, ParamExpand, ParamOp, ParamTarget, SimpleCmd, Stmt,
+    Subscript, WordExpr, WordId, WordPart,
 };
 use osh_state::{ShellState, Value};
 use osh_sys::{MockWorld, OsWorld};
@@ -312,10 +312,7 @@ fn subscript_pattern_flags_filtering_and_word_count() {
         param_word(
             &mut unit,
             ParamExpand {
-                op: ParamOp::Filter {
-                    pattern: w_pat_foo,
-                    count: false,
-                },
+                op: ParamOp::Filter { pattern: w_pat_foo },
                 ..ParamExpand::named(sym_arr)
             },
         ),
@@ -323,12 +320,12 @@ fn subscript_pattern_flags_filtering_and_word_count() {
         param_word(
             &mut unit,
             ParamExpand {
-                op: ParamOp::Filter {
-                    pattern: w_pat_foo,
-                    count: true,
-                },
-                zsh_flags: flags(|f| f.report.matched = true),
-                ..ParamExpand::named(sym_arr)
+                op: ParamOp::Length,
+                ..ParamExpand::of(ParamTarget::Nested(Box::new(ParamExpand {
+                    op: ParamOp::Filter { pattern: w_pat_foo },
+                    zsh_flags: flags(|f| f.report.matched = true),
+                    ..ParamExpand::named(sym_arr)
+                })))
             },
         ),
         // ${(w)#words_str}

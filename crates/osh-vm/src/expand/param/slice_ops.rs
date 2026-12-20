@@ -145,6 +145,15 @@ fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         );
         frags.push(frag);
     }
+    if frags.is_empty() && in_double_quotes {
+        // `"${name[@]:-}"` is an empty word, not an empty list.
+        return Ok(WordFragment::Single(vec![Segment {
+            bytes: SmallBytes::empty(),
+            quoted: true,
+            split_eligible: false,
+            glob_eligible: false,
+        }]));
+    }
     let fields = combine_fragments(frags);
     if fields.len() == 1 {
         Ok(WordFragment::Single(
@@ -262,14 +271,13 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
         && param.subscript.is_none()
         && matches!(param.target, ParamTarget::Named(_))
-        && let ParamVal::Array(elems) = val
     {
         // Under `KSH_ARRAYS` / `emulate sh`, bare `${a:0:2}` slices `a[0]` as a scalar.
         let target_sym = match param.target {
             ParamTarget::Named(sym) => Some(sym),
             _ => None,
         };
-        val = crate::expand::bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
+        val = crate::expand::bash_ops::decay_bare_zero_based_array(ctx, target_sym, val);
     }
 
     let (offset, length) = eval_colon_slice_args(ctx, unit, param)?;
@@ -479,7 +487,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     match sub {
         Subscript::At => Ok(val),
         Subscript::Star => {
-            if in_double_quotes {
+            if in_double_quotes && !matches!(val, ParamVal::Unset) {
                 Ok(ParamVal::Scalar(join_with_ifs(ctx, &val)))
             } else {
                 Ok(val)
@@ -493,7 +501,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let key = expand_assoc_key_word(ctx, unit, *w)?;
             match val {
-                ParamVal::Assoc(pairs) => Ok(lookup_assoc_pairs(pairs, &key)),
+                ParamVal::Assoc(pairs) => Ok(lookup_assoc_pairs(pairs, key.as_bytes())),
                 other => {
                     let idx = normalize_ksh_zero_idx(
                         coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int(),
@@ -507,7 +515,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         Subscript::Index(a) => match val {
             ParamVal::Assoc(pairs) => {
                 let key = eval_assoc_key(ctx, unit, *a)?;
-                Ok(lookup_assoc_pairs(pairs, &key))
+                Ok(lookup_assoc_pairs(pairs, key.as_bytes()))
             }
             other => {
                 let idx =
@@ -518,7 +526,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         Subscript::IndexOrKey { arith, key } => match val {
             ParamVal::Assoc(pairs) => {
                 let k = expand_assoc_key_word(ctx, unit, *key)?;
-                Ok(lookup_assoc_pairs(pairs, &k))
+                Ok(lookup_assoc_pairs(pairs, k.as_bytes()))
             }
             other => {
                 let idx =
@@ -534,7 +542,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(key_w) = raw_key {
                 if let ParamVal::Assoc(pairs) = val {
                     let k = expand_assoc_key_word(ctx, unit, *key_w)?;
-                    return Ok(lookup_assoc_pairs(pairs, &k));
+                    return Ok(lookup_assoc_pairs(pairs, k.as_bytes()));
                 }
                 if let Some(matched) =
                     try_apply_pattern_subscript(ctx, unit, &val, *key_w, wants_keys, wants_values)?
@@ -590,9 +598,9 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-fn lookup_assoc_pairs(pairs: Vec<(SmallBytes, SmallBytes)>, key: &SmallBytes) -> ParamVal {
+pub(crate) fn lookup_assoc_pairs(pairs: Vec<(SmallBytes, SmallBytes)>, key: &[u8]) -> ParamVal {
     for (k, v) in pairs {
-        if k == *key {
+        if k.as_bytes() == key {
             return ParamVal::Scalar(v);
         }
     }

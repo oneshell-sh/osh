@@ -11,8 +11,8 @@ mod unbraced;
 
 use osh_core::{ArrayBase, ConcatMode, DialectId, SmallBytes, Symbol};
 use osh_hir::{
-    ArrayOp, HirUnit, LengthUnit, ParamExpand, ParamOp, ParamTarget, QuoteFlag, SpecialParam,
-    Subscript,
+    ArrayOp, BashTransform, HirUnit, LengthUnit, ParamExpand, ParamOp, ParamTarget, QuoteFlag,
+    SpecialParam, Subscript,
 };
 use osh_sys::OsWorld;
 
@@ -453,12 +453,25 @@ impl ParamEval<'_> {
                         && matches!(param.op, ParamOp::Length)))
                 && matches!(param.target, ParamTarget::Named(_))
                 && ctx.state.policy.array_base == ArrayBase::ZeroBased
-                && let ParamVal::Array(elems) = val
             {
-                val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
+                val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, val);
             }
             (val, target_sym)
         };
+
+        // In Bash `[@]` selects a list of elements, which is empty if there is no such array.
+        let reads_elements = !matches!(
+            param.op,
+            ParamOp::Length
+                | ParamOp::Transform(BashTransform::Assignment | BashTransform::Attributes)
+        );
+        if matches!(val, ParamVal::Unset)
+            && ctx.state.policy.dialect == DialectId::Bash
+            && param.subscript == Some(Subscript::At)
+            && reads_elements
+        {
+            val = ParamVal::Array(Vec::new());
+        }
 
         // Operators and the other flags see the selected keys and values as a plain list.
         if flags.keys || flags.values {
@@ -470,9 +483,7 @@ impl ParamEval<'_> {
             && is_zsh
             && matches!(
                 param.op,
-                ParamOp::Trim { .. }
-                    | ParamOp::Replace { .. }
-                    | ParamOp::Filter { count: false, .. }
+                ParamOp::Trim { .. } | ParamOp::Replace { .. } | ParamOp::Filter { .. }
             )
             && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
         {
@@ -500,6 +511,8 @@ impl ParamEval<'_> {
             });
         }
 
+        let is_missing = ops::is_missing_under_nounset(ctx, param, target_sym, &val)?;
+
         let mut default_glob_token = false;
         val = apply_param_op(
             ctx,
@@ -513,11 +526,11 @@ impl ParamEval<'_> {
             &mut default_glob_token,
         )?;
 
-        if matches!(val, ParamVal::Unset)
-            && ctx.state.policy.nounset
+        if is_missing
             && matches!(
                 param.op,
                 ParamOp::None
+                    | ParamOp::Length
                     | ParamOp::Trim { .. }
                     | ParamOp::Replace { .. }
                     | ParamOp::Filter { .. }
@@ -698,9 +711,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             )
         }
         ParamOp::Slice { .. } | ParamOp::SliceText(_) => apply_colon_slice(ctx, unit, param, val),
-        ParamOp::Filter { pattern, count } => {
-            apply_array_filter(ctx, unit, val, *pattern, *count, flags)
-        }
+        ParamOp::Filter { pattern } => apply_array_filter(ctx, unit, val, *pattern, flags),
         ParamOp::Trim {
             side,
             longest,

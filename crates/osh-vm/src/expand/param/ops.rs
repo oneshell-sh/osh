@@ -1,7 +1,7 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(w)`/`(W)`).
 
 use osh_core::{DialectId, SmallBytes, Symbol};
-use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, WordId};
+use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId};
 use osh_state::ShellState;
 use osh_state::Value;
 use osh_sys::OsWorld;
@@ -27,7 +27,11 @@ pub(crate) fn unset_error(state: &ShellState, label: Option<&str>) -> VmError {
         Some(label) => format!("{label}: {text}"),
         None => text.to_owned(),
     };
-    missing_value_error(state, message)
+    match state.policy.dialect {
+        // `(( $name ))` fails like any other math error.
+        DialectId::Zsh => VmError::Arith(message),
+        _ => VmError::Fatal(message),
+    }
 }
 
 pub(super) fn missing_value_error(state: &ShellState, message: String) -> VmError {
@@ -168,17 +172,16 @@ pub(super) fn count_words_zsh(val: &ParamVal, sep: Option<&[u8]>, keep_empty: bo
     }
     let s = val.to_scalar(b" ");
     let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
     match sep {
+        None if bytes.is_empty() => 0,
         None => bytes
             .split(u8::is_ascii_whitespace)
             .filter(|w| keep_empty || !w.is_empty())
             .count(),
-        Some([]) => bytes.len(),
+        Some([]) => bytes.len().max(1),
         Some(del) => {
-            let mut count = 0usize;
+            // A separator ends a word; what follows the last one always counts.
+            let mut count = 1usize;
             let mut i = 0usize;
             let mut prev_end = 0usize;
             while i + del.len() <= bytes.len() {
@@ -191,9 +194,6 @@ pub(super) fn count_words_zsh(val: &ParamVal, sep: Option<&[u8]>, keep_empty: bo
                 } else {
                     i += 1;
                 }
-            }
-            if keep_empty || prev_end < bytes.len() {
-                count += 1;
             }
             count
         }
@@ -380,4 +380,34 @@ pub(super) fn is_missing(val: &ParamVal, colon_null: bool) -> bool {
         ParamVal::Array(v) => colon_null && v.is_empty(),
         ParamVal::Assoc(p) => colon_null && p.is_empty(),
     }
+}
+
+/// Whether `set -u` rejects an expansion whose subscripted value is `val`.
+pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    param: &ParamExpand,
+    sym: Option<Symbol>,
+    val: &ParamVal,
+) -> Result<bool, VmError> {
+    if !ctx.state.policy.nounset {
+        return Ok(false);
+    }
+    let is_unset = matches!(val, ParamVal::Unset);
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return Ok(is_unset);
+    }
+    let selects_all = matches!(param.subscript, Some(Subscript::At | Subscript::Star));
+    if param.op != ParamOp::Length {
+        return Ok(is_unset && !selects_all);
+    }
+    // `${#a[i]}` asks whether `a` is an array with a value, not whether it has the element.
+    let (Some(sym), Some(_)) = (sym, &param.subscript) else {
+        return Ok(is_unset);
+    };
+    let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+    let value = slot.and_then(|slot| slot.value.as_ref());
+    Ok(match value {
+        Some(value) => !value.is_array(),
+        None => is_unset,
+    })
 }

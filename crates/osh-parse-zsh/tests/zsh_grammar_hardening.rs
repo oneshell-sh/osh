@@ -398,7 +398,7 @@ fn parses_zero_assignment_idiom_prompt_flag_and_anon_func() {
         panic!("expected nested ${{0:#...}}");
     };
     assert_eq!(arg0_trim.target, ParamTarget::Special(SpecialParam::Arg0));
-    assert!(matches!(arg0_trim.op, ParamOp::Filter { count: false, .. }));
+    assert!(matches!(arg0_trim.op, ParamOp::Filter { .. }));
 
     let ParamOp::Default {
         colon_null: true,
@@ -711,11 +711,15 @@ fn parses_empty_brace_fn_numeric_pos_assigns_and_len_filter() {
         let WordPart::Param(p) = &u_f.word(fcmd.args[idx]).unwrap().0.parts[0] else {
             panic!("expected Param");
         };
+        assert_eq!(p.op, ParamOp::Length);
+        let ParamTarget::Nested(p) = &p.target else {
+            panic!("expected the counted expansion");
+        };
         assert_eq!(p.target, ParamTarget::Named(int_f.lookup(var).unwrap()));
         assert_eq!(p.flags().report.matched, keep_matching);
         assert!(matches!(
             p.op,
-            ParamOp::Filter { count: true, pattern }
+            ParamOp::Filter { pattern }
                 if !u_f.word(pattern).unwrap().0.parts.is_empty()
         ));
     }

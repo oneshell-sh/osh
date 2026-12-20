@@ -400,3 +400,51 @@ fn diff_bash_expansions_patsub_tilde_braces_printf() {
         None,
     );
 }
+
+#[test]
+fn diff_bash_missing_arrays_and_element_zero() {
+    let count = "n() { echo $#; };";
+    let with_count = |script: &str| format!("{count} {script}");
+    let unset_words = with_count(
+        r#"n "${a[@]}"; n "${a[*]}"; n "x${a[@]}y"; n "${a[@]%x}" "${a[@]:1}"; n "${a[@]:-}"; b=("${a[@]}" 1); echo ${#b[@]}"#,
+    );
+    let nounset_words = with_count(
+        r#"set -u; n "${a[@]}" "${a[@]:1}" "${a[@]/x/y}"; n ${a[*]}; for i in "${a[@]}"; do echo "$i"; done; declare -A m; n "${m[@]}""#,
+    );
+    assert_bash_parity(
+        "missing arrays",
+        &[
+            ("unset_array_is_no_words", &unset_words),
+            ("nounset_allows_whole_arrays", &nounset_words),
+            (
+                "map_decays_to_key_zero",
+                r#"declare -A m=([x]=1); echo "[$m][${m:-d}][${#m}][${m+set}]"; m[0]=zero; echo "[$m][${#m}][${m%o}]"; [[ -n $m ]]; echo $?"#,
+            ),
+            (
+                "declared_array_describes_itself",
+                r#"declare -a v; echo "${v[@]@A}" "${v[@]@a}"; declare -A m; echo "${m[@]@A}""#,
+            ),
+            (
+                "special_parameter_lengths",
+                r#"true; echo ${#?} ${#} ${##}; [ ${#-} -gt 0 ]; echo $?"#,
+            ),
+            (
+                "nounset_length",
+                "(set -u; echo ${#s}; echo after) 2>&1 | sed 's/.*bash: //'",
+            ),
+            (
+                "nounset_empty_array",
+                "(set -u; a=(); echo ${#a[@]}; echo ${#a}; echo after) 2>&1 | sed 's/.*bash: //'",
+            ),
+            (
+                "nounset_missing_element",
+                "(set -u; a=(1); echo ${#a[5]}; declare -A m=([x]=1); echo ${#m[k]}; echo ${#m}; echo after) 2>&1 | sed 's/.*bash: //'",
+            ),
+            (
+                "nounset_element_of_text",
+                "(set -u; a=x; echo ${a[0]} ${#a}; echo ${#a[0]}; echo after) 2>&1 | sed 's/.*bash: //'",
+            ),
+        ],
+        None,
+    );
+}

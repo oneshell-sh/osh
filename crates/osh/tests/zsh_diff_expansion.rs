@@ -445,3 +445,67 @@ fn diff_comp_03_param_flags_and_modifiers() {
     assert_single_parity("03_mod_A_realpath_and_global_assoc_t", &script);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn diff_zsh_length_counts_the_result_of_operators() {
+    assert_batched_parity(
+        "length",
+        &[
+            (
+                "scalar",
+                "s=abcb; print ${#s%b} ${#s##*b} ${#s/b/xx} ${#s:1} ${#s:1:2} ${#s:+q} ${#s:#a*}",
+            ),
+            (
+                "default",
+                "print ${#u:-xyz} ${#u-xy} ${#:-a b c} ${#u:=abcd} $u ${#u::=qq}",
+            ),
+            (
+                "array",
+                "a=(x '' yy zzz); b=(1 2); print ${#a%z} ${#a:1} ${#a:#x} ${#a:^b} ${#a[1]%x} ${#a[2]:1}",
+            ),
+            (
+                "quoted",
+                "a=(x '' yy zzz); print \"${#a%z}\" \"${#a:1}\" \"${#a[*]:1}\" \"${#a[@]:#x}\" \"${#a:#x}\"",
+            ),
+            (
+                "modifier",
+                "s=/a/b.c; print ${#s:t} ${#s:h} ${#s:r:t}; a=(/a/b /c); print ${#a:t}",
+            ),
+            (
+                "flags",
+                "s=abc; print ${(M)#s%c} ${(S)#s%b} ${(l:5:)#s%c}; w='a b c'; print ${(w)#w} ${(w)#w%c} ${(c)#w#a}",
+            ),
+            (
+                "words",
+                "for s in a:b: a:b:: : '' ::a; do print ${(ws.:.)#s} ${(Ws.:.)#s}; done",
+            ),
+            (
+                "map",
+                "typeset -A m; m=(k abc l z); print ${#m[k]%c} ${#m[q]:-zz} ${(k)#m:#k} ${#m:#z}",
+            ),
+            (
+                "past the end",
+                "a=xyz; print \"[${a[9]-d}][${a[0]-d}][${a[-9]-d}]\"; a=(q); print \"[${a[9]-d}]\"",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn diff_zsh_nounset_covers_lengths_and_elements() {
+    for script in [
+        "echo ${#s}; echo after",
+        "echo \"${#a[*]}\"; echo after",
+        "a=(1); echo ${#a[5]}; echo after",
+        "typeset -A m; echo ${#m[k]}; echo after",
+        "echo ${#s%x}; echo after",
+        "echo \"${a[*]}\"; echo after",
+        "a=x; echo ${#a[3]}; echo $a[3]; echo $a[0]; echo after",
+        "echo ${#} ${#@} ${#s:-xy}; a=(); typeset v; echo ${#a} ${#v}",
+        "((x = $s)); echo $?; (( ${#s} )); echo $?; while (($s)); do :; done; echo after",
+        "s=ab; i=0; while ((i++ < 50)); do ((x = ${#s})); ((i == 45)) && unset s; done; echo $x",
+    ] {
+        let script = format!("set -u; f() {{ {script}; }}; ( f ); echo done; f");
+        assert_single_parity("nounset", &script);
+    }
+}

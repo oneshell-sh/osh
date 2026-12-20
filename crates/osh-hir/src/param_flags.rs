@@ -113,6 +113,38 @@ pub(crate) static NO_FLAGS: ZshFlags = ZshFlags {
 };
 
 impl ZshFlags {
+    /// Splits the flags of `${(...)#name op}` into those that select and edit the value that is
+    /// counted and those that apply to the count.
+    #[must_use]
+    pub fn split_for_length(self) -> (Self, Self) {
+        let inner = Self {
+            keep_array: self.keep_array,
+            assign_array: self.assign_array,
+            keys: self.keys,
+            values: self.values,
+            type_name: self.type_name,
+            strict: self.strict,
+            extended_glob: self.extended_glob,
+            substring: self.substring,
+            match_index: self.match_index,
+            report: self.report,
+            ..Self::default()
+        };
+        let outer = Self {
+            keep_array: false,
+            assign_array: false,
+            keys: false,
+            values: false,
+            type_name: false,
+            extended_glob: false,
+            substring: false,
+            match_index: None,
+            report: MatchReport::default(),
+            ..self
+        };
+        (inner, outer)
+    }
+
     /// Expressions evaluated by the flags themselves.
     pub fn ariths(&self) -> impl Iterator<Item = ArithId> {
         [

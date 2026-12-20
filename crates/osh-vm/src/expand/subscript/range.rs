@@ -393,13 +393,12 @@ pub(crate) fn param_val_len(val: &ParamVal, indexing: StrIndexing) -> usize {
     }
 }
 
-/// Evaluates `${name:#pattern}` and `${#name:#pattern}`.
+/// Evaluates `${name:#pattern}`.
 pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     val: ParamVal,
     pattern: WordId,
-    count: bool,
     flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
     let keep_matching = flags.report.matched;
@@ -410,7 +409,7 @@ pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
     )
     .with_multibyte(active_str_indexing(ctx).is_utf8());
 
-    let filtered = match val {
+    Ok(match val {
         ParamVal::Unset => ParamVal::Unset,
         ParamVal::Scalar(s) => {
             if pat.is_match(s.as_bytes()) == keep_matching {
@@ -431,14 +430,5 @@ pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .filter(|(_, v)| pat.is_match(v.as_bytes()) == keep_matching)
                 .collect(),
         ),
-    };
-
-    if count {
-        let indexing = active_str_indexing(ctx);
-        Ok(ParamVal::Scalar(SmallBytes::from(
-            param_val_len(&filtered, indexing).to_string(),
-        )))
-    } else {
-        Ok(filtered)
-    }
+    })
 }

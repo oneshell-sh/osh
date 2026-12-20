@@ -528,7 +528,7 @@ impl<'a> Verifier<'a> {
             | ParamOp::Alternate { word, .. }
             | ParamOp::Combine { word, .. }
             | ParamOp::SliceText(word)
-            | ParamOp::Filter { pattern: word, .. }
+            | ParamOp::Filter { pattern: word }
             | ParamOp::Trim { pattern: word, .. } => self.stack.push(Work::EnterWord(*word)),
             ParamOp::ErrorIfUnset { msg, .. } | ParamOp::CaseMod { pattern: msg, .. } => {
                 self.push_opt_word(*msg);

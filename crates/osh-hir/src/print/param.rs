@@ -63,8 +63,8 @@ impl Printer<'_> {
                 self.out.push_str(" :assign ");
                 self.word(*word);
             }
-            ParamOp::Filter { pattern, count } => {
-                w!(self, " :filter(count={count}) ");
+            ParamOp::Filter { pattern } => {
+                self.out.push_str(" :filter ");
                 self.word(*pattern);
             }
             ParamOp::Combine { op, word } => {

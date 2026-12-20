@@ -351,10 +351,9 @@ pub enum ParamOp {
         longest: bool,
         pattern: WordId,
     },
-    /// Zsh `${name:#pattern}`; `${#name:#pattern}` counts what is left.
+    /// Zsh `${name:#pattern}`.
     Filter {
         pattern: WordId,
-        count: bool,
     },
     Replace {
         mode: ReplaceMode,

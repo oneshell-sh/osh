@@ -311,10 +311,7 @@ pub(super) fn check_nounset(
             None => {}
         }
     }
-    Err(match unset_error(state, label.as_deref()) {
-        VmError::Runtime(msg) => VmError::Arith(msg),
-        other => other,
-    })
+    Err(unset_error(state, label.as_deref()))
 }
 
 /// Reports a variable that was declared without a value, which only Zsh gives one.
