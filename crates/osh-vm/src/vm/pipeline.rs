@@ -19,6 +19,7 @@ use crate::redir::{SavedFdFrame, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
+use crate::vm::debug_trap::enter_child;
 use crate::vm::exec::pipe_above_stdio;
 use crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn;
 use crate::vm::step::special::try_exec_subshell_inproc;
@@ -186,6 +187,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 close_opt_pipes(ctx.world, pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
+                enter_child(ctx.state, unit, stages[i]);
                 let res = ctx.exec_substatement_in_current_shell(unit, stages[i]);
                 finish_child_and_exit(ctx, res, true, false);
             }

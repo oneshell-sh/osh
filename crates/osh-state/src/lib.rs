@@ -59,6 +59,7 @@ mod scope_ops;
 pub mod shell_state;
 mod special_vars;
 pub mod tables;
+mod trap_run;
 pub mod value;
 mod var_attrs;
 mod zle_engine;
@@ -91,6 +92,7 @@ pub use tables::{
     JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
     ZshHookKind, ZshHookTable,
 };
+pub use trap_run::{RunningTrap, TrapRun};
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};
 pub use var_attrs::{CaseMap, bash_attribute_letters};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};

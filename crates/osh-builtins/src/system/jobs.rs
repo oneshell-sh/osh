@@ -423,7 +423,14 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
     if let Some(TrapAction::Run { source, dialect }) =
         state.traps.get(TrapTrigger::Signal(sig)).cloned()
     {
-        let _ = osh_vm::run_trap_text(state, world, host, dialect, &source)?;
+        let _ = osh_vm::run_trap_text(
+            state,
+            world,
+            host,
+            TrapTrigger::Signal(sig),
+            dialect,
+            &source,
+        )?;
         return Ok(true);
     }
     if let Some(name) = signal_name(sig, state.policy.dialect) {

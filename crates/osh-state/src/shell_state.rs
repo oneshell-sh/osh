@@ -116,6 +116,7 @@ pub struct ShellState {
     pub noerrexit: u32,
     pub noerrreturn: u32,
     pub zerr_already_fired: bool,
+    pub trap_run: crate::TrapRun,
     pub func_exit_trap: Option<FuncExitTrap>,
     pub active_trap_fns: Vec<Symbol>,
     pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
@@ -218,6 +219,7 @@ impl ShellState {
             noerrexit: 0,
             noerrreturn: 0,
             zerr_already_fired: false,
+            trap_run: crate::TrapRun::default(),
             func_exit_trap: None,
             active_trap_fns: Vec::new(),
             math_funcs: FxHashMap::default(),
@@ -591,10 +593,11 @@ impl ShellState {
         }
     }
 
-    /// Takes out the `ERR` and `DEBUG` traps on entry to a Bash function or subshell.
-    pub fn take_uninherited_traps(&mut self) -> TrapTable {
+    /// Takes out the traps that a Bash function or subshell does not inherit. `declare -ft` makes
+    /// a function inherit those of `set -T`.
+    pub fn take_uninherited_traps(&mut self, is_traced: bool) -> TrapTable {
         let errtrace = self.extra_option("errtrace", false);
-        let functrace = self.extra_option("functrace", false);
+        let functrace = is_traced || self.extra_option("functrace", false);
         self.traps.take_uninherited(errtrace, functrace)
     }
 
@@ -607,7 +610,7 @@ impl ShellState {
     pub fn reset_subshell_exit_traps(&mut self) {
         self.traps.remove(TrapTrigger::Exit);
         if self.policy.dialect == DialectId::Bash {
-            self.take_uninherited_traps();
+            self.take_uninherited_traps(false);
         }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();

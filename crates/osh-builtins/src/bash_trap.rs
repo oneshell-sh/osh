@@ -12,7 +12,7 @@ use crate::usage::report_usage;
 use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr};
 
 /// How `trap` shows the traps that are set.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 enum Listing {
     Commands,
     ActionsOnly,
@@ -32,8 +32,17 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
                 write_all_fd(world, Fd::STDOUT, bash_signal_table().as_bytes())?;
                 return Ok(ExitStatus::SUCCESS);
             }
-            b'p' => listing = Some(Listing::Commands),
-            b'P' => listing = Some(Listing::ActionsOnly),
+            b'p' | b'P' => {
+                let asked = if letter == b'p' {
+                    Listing::Commands
+                } else {
+                    Listing::ActionsOnly
+                };
+                if listing.replace(asked).is_some_and(|other| other != asked) {
+                    write_builtin_stderr(state, world, "trap", "cannot specify both -p and -P");
+                    return Ok(ExitStatus::MISUSE);
+                }
+            }
             _ => return Ok(flags.bad_option(state, world, "trap", letter)),
         }
     }
@@ -42,7 +51,7 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
         && specs.is_empty()
     {
         write_builtin_stderr(state, world, "trap", "-P requires at least one signal name");
-        return Ok(report_usage("trap", state, world));
+        return Ok(ExitStatus::MISUSE);
     }
     if specs.is_empty() || listing.is_some() {
         return list_traps(listing.unwrap_or(Listing::Commands), specs, state, world);

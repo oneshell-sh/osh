@@ -499,7 +499,7 @@ pub(crate) fn step_for_in_next<W: OsWorld>(
 }
 
 /// The loop whose iterator the instruction before `pc` advances.
-fn loop_of_iterator(pc: usize, chunk: &BytecodeChunk) -> Option<StmtId> {
+pub(crate) fn loop_of_iterator(pc: usize, chunk: &BytecodeChunk) -> Option<StmtId> {
     match chunk.ops.get(pc.wrapping_sub(2)) {
         Some(crate::bytecode::Op::ForInInit { stmt, .. }) => Some(*stmt),
         _ => None,

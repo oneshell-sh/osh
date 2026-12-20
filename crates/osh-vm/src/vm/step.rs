@@ -19,6 +19,7 @@ use crate::error::{ControlFlow, VmError};
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
 use crate::redir::apply_redirs;
 use crate::traits::{BuiltinDispatcher, EvalHost};
+use crate::vm::debug_trap::announce_children;
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
@@ -26,7 +27,7 @@ use crate::vm::step::special::{
     exec_call_anon, exec_def_func, run_arith_cmd, run_for_clause, step_for_in_next,
     step_select_next, try_exec_special_simple_cmd,
 };
-use crate::vm::traps::{self, check_err_action};
+use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
 use crate::vm::{
     ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm,
@@ -178,7 +179,9 @@ impl ShellVm {
                                 state.hot_opt(osh_state::HotOptions::XTRACE),
                                 state.xtrace_local,
                             );
-                            let saved_xtrace = if entry.traced || prev_xt.1 {
+                            let saved_xtrace = if (entry.traced || prev_xt.1)
+                                && func_dialect == osh_core::DialectId::Zsh
+                            {
                                 let _ = state.set_zsh_option("xtrace", entry.traced);
                                 state.xtrace_local = entry.traced && entry.trace_local;
                                 Some(prev_xt)
@@ -219,11 +222,7 @@ impl ShellVm {
                             if state.policy.dialect == osh_core::DialectId::Bash
                                 && !state.traps.is_empty()
                             {
-                                if !state.extra_option("functrace", false) {
-                                    cf.saved_return_trap =
-                                        Some(state.traps.remove(osh_state::TrapTrigger::Return));
-                                }
-                                cf.uninherited_traps = state.take_uninherited_traps();
+                                cf.uninherited_traps = state.take_uninherited_traps(entry.traced);
                             }
                             (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
                             frames.push(cf);
@@ -240,6 +239,7 @@ impl ShellVm {
                 Op::ExecPipeline(stmt_id) => {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    announce_children(&mut ctx, unit, stmt_id, false)?;
                     let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
                     check_err_action(state, world, host)
                 }
@@ -255,6 +255,7 @@ impl ShellVm {
                 }
                 Op::ExecAsync { stmt, disown } => {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    announce_children(&mut ctx, unit, stmt, true)?;
                     let _ = exec_async(&mut ctx, unit, stmt, disown)?;
                     Ok(ControlFlow::Normal)
                 }
@@ -687,38 +688,6 @@ impl ShellVm {
             return Err(e);
         }
         Ok(())
-    }
-
-    pub(super) fn handle_debug_after<W: OsWorld>(
-        &mut self,
-        frames: &mut Vec<CallFrame>,
-        chunk: &BytecodeChunk,
-        pc: u32,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut dyn EvalHost<W>,
-    ) -> Result<(), VmError> {
-        let Some(hook) = chunk.debug_after_at(pc) else {
-            return Ok(());
-        };
-        match traps::run_debug_trap(
-            state,
-            world,
-            host,
-            &chunk.unit,
-            hook.stmt,
-            hook.lineno,
-            false,
-        ) {
-            Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-                self.unwind_or_drain(frames, flow, None, state, world, host)
-            }
-            Ok(_) => Ok(()),
-            Err(err) => {
-                self.drain_all_frames(frames, state, world, host);
-                Err(err)
-            }
-        }
     }
 }
 

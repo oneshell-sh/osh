@@ -11,6 +11,7 @@ use crate::error::VmError;
 use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::debug_trap::enter_child;
 use crate::vm::exec::{child_reset_signals, pipe_above_stdio};
 
 /// Cohesive interactive foreground job-control coordinator (`setpgid`, `tcsetpgrp` handoff,
@@ -162,6 +163,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.state.reset_subshell_exit_traps();
+            enter_child(ctx.state, unit, stmt);
             let res = ctx.exec_substatement_in_current_shell(unit, stmt);
             finish_child_and_exit(ctx, res, true, true);
         }
@@ -234,6 +236,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 close_all_pipes(ctx.world, &pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
+                enter_child(ctx.state, unit, stage_id);
                 let res = ctx.exec_substatement_in_current_shell(unit, stage_id);
                 finish_child_and_exit(ctx, res, true, false);
             }

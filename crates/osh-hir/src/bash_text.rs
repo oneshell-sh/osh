@@ -2,7 +2,7 @@
 
 use osh_core::Interner;
 
-use crate::ids::{ArithId, RedirId, StmtId, WordId};
+use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::stmt::{
     BlockScopeKind, CaseArm, CaseTerminator, DeclOperand, FlowControl, HereDocBody, HirUnit,
     ListOp, LoopStmt, Redir, RedirKind, Reworded, Stmt,
@@ -11,37 +11,37 @@ use crate::syntax_text::{SyntaxText, TextBuffer};
 
 const INDENT: usize = 4;
 
-/// Returns the text of a command as in `$BASH_COMMAND`.
-#[must_use]
-pub fn format_bash_stmt(unit: &HirUnit, stmt: StmtId, interner: &Interner) -> Vec<u8> {
-    let mut text = BashText::new(unit, interner);
-    text.stmt(stmt, false);
-    text.heredoc_bodies(b"");
-    text.buf.out
+/// What Bash calls the current command.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CommandPart {
+    Whole(StmtId),
+    /// `for NAME in WORDS` or `select NAME in WORDS`, for each round of the loop.
+    LoopHead(StmtId),
+    /// `case WORD in`.
+    CaseHead(WordId),
+    /// `((...))`, or a clause of `for ((...))`.
+    Arith(ArithId),
+    Cond(CondId),
 }
 
-/// Returns what a `DEBUG` trap sees as the command when the loop or `case` at `stmt` goes on: the
-/// line up to its first body.
-///
-/// Returns `None` if `stmt` is another command.
+/// Returns the text of `part` as in `$BASH_COMMAND`.
 #[must_use]
-pub fn format_bash_head(unit: &HirUnit, stmt: StmtId, interner: &Interner) -> Option<Vec<u8>> {
+pub fn format_bash_command(unit: &HirUnit, part: CommandPart, interner: &Interner) -> Vec<u8> {
     let mut text = BashText::new(unit, interner);
-    match &unit.stmt(stmt)?.0 {
-        Stmt::Case { scrutinee, .. } => text.wrapped(b"case ", b" in ", |s| s.word(*scrutinee)),
-        Stmt::Loop(command @ (LoopStmt::ForIn { .. } | LoopStmt::Select { .. })) => {
-            text.loop_words(command)
+    match part {
+        CommandPart::Whole(stmt) => {
+            text.stmt(stmt, false);
+            text.heredoc_bodies(b"");
         }
-        _ => return None,
+        CommandPart::LoopHead(stmt) => {
+            if let Some((Stmt::Loop(command), _)) = unit.stmt(stmt) {
+                text.loop_words(command);
+            }
+        }
+        CommandPart::CaseHead(word) => text.wrapped(b"case ", b" in ", |s| s.word(word)),
+        CommandPart::Arith(expr) => text.wrapped(b"((", b"))", |s| s.arith_source(expr)),
+        CommandPart::Cond(expr) => text.wrapped(b"[[ ", b" ]]", |s| s.cond(expr)),
     }
-    Some(text.buf.out)
-}
-
-/// Returns the text of a clause of `for ((...))` as a command.
-#[must_use]
-pub fn format_bash_arith(unit: &HirUnit, expr: Option<ArithId>, interner: &Interner) -> Vec<u8> {
-    let mut text = BashText::new(unit, interner);
-    text.wrapped(b"((", b"))", |s| s.clause(expr));
     text.buf.out
 }
 

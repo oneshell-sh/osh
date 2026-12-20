@@ -379,28 +379,19 @@ impl ShellVm {
             let _ = state.scopes.pop_frame();
         }
         if frame.is_function {
-            let bash_ret_trap = if state.policy.dialect == osh_core::DialectId::Bash {
-                if frame.saved_return_trap.is_some() {
-                    state.traps.remove(osh_state::TrapTrigger::Return)
-                } else {
-                    state.traps.get(osh_state::TrapTrigger::Return).cloned()
-                }
-            } else {
-                None
-            };
             let exit_trap = state.func_exit_trap.take();
-            let _ = state.pop_function_frame();
-            if let Some(action) = bash_ret_trap {
+            let return_trap = state.traps.get(osh_state::TrapTrigger::Return).cloned();
+            if state.policy.dialect == osh_core::DialectId::Bash
+                && let Some(action) = return_trap
+            {
                 match crate::vm::traps::run_return_trap(action, state, world, host) {
                     Ok(tf) => trap_flow = tf,
                     Err(err) if first_err.is_none() => first_err = Some(err),
                     Err(_) => {}
                 }
             }
+            let _ = state.pop_function_frame();
             state.traps.restore_uninherited(frame.uninherited_traps);
-            if let Some(Some(prev_ret)) = frame.saved_return_trap {
-                state.traps.set(osh_state::TrapTrigger::Return, prev_ret);
-            }
             if let Some(trap) = exit_trap {
                 let mut should_run = true;
                 if matches!(trap, osh_state::FuncExitTrap::Fn(_))

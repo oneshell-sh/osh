@@ -1,14 +1,16 @@
 //! Zsh `ZERR` trap dispatch, `ERR_EXIT`/`ERR_RETURN` checks, and function/subshell `EXIT` traps.
 
 use osh_core::{DialectId, ExitStatus, Signal, SmallBytes};
-use osh_hir::{AssignScope, HirUnit, StmtId, format_zsh_stmt};
-use osh_state::{FuncExitTrap, ShellState, TrapAction, TrapTrigger, Value};
+use osh_state::{FuncExitTrap, RunningTrap, ShellState, TrapAction, TrapTrigger};
 use osh_sys::OsWorld;
 
 use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
 
-/// Runs the text of a trap. Bash counts its lines from the command that set the trap off.
+/// Runs the text of the trap for `trigger`.
+///
+/// In Bash, a trap does not set itself off. It leaves `PIPESTATUS` alone, and the traps that
+/// belong to a command count their lines from it.
 ///
 /// # Errors
 ///
@@ -17,24 +19,43 @@ pub fn run_trap_text<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
+    trigger: TrapTrigger,
     dialect: DialectId,
     source: &SmallBytes,
 ) -> Result<ExitStatus, VmError> {
-    let line_base = if dialect == DialectId::Zsh {
-        0
+    if state.policy.dialect == DialectId::Zsh {
+        let line_base = std::mem::take(&mut state.text_line_base);
+        let result = host.eval_bytes(state, world, dialect, source.as_bytes());
+        state.text_line_base = line_base;
+        return result;
+    }
+    if !matches!(trigger, TrapTrigger::Signal(_)) && state.trap_run.is_running(trigger) {
+        return Ok(state.last_status);
+    }
+    let line = state.current_lineno;
+    let belongs_to_command = matches!(
+        trigger,
+        TrapTrigger::Debug | TrapTrigger::Err | TrapTrigger::Zerr | TrapTrigger::Return
+    );
+    let line_base = if belongs_to_command {
+        line.saturating_sub(1)
     } else {
-        state.current_lineno.saturating_sub(1)
+        0
     };
-    let prev_line_base = std::mem::replace(&mut state.text_line_base, line_base);
-    let is_nested = dialect != DialectId::Zsh;
-    if is_nested {
-        state.eval_context.push(SmallBytes::from("trap"));
-    }
+    let line_base = std::mem::replace(&mut state.text_line_base, line_base);
+    let pipestatus = state.pipestatus.clone();
+    state.trap_run.enter(RunningTrap {
+        trigger,
+        status: state.last_status,
+        call_depth: state.call_trace.len(),
+    });
+    state.eval_context.push(SmallBytes::from("trap"));
     let result = host.eval_bytes(state, world, dialect, source.as_bytes());
-    if is_nested {
-        state.eval_context.pop();
-    }
-    state.text_line_base = prev_line_base;
+    state.eval_context.pop();
+    state.trap_run.leave();
+    state.pipestatus = pipestatus;
+    state.text_line_base = line_base;
+    state.current_lineno = line;
     result
 }
 
@@ -53,6 +74,7 @@ pub(super) fn check_err_action<W: OsWorld>(
     // 1. Dispatch `ZERR` trap once per failing command when not suppressed.
     if state.noerrexit == 0
         && !state.zerr_already_fired
+        && !state.trap_run.is_running(TrapTrigger::Err)
         && let Some(flow) = try_run_zerr_trap(state, world, host, st)?
     {
         return Ok(flow);
@@ -112,7 +134,7 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
     let _ = crate::vm::unwind::take_last_err_aborted();
 
     let res = if let Some(TrapAction::Run { source, dialect }) = trap_cmd {
-        match run_trap_text(state, world, host, dialect, &source) {
+        match run_trap_text(state, world, host, TrapTrigger::Err, dialect, &source) {
             Ok(_) => Ok(None),
             Err(VmError::Control(ControlFlow::Return(r))) => Ok(Some(ControlFlow::Return(r))),
             Err(VmError::Exit(e)) => {
@@ -208,7 +230,7 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
             if source.is_empty() {
                 Ok(None)
             } else {
-                match run_trap_text(state, world, host, dialect, &source) {
+                match run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source) {
                     Ok(_) => Ok(None),
                     Err(VmError::Control(ControlFlow::Return(r))) => {
                         Ok(Some(ControlFlow::Return(r)))
@@ -276,7 +298,7 @@ pub(super) fn run_return_trap<W: OsWorld>(
         return Ok(None);
     };
     let saved_status = state.last_status;
-    let res = match run_trap_text(state, world, host, dialect, &source) {
+    let res = match run_trap_text(state, world, host, TrapTrigger::Return, dialect, &source) {
         Ok(_) => Ok(None),
         Err(VmError::Control(cf)) => Ok(Some(cf)),
         Err(VmError::Exit(code)) => Ok(Some(ControlFlow::Exit(code))),
@@ -316,7 +338,7 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
         return e;
     }
     if let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit) {
-        let res = run_trap_text(state, world, host, dialect, &source);
+        let res = run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
         if let Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) = res {
             return e;
         }
@@ -330,176 +352,6 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
         }
     }
     status
-}
-
-/// Outcome of executing a Zsh `DEBUG` trap before or after a sublist.
-#[derive(Debug)]
-pub(super) enum DebugTrapOutcome {
-    Continue,
-    Skip,
-    Flow(ControlFlow),
-}
-
-/// Fast O(1) check for whether a `DEBUG` trap (`trap '...' DEBUG` or `TRAPDEBUG`) is active.
-#[inline]
-pub(super) fn has_debug_trap(state: &ShellState) -> bool {
-    (!state.traps.is_empty() && state.traps.get(TrapTrigger::Debug).is_some())
-        || (!state.active_trap_fns.is_empty()
-            && state
-                .interner
-                .lookup(b"TRAPDEBUG")
-                .is_some_and(|sym| state.active_trap_fns.contains(&sym)))
-}
-
-/// Runs the active Zsh `DEBUG` trap for `stmt_id` at `lineno`, setting `ZSH_DEBUG_CMD` and
-/// honoring `DEBUG_BEFORE_CMD`, `setopt errexit` skip-command semantics, and forced `return`.
-pub(super) fn run_debug_trap<W: OsWorld>(
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-    unit: &HirUnit,
-    stmt_id: StmtId,
-    lineno: u32,
-    before_cmd: bool,
-) -> Result<DebugTrapOutcome, VmError> {
-    let saved_trap_cmd = state.traps.remove(TrapTrigger::Debug);
-    let trap_fn_sym = state
-        .interner
-        .lookup(b"TRAPDEBUG")
-        .filter(|sym| state.active_trap_fns.contains(sym) && state.functions.contains(*sym));
-    if saved_trap_cmd.is_none() && trap_fn_sym.is_none() {
-        return Ok(DebugTrapOutcome::Continue);
-    }
-    if let Some(sym) = trap_fn_sym {
-        state.active_trap_fns.retain(|&s| s != sym);
-    }
-
-    let saved_status = state.last_status;
-    let saved_lineno = state.current_lineno;
-    let prev_errexit = state.policy.errexit;
-    let prev_noerr = state.noerrexit;
-    let prev_noerrret = state.noerrreturn;
-    state.current_lineno = lineno;
-    state.noerrexit += 1;
-    state.noerrreturn += 1;
-
-    // Set `ZSH_DEBUG_CMD` for the duration of the DEBUG trap.
-    let debug_cmd_sym = state.intern_str("ZSH_DEBUG_CMD");
-    let prev_debug_cmd = state
-        .scopes
-        .get(debug_cmd_sym, state.policy.scope_mode)
-        .and_then(|slot| slot.value.clone());
-    let cmd_text = format_zsh_stmt(unit, stmt_id, &state.interner);
-    let policy_snap = state.policy.clone();
-    let _ = state.scopes.set_var(
-        debug_cmd_sym,
-        Value::Scalar(SmallBytes::from(cmd_text)),
-        AssignScope::Default,
-        &policy_snap,
-    );
-
-    let mut skip_cmd = false;
-    let eval_res = if let Some(TrapAction::Run {
-        ref source,
-        dialect,
-    }) = saved_trap_cmd
-    {
-        if source.is_empty() {
-            Ok(None)
-        } else {
-            match run_trap_text(state, world, host, dialect, source) {
-                Ok(_) => {
-                    if before_cmd && !prev_errexit && state.policy.errexit {
-                        state.policy_mut().errexit = false;
-                        state.hot_opts.remove(osh_state::HotOptions::ERR_EXIT);
-                        skip_cmd = true;
-                    }
-                    Ok(None)
-                }
-                Err(VmError::Control(ControlFlow::Return(r))) => Ok(Some(ControlFlow::Return(r))),
-                Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
-                    Ok(Some(ControlFlow::Exit(e)))
-                }
-                Err(e) => Err(e),
-            }
-        }
-    } else if trap_fn_sym.is_some() {
-        match host.call_function(state, world, b"TRAPDEBUG", &[signal_arg(SIG_DEBUG)]) {
-            Ok(fn_st) => {
-                if before_cmd && !fn_st.is_success() {
-                    skip_cmd = true;
-                }
-                Ok(None)
-            }
-            Err(VmError::Control(ControlFlow::Return(r))) => {
-                if before_cmd && !r.is_success() {
-                    skip_cmd = true;
-                    Ok(None)
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
-                Ok(Some(ControlFlow::Exit(e)))
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        Ok(None)
-    };
-
-    // Restore `ZSH_DEBUG_CMD`, `noerrexit`, `LINENO`, and re-arm the DEBUG trap if unchanged.
-    match prev_debug_cmd {
-        Some(val) => {
-            let pol = state.policy.clone();
-            let _ = state
-                .scopes
-                .set_var(debug_cmd_sym, val, AssignScope::Default, &pol);
-        }
-        None => {
-            let _ = state
-                .scopes
-                .unset_var(debug_cmd_sym, state.policy.scope_mode);
-        }
-    }
-    state.noerrexit = prev_noerr;
-    state.noerrreturn = prev_noerrret;
-    state.current_lineno = saved_lineno;
-    if let Some(cmd) = saved_trap_cmd
-        && state.traps.get(TrapTrigger::Debug).is_none()
-    {
-        state.traps.set(TrapTrigger::Debug, cmd);
-    }
-    if let Some(sym) = trap_fn_sym
-        && state.functions.contains(sym)
-        && !state.active_trap_fns.contains(&sym)
-    {
-        state.active_trap_fns.push(sym);
-    }
-
-    match eval_res {
-        Ok(Some(flow @ (ControlFlow::Return(st) | ControlFlow::Exit(st)))) => {
-            state.last_status = st;
-            Ok(DebugTrapOutcome::Flow(flow))
-        }
-        Ok(Some(flow)) => {
-            state.last_status = saved_status;
-            Ok(DebugTrapOutcome::Flow(flow))
-        }
-        Ok(None) => {
-            if skip_cmd {
-                state.last_status = ExitStatus::FAILURE;
-                Ok(DebugTrapOutcome::Skip)
-            } else {
-                state.last_status = saved_status;
-                Ok(DebugTrapOutcome::Continue)
-            }
-        }
-        Err(e) => {
-            state.last_status = saved_status;
-            Err(e)
-        }
-    }
 }
 
 /// Recognizes Zsh `TRAP<NAME>` function names and maps them to [`TrapTrigger`].
@@ -552,7 +404,7 @@ const SIG_CHLD: Signal = Signal(17);
 /// The numbers that Zsh gives to the traps which are not signals.
 pub const SIG_EXIT: Signal = Signal(0);
 const SIG_ZERR: Signal = Signal(32);
-const SIG_DEBUG: Signal = Signal(33);
+pub(super) const SIG_DEBUG: Signal = Signal(33);
 
 /// The argument with which Zsh calls the function that traps `signal`.
 #[must_use]
@@ -616,14 +468,17 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<
     let mut interrupt_unhandled = false;
     for sig in pending {
         let runs = if sig == SIG_CHLD {
-            reap_completed_bg_jobs(ctx.state, ctx.world)
+            let jobs = reap_completed_bg_jobs(ctx.state, ctx.world);
+            // Bash runs the trap for the commands that it waits for as well.
+            jobs.max((ctx.state.policy.dialect != DialectId::Zsh).into())
         } else {
             1
         };
         for _ in 0..runs {
             let action = ctx.state.traps.get(TrapTrigger::Signal(sig)).cloned();
             if let Some(TrapAction::Run { source, dialect }) = action {
-                run_trap_text(ctx.state, ctx.world, ctx.host, dialect, &source)?;
+                let trigger = TrapTrigger::Signal(sig);
+                run_trap_text(ctx.state, ctx.world, ctx.host, trigger, dialect, &source)?;
             } else if let Some(fn_name) = trap_fn_name_for_signal(sig)
                 && let Some(sym) = ctx.state.interner.lookup(fn_name)
                 && ctx.state.functions.contains(sym)

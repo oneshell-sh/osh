@@ -5,7 +5,7 @@ mod alias;
 pub(crate) use alias::{builtin_alias, builtin_unalias};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_state::{CallSite, Message, ShellState};
+use osh_state::{CallSite, Message, ShellState, TrapTrigger};
 use osh_sys::{OsWorld, SysError};
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
@@ -52,7 +52,10 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let code = match count_arg("exit", args, state, world, host)? {
-        CountArg::Absent => state.last_status,
+        CountArg::Absent => match state.trap_run.innermost() {
+            Some(trap) if trap.trigger == TrapTrigger::Exit => trap.status,
+            _ => state.last_status,
+        },
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
         CountArg::Invalid => ExitStatus::MISUSE,
     };
@@ -86,7 +89,16 @@ pub(crate) fn builtin_return<W: OsWorld>(
         return Ok(ExitStatus(2));
     }
     let code = match count_arg("return", args, state, world, host)? {
-        CountArg::Absent => state.last_status,
+        CountArg::Absent => match state.trap_run.innermost() {
+            // A `return` of the trap itself, not of a function that it calls.
+            Some(trap)
+                if trap.trigger != TrapTrigger::Debug
+                    && trap.call_depth == state.call_trace.len() =>
+            {
+                trap.status
+            }
+            _ => state.last_status,
+        },
         CountArg::Number(n) if state.policy.dialect == DialectId::Zsh => {
             // The result of a function that `functions -M` made callable in arithmetic.
             state.last_arith_val = (n, false, 0.0);

@@ -21,7 +21,7 @@ use crate::bytecode::codec::{BytecodeCodecError, CachedChunk, CachedChunkRef, al
 use crate::bytecode::{BytecodeChunk, Op, UnwindKind, compile_hir};
 use crate::error::VmError;
 use crate::traits::{BuiltinDispatcher, EvalHost};
-use crate::vm::{ShellVm, vm_has_debug_trap};
+use crate::vm::{ShellVm, has_debug_trap};
 
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -405,7 +405,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
     host: &mut dyn EvalHost<W>,
     group: &CachedLazyFuncGroup,
 ) -> Result<ExitStatus, VmError> {
-    if state.no_exec || vm_has_debug_trap(state) {
+    if state.no_exec || has_debug_trap(state) {
         let unit = group
             .archive
             .try_get()

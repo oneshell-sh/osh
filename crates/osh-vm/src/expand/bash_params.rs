@@ -5,6 +5,7 @@
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 
 use osh_core::{DialectId, SmallBytes};
+use osh_state::TrapTrigger;
 use osh_sys::OsWorld;
 
 use crate::expand::lazy_params::history;
@@ -36,6 +37,17 @@ fn array_or_unset(elements: Vec<SmallBytes>) -> ParamVal {
     }
 }
 
+/// The numbers of the traps in Bash. Those that are not signals come after the last one.
+const fn trap_number(trigger: TrapTrigger) -> i32 {
+    match trigger {
+        TrapTrigger::Exit => 0,
+        TrapTrigger::Signal(signal) => signal.0,
+        TrapTrigger::Debug => 65,
+        TrapTrigger::Err | TrapTrigger::Zerr => 66,
+        TrapTrigger::Return => 67,
+    }
+}
+
 /// Returns the value of `name`, for which there is no variable.
 pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -52,6 +64,14 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let state = &*ctx.state;
     match name {
+        b"BASH_COMMAND" => state
+            .trap_run
+            .command_text(&state.interner)
+            .map_or(ParamVal::Unset, ParamVal::Scalar),
+        b"BASH_TRAPSIG" => match state.trap_run.innermost() {
+            Some(trap) => scalar(trap_number(trap.trigger)),
+            None => ParamVal::Unset,
+        },
         b"BASHPID" => scalar(ctx.world.pid().0),
         b"BASH_SUBSHELL" => scalar(state.subshell_depth),
         b"BASH_ARGV0" => ParamVal::Scalar(resolve_arg0(ctx)),

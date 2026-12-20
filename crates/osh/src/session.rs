@@ -339,9 +339,15 @@ impl<W: OsWorld> ShellSession<W> {
         if let Some(TrapAction::Run { source, dialect }) =
             self.state.traps.remove(TrapTrigger::Exit)
         {
-            let res =
-                self.host
-                    .eval_bytes(&mut self.state, &mut self.world, dialect, source.as_bytes());
+            let (state, world) = (&mut self.state, &mut self.world);
+            let res = osh_vm::run_trap_text(
+                state,
+                world,
+                &mut self.host,
+                TrapTrigger::Exit,
+                dialect,
+                &source,
+            );
             if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
                 res
             {

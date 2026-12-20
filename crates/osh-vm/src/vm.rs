@@ -9,6 +9,8 @@ mod line_cache;
 mod purity;
 pub(crate) use purity::word_is_pure_no_side_effect;
 mod coproc;
+mod debug_trap;
+pub(crate) use debug_trap::has_debug_trap;
 pub(crate) mod exec;
 mod external;
 pub mod fd_ops;
@@ -26,9 +28,6 @@ pub use pipeline::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
 };
 pub use traps::{SIG_EXIT, reap_completed_bg_jobs, run_trap_text, signal_arg};
-pub(crate) fn vm_has_debug_trap(state: &ShellState) -> bool {
-    traps::has_debug_trap(state)
-}
 mod unwind;
 pub(crate) mod xtrace;
 
@@ -182,8 +181,7 @@ pub(crate) struct CallFrame {
     pub(super) saved_underscore: Option<SmallBytes>,
     pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
     pub(super) saved_optind: Option<(Option<osh_state::Value>, Option<osh_state::Value>)>,
-    pub(super) saved_return_trap: Option<Option<osh_state::TrapAction>>,
-    /// `ERR` and `DEBUG` traps that a Bash function does not inherit.
+    /// `ERR`, `DEBUG` and `RETURN` traps that a Bash function does not inherit.
     pub(super) uninherited_traps: osh_state::TrapTable,
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
@@ -215,7 +213,6 @@ impl CallFrame {
             saved_underscore: None,
             saved_sticky: None,
             saved_optind: None,
-            saved_return_trap: None,
             uninherited_traps: osh_state::TrapTable::default(),
             pushed_eval_context: false,
             pushed_call_trace: false,
@@ -588,6 +585,8 @@ impl ShellVm {
                 };
                 state.eval_context.push(SmallBytes::from(base));
             }
+            state.trap_run.names_command |= state.policy.dialect != DialectId::Zsh
+                && state.interner.lookup(b"BASH_COMMAND").is_some();
             let mut cur_chunk = Arc::clone(&root_chunk);
             let in_eval_no_lineno = state
                 .eval_context
@@ -623,14 +622,15 @@ impl ShellVm {
                     if let Some(flow) = trap_flow {
                         self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
                     } else if was_fn && !frames.is_empty() {
+                        if state.policy.dialect != DialectId::Zsh {
+                            // The call fails on its own, after the command in the function.
+                            state.zerr_already_fired = false;
+                        }
                         let err_flow = traps::check_err_action(state, world, host)?;
                         if !matches!(err_flow, ControlFlow::Normal) {
                             self.unwind_or_drain(&mut frames, err_flow, None, state, world, host)?;
                         }
-                        if traps::has_debug_trap(state)
-                            && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
-                        {
-                            let caller = frames.last().expect("caller frame");
+                        if let Some(caller) = frames.last() {
                             let (pc, chunk) = (caller.pc as u32, Arc::clone(&caller.chunk));
                             self.handle_debug_after(&mut frames, &chunk, pc, state, world, host)?;
                         }
@@ -650,33 +650,8 @@ impl ShellVm {
                 {
                     state.current_lineno = ln;
                 }
-                if traps::has_debug_trap(state)
-                    && state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
-                    && let Some(hook) = cur_chunk.debug_before_at(cur_pc as u32)
-                {
-                    match traps::run_debug_trap(
-                        state,
-                        world,
-                        host,
-                        &cur_chunk.unit,
-                        hook.stmt,
-                        hook.lineno,
-                        true,
-                    ) {
-                        Ok(traps::DebugTrapOutcome::Continue) => {}
-                        Ok(traps::DebugTrapOutcome::Skip) => {
-                            frames.last_mut().expect("active frame").pc = hook.end_pc as usize;
-                            continue;
-                        }
-                        Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-                            self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
-                            continue;
-                        }
-                        Err(err) => {
-                            self.drain_all_frames(&mut frames, state, world, host);
-                            return Err(err);
-                        }
-                    }
+                if self.before_op(&mut frames, &cur_chunk, cur_pc, state, world, host)? {
+                    continue;
                 }
                 let pre_depth = frames.len();
                 frames.last_mut().expect("active frame").pc = cur_pc + 1;
@@ -692,8 +667,7 @@ impl ShellVm {
                 match op_res {
                     Ok(ControlFlow::Normal) => {
                         if frames.len() == pre_depth
-                            && traps::has_debug_trap(state)
-                            && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
+                            && debug_trap::has_debug_trap(state)
                             && let Some(active) = frames.last()
                         {
                             let pc = active.pc as u32;
