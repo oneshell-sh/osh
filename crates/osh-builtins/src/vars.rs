@@ -171,7 +171,7 @@ fn run_typeset<W: OsWorld>(
                 opts.global_flag = Some(adding);
                 opts.has_attr_flags = true;
             }
-            b'x' if opts.functions => {
+            b'x' if opts.functions && state.policy.dialect == DialectId::Zsh => {
                 if let Some(n) = fp.take_opt_num(0, 1024) {
                     opts.func_tab_spaces = Some(n as usize);
                 }
@@ -362,14 +362,7 @@ fn run_typeset<W: OsWorld>(
             return export_bash_functions(rest, opts.unexport, opts.print_mode, state, world);
         }
         if state.policy.dialect != DialectId::Zsh {
-            return list_bash_functions(
-                cmd_name,
-                rest,
-                opts.functions_names_only,
-                opts.print_mode,
-                state,
-                world,
-            );
+            return list_bash_functions(cmd_name, rest, &opts, state, world);
         }
         return list_functions(
             rest,

@@ -14,11 +14,11 @@ pub use jobs::{
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, Pid, Signal, SmallBytes};
-use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId, format_zsh_stmt};
+use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RedirId, Stmt, StmtId, format_zsh_stmt};
 use osh_sys::{ForkOutcome, OsWorld, WaitOpts, WaitStatus};
 
 use crate::error::{ControlFlow, VmError};
-use crate::redir::{SavedFdFrame, is_enosys};
+use crate::redir::{SavedFdFrame, apply_redirs, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
@@ -144,10 +144,64 @@ fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
             ExitStatus::FAILURE
         }
     };
-    if run_exit_traps {
+    if run_exit_traps && ctx.state.should_run_subshell_exit_trap() {
         st = crate::vm::traps::run_subshell_exit_traps(ctx.state, ctx.world, ctx.host, st);
     }
     ctx.world.exit_subshell(st);
+}
+
+/// Executes a forked pipeline stage without double-forking when the stage is `Stmt::Subshell`.
+pub(super) fn exec_pipeline_stage_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stage_id: StmtId,
+) -> Result<ExitStatus, VmError> {
+    if let Some((Stmt::Subshell { body, redirs }, _)) = unit.stmt(stage_id) {
+        if redirs.is_empty() {
+            return ctx.exec_substatement_in_current_shell(unit, *body);
+        }
+        return exec_with_stage_redirs(ctx, unit, *body, redirs);
+    }
+    ctx.exec_substatement_in_current_shell(unit, stage_id)
+}
+
+fn exec_with_stage_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+    redirs: &[RedirId],
+) -> Result<ExitStatus, VmError> {
+    ctx.vm
+        .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
+    let redir_res = apply_redirs(ctx, unit, redirs);
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
+    let mut saved = match redir_res {
+        Ok(s) => s,
+        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            return Err(err);
+        }
+        Err(err) => {
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            crate::vm::diag::write_diag_stderr(
+                ctx.state,
+                ctx.world,
+                None,
+                err.to_string().as_bytes(),
+            );
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
+    saved.extend_proc_subs(psubs);
+    let run_res = ctx.exec_substatement_in_current_shell(unit, body);
+    let restore_res = saved.restore(ctx.state, ctx.world);
+    ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+    let st = run_res?;
+    restore_res?;
+    Ok(st)
 }
 
 fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -191,7 +245,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 close_opt_pipes(ctx.world, pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
                 enter_child(ctx.state, unit, stages[i]);
-                let res = ctx.exec_substatement_in_current_shell(unit, stages[i]);
+                let res = exec_pipeline_stage_stmt(ctx, unit, stages[i]);
                 finish_child_and_exit(ctx, res, true, false);
             }
             Ok(ForkOutcome::Parent { child }) => {

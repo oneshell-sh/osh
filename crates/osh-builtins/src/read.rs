@@ -196,7 +196,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     }
                 } else if let Some(first_var) = single_var {
                     for name in std::iter::once(first_var).chain(extra_vars.iter().copied()) {
-                        if check_target("read", name, state, world) {
+                        if check_bash_target("read", name, state, world) {
                             let _ = assign_target(name, SmallBytes::empty(), state, world, host);
                         }
                     }
@@ -228,7 +228,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign {
             let target = single_var.unwrap_or(b"REPLY");
-            if !check_target("read", target, state, world) {
+            if !check_bash_target("read", target, state, world) {
                 return Ok(ExitStatus::FAILURE);
             }
             if !assign_target(target, SmallBytes::from_slice(answer), state, world, host)? {
@@ -344,6 +344,30 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
             return Ok(ExitStatus::FAILURE);
         }
+        if !no_assign && bash {
+            let sym = state.intern(target);
+            if let Ok((tsym, Some(sub), _, _)) =
+                state
+                    .scopes
+                    .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+            {
+                if let Some(s) = scratch_owned {
+                    restore_read_scratch(state, s);
+                }
+                let tname = state.interner.try_resolve(tsym).unwrap_or(target);
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "read",
+                    &format!(
+                        "`{}[{}]': not a valid identifier",
+                        String::from_utf8_lossy(tname),
+                        String::from_utf8_lossy(sub.as_bytes()),
+                    ),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
         let fields = split_ifs_all_escaped(line, &ifs, loc, bash, &escaped_mask);
         if echo_output {
             let mut out = Vec::new();
@@ -426,7 +450,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 }
                 return Ok(ExitStatus::FAILURE);
             }
-        } else if !no_assign && !check_target("read", name, state, world) {
+        } else if !no_assign && !check_bash_target("read", name, state, world) {
             if let Some(s) = scratch_owned {
                 restore_read_scratch(state, s);
             }
@@ -479,7 +503,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 .chain(extra_vars.iter().copied())
                 .enumerate()
             {
-                if !check_target("read", name, state, world) {
+                if !check_bash_target("read", name, state, world) {
                     return Ok(ExitStatus::FAILURE);
                 }
                 let val = parts.get(idx_v).cloned().unwrap_or_default();
@@ -500,6 +524,74 @@ pub(crate) fn builtin_read<W: OsWorld>(
     } else {
         ExitStatus::SUCCESS
     })
+}
+
+fn check_bash_target<W: OsWorld>(
+    cmd: &str,
+    target: &[u8],
+    state: &ShellState,
+    world: &mut W,
+) -> bool {
+    if state.policy.dialect != DialectId::Bash || !target.contains(&b'[') {
+        return check_target(cmd, target, state, world);
+    }
+    let valid = if let Some((base, _)) = osh_core::split_subscript(target)
+        && is_valid_ident(base)
+    {
+        state.get_bash_shopt("assoc_expand_once") == Some(true)
+            || valid_bash_subscript_syntax(target, base.len())
+    } else {
+        false
+    };
+    if !valid {
+        let text = String::from_utf8_lossy(target);
+        write_builtin_stderr(
+            state,
+            world,
+            cmd,
+            &format!("`{text}': not a valid identifier"),
+        );
+    }
+    valid
+}
+
+fn valid_bash_subscript_syntax(target: &[u8], open_idx: usize) -> bool {
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    while i < target.len() {
+        let b = target[i];
+        i += 1;
+        if esc {
+            esc = false;
+            continue;
+        }
+        if !in_sq && b == b'\\' {
+            esc = true;
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+            continue;
+        }
+        if !in_sq && !in_dq {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    return i == target.len();
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Reports that the input could not be read. Zsh only returns the status.

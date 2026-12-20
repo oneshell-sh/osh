@@ -300,9 +300,6 @@ fn resolve_fc_range(
             }
             if n < 0 {
                 let back = n.unsigned_abs() as usize;
-                if list_mode && back > entries.len() {
-                    return Ok(entries.len() - 1);
-                }
                 return Ok(entries.len().saturating_sub(back));
             }
             let id = n as u64;

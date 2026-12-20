@@ -206,6 +206,8 @@ pub struct ScopeStack {
     pub bash_arith_keys: Vec<SmallBytes>,
     /// Exported Bash functions (`export -f`) emitted as `BASH_FUNC_<name>%%=<body>`.
     pub bash_exported_funcs: Vec<(Symbol, SmallBytes)>,
+    /// Readonly Bash functions (`readonly -f` / `declare -rf`).
+    pub bash_readonly_funcs: Vec<Symbol>,
 }
 
 impl Default for ScopeStack {
@@ -234,6 +236,7 @@ impl ScopeStack {
             bash_rng: crate::bash_hash::BashRandom::new(),
             bash_arith_keys: Vec::new(),
             bash_exported_funcs: Vec::new(),
+            bash_readonly_funcs: Vec::new(),
         }
     }
 
@@ -657,7 +660,7 @@ impl ScopeStack {
         }
     }
 
-    pub(crate) fn bump_epoch_pub(&mut self) {
+    pub fn bump_epoch_pub(&mut self) {
         self.bump_epoch();
     }
 

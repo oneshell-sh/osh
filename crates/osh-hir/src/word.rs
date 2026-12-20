@@ -190,6 +190,8 @@ pub enum ZshGlobQualifier {
 pub struct ParamExpand {
     pub target: ParamTarget,
     pub subscript: Option<Subscript>,
+    /// Written as `${...}` with braces (vs bare `$name`).
+    pub braced: bool,
     /// Written as `$name[sub]` without braces, which `KSH_ARRAYS` reads as literal text.
     pub bare_subscript: bool,
     pub op: ParamOp,
@@ -219,6 +221,7 @@ impl ParamExpand {
         Self {
             target,
             subscript: None,
+            braced: false,
             bare_subscript: false,
             op: ParamOp::None,
             zsh_flags: None,

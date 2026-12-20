@@ -140,6 +140,15 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     scope: AssignScope,
     env_prefix: bool,
 ) -> Result<(), VmError> {
+    if env_prefix && ctx.state.policy.dialect == DialectId::Bash {
+        let vname = resolve_var_name_lossy(ctx, var);
+        let msg = format!(
+            "`{vname}[{}]': not a valid identifier",
+            String::from_utf8_lossy(unit.written_text(index))
+        );
+        crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+        return Ok(());
+    }
     if !env_prefix
         && ctx.state.policy.dialect == DialectId::Bash
         && ctx

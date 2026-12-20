@@ -16,9 +16,57 @@ use crate::redir::SavedFdFrame;
 use crate::store_attr::store_text;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::special::assign_for_var;
-use crate::vm::diag::report_arith_error;
+use crate::vm::diag::{is_subscript_arith_err, report_arith_error};
 use crate::vm::xtrace::{ArithPlace, eval_traced_arith, trace_loop_head, trace_loop_value};
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
+
+/// Fast path for a single unquoted ASCII literal temp-env assignment.
+pub(crate) fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assigns: &[osh_hir::Assignment],
+) -> Option<()> {
+    if assigns.len() != 1
+        || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        || crate::vm::xtrace::is_xtrace_active(ctx.state)
+    {
+        return None;
+    }
+    let assign = &assigns[0];
+    if assign.append {
+        return None;
+    }
+    let osh_hir::AssignTarget::Var(sym) = assign.target else {
+        return None;
+    };
+    let osh_hir::AssignRhs::Scalar(word_id) = assign.rhs else {
+        return None;
+    };
+    let name = ctx.state.interner.try_resolve(sym)?;
+    if crate::vm::assign::is_special_assign_name(name) {
+        return None;
+    }
+    let (word, _) = unit.word(word_id)?;
+    if word.concat_override.is_some() {
+        return None;
+    }
+    let val = match word.parts.as_slice() {
+        [] => SmallBytes::empty(),
+        [osh_hir::WordPart::Literal { bytes, quoted }]
+            if bytes.as_bytes().is_ascii()
+                && (*quoted
+                    || (!bytes.as_bytes().starts_with(b"=")
+                        && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN))) =>
+        {
+            bytes.clone()
+        }
+        _ => return None,
+    };
+    ctx.state
+        .scopes
+        .try_push_simple_temp_env(sym, val, &ctx.state.policy)
+        .then_some(())
+}
 
 /// Runs `(( expr ))`. An error in it is reported and only makes the command fail.
 pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -32,7 +80,25 @@ pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             ExitStatus(i32::from(!val.is_truthy()))
         }
         Err(err) => {
-            report_arith_error(ctx.state, ctx.world, "((", err)?;
+            let cmd = match &err {
+                VmError::Arith(msg)
+                    if ctx.state.policy.dialect == DialectId::Bash
+                        && unit
+                            .arith(expr)
+                            .and_then(|(_, span)| unit.source_slice(*span))
+                            .is_some_and(|src| is_subscript_arith_err(src, msg)) =>
+                {
+                    ""
+                }
+                VmError::Arith(msg)
+                    if ctx.state.policy.dialect == DialectId::Bash
+                        && is_subscript_arith_err(b"", msg) =>
+                {
+                    ""
+                }
+                _ => "((",
+            };
+            report_arith_error(ctx.state, ctx.world, cmd, err)?;
             match ctx.state.policy.dialect {
                 osh_core::DialectId::Zsh => ExitStatus(2),
                 _ => ExitStatus::FAILURE,
@@ -353,6 +419,17 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
     for name in expanded_names {
         let sym = state.intern(name.as_bytes());
+        if state.policy.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
+            let fname = String::from_utf8_lossy(name.as_bytes());
+            crate::vm::diag::write_diag_stderr(
+                state,
+                world,
+                None,
+                format!("{fname}: readonly function").as_bytes(),
+            );
+            state.last_status = ExitStatus::FAILURE;
+            continue;
+        }
         let is_local_trapexit = name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps;
         if !is_local_trapexit
             && let Some(trigger) = crate::vm::traps::parse_trap_fn_trigger(name.as_bytes())

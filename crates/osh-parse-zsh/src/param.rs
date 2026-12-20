@@ -212,6 +212,7 @@ pub(crate) fn parse_braced_param_with_quote(
     let param = ParamExpand {
         target: final_target,
         subscript,
+        braced: true,
         bare_subscript: false,
         op: final_op,
         zsh_flags,

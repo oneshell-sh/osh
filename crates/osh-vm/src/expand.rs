@@ -37,7 +37,7 @@ use crate::expand::glob_ifs::{
     CshNullGlobTracker, concat_segments_literal, expand_brace, expand_field_glob,
     expand_parts_with_braces, expand_tilde, field_has_assign_eq, has_glob_meta,
     parts_have_brace_syntax, read_ifs, render_glob_part, render_zsh_qualifiers_literal,
-    split_field_by_ifs,
+    split_field_by_ifs, split_fields_by_ifs,
 };
 use crate::expand::param::{expand_param, expand_param_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -294,16 +294,22 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             fragments.push(expand_part(ctx, unit, part, false, &mut qualifiers)?);
         }
         if !ifs_changed {
-            let combined = combine_fragments(fragments);
+            let mut combined = combine_fragments(fragments);
             let ifs = read_ifs(ctx);
-            after_split.reserve(combined.len());
-            for mut field in combined {
-                dyn_dir::try_apply_bash_assign_arg_tildes(ctx, &mut field);
-                if ksh_typeset_no_split && field_has_assign_eq(&field) {
-                    after_split.push(field);
-                } else {
-                    split_field_by_ifs(field, &ifs, &mut after_split);
+            for field in &mut combined {
+                dyn_dir::try_apply_bash_assign_arg_tildes(ctx, field);
+            }
+            if ksh_typeset_no_split {
+                after_split.reserve(combined.len());
+                for field in combined {
+                    if field_has_assign_eq(&field) {
+                        after_split.push(field);
+                    } else {
+                        split_field_by_ifs(field, &ifs, &mut after_split);
+                    }
                 }
+            } else {
+                split_fields_by_ifs(combined, &ifs, ctx.state.policy.dialect, &mut after_split);
             }
         } else {
             let leading_frags = fragments.len().saturating_sub(part_ifs.len());

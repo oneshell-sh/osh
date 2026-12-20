@@ -658,12 +658,43 @@ pub(crate) fn builtin_let<W: OsWorld>(
         match host.eval_arith(state, world, expr.as_bytes()) {
             Ok(val) => last = ExitStatus(i32::from(!val.is_truthy())),
             Err(err) => {
-                osh_vm::report_arith_error(state, world, "let", err)?;
+                let is_sub_err = !is_zsh
+                    && matches!(
+                        &err,
+                        VmError::Arith(msg) if is_let_subscript_arith_err(expr.as_bytes(), msg)
+                    );
+                let cmd_prefix = if is_sub_err { "" } else { "let" };
+                osh_vm::report_arith_error(state, world, cmd_prefix, err)?;
+                if is_sub_err {
+                    return Err(VmError::Aborted(ExitStatus::FAILURE));
+                }
                 return Ok(ExitStatus::FAILURE);
             }
         }
     }
     Ok(last)
+}
+
+fn is_let_subscript_arith_err(expr: &[u8], msg: &str) -> bool {
+    if msg.ends_with(": bad array subscript") {
+        return true;
+    }
+    let Some(head) = [
+        ": arithmetic syntax error",
+        ": division by 0",
+        ": exponent less than 0",
+        ": value too great for base",
+    ]
+    .into_iter()
+    .find_map(|pat| msg.split_once(pat).map(|(h, _)| h)) else {
+        return false;
+    };
+    let expr_t = expr.trim_ascii();
+    let head_t = head.as_bytes().trim_ascii();
+    expr_t.contains(&b'[')
+        && !expr_t.starts_with(b"'")
+        && !expr_t.starts_with(b"\"")
+        && head_t != expr_t
 }
 
 #[cfg(test)]

@@ -421,6 +421,38 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             continue;
         }
 
+        if is_bash
+            && (!make_local || exists_in_target_slot)
+            && let Some(v) = val_opt
+            && (existing_is_assoc || (existing_is_arr && !opts.assoc))
+            && !(v.starts_with(b"(") && v.ends_with(b")"))
+        {
+            if !apply_typeset_subscript(
+                cmd_name, name_b, b"0", v, append, opts, make_local, state, world, host,
+            )? {
+                status = ExitStatus::FAILURE;
+                continue;
+            }
+            let (fmt_add, effective_remove) = opts.format_flag_masks();
+            let effective_add = opts.add_flags | fmt_add;
+            if (!effective_add.is_empty()
+                || !effective_remove.is_empty()
+                || opts.justify_width.is_some())
+                && let Err(err) = update_slot_flags(
+                    state,
+                    sym,
+                    effective_add,
+                    effective_remove,
+                    opts.justify_width,
+                    make_local,
+                )
+            {
+                report_var_vm_err(state, world, cmd_name, &err);
+                status = ExitStatus::FAILURE;
+            }
+            continue;
+        }
+
         let is_local_special_arr = make_local
             && !opts.add_flags.contains(VarFlags::HIDE_SPECIAL)
             && !opts.assoc
@@ -510,17 +542,21 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 }
                 continue;
             }
-            let tempenv = if !exists_in_local && is_bash {
-                super::inherit::tempenv_binding_for_local(sym, state)
+            let tempenv = if is_bash {
+                if !exists_in_local {
+                    super::inherit::tempenv_binding_for_local(sym, state)
+                } else {
+                    super::inherit::own_tempenv_binding(sym, state)
+                }
             } else {
                 None
             };
+            let has_own_tempenv =
+                val_opt.is_none() && tempenv.as_ref().is_some_and(|(v, _)| v.is_some());
             let val_to_set = match initial_val {
                 Some(v) => Some(v),
+                None if has_own_tempenv => tempenv.as_ref().and_then(|(v, _)| v.clone()),
                 None if exists_in_local => None,
-                None if tempenv.as_ref().is_some_and(|(v, _)| v.is_some()) => {
-                    tempenv.as_ref().and_then(|(v, _)| v.clone())
-                }
                 None if typeset_to_unset => None,
                 None if name_b == b"OPTIND" => Some(Value::Integer(1)),
                 None if opts.add_flags.contains(VarFlags::INTEGER) => Some(Value::Integer(0)),
@@ -568,6 +604,22 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             let already_exists = state.scopes.get(sym, mode).is_some();
             let is_global_explicit =
                 opts.global_flag == Some(true) && state.policy.dialect == osh_core::DialectId::Bash;
+            if is_bash
+                && let Some(st) = super::inherit::promote_own_tempenv_for_non_local(
+                    cmd_name,
+                    sym,
+                    val_opt.is_some(),
+                    initial_val.clone(),
+                    opts,
+                    state,
+                    world,
+                )
+            {
+                if !st.is_success() {
+                    status = st;
+                }
+                continue;
+            }
             let (fmt_add, effective_remove) = opts.format_flag_masks();
             let effective_add = opts.add_flags | fmt_add;
             let mut skip_flag_update = false;

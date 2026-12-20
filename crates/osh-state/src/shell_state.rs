@@ -113,6 +113,7 @@ pub struct ShellState {
     pub noerrreturn: u32,
     pub zerr_already_fired: bool,
     pub trap_run: crate::TrapRun,
+    pub inherited_bash_exit_epoch: Option<u64>,
     pub func_exit_trap: Option<FuncExitTrap>,
     pub active_trap_fns: Vec<Symbol>,
     pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
@@ -207,6 +208,7 @@ impl ShellState {
             noerrreturn: 0,
             zerr_already_fired: false,
             trap_run: crate::TrapRun::default(),
+            inherited_bash_exit_epoch: None,
             func_exit_trap: None,
             active_trap_fns: Vec::new(),
             math_funcs: FxHashMap::default(),
@@ -576,11 +578,17 @@ impl ShellState {
 
     /// Resets inherited `EXIT` traps when entering a child subshell, pipeline stage, or `$(...)`.
     pub fn reset_subshell_exit_traps(&mut self) {
-        self.traps.remove(TrapTrigger::Exit);
         if self.policy.dialect == DialectId::Bash {
             self.take_uninherited_traps(false);
             self.traps
                 .remove(TrapTrigger::Signal(osh_core::Signal::CHLD));
+            self.inherited_bash_exit_epoch = self
+                .traps
+                .get(TrapTrigger::Exit)
+                .map(|_| self.traps.epoch());
+        } else {
+            self.traps.remove(TrapTrigger::Exit);
+            self.inherited_bash_exit_epoch = None;
         }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();
@@ -588,6 +596,14 @@ impl ShellState {
             self.functions_mut().remove(sym);
             self.unrecord_trap_fn(sym);
         }
+    }
+
+    /// Returns `true` if a subshell may execute `EXIT` traps on exit (`false` when Bash
+    /// inherited the parent's `EXIT` trap without modifying any trap in the subshell).
+    #[inline]
+    #[must_use]
+    pub fn should_run_subshell_exit_trap(&self) -> bool {
+        self.inherited_bash_exit_epoch != Some(self.traps.epoch())
     }
 
     /// Lazily ties `PATH`/`path` and `FPATH`/`fpath` and populates `fpath` from standard

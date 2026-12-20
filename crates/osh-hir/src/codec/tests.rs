@@ -189,6 +189,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
                 ..ZshFlags::default()
             })),
             bare_subscript: true,
+            braced: true,
             modifiers: smallvec![
                 ZshModifier::HeadCount(2),
                 ZshModifier::Repeat {
@@ -226,6 +227,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
             ..ZshFlags::default()
         })),
         bare_subscript: false,
+        braced: true,
         modifiers: smallvec![ZshModifier::Root, ZshModifier::Quote],
         split_override: None,
         glob_override: None,

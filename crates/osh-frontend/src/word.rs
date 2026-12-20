@@ -20,7 +20,7 @@ use osh_hir::{
 
 use crate::context::{Diagnostic, DiagnosticDetail, DiagnosticKind, HereDocQueue, SyntaxView};
 use crate::cursor::SourceText;
-use crate::scan::{Scanner, is_plain};
+use crate::scan::{MultibyteEncoding, Scanner, is_plain};
 use crate::token::{Token, TokenKind};
 
 pub use ansi_c::unquote_heredoc_delimiter;
@@ -37,6 +37,7 @@ pub struct WordCtx<'view, 'b, S> {
     /// The index in the source after the last code that was found there.
     searched: usize,
     in_heredoc: bool,
+    mb: Option<MultibyteEncoding>,
     pub view: SyntaxView<'view>,
     pub interner: &'b mut Interner,
     pub unit: &'b mut HirUnit,
@@ -56,12 +57,17 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
             source,
             searched: 0,
             in_heredoc: false,
+            mb: None,
             view: *view,
             interner,
             unit,
             heredocs: None,
             syntax: PhantomData,
         }
+    }
+
+    fn multibyte(&mut self) -> MultibyteEncoding {
+        *self.mb.get_or_insert_with(MultibyteEncoding::from_env)
     }
 
     /// Creates a context that forwards undrained nested here-documents to `heredocs`.
@@ -433,8 +439,17 @@ fn parse_word<S: WordSyntax>(
     let mut bracket_end = 0usize;
     let mut pos = 0usize;
 
+    let mb = ctx.multibyte();
     while pos < raw.len() {
         let b = raw[pos];
+        if mb != MultibyteEncoding::None && b >= 0x80 {
+            let n = mb.char_len(raw, pos);
+            if n > 1 {
+                out.bytes(&raw[pos..pos + n]);
+                pos += n;
+                continue;
+            }
+        }
         let next = raw.get(pos + 1).copied();
         let globs_here = globs && pos >= bracket_end;
         if std::mem::take(&mut tilde_allowed)
@@ -602,7 +617,16 @@ fn parse_quoted_text<S: WordSyntax>(
     span: Span,
     ctx: &mut WordCtx<'_, '_, S>,
 ) -> Result<usize, Diagnostic> {
+    let mb = ctx.multibyte();
     while pos < raw.len() {
+        if mb != MultibyteEncoding::None && raw[pos] >= 0x80 {
+            let n = mb.char_len(raw, pos);
+            if n > 1 {
+                out.bytes(&raw[pos..pos + n]);
+                pos += n;
+                continue;
+            }
+        }
         match raw[pos] {
             b'\\' => match raw.get(pos + 1) {
                 Some(b'\n') => pos += 2,

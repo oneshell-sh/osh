@@ -194,6 +194,52 @@ pub(super) fn split_field_by_ifs(field: Vec<Segment>, ifs: &IfsSpec, out: &mut V
     }
 }
 
+pub(super) fn split_fields_by_ifs(
+    fields: Vec<Vec<Segment>>,
+    ifs: &IfsSpec,
+    dialect: DialectId,
+    out: &mut Vec<Vec<Segment>>,
+) {
+    if dialect != DialectId::Bash || ifs.is_empty() || fields.len() <= 1 {
+        for field in fields {
+            split_field_by_ifs(field, ifs, out);
+        }
+        return;
+    }
+    let ifs_bytes = ifs.bytes.as_bytes();
+    let sep_len = if ifs.utf8 {
+        crate::expand::locale::decode_first_utf8_char(ifs_bytes).map_or(1, char::len_utf8)
+    } else {
+        1
+    };
+    let sep = ifs.bytes.slice(0..sep_len);
+    let mut pending: Option<Vec<Segment>> = None;
+    for field in fields {
+        if field.iter().any(|s| s.split_eligible) {
+            if let Some(mut acc) = pending.take() {
+                acc.push(Segment {
+                    bytes: sep.clone(),
+                    quoted: false,
+                    split_eligible: true,
+                    glob_eligible: false,
+                });
+                acc.extend(field);
+                pending = Some(acc);
+            } else {
+                pending = Some(field);
+            }
+        } else {
+            if let Some(acc) = pending.take() {
+                split_field_by_ifs(acc, ifs, out);
+            }
+            split_field_by_ifs(field, ifs, out);
+        }
+    }
+    if let Some(acc) = pending {
+        split_field_by_ifs(acc, ifs, out);
+    }
+}
+
 /// Tracks cross-word match state for Zsh `CSH_NULL_GLOB` across a command's argument list.
 #[derive(Copy, Clone, Default, Debug)]
 pub(super) struct CshNullGlobTracker {

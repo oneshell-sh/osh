@@ -57,58 +57,16 @@ fn run_unset<W: OsWorld>(
     for arg in fp.rest() {
         let raw = arg.as_bytes();
         if funcs {
-            if pattern_mode {
-                let pat = compile_pattern_bytes(raw, opts);
-                let collect_syms = |iter: &mut dyn Iterator<Item = Symbol>| -> Vec<Symbol> {
-                    iter.filter(|&sym| {
-                        state
-                            .interner
-                            .try_resolve(sym)
-                            .is_some_and(|n| pat.is_match(n))
-                    })
-                    .collect()
-                };
-                let matching = collect_syms(&mut state.functions.iter().map(|(&s, _)| s));
-                let auto_matching = collect_syms(&mut state.autoloads.iter().map(|(&s, _)| s));
-                if matching.is_empty() && auto_matching.is_empty() && strict_unfunc {
-                    status = ExitStatus::FAILURE;
-                }
-                for sym in matching {
-                    state.functions_mut().remove(sym);
-                    state.unrecord_trap_fn(sym);
-                }
-                for sym in auto_matching {
-                    state.autoloads.remove(sym);
-                }
-            } else if raw == b"TRAPEXIT"
-                && state.in_function()
-                && !state.hot_opt(osh_state::HotOptions::POSIX_TRAPS)
-            {
-                state.func_exit_trap = None;
-            } else {
-                let mut existed = false;
-                if let Some(sym) = state.interner.lookup(raw) {
-                    if state.functions_mut().remove(sym).is_some() {
-                        existed = true;
-                    }
-                    state.scopes.remove_exported_bash_func(sym);
-                    if state.autoloads.remove(sym).is_some() {
-                        existed = true;
-                    }
-                    state.unrecord_trap_fn(sym);
-                }
-                if !existed && strict_unfunc {
-                    write_builtin_stderr(
-                        state,
-                        world,
-                        cmd_name,
-                        &format!(
-                            "no such hash table element: {}",
-                            String::from_utf8_lossy(raw)
-                        ),
-                    );
-                    status = ExitStatus::FAILURE;
-                }
+            if !super::unset::unset_func_arg(
+                cmd_name,
+                raw,
+                pattern_mode,
+                opts,
+                strict_unfunc,
+                state,
+                world,
+            ) {
+                status = ExitStatus::FAILURE;
             }
             continue;
         }

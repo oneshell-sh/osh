@@ -253,7 +253,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
-        let msg = format!("{}: restricted", rest[0].as_str().unwrap_or(""));
+        let msg = if is_bash {
+            "restricted".to_owned()
+        } else {
+            format!("{}: restricted", rest[0].as_str().unwrap_or(""))
+        };
         write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));

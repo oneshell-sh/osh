@@ -51,6 +51,7 @@ enum ExpandedDeclOperand {
     ArrayFinalize {
         name: SmallBytes,
         pre_status: ExitStatus,
+        finalize_on_err: bool,
     },
     SubscriptArray(Assignment),
 }
@@ -200,7 +201,35 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                     // Bash `W_COMPASSIGN`: compound array operands assign during word expansion
                     // (without applying `-r` yet) so later operands observe the array value
                     // while ordinary scalar `x=new` operands still wait for builtin dispatch.
+                    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+                        && let Some(finalize_on_err) = crate::vm::diag::precheck_bash_compound_decl(
+                            ctx.state,
+                            ctx.world,
+                            cmd_name,
+                            (hdr.is_array, hdr.is_assoc, hdr.is_global),
+                            lookup_target_slot(ctx.state, sym, AssignScope::Local),
+                            if cmd_name == b"local" {
+                                ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                            } else {
+                                lookup_target_slot(ctx.state, sym, target_scope)
+                            },
+                            &name,
+                        )
+                    {
+                        expanded_ops.push(ExpandedDeclOperand::ArrayFinalize {
+                            name,
+                            pre_status: ExitStatus::FAILURE,
+                            finalize_on_err,
+                        });
+                        continue;
+                    }
                     call_args.clear();
+                    if cmd_name == b"readonly"
+                        && ctx.state.in_function()
+                        && lookup_target_slot(ctx.state, sym, AssignScope::Local).is_none()
+                    {
+                        call_args.push(SmallBytes::from("-g"));
+                    }
                     call_args.extend_from_slice(&hdr.pre_flags);
                     call_args.push(name.clone());
                     let pre_st = ctx.builtins.run_builtin(
@@ -218,6 +247,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                     expanded_ops.push(ExpandedDeclOperand::ArrayFinalize {
                         name,
                         pre_status: op_status,
+                        finalize_on_err: false,
                     });
                 }
                 AssignTarget::Subscript { .. } => {
@@ -350,12 +380,18 @@ fn commit_decl_operands<W: OsWorld, B: BuiltinDispatcher<W>>(
                     *agg_status = st;
                 }
             }
-            ExpandedDeclOperand::ArrayFinalize { name, pre_status } => {
+            ExpandedDeclOperand::ArrayFinalize {
+                name,
+                pre_status,
+                finalize_on_err,
+            } => {
                 if !pre_status.is_success() {
                     *agg_status = pre_status;
-                    continue;
+                    if !finalize_on_err {
+                        continue;
+                    }
                 }
-                if hdr.is_readonly {
+                if hdr.is_readonly || finalize_on_err {
                     call_args.clear();
                     call_args.extend_from_slice(flags);
                     call_args.push(name);
@@ -546,6 +582,19 @@ fn array_target_scope(state: &ShellState, cmd_name: &[u8], is_global: bool) -> A
 }
 
 fn lookup_target_slot(state: &ShellState, sym: Symbol, scope: AssignScope) -> Option<&VarSlot> {
+    let target = state
+        .scopes
+        .resolve_nameref_for_declare(
+            sym,
+            state.policy.scope_mode,
+            scope == AssignScope::Local,
+            scope == AssignScope::Global,
+        )
+        .ok()
+        .map_or(sym, |(t, _, _, _)| t);
+    if target != sym {
+        return state.scopes.get(target, state.policy.scope_mode);
+    }
     match scope {
         AssignScope::Global => {
             let frame = state.scopes.global_frame();
@@ -587,7 +636,7 @@ fn resolve_operand_is_assoc(
 
 fn parse_decl_header<'a>(cmd_name: &'a [u8], flags: &[SmallBytes]) -> DeclHeaderInfo<'a> {
     let mut is_readonly = cmd_name == b"readonly";
-    let mut is_global = cmd_name == b"readonly";
+    let mut is_global = false;
     let mut is_assoc = false;
     let mut is_array = false;
     let mut past_double_dash = false;
@@ -634,7 +683,6 @@ fn parse_decl_header<'a>(cmd_name: &'a [u8], flags: &[SmallBytes]) -> DeclHeader
 
     let mut pre_flags = Vec::with_capacity(flags.len() + 1);
     let pre_cmd = if cmd_name == b"readonly" {
-        pre_flags.push(SmallBytes::from("-g"));
         b"declare".as_slice()
     } else {
         cmd_name

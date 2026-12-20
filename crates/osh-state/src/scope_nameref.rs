@@ -629,4 +629,23 @@ impl ScopeStack {
         self.mark_export_change(GLOBAL_FRAME_IDX);
         true
     }
+
+    /// Returns `true` when `sym` is marked as an exported Bash function (`export -f`).
+    #[must_use]
+    pub fn is_exported_bash_func(&self, sym: Symbol) -> bool {
+        self.bash_exported_funcs.iter().any(|(s, _)| *s == sym)
+    }
+
+    /// Marks `sym` as a readonly Bash function (`readonly -f` / `declare -rf`).
+    pub fn set_readonly_bash_func(&mut self, sym: Symbol) {
+        if !self.bash_readonly_funcs.contains(&sym) {
+            self.bash_readonly_funcs.push(sym);
+        }
+    }
+
+    /// Returns `true` when `sym` is marked as a readonly Bash function.
+    #[must_use]
+    pub fn is_readonly_bash_func(&self, sym: Symbol) -> bool {
+        self.bash_readonly_funcs.contains(&sym)
+    }
 }

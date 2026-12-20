@@ -190,6 +190,12 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         if apply_assignments(ctx, unit, &cmd.assigns, false)? == AssignOutcome::AbortCommand {
             ctx.state.last_status = ExitStatus::FAILURE;
+            let posix = ctx.state.policy.dialect == DialectId::Posix
+                || (ctx.state.policy.dialect == DialectId::Bash
+                    && ctx.state.extra_option("posix", false));
+            if posix && !ctx.state.interactive {
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
             if ctx.state.policy.dialect == DialectId::Bash {
                 return Err(VmError::Aborted(ExitStatus::FAILURE));
             }
@@ -367,7 +373,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if assigns_first {
         if kw_words.is_empty() {
             match eval_prefix_assigns(ctx, unit, &cmd.assigns, outlive_assigns, keep_pushed)? {
-                PrefixEnv::Aborted => return Ok(SimpleOutcome::Done(ExitStatus::FAILURE)),
+                PrefixEnv::Aborted => {
+                    let posix = dialect == DialectId::Posix
+                        || (dialect == DialectId::Bash && ctx.state.extra_option("posix", false));
+                    if posix {
+                        if is_posix_special && !ctx.state.interactive {
+                            return Err(VmError::Exit(ExitStatus::FAILURE));
+                        }
+                        return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+                    }
+                }
                 PrefixEnv::KeptPushed => has_env = true,
                 PrefixEnv::Detached(frame) => env = Some(frame),
                 PrefixEnv::None => {}
@@ -492,8 +507,10 @@ fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     keep_pushed: bool,
 ) -> Result<PrefixEnv, VmError> {
     if !outlive_command {
-        if keep_pushed && let Some(env_res) = try_eval_simple_temp_env(ctx, unit, assigns) {
-            return Ok(env_res);
+        if keep_pushed
+            && crate::vm::step::special::try_eval_simple_temp_env(ctx, unit, assigns).is_some()
+        {
+            return Ok(PrefixEnv::KeptPushed);
         }
         let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
         ctx.state.scopes.push_frame(frame);
@@ -525,53 +542,6 @@ fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(err)
         }
     }
-}
-
-fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    assigns: &[osh_hir::Assignment],
-) -> Option<PrefixEnv> {
-    if assigns.len() != 1
-        || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
-        || crate::vm::xtrace::is_xtrace_active(ctx.state)
-    {
-        return None;
-    }
-    let assign = &assigns[0];
-    if assign.append {
-        return None;
-    }
-    let osh_hir::AssignTarget::Var(sym) = assign.target else {
-        return None;
-    };
-    let osh_hir::AssignRhs::Scalar(word_id) = assign.rhs else {
-        return None;
-    };
-    let name = ctx.state.interner.try_resolve(sym)?;
-    if crate::vm::assign::is_special_assign_name(name) {
-        return None;
-    }
-    let (word, _) = unit.word(word_id)?;
-    if word.concat_override.is_some() {
-        return None;
-    }
-    let val = match word.parts.as_slice() {
-        [] => SmallBytes::empty(),
-        [osh_hir::WordPart::Literal { bytes, quoted }]
-            if bytes.as_bytes().is_ascii()
-                && (*quoted
-                    || (!bytes.as_bytes().starts_with(b"=")
-                        && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN))) =>
-        {
-            bytes.clone()
-        }
-        _ => return None,
-    };
-    ctx.state
-        .scopes
-        .try_push_simple_temp_env(sym, val, &ctx.state.policy)
-        .then_some(PrefixEnv::KeptPushed)
 }
 
 /// Sends the trace to the stderr from before `redirs`. Returns where it went until now.

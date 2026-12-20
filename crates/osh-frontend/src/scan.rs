@@ -5,8 +5,10 @@
 
 mod case_paren;
 mod heredoc;
+mod multibyte;
 
 pub use case_paren::CaseParenTracker;
+pub(crate) use multibyte::MultibyteEncoding;
 pub use osh_core::{is_ident_cont, is_ident_start, is_valid_ident};
 
 /// Returns `true` if `b` ends a word when it is not quoted.

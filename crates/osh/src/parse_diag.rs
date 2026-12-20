@@ -161,6 +161,11 @@ pub(crate) fn format_sh_syntax_error(
         }
         return out;
     }
+    if matches!(diag.detail, DiagnosticDetail::HereDocLimit) {
+        let line = first_line + newlines(&source[..start]);
+        report(line, &[b"maximum here-document count exceeded"]);
+        return out;
+    }
     if matches!(
         diag.detail,
         DiagnosticDetail::ArithForRequired | DiagnosticDetail::ArithForSemiUnexpected

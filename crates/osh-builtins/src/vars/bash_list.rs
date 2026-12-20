@@ -183,6 +183,12 @@ pub(super) fn list_declarations<W: OsWorld>(
         }
     }
     let mut out = Vec::new();
+    if selection.locals_only
+        && state.policy.dialect == osh_core::DialectId::Bash
+        && state.policy.local_options
+    {
+        out.extend_from_slice(b"local -\n");
+    }
     let mut dyn_idx = 0usize;
     owned_dynamic.sort_unstable_by_key(|(n, _)| *n);
     for (name, cell) in visible {

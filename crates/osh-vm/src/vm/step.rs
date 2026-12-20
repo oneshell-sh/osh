@@ -145,7 +145,8 @@ impl ShellVm {
                         } => {
                             let (func_name, func_dialect) = (entry.name, entry.dialect);
                             let depth = current_function_depth(state);
-                            if depth >= effective_funcnest(self, state) {
+                            let limit = effective_funcnest(self, state);
+                            if depth >= limit {
                                 if has_temp_env {
                                     let _ = state.scopes.pop_frame();
                                 }
@@ -155,22 +156,8 @@ impl ShellVm {
                                     .interner
                                     .try_resolve(func_name)
                                     .map_or("osh".into(), |b| String::from_utf8_lossy(b));
-                                let msg = if state.policy.dialect == osh_core::DialectId::Zsh
-                                    && state.current_lineno > 0
-                                {
-                                    format!(
-                                        "{name_s}:{}: maximum nested function level reached; increase FUNCNEST?\n",
-                                        state.current_lineno
-                                    )
-                                } else {
-                                    format!(
-                                        "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
-                                    )
-                                };
-                                let _ = osh_sys::write_all_fd(
-                                    world,
-                                    osh_core::Fd::STDERR,
-                                    msg.as_bytes(),
+                                crate::vm::diag::write_funcnest_exceeded(
+                                    state, world, &name_s, limit,
                                 );
                                 state.last_status = ExitStatus::FAILURE;
                                 return Ok(ControlFlow::Normal);
@@ -650,6 +637,7 @@ pub(super) fn current_function_depth(state: &ShellState) -> usize {
 }
 
 pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
+    let min_nest = i64::from(state.policy.dialect == osh_core::DialectId::Bash);
     vm.lookup_funcnest_sym(&state.interner)
         .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
@@ -658,7 +646,7 @@ pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize 
                 .ok()
                 .and_then(|s| s.trim().parse::<i64>().ok())
         })
-        .filter(|&n| n >= 0)
+        .filter(|&n| n >= min_nest)
         .map_or(state.max_call_depth as usize, |n| n as usize)
 }
 

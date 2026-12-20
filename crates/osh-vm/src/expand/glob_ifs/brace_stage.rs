@@ -1,8 +1,8 @@
 //! Deferred Stage-A / Stage-B brace expansion so parameter/splice/`RC_EXPAND_PARAM` expansion
 //! finishes before braces expand independently on each resulting word.
 
-use osh_core::{DialectId, SmallBytes};
-use osh_hir::{BraceExpr, HirUnit, WordPart, ZshGlobQualifier};
+use osh_core::{DialectId, SmallBytes, is_ident_cont};
+use osh_hir::{BraceExpr, HirUnit, ParamExpand, ParamOp, ParamTarget, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -117,7 +117,86 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
     open_dyn_ids: &mut Vec<u32>,
     out: &mut Vec<AtomFragment<WordAtom>>,
 ) -> Result<(), VmError> {
-    for part in parts {
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let part = &parts[idx];
+        if ctx.state.policy.dialect == DialectId::Bash
+            && !ctx.state.syntax.ignore_braces
+            && let WordPart::Param(param) = part
+            && !param.braced
+            && param.subscript.is_none()
+            && param.op == ParamOp::None
+            && let ParamTarget::Named(base_sym) = param.target
+            && matches!(parts.get(idx + 1), Some(WordPart::Brace(_)))
+            && !brace_starts_with_expansion(unit, &parts[idx + 1])
+        {
+            let mut run_end = idx + 2;
+            while matches!(
+                parts.get(run_end),
+                Some(WordPart::Brace(_) | WordPart::Literal { quoted: false, .. })
+            ) {
+                run_end += 1;
+            }
+            let base_name = ctx
+                .state
+                .interner
+                .try_resolve(base_sym)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            let branches = expand_parts_with_braces(
+                ctx,
+                unit,
+                Vec::new(),
+                &parts[idx + 1..run_end],
+                qualifiers,
+            )?;
+            let mut items = Vec::with_capacity(branches.len());
+            for branch_segs in branches {
+                let mut merged = base_name.clone();
+                let mut seg_idx = 0usize;
+                let mut byte_idx = 0usize;
+                while let Some(seg) = branch_segs.get(seg_idx) {
+                    if seg.quoted {
+                        break;
+                    }
+                    let raw = seg.bytes.as_bytes();
+                    let take = raw.iter().take_while(|&&b| is_ident_cont(b)).count();
+                    merged.extend_from_slice(&raw[..take]);
+                    if take < raw.len() {
+                        byte_idx = take;
+                        break;
+                    }
+                    seg_idx += 1;
+                }
+                let sym = ctx.state.intern(&merged);
+                let merged_part = WordPart::Param(Box::new(ParamExpand::named(sym)));
+                let frag = expand_part(ctx, unit, &merged_part, false, qualifiers)?;
+                let mut item_atoms = match frag {
+                    WordFragment::Single(segs) => segs.into_iter().map(WordAtom::Seg).collect(),
+                    _ => fragment_to_atom_vec(frag),
+                };
+                if let Some(first) = branch_segs.get(seg_idx) {
+                    if byte_idx < first.bytes.len() {
+                        item_atoms.push(WordAtom::Seg(Segment {
+                            bytes: first.bytes.slice(byte_idx..),
+                            quoted: first.quoted,
+                            split_eligible: first.split_eligible,
+                            glob_eligible: first.glob_eligible,
+                        }));
+                    }
+                    for seg in &branch_segs[seg_idx + 1..] {
+                        item_atoms.push(WordAtom::Seg(seg.clone()));
+                    }
+                }
+                items.push(item_atoms);
+            }
+            out.push(AtomFragment::Cartesian {
+                items,
+                empty_annihilates: false,
+            });
+            idx = run_end;
+            continue;
+        }
         if let WordPart::Literal {
             bytes,
             quoted: false,
@@ -168,6 +247,7 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }));
             }
             out.push(AtomFragment::Single(atoms));
+            idx += 1;
             continue;
         }
         if let WordPart::Brace(brace) = part
@@ -215,8 +295,36 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
             let frag = expand_part(ctx, unit, part, false, qualifiers)?;
             out.push(fragment_to_atom(frag));
         }
+        idx += 1;
     }
     Ok(())
+}
+
+fn brace_starts_with_expansion(unit: &HirUnit, part: &WordPart) -> bool {
+    let WordPart::Brace(brace) = part else {
+        return false;
+    };
+    let BraceExpr::Alternation(words) = brace.as_ref() else {
+        return false;
+    };
+    words.iter().any(|&wid| {
+        unit.word(wid).is_some_and(|(w, _)| {
+            matches!(
+                w.parts.first(),
+                Some(p) if !matches!(p, WordPart::Literal { quoted: false, .. } | WordPart::Brace(_))
+            )
+        })
+    })
+}
+
+fn fragment_to_atom_vec(frag: WordFragment) -> Vec<WordAtom> {
+    match frag {
+        WordFragment::Single(segs) => segs.into_iter().map(WordAtom::Seg).collect(),
+        WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => items
+            .into_iter()
+            .flat_map(|w| w.into_iter().map(WordAtom::Seg))
+            .collect(),
+    }
 }
 
 fn expand_braces_in_atoms(

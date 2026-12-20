@@ -2,6 +2,7 @@
 
 use osh_core::{DialectId, Symbol};
 use osh_hir::AssignScope;
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
@@ -206,4 +207,81 @@ fn unset_whole<W: OsWorld>(
         return Ok(false);
     }
     Ok(true)
+}
+
+pub(super) fn unset_func_arg<W: OsWorld>(
+    cmd_name: &str,
+    raw: &[u8],
+    pattern_mode: bool,
+    opts: PatternOpts,
+    strict_unfunc: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> bool {
+    if pattern_mode {
+        let pat = compile_pattern_bytes(raw, opts);
+        let collect_syms = |iter: &mut dyn Iterator<Item = Symbol>| -> Vec<Symbol> {
+            iter.filter(|&sym| {
+                state
+                    .interner
+                    .try_resolve(sym)
+                    .is_some_and(|n| pat.is_match(n))
+            })
+            .collect()
+        };
+        let matching = collect_syms(&mut state.functions.iter().map(|(&s, _)| s));
+        let auto_matching = collect_syms(&mut state.autoloads.iter().map(|(&s, _)| s));
+        let empty = matching.is_empty() && auto_matching.is_empty();
+        for sym in matching {
+            state.functions_mut().remove(sym);
+            state.unrecord_trap_fn(sym);
+        }
+        for sym in auto_matching {
+            state.autoloads.remove(sym);
+        }
+        return !(empty && strict_unfunc);
+    }
+    if raw == b"TRAPEXIT"
+        && state.in_function()
+        && !state.hot_opt(osh_state::HotOptions::POSIX_TRAPS)
+    {
+        state.func_exit_trap = None;
+        return true;
+    }
+    let mut existed = false;
+    if let Some(sym) = state.interner.lookup(raw) {
+        if state.policy.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!(
+                    "{}: cannot unset: readonly function",
+                    String::from_utf8_lossy(raw)
+                ),
+            );
+            return false;
+        }
+        if state.functions_mut().remove(sym).is_some() {
+            existed = true;
+        }
+        state.scopes.remove_exported_bash_func(sym);
+        if state.autoloads.remove(sym).is_some() {
+            existed = true;
+        }
+        state.unrecord_trap_fn(sym);
+    }
+    if !existed && strict_unfunc {
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!(
+                "no such hash table element: {}",
+                String::from_utf8_lossy(raw)
+            ),
+        );
+        return false;
+    }
+    true
 }

@@ -8,7 +8,7 @@ use osh_core::{SmallBytes, Span};
 
 use crate::context::SyntaxView;
 use crate::cursor::{SourceCursor, SourceText};
-use crate::scan::{Scanner, is_meta, is_plain};
+use crate::scan::{MultibyteEncoding, Scanner, is_meta, is_plain};
 
 /// The text of an alias, which is read before the source after it.
 #[derive(Clone, Debug)]
@@ -44,6 +44,7 @@ pub struct ShellInput<'src, 'view, 'c> {
     syntax: Scanner,
     /// Whether the text is code that is parsed later, when escaped newlines are dropped from it.
     in_code: bool,
+    mb: Option<MultibyteEncoding>,
     frames: Vec<AliasFrame>,
     ended_with_blank: bool,
 }
@@ -62,6 +63,7 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
             in_array_items: false,
             syntax,
             in_code: false,
+            mb: None,
             frames: Vec::new(),
             ended_with_blank: false,
         }
@@ -193,8 +195,23 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
         if self.is_in_alias() {
             return;
         }
+        let mb = *self.mb.get_or_insert_with(MultibyteEncoding::from_env);
         let rest = self.cursor.remaining();
-        let len = rest.iter().take_while(|&&b| is_plain(b)).count();
+        let len = if mb == MultibyteEncoding::None {
+            rest.iter().take_while(|&&b| is_plain(b)).count()
+        } else {
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] >= 0x80 {
+                    i += mb.char_len(rest, i);
+                } else if is_plain(rest[i]) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            i
+        };
         out.extend_from_slice(&rest[..len]);
         self.cursor.advance(len);
     }

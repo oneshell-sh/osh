@@ -169,13 +169,24 @@ impl<'view> ShellInput<'_, 'view, '_> {
     /// Returns the file descriptor before a redirection operator, and its length.
     fn redir_prefix_ahead(&self) -> Option<(RedirPrefix, usize)> {
         let in_braces = self.has_extensions() && self.peek_raw() == Some(b'{');
-        let text: Vec<u8> = (usize::from(in_braces)..)
+        let mut text: Vec<u8> = (usize::from(in_braces)..)
             .map_while(|i| self.peek_raw_n(i))
             .take_while(|&b| {
                 b.is_ascii_digit() || (in_braces && (b == b'_' || b.is_ascii_alphabetic()))
             })
             .collect();
-        let len = text.len() + 2 * usize::from(in_braces);
+        let mut len = text.len() + 2 * usize::from(in_braces);
+        if in_braces
+            && !self.is_zsh()
+            && is_valid_ident(&text)
+            && self.peek_raw_n(1 + text.len()) == Some(b'[')
+            && let Some(sub_len) = self.brace_subscript_len(1 + text.len())
+        {
+            for _ in 0..sub_len {
+                text.push(self.peek_raw_n(1 + text.len())?);
+            }
+            len = 1 + text.len() + 1;
+        }
         if text.is_empty() || (in_braces && self.peek_raw_n(len - 1) != Some(b'}')) {
             return None;
         }
@@ -197,9 +208,60 @@ impl<'view> ShellInput<'_, 'view, '_> {
             return Some((RedirPrefix::Fd(Fd::new(fd).ok()?), op_pos));
         }
         // In Zsh `{1}<&-` closes the file descriptor that is in `$1`.
-        let is_name =
-            is_valid_ident(&text) || (self.is_zsh() && text.iter().all(u8::is_ascii_digit));
+        let is_subscript = text.contains(&b'[');
+        let is_name = is_valid_ident(&text)
+            || is_subscript
+            || (self.is_zsh() && text.iter().all(u8::is_ascii_digit));
         is_name.then(|| (RedirPrefix::Var(SmallBytes::from(text)), op_pos))
+    }
+
+    fn brace_subscript_len(&self, start: usize) -> Option<usize> {
+        let mut i = start + 1;
+        let mut depth = 1usize;
+        while let Some(b) = self.peek_raw_n(i) {
+            match b {
+                b'\\' => {
+                    self.peek_raw_n(i + 1)?;
+                    i += 2;
+                }
+                b'\'' => {
+                    i += 1;
+                    while let Some(c) = self.peek_raw_n(i) {
+                        i += 1;
+                        if c == b'\'' {
+                            break;
+                        }
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while let Some(c) = self.peek_raw_n(i) {
+                        if c == b'\\' {
+                            self.peek_raw_n(i + 1)?;
+                            i += 2;
+                        } else if c == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        return (i > start + 2).then_some(i - start);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        None
     }
 
     /// Returns `true` if a redirection follows the blanks here.

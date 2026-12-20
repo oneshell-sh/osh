@@ -1,10 +1,13 @@
 //! Bash-specific redirection expansion, diagnostics, `varredir_close`, and `COPROC` FD tracking.
 
-use osh_core::{ArrayBase, DialectId, Fd, SmallBytes};
+use std::sync::Arc;
+
+use osh_core::{ArrayBase, DialectId, Fd, SmallBytes, Symbol, is_valid_ident};
 use osh_hir::{AssignScope, HirUnit, RedirKind, WordId};
-use osh_state::ShellState;
+use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{OsWorld, write_all_fd};
 
+use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -162,4 +165,106 @@ fn shell_prog_label(state: &ShellState) -> String {
             || "bash".to_owned(),
             |s| String::from_utf8_lossy(s.as_bytes()).into_owned(),
         )
+}
+
+fn split_var_alloc_subscript(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let open = bytes.iter().position(|&b| b == b'[')?;
+    let base = &bytes[..open];
+    let sub = bytes.strip_suffix(b"]")?.get(open + 1..)?;
+    (is_valid_ident(base) && !sub.is_empty()).then_some((base, sub))
+}
+
+fn strip_subscript_quotes(sub: &[u8]) -> &[u8] {
+    if sub.len() >= 2
+        && ((sub.starts_with(b"'") && sub.ends_with(b"'"))
+            || (sub.starts_with(b"\"") && sub.ends_with(b"\"")))
+    {
+        &sub[1..sub.len() - 1]
+    } else {
+        sub
+    }
+}
+
+/// Reads `(readonly, scalar_fd_text)` when `{name[subscript]}` targets a Bash array element.
+pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    sym: Symbol,
+) -> Result<Option<(bool, Option<SmallBytes>)>, VmError> {
+    let Some((base_owned, sub_owned)) = ctx
+        .state
+        .interner
+        .try_resolve(sym)
+        .and_then(split_var_alloc_subscript)
+        .map(|(b, s)| (b.to_vec(), s.to_vec()))
+    else {
+        return Ok(None);
+    };
+    let base_sym = ctx.state.intern(&base_owned);
+    let (readonly, is_assoc) = match ctx.state.scopes.get(base_sym, ctx.state.policy.scope_mode) {
+        Some(slot) => (
+            slot.flags.contains(VarFlags::READONLY),
+            matches!(slot.value.as_ref(), Some(Value::AssocArray(_))),
+        ),
+        None => (false, false),
+    };
+    let value = if is_assoc {
+        let key = strip_subscript_quotes(&sub_owned);
+        ctx.state
+            .scopes
+            .get(base_sym, ctx.state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .and_then(|v| v.get_assoc(key))
+    } else {
+        let idx = coerce_scalar_to_arith(ctx, &sub_owned, 0)?.to_int();
+        ctx.state
+            .scopes
+            .get(base_sym, ctx.state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .and_then(|v| v.get_indexed(idx, ArrayBase::ZeroBased))
+    };
+    Ok(Some((readonly, value)))
+}
+
+/// Writes `hi_fd` to `{name[subscript]}` when `sym` targets a Bash array element.
+pub(super) fn write_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    sym: Symbol,
+    hi_fd: Fd,
+    var_name: &str,
+) -> Option<Result<(), VmError>> {
+    let (base_owned, sub_owned) = ctx
+        .state
+        .interner
+        .try_resolve(sym)
+        .and_then(split_var_alloc_subscript)
+        .map(|(b, s)| (b.to_vec(), s.to_vec()))?;
+    let base_sym = ctx.state.intern(&base_owned);
+    let fd_text = SmallBytes::from(hi_fd.as_raw().to_string());
+    let existing = ctx
+        .state
+        .scopes
+        .get(base_sym, ctx.state.policy.scope_mode)
+        .and_then(|s| s.value.clone());
+    let mut val = existing.unwrap_or_else(|| Value::SparseArray(Box::default()));
+    if let Value::AssocArray(map) = &mut val {
+        let key = SmallBytes::from_slice(strip_subscript_quotes(&sub_owned));
+        Arc::make_mut(map).insert(key, fd_text);
+    } else {
+        let idx = match coerce_scalar_to_arith(ctx, &sub_owned, 0) {
+            Ok(v) => v.to_int(),
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(err) = val.set_indexed(idx, ArrayBase::ZeroBased, fd_text) {
+            return Some(Err(report_var_alloc_assign_err(
+                ctx.state, ctx.world, var_name, &err,
+            )));
+        }
+    }
+    let policy = ctx.state.policy.clone();
+    Some(
+        ctx.state
+            .scopes
+            .set_var(base_sym, val, AssignScope::Default, &policy)
+            .map_err(|e| report_var_alloc_assign_err(ctx.state, ctx.world, var_name, &e)),
+    )
 }

@@ -98,7 +98,7 @@ pub(crate) fn run_printf<W: OsWorld>(
         for p in &pass_outputs {
             combined.extend_from_slice(p);
         }
-        if !check_target("printf", var_name, state, world) {
+        if !check_printf_target(var_name, state, world) {
             return Ok(if state.policy.dialect == DialectId::Zsh {
                 ExitStatus::FAILURE
             } else {
@@ -136,6 +136,69 @@ pub(crate) fn run_printf<W: OsWorld>(
         write_all_fd(world, out_fd, &combined)?;
     }
     Ok(status)
+}
+
+fn check_printf_target<W: OsWorld>(target: &[u8], state: &ShellState, world: &mut W) -> bool {
+    if state.policy.dialect != DialectId::Bash || !target.contains(&b'[') {
+        return check_target("printf", target, state, world);
+    }
+    let valid = if let Some((base, _)) = split_subscript(target)
+        && is_valid_ident(base)
+    {
+        state.get_bash_shopt("assoc_expand_once") == Some(true)
+            || valid_printf_subscript(target, base.len())
+    } else {
+        false
+    };
+    if !valid {
+        let text = String::from_utf8_lossy(target);
+        write_builtin_stderr(
+            state,
+            world,
+            "printf",
+            &format!("`{text}': not a valid identifier"),
+        );
+    }
+    valid
+}
+
+fn valid_printf_subscript(target: &[u8], open_idx: usize) -> bool {
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    while i < target.len() {
+        let b = target[i];
+        i += 1;
+        if esc {
+            esc = false;
+            continue;
+        }
+        if !in_sq && b == b'\\' {
+            esc = true;
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+            continue;
+        }
+        if !in_sq && !in_dq {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    return i == target.len();
+                }
+            }
+        }
+    }
+    false
 }
 
 fn format_once<W: OsWorld>(

@@ -2,18 +2,42 @@
 
 use std::sync::Arc;
 
-use osh_core::{ExitStatus, SmallBytes, Symbol};
-use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
+use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol};
+use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
-use super::apply::{TypesetOpts, local_frame_idx, report_var_state_err, update_slot_flags};
+use super::apply::{
+    GLOBAL_FRAME_IDX, TypesetOpts, local_frame_idx, report_var_state_err,
+    report_var_state_err_opts, update_slot_flags,
+};
 use crate::util::write_builtin_stderr;
+
+pub(super) fn own_tempenv_binding(
+    sym: Symbol,
+    state: &ShellState,
+) -> Option<(Option<Value>, VarFlags)> {
+    let lf = local_frame_idx(state);
+    for frame in state.scopes.frames[lf + 1..].iter().rev() {
+        if !matches!(frame.kind, ScopeKind::TempEnv) {
+            continue;
+        }
+        if let Some(si) = frame.find_slot(sym)
+            && let ScopeCell::Slot(slot) = &frame.slots[si]
+        {
+            return Some((slot.value.clone(), slot.flags & VarFlags::EXPORT));
+        }
+    }
+    None
+}
 
 pub(super) fn tempenv_binding_for_local(
     sym: Symbol,
     state: &ShellState,
 ) -> Option<(Option<Value>, VarFlags)> {
+    if let Some(own) = own_tempenv_binding(sym, state) {
+        return Some(own);
+    }
     let lf = local_frame_idx(state);
     for frame in state.scopes.frames[..lf].iter().rev() {
         if !matches!(frame.kind, ScopeKind::TempEnv) {
@@ -26,6 +50,78 @@ pub(super) fn tempenv_binding_for_local(
         }
     }
     None
+}
+
+pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
+    cmd_name: &str,
+    sym: Symbol,
+    has_explicit_val: bool,
+    initial_val: Option<Value>,
+    opts: &TypesetOpts,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Option<ExitStatus> {
+    let (tval, tflags) = own_tempenv_binding(sym, state)?;
+    let is_global_explicit =
+        opts.global_flag == Some(true) && state.policy.dialect == DialectId::Bash;
+    let lf = local_frame_idx(state);
+    let target_fi = if is_global_explicit {
+        GLOBAL_FRAME_IDX
+    } else {
+        (0..=lf)
+            .rev()
+            .filter(|&i| !matches!(state.scopes.frames[i].kind, ScopeKind::TempEnv))
+            .find(|&i| {
+                state.scopes.frames[i].find_slot(sym).is_some_and(|si| {
+                    matches!(state.scopes.frames[i].slots[si], ScopeCell::Slot(_))
+                })
+            })
+            .unwrap_or(GLOBAL_FRAME_IDX)
+    };
+    let existing_slot = state.scopes.frames[target_fi]
+        .find_slot(sym)
+        .and_then(|si| match &state.scopes.frames[target_fi].slots[si] {
+            ScopeCell::Slot(s) => Some(s.clone()),
+            _ => None,
+        });
+    if let Some(ref existing) = existing_slot
+        && existing.flags.contains(VarFlags::READONLY)
+        && (has_explicit_val || !(opts.remove_flags - VarFlags::EXPORT).is_empty())
+    {
+        report_var_state_err_opts(
+            state,
+            world,
+            cmd_name,
+            opts.array || opts.assoc,
+            &osh_state::StateError::ReadonlyVariable { name: sym },
+        );
+        return Some(ExitStatus::FAILURE);
+    }
+    let (fmt_add, effective_remove) = opts.format_flag_masks();
+    let effective_add = opts.add_flags | fmt_add | tflags;
+    let mut new_flags = existing_slot
+        .as_ref()
+        .map_or(VarFlags::empty(), |s| s.flags)
+        .union(effective_add)
+        .difference(effective_remove);
+    if target_fi > GLOBAL_FRAME_IDX {
+        new_flags |= VarFlags::LOCAL;
+    }
+    let mut new_val = initial_val
+        .or(tval)
+        .or_else(|| existing_slot.as_ref().and_then(|s| s.value.clone()));
+    if let Some(ref mut v) = new_val {
+        super::slot_ops::convert_stored(v, new_flags, state.policy.dialect);
+    }
+    let mut slot = VarSlot::new(sym, new_val, new_flags);
+    slot.justify_width = opts
+        .justify_width
+        .unwrap_or_else(|| existing_slot.as_ref().map_or(0, |s| s.justify_width));
+    slot.tied_peer = existing_slot.and_then(|s| s.tied_peer);
+    state.scopes.frames[target_fi].put_slot(slot);
+    state.scopes.bump_epoch_pub();
+    state.scopes.mark_export_change(target_fi);
+    Some(ExitStatus::SUCCESS)
 }
 
 pub(super) fn is_inherit_active(opts: &TypesetOpts, state: &ShellState) -> bool {

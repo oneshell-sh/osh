@@ -83,13 +83,152 @@ pub fn report_arith_error<W: OsWorld>(
     err: VmError,
 ) -> Result<(), VmError> {
     let msg = match err {
-        VmError::Arith(msg) if state.policy.dialect == DialectId::Zsh => msg,
+        VmError::Arith(msg) if state.policy.dialect == DialectId::Zsh || command.is_empty() => msg,
         VmError::Arith(msg) => format!("{command}: {msg}"),
         VmError::State(err) => state.describe_error(&err),
         other => return Err(other),
     };
     write_diag_stderr(state, world, None, msg.as_bytes());
     Ok(())
+}
+
+pub(crate) fn is_subscript_arith_err(expr: &[u8], msg: &str) -> bool {
+    if msg.ends_with(": bad array subscript") {
+        return true;
+    }
+    let Some(head) = [
+        ": arithmetic syntax error",
+        ": division by 0",
+        ": exponent less than 0",
+        ": value too great for base",
+    ]
+    .into_iter()
+    .find_map(|pat| msg.split_once(pat).map(|(h, _)| h)) else {
+        return false;
+    };
+    if has_unbalanced_close_bracket(head.as_bytes()) {
+        return true;
+    }
+    let expr_t = expr.trim_ascii();
+    let head_t = head.as_bytes().trim_ascii();
+    expr_t.contains(&b'[')
+        && !expr_t.starts_with(b"'")
+        && !expr_t.starts_with(b"\"")
+        && head_t != expr_t
+}
+
+fn has_unbalanced_close_bracket(bytes: &[u8]) -> bool {
+    let mut depth = 0i32;
+    for &b in bytes {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn write_funcnest_exceeded<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    name_s: &str,
+    limit: usize,
+) {
+    if state.policy.dialect == DialectId::Bash {
+        let msg = format!("{name_s}: maximum function nesting level exceeded ({limit})");
+        write_diag_stderr(state, world, None, msg.as_bytes());
+    } else {
+        let msg = if state.policy.dialect == DialectId::Zsh && state.current_lineno > 0 {
+            format!(
+                "{name_s}:{}: maximum nested function level reached; increase FUNCNEST?\n",
+                state.current_lineno
+            )
+        } else {
+            format!("{name_s}: maximum nested function level reached; increase FUNCNEST?\n")
+        };
+        let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
+    }
+}
+
+pub(crate) fn precheck_bash_compound_decl<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    cmd_name: &[u8],
+    (is_array, is_assoc, is_global): (bool, bool, bool),
+    existing_local: Option<&osh_state::VarSlot>,
+    existing_target: Option<&osh_state::VarSlot>,
+    name: &SmallBytes,
+) -> Option<bool> {
+    let var = String::from_utf8_lossy(name.as_bytes());
+    if cmd_name == b"local" && existing_local.is_none() {
+        if existing_target.is_some_and(|s| {
+            !s.flags.contains(osh_state::VarFlags::LOCAL)
+                && s.flags.contains(osh_state::VarFlags::READONLY)
+        }) {
+            write_diag_stderr(
+                state,
+                world,
+                None,
+                format!("{var}: readonly variable").as_bytes(),
+            );
+            return Some(true);
+        }
+        return None;
+    }
+    let existing = existing_target?;
+    if existing.flags.contains(osh_state::VarFlags::READONLY) {
+        let pfx = ((is_array || is_assoc) && cmd_name != b"local")
+            .then(|| active_bash_fn_name(state))
+            .flatten();
+        write_diag_stderr(
+            state,
+            world,
+            pfx.as_deref(),
+            format!("{var}: readonly variable").as_bytes(),
+        );
+        return Some(cmd_name == b"local");
+    }
+    let existing_is_assoc = existing.flags.contains(osh_state::VarFlags::ASSOC)
+        || matches!(existing.value, Some(osh_state::Value::AssocArray(_)));
+    let existing_is_arr = existing.flags.contains(osh_state::VarFlags::ARRAY)
+        || matches!(
+            existing.value,
+            Some(osh_state::Value::DenseArray(_) | osh_state::Value::SparseArray(_))
+        );
+    let conflict = if is_array && existing_is_assoc {
+        Some("cannot convert associative to indexed array")
+    } else if is_assoc && existing_is_arr {
+        Some("cannot convert indexed to associative array")
+    } else {
+        None
+    };
+    if let Some(msg) = conflict {
+        let pfx = active_bash_fn_name(state);
+        write_diag_stderr(
+            state,
+            world,
+            pfx.as_deref(),
+            format!("{var}: {msg}").as_bytes(),
+        );
+        return Some(is_global || cmd_name == b"local");
+    }
+    None
+}
+
+fn active_bash_fn_name(state: &ShellState) -> Option<String> {
+    state.scopes.frames.iter().rev().find_map(|f| match f.kind {
+        ScopeKind::Function { name, .. } => state
+            .interner
+            .try_resolve(name)
+            .map(|b| String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    })
 }
 
 /// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.

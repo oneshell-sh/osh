@@ -185,6 +185,8 @@ pub enum DiagnosticDetail {
     ArithForRequired,
     /// `for (( ... ))` with more than 3 clauses.
     ArithForSemiUnexpected,
+    /// More than 16 pending here-documents on one command.
+    HereDocLimit,
     /// Bash `[[ ... ]]` conditional syntax error.
     Cond {
         message: String,

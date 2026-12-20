@@ -13,7 +13,7 @@ use osh_state::{Message, Value, VarFlags};
 
 use self::bash::{
     bad_fd_error, bash_redir_label, expand_redir_word, map_var_alloc_dup_error, on_fd_closed,
-    report_var_alloc_assign_err,
+    read_var_alloc_subscript, report_var_alloc_assign_err, write_var_alloc_subscript,
 };
 pub use self::frame::SavedFdFrame;
 use self::frame::install_opened_fd;
@@ -312,7 +312,12 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let is_close = matches!(kind, RedirKind::Close)
         || dup_expanded.as_ref().is_some_and(|s| s.as_bytes() == b"-");
-    let (param_readonly, param_value) = fd_param_value(ctx.state, sym);
+    let (param_readonly, param_value) =
+        if is_bash && let Some(res) = read_var_alloc_subscript(ctx, sym)? {
+            res
+        } else {
+            fd_param_value(ctx.state, sym)
+        };
     if is_close {
         if !is_bash && param_readonly {
             return Err(VmError::Runtime(format!(
@@ -443,6 +448,8 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     let assigned = if is_positional_name(ctx.state, sym) {
         let text = osh_core::SmallBytes::from(hi_fd.as_raw().to_string());
         crate::vm::assign::special::assign_for_var(ctx.state, ctx.world, ctx.host, sym, text)
+    } else if is_bash && let Some(res) = write_var_alloc_subscript(ctx, sym, hi_fd, &var_name) {
+        res
     } else {
         ctx.state
             .scopes

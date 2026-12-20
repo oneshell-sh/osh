@@ -134,7 +134,7 @@ pub(super) fn update_slot_flags(
 }
 
 /// Changes the stored value as the attributes `flags` ask once they apply to its variable.
-fn convert_stored(val: &mut Value, flags: VarFlags, dialect: DialectId) {
+pub(super) fn convert_stored(val: &mut Value, flags: VarFlags, dialect: DialectId) {
     if dialect == DialectId::Bash {
         // New attributes leave the text alone, but a scalar becomes element 0 of an array.
         if val.is_array() {

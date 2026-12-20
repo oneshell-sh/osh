@@ -62,7 +62,9 @@ pub fn parse_dollar_part<S: WordSyntax>(
                     mode,
                 }
             } else {
-                WordPart::Param(Box::new(S::parse_braced_param(body, in_double, span, ctx)?))
+                let mut param = S::parse_braced_param(body, in_double, span, ctx)?;
+                param.braced = true;
+                WordPart::Param(Box::new(param))
             };
             return Ok((part, end + 1));
         }
