@@ -237,7 +237,7 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     target,
                 },
             ) => {
-                if stdin_open.is_some() && ctx.state.policy.multios {
+                if stdin_open.is_some() && ctx.state.options.multios() {
                     return Ok(None);
                 }
                 let Some(nfb) = expand_pure_path(ctx, unit, *target)? else {
@@ -248,13 +248,13 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                 stdin_open = Some((nfb, flags));
             }
             (RedirFd::Explicit(Fd::STDERR), RedirKind::File { mode, target }) => {
-                if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
-                    || (!stderr_actions.is_empty() && ctx.state.policy.multios)
+                if ctx.state.options.get(osh_core::OptId::Restricted)
+                    || (!stderr_actions.is_empty() && ctx.state.options.multios())
                 {
                     return Ok(None);
                 }
                 let mut flags = match mode {
-                    OpenMode::Write if ctx.state.hot_opt(osh_state::HotOptions::CLOBBER) => {
+                    OpenMode::Write if ctx.state.options.get(osh_core::OptId::Clobber) => {
                         OpenFlags::WRITE_TRUNC
                     }
                     OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
@@ -321,7 +321,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             });
     if shadowed
         || ctx.state.disabled_builtins.contains(cmd)
-        || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        || !ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
         || !ctx.state.modules.is_builtin_enabled(cmd)
     {
         return Ok(None);

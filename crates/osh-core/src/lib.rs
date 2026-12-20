@@ -8,7 +8,9 @@ pub mod bytes;
 pub mod ids;
 mod int_constant;
 mod nul_free;
+pub mod options;
 pub mod policy;
+pub mod shell_options;
 mod signal;
 mod var_name;
 
@@ -19,9 +21,12 @@ pub use ids::{
 };
 pub use int_constant::{IntConstantError, int_constant_len, parse_int_constant};
 pub use nul_free::{NulByteError, NulFreeBytes};
+pub use options::{EmulationMode, OPTION_WORDS, OptId, OptionBits};
 pub use policy::{
-    AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, SemanticsPolicy,
-    SyntaxOptions,
+    AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, SyntaxOptions,
+};
+pub use shell_options::{
+    CondGlobMode, NounsetErrorKind, RematchMode, ShellOptions, SubshellExitTrapPolicy,
 };
 pub use var_name::{is_ident_cont, is_ident_start, is_valid_ident, split_subscript};
 

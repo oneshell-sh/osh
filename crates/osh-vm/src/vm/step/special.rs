@@ -27,7 +27,7 @@ pub(crate) fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
     assigns: &[osh_hir::Assignment],
 ) -> Option<()> {
     if assigns.len() != 1
-        || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        || ctx.state.options.get(osh_core::OptId::Restricted)
         || crate::vm::xtrace::is_xtrace_active(ctx.state)
     {
         return None;
@@ -56,7 +56,7 @@ pub(crate) fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
             if bytes.as_bytes().is_ascii()
                 && (*quoted
                     || (!bytes.as_bytes().starts_with(b"=")
-                        && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN))) =>
+                        && !ctx.state.options.get(osh_core::OptId::GlobAssign))) =>
         {
             bytes.clone()
         }
@@ -64,7 +64,7 @@ pub(crate) fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state
         .scopes
-        .try_push_simple_temp_env(sym, val, &ctx.state.policy)
+        .try_push_simple_temp_env(sym, val, &ctx.state.options)
         .then_some(())
 }
 
@@ -82,7 +82,7 @@ pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => {
             let cmd = match &err {
                 VmError::Arith(msg)
-                    if ctx.state.policy.dialect == DialectId::Bash
+                    if ctx.state.options.dialect == DialectId::Bash
                         && unit
                             .arith(expr)
                             .and_then(|(_, span)| unit.source_slice(*span))
@@ -91,7 +91,7 @@ pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ""
                 }
                 VmError::Arith(msg)
-                    if ctx.state.policy.dialect == DialectId::Bash
+                    if ctx.state.options.dialect == DialectId::Bash
                         && is_subscript_arith_err(b"", msg) =>
                 {
                     ""
@@ -99,7 +99,7 @@ pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => "((",
             };
             report_arith_error(ctx.state, ctx.world, cmd, err)?;
-            match ctx.state.policy.dialect {
+            match ctx.state.options.dialect {
                 osh_core::DialectId::Zsh => ExitStatus(2),
                 _ => ExitStatus::FAILURE,
             }
@@ -124,7 +124,7 @@ pub(crate) fn run_for_clause<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
         }
-        Err(err) if ctx.state.policy.dialect == osh_core::DialectId::Zsh => return Err(err),
+        Err(err) if ctx.state.options.dialect == osh_core::DialectId::Zsh => return Err(err),
         Err(err) => {
             report_arith_error(ctx.state, ctx.world, "((", err)?;
             if let Some(active) = frame.loop_stack.last_mut() {
@@ -161,7 +161,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
         .unwrap_or_else(|| {
-            SmallBytes::from_slice(match state.policy.dialect {
+            SmallBytes::from_slice(match state.options.dialect {
                 DialectId::Zsh => b"?# ",
                 _ => b"#? ",
             })
@@ -192,7 +192,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
             line.push(byte[0]);
         }
         if !got_any {
-            if state.policy.dialect == DialectId::Zsh {
+            if state.options.dialect == DialectId::Zsh {
                 let _ = write_all_fd(world, Fd::STDERR, b"\n");
             } else {
                 let _ = write_all_fd(world, Fd::STDOUT, b"\n");
@@ -310,7 +310,7 @@ pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
     unit: &HirUnit,
     stmt: StmtId,
 ) -> Result<(), VmError> {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return Ok(());
     }
     let (var, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
@@ -350,7 +350,7 @@ pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
             crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
             state.current_lineno = saved_ln;
             state.last_status = ExitStatus::FAILURE;
-            if state.extra_option("posix", false) && !state.interactive {
+            if state.options.get(osh_core::OptId::BashPosix) && !state.interactive {
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
             return Err(VmError::Aborted(ExitStatus::FAILURE));
@@ -366,7 +366,7 @@ fn assign_bash_or_zsh_for_var<W: OsWorld>(
     var: osh_core::Symbol,
     val: SmallBytes,
 ) -> Result<bool, VmError> {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         if let Some(name) = state.interner.try_resolve(var) {
             let valid = !name.is_empty()
                 && !name[0].is_ascii_digit()
@@ -376,7 +376,7 @@ fn assign_bash_or_zsh_for_var<W: OsWorld>(
                 let msg = format!("`{s}': not a valid identifier");
                 crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
                 state.last_status = ExitStatus::FAILURE;
-                if state.extra_option("posix", false) && !state.interactive {
+                if state.options.get(osh_core::OptId::BashPosix) && !state.interactive {
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
                 return Err(VmError::Aborted(ExitStatus::FAILURE));
@@ -440,22 +440,22 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some((Stmt::FuncDef { names, body, attrs }, span)) = unit.stmt(stmt_id) else {
         return Ok(());
     };
-    let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
+    let dialect = attrs.sticky_emulation.unwrap_or(state.options.dialect);
     let body_root = *body;
-    let def_start_lineno = if state.policy.dialect == DialectId::Bash {
+    let def_start_lineno = if state.options.dialect == DialectId::Bash {
         vm.file_line_at_offset_cached(unit, span.start)
             .map_or(state.current_lineno, |ln| state.text_line_base + ln)
     } else {
         state.current_lineno
     };
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && state.subshell_depth == 0
         && let Some(ln) = vm.file_line_at_offset_cached(unit, span.end)
     {
         state.current_lineno = state.text_line_base + ln;
     }
     // Only Zsh counts `LINENO` from the start of the function.
-    let func_line_base = (state.policy.dialect == DialectId::Zsh)
+    let func_line_base = (state.options.dialect == DialectId::Zsh)
         .then(|| vm.file_line_at_offset_cached(unit, span.start))
         .flatten();
 
@@ -483,11 +483,11 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
         .source_text
         .as_ref()
         .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
-    let posix_traps = state.hot_opt(osh_state::HotOptions::POSIX_TRAPS);
+    let posix_traps = state.options.get(osh_core::OptId::PosixTraps);
     let in_fn = state.in_function();
     let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
-    let bash_posix = state.policy.dialect == DialectId::Bash && state.extra_option("posix", false);
-    let raw_name = (state.policy.dialect == DialectId::Bash && names.len() == 1)
+    let bash_posix = state.options.posix_mode() && state.options.dialect == DialectId::Bash;
+    let raw_name = (state.options.dialect == DialectId::Bash && names.len() == 1)
         .then(|| {
             unit.word(names[0])
                 .and_then(|(_, ws)| unit.source_slice(*ws))
@@ -495,7 +495,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
         .flatten();
     let mut def_status = ExitStatus::SUCCESS;
     for name in expanded_names {
-        if state.policy.dialect == DialectId::Bash {
+        if state.options.dialect == DialectId::Bash {
             if bash_posix && builtins.is_special_builtin(name.as_bytes(), DialectId::Bash) {
                 let fname = String::from_utf8_lossy(name.as_bytes());
                 crate::vm::diag::write_diag_stderr(
@@ -543,7 +543,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         let sym = state.intern(name.as_bytes());
-        if state.policy.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
+        if state.options.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
             let fname = String::from_utf8_lossy(name.as_bytes());
             crate::vm::diag::write_diag_stderr(
                 state,
@@ -655,7 +655,7 @@ pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(None);
     }
-    if !ctx.state.hot_opt(osh_state::HotOptions::XTRACE)
+    if !ctx.state.options.get(osh_core::OptId::Xtrace)
         && let Some(st) = super::nullcmd::try_exec_readonly_subshell(ctx, unit, body)?
     {
         return Ok(Some(st));
@@ -723,7 +723,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     crate::vm::xtrace::emit_line(state, world, host, b"'(anon)'");
     let saved_xtrace = anon_traced.then(|| {
         let prev = (
-            state.hot_opt(osh_state::HotOptions::XTRACE),
+            state.options.get(osh_core::OptId::Xtrace),
             state.xtrace_local,
         );
         let _ = state.set_zsh_option("xtrace", true);

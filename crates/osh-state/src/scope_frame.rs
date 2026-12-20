@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{Interner, NulFreeBytes, NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
+use osh_core::{Interner, NulFreeBytes, NulPolicy, ShellOptions, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
@@ -167,11 +167,11 @@ impl ScopeStack {
         name: Symbol,
         val: SmallBytes,
         scope: AssignScope,
-        policy: &SemanticsPolicy,
+        options: &ShellOptions,
     ) -> Result<Option<SmallBytes>, StateError> {
-        if self.allexport
+        if options.allexport()
             || !matches!(scope, AssignScope::Default | AssignScope::Global)
-            || (policy.nul_in_scalar != NulPolicy::Allow && val.as_bytes().contains(&0))
+            || (options.nul_in_scalar() != NulPolicy::Allow && val.as_bytes().contains(&0))
         {
             return Ok(Some(val));
         }
@@ -208,8 +208,8 @@ impl ScopeStack {
 
     /// Returns `true` when `name` resolves directly to a writable plain scalar slot.
     #[must_use]
-    pub fn is_plain_scalar_slot(&self, name: Symbol) -> bool {
-        if self.allexport || self.has_sub_namerefs || self.has_private_vars {
+    pub fn is_plain_scalar_slot(&self, name: Symbol, allexport: bool) -> bool {
+        if allexport || self.has_sub_namerefs || self.has_private_vars {
             return false;
         }
         let Ok((target, LookupHit::Slot { frame, slot })) = self.resolve_symbol(name) else {
@@ -234,11 +234,11 @@ impl ScopeStack {
         &mut self,
         name: Symbol,
         val: SmallBytes,
-        policy: &SemanticsPolicy,
+        options: &ShellOptions,
     ) -> bool {
         if self.has_sub_namerefs
             || self.has_private_vars
-            || (policy.nul_in_scalar != NulPolicy::Allow && val.as_bytes().contains(&0))
+            || (options.nul_in_scalar() != NulPolicy::Allow && val.as_bytes().contains(&0))
         {
             return false;
         }
@@ -283,12 +283,7 @@ pub(crate) struct CachedEnvp {
 
 impl ScopeStack {
     /// Updates global `$_` without invalidating the cached `envp` snapshot for other exports.
-    pub fn set_global_underscore(
-        &mut self,
-        sym: Symbol,
-        val: SmallBytes,
-        policy: &SemanticsPolicy,
-    ) {
+    pub fn set_global_underscore(&mut self, sym: Symbol, val: SmallBytes, options: &ShellOptions) {
         if !val.as_bytes().contains(&0)
             && let Some(idx) = self.frames[GLOBAL_FRAME_IDX].find_slot(sym)
             && let ScopeCell::Slot(ref mut slot) = self.frames[GLOBAL_FRAME_IDX].slots[idx]
@@ -298,7 +293,7 @@ impl ScopeStack {
         {
             let exported = slot.flags.contains(VarFlags::EXPORT);
             if !exported {
-                if !self.allexport {
+                if !options.allexport() {
                     slot.value = Some(Value::Scalar(val));
                     return;
                 }
@@ -323,7 +318,7 @@ impl ScopeStack {
                 return;
             }
         }
-        let _ = self.set_var(sym, Value::Scalar(val), AssignScope::Global, policy);
+        let _ = self.set_var(sym, Value::Scalar(val), AssignScope::Global, options);
     }
 
     /// Returns a cached `Arc<[NulFreeBytes]>` snapshot of all visible exported variables,
@@ -395,7 +390,7 @@ mod tests {
         let mut interner = Interner::new();
         let sym_u = interner.intern(b"_");
         let sym_foo = interner.intern(b"FOO");
-        let policy = SemanticsPolicy::posix();
+        let policy = ShellOptions::posix();
         let mut scopes = ScopeStack::new();
         scopes
             .set_var(
@@ -494,7 +489,7 @@ mod tests {
         // 1. Single global frame (fast path): exported scalar, PATH_SPLIT array, unset value,
         //    non-exported slot, UnsetShadow, and non-exported nameref.
         let mut sh = crate::ShellState::new(osh_core::DialectId::Bash, false);
-        let policy = sh.policy.clone();
+        let policy = sh.options;
         let (exp, path, none, priv_v, gone, nr, func) = (
             sh.intern_str("EXP"),
             sh.intern_str("MYPATH"),

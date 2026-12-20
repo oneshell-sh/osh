@@ -56,14 +56,14 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     match name {
         b"LINENO" => return scalar(ctx.state.current_lineno),
         b"RANDOM" => {
-            return scalar(if ctx.state.policy.dialect == DialectId::Bash {
+            return scalar(if ctx.state.options.dialect == DialectId::Bash {
                 ctx.state.scopes.bash_rng.next_val()
             } else {
                 ctx.vm.next_random()
             });
         }
         b"SECONDS" => return scalar(ctx.state.elapsed_seconds_f64() as i64),
-        _ if ctx.state.policy.dialect != DialectId::Bash || !name.iter().all(is_name_byte) => {
+        _ if ctx.state.options.dialect != DialectId::Bash || !name.iter().all(is_name_byte) => {
             return ParamVal::Unset;
         }
         _ => {}

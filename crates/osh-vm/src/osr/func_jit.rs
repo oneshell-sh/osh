@@ -120,7 +120,7 @@ impl ShellVm {
             || entry.trace_local
             || entry.sticky_emulation.is_some()
             || entry.warn_nested_var
-            || entry.dialect != state.policy.dialect
+            || entry.dialect != state.options.dialect
             || state.xtrace_local
             || state.func_exit_trap.is_some()
         {

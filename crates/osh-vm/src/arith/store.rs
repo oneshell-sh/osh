@@ -5,7 +5,7 @@
 
 use osh_core::{DialectId, SmallBytes, Symbol, int_constant_len};
 use osh_hir::{ArithNumberFormat, ArithOutput, AssignScope};
-use osh_state::{HotOptions, ShellState, Value, VarFlags, VarSlot};
+use osh_state::{OptId, ShellState, Value, VarFlags, VarSlot};
 
 use crate::arith::ArithVal;
 use crate::error::VmError;
@@ -29,8 +29,8 @@ enum Target {
 /// Returns `true` if a number stored in the variable at `slot` replaces it by a new one, with the
 /// attribute of its type.
 pub(crate) fn creates_number(state: &ShellState, slot: Option<&VarSlot>) -> bool {
-    state.policy.dialect == DialectId::Zsh
-        && !state.syntax.posix_identifiers
+    state.options.dialect == DialectId::Zsh
+        && !state.options.get(osh_core::OptId::PosixIdentifiers)
         && slot.is_none_or(|slot| {
             let is_array = match &slot.value {
                 Some(value) => value.is_array(),
@@ -82,7 +82,7 @@ impl NumberStore {
             });
         }
 
-        let is_zsh = state.policy.dialect == DialectId::Zsh;
+        let is_zsh = state.options.dialect == DialectId::Zsh;
         let flags = slot.map_or(VarFlags::empty(), |s| s.flags);
         let mut target = Target::Kept;
         let value = if flags.contains(VarFlags::FLOAT) {
@@ -103,7 +103,11 @@ impl NumberStore {
                     let value = Value::DenseArray(vec![number_text(state, val, output)]);
                     return Ok(Self { value, target });
                 }
-                _ => output.is_some() || (flags.is_empty() && state.syntax.posix_identifiers),
+                _ => {
+                    output.is_some()
+                        || (flags.is_empty()
+                            && state.options.get(osh_core::OptId::PosixIdentifiers))
+                }
             };
             if is_text {
                 Value::Scalar(number_text(state, val, output))
@@ -127,13 +131,15 @@ impl NumberStore {
             Value::Float(f) => ArithVal::Float(f),
             _ => val,
         };
-        let policy = &state.policy;
+        let policy = &state.options;
         if let Target::New(format) = target {
-            state.scopes.create_number(sym, value, format, policy)?;
+            state
+                .scopes
+                .create_number(sym, value, format, policy.allexport())?;
             return Ok(stored);
         }
         if let Target::Baseless(base) = target {
-            state.scopes.adopt_int_base(sym, base, policy);
+            state.scopes.adopt_int_base(sym, base);
         }
         state
             .scopes
@@ -171,18 +177,18 @@ pub(crate) fn format_number(state: &ShellState, val: ArithVal, output: ArithOutp
             base: output.base.unwrap_or(10),
             no_radix: output.no_radix,
             sep_group: output.sep_group,
-            c_bases: state.hot_opt(HotOptions::C_BASES),
-            octal_zeroes: state.hot_opt(HotOptions::OCTAL_ZEROES),
+            c_bases: state.options.get(OptId::CBases),
+            octal_zeroes: state.options.get(OptId::OctalZeroes),
         }
     }
 }
 
 /// Gives the Zsh integer `sym` the base of the last number in `text`, which was assigned to it.
 pub fn adopt_text_base(state: &mut ShellState, sym: Symbol, text: &[u8]) {
-    if state.policy.dialect == DialectId::Zsh
+    if state.options.dialect == DialectId::Zsh
         && let Some(base) = literal_base(text)
     {
-        state.scopes.adopt_int_base(sym, base, &state.policy);
+        state.scopes.adopt_int_base(sym, base);
     }
 }
 

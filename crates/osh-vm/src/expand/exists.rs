@@ -36,16 +36,19 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => std::str::from_utf8(k)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
-                    .is_some_and(|idx| val.get_indexed(idx, ctx.state.policy.array_base).is_some()),
+                    .is_some_and(|idx| {
+                        val.get_indexed(idx, ctx.state.options.array_base())
+                            .is_some()
+                    }),
             },
         };
     }
 
-    if ctx.state.policy.dialect != DialectId::Zsh {
+    if ctx.state.options.dialect != DialectId::Zsh {
         return match (resolve_bash_param(ctx, name), key) {
             (ParamVal::Unset, _) => false,
             (ParamVal::Array(elements), Some(key)) => {
-                check_indexed_exists(elements.len(), key, ctx.state.policy.array_base)
+                check_indexed_exists(elements.len(), key, ctx.state.options.array_base())
             }
             (ParamVal::Assoc(pairs), Some(key)) => pairs.iter().any(|(k, _)| k.as_bytes() == key),
             (ParamVal::Scalar(_), Some(key)) => key == b"0",
@@ -81,7 +84,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             let Some(len) = lazy_array_len(ctx, name) else {
                 return false;
             };
-            check_indexed_exists(len, k, ctx.state.policy.array_base)
+            check_indexed_exists(len, k, ctx.state.options.array_base())
         }
         LazyKind::Scalar | LazyKind::Integer => false,
     }
@@ -140,7 +143,7 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|s| s.value.as_ref())
                 .is_some_and(|v| matches!(v, Value::AssocArray(_)))
                 || is_lazy_assoc_table(&name_bytes);
-            if ctx.state.policy.dialect == DialectId::Zsh
+            if ctx.state.options.dialect == DialectId::Zsh
                 && let Some(sub) = subscript
                 && selects_from_set_param(ctx, unit, *sym, sub, is_assoc)?
             {

@@ -23,7 +23,7 @@ pub(super) fn expand_redir_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     allow_glob: bool,
     allow_empty_move: bool,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return expand_word_scalar(ctx, unit, word_id);
     }
     let disable_glob = !allow_glob
@@ -54,7 +54,7 @@ pub(super) fn bash_redir_label<'a>(
     word_id: WordId,
     expanded: &'a [u8],
 ) -> &'a [u8] {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         let written = unit.written_text(word_id);
         if !written.is_empty() {
             return written;
@@ -66,7 +66,7 @@ pub(super) fn bash_redir_label<'a>(
 /// Formats a bad-FD redirection diagnostic matching Bash (`Bad file descriptor`) or Zsh.
 pub(super) fn bad_fd_error(state: &ShellState, label: &[u8]) -> VmError {
     let text = String::from_utf8_lossy(label);
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         VmError::Runtime(format!("{text}: Bad file descriptor"))
     } else {
         VmError::Runtime(format!("{text}: bad file descriptor"))
@@ -75,7 +75,7 @@ pub(super) fn bad_fd_error(state: &ShellState, label: &[u8]) -> VmError {
 
 /// Updates `COPROC[0]` / `COPROC[1]` to `-1` when a Bash redirection explicitly closes it.
 pub(super) fn on_fd_closed(state: &mut ShellState, fd: Fd) {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return;
     }
     let Some((sym, idx)) = state.jobs.mark_bash_coproc_fd_closed(fd) else {
@@ -88,7 +88,7 @@ pub(super) fn on_fd_closed(state: &mut ShellState, fd: Fd) {
         .set_indexed(idx, ArrayBase::ZeroBased, SmallBytes::from("-1"))
         .is_ok()
     {
-        let policy = state.policy.clone();
+        let policy = state.options;
         let _ = state.scopes.set_var(sym, val, AssignScope::Global, &policy);
     }
 }
@@ -101,7 +101,7 @@ pub(super) fn map_var_alloc_dup_error<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
     err: VmError,
 ) -> VmError {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return err;
     }
     let VmError::Sys(se) = &err else {
@@ -141,7 +141,7 @@ pub(super) fn report_var_alloc_assign_err<W: OsWorld>(
 ) -> VmError {
     let msg = state.describe_error(err);
     write_diag_stderr(state, world, None, msg.as_bytes());
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         VmError::Runtime(format!("{var_name}: cannot assign fd to variable"))
     } else {
         VmError::Runtime(msg)
@@ -244,7 +244,7 @@ fn write_var_alloc_subscript_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
             ));
         }
     }
-    let policy = ctx.state.policy.clone();
+    let policy = ctx.state.options;
     ctx.state
         .scopes
         .set_var(base_sym, val, AssignScope::Default, &policy)
@@ -333,7 +333,7 @@ pub(crate) fn try_exec_bash_read_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     mut body: osh_hir::StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return Ok(None);
     }
     let simple = loop {

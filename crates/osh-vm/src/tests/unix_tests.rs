@@ -9,7 +9,7 @@ use osh_hir::{
     HirUnit, ListOp, OpenMode, ParamExpand, Redir, RedirFd, RedirId, RedirKind, SimpleCmd, Stmt,
     StmtId, Subscript, WordExpr, WordPart,
 };
-use osh_state::{HotOptions, ShellState, Value};
+use osh_state::{OptId, ShellState, Value};
 use osh_sys::{FsOps, UnixWorld};
 use smallvec::smallvec;
 
@@ -32,7 +32,7 @@ fn unix_external_spawn_path_cache_and_redir_restore() {
 
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_path = state.intern_str("PATH");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(
@@ -105,7 +105,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     let sym_path = state.intern_str("PATH");
     let sym_res = state.intern_str("res");
     let sym_sub = state.intern_str("sub_only");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(
@@ -305,7 +305,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
 fn new_unix_state() -> ShellState {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_path = state.intern_str("PATH");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(
@@ -401,7 +401,7 @@ fn mk_pipe(unit: &mut HirUnit, stages: &[StmtId], pipe_stderr: &[bool], negated:
 fn unix_cmd_subst_pipeline_capture_external_inproc_and_array_subscript() {
     let mut state = new_unix_state();
     let sym_arr = state.intern_str("arr");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(
@@ -645,7 +645,7 @@ fn unix_cmd_subst_pipeline_fallback_parity_and_zero_fd_leak() {
     let p5 = mk_pipe(&mut u5, &[f0, f1], &[false, false], false);
     let fast_res = run_cmd_subst_pipeline(&mut state, &mut u5, p5);
     state.set_zsh_option("xtrace", true).unwrap();
-    assert!(state.hot_opt(HotOptions::XTRACE));
+    assert!(state.options.get(OptId::Xtrace));
     let fork_res = run_cmd_subst_pipeline(&mut state, &mut u5, p5);
     state.set_zsh_option("xtrace", false).unwrap();
     assert_eq!(fast_res, (SmallBytes::from("PARITY"), ExitStatus::SUCCESS));
@@ -664,7 +664,7 @@ fn unix_cmd_subst_pipeline_fallback_parity_and_zero_fd_leak() {
 fn capture_fast_path_executes_without_fork_and_falls_back_on_builtin_stage1() {
     let mut state = osh_state::ShellState::new(osh_core::DialectId::Zsh, false);
     let sym = state.intern_str("PATH");
-    let pol = state.policy.clone();
+    let pol = state.options;
     let val = osh_state::Value::Scalar("/usr/bin:/bin".into());
     state
         .scopes

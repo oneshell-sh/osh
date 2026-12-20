@@ -143,7 +143,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
         val = val.map_strings(|s| zsh_decode_escapes(s.as_bytes(), opts));
     }
     if let Some(prompt) = flags.prompt {
-        if prompt == PromptFlag::Full && ctx.state.prompt_subst {
+        if prompt == PromptFlag::Full && ctx.state.options.prompt_subst() {
             val = eval_zsh_e_flag(ctx, val, true)?;
         }
         val = val
@@ -162,8 +162,8 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
         let opts = ZSplitOpts {
             comments: words.comments,
             newline_as_ws: words.newlines_as_space,
-            csh_junkie_quotes: ctx.state.syntax.csh_junkie_quotes,
-            interactive_comments: ctx.state.syntax.interactive_comments,
+            csh_junkie_quotes: ctx.state.options.get(osh_core::OptId::CshJunkieQuotes),
+            interactive_comments: ctx.state.syntax_view().interactive_comments,
         };
         val = ParamVal::Array(
             val.into_elements()
@@ -274,8 +274,8 @@ fn apply_quote_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     flag_ctx: ZshFlagContext,
     indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
-    let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
-    let rc_quotes = ctx.state.syntax.rc_quotes;
+    let equals_opt = ctx.state.options.get(osh_core::OptId::Equals);
+    let rc_quotes = ctx.state.options.get(osh_core::OptId::RcQuotes);
     Ok(match quote {
         QuoteFlag::Remove if strict => {
             return val.try_map_strings(|s| zsh_unquote_strict(s.as_bytes()));

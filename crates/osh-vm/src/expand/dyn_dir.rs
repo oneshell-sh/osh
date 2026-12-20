@@ -49,7 +49,7 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(Some(dir));
         }
     }
-    if ctx.state.policy.glob_nomatch == NoMatchPolicy::KeepLiteral {
+    if ctx.state.options.glob_nomatch() == NoMatchPolicy::KeepLiteral {
         Ok(None)
     } else {
         Err(VmError::Runtime(format!(
@@ -157,8 +157,8 @@ pub(crate) fn expand_scalar_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     quoted: bool,
 ) -> Result<SmallBytes, VmError> {
     if !quoted
-        && ctx.state.policy.dialect == DialectId::Zsh
-        && ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
+        && ctx.state.options.dialect == DialectId::Zsh
+        && ctx.state.options.get(osh_core::OptId::Equals)
         && let Some(cmd) = bytes.as_bytes().strip_prefix(b"=")
         && !cmd.is_empty()
         && !cmd.contains(&b'/')
@@ -178,7 +178,7 @@ pub(crate) fn allow_post_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     parts: &[WordPart],
     has_brace: bool,
 ) -> bool {
-    if !ctx.state.hot_opt(osh_state::HotOptions::SH_FILE_EXPANSION) {
+    if !ctx.state.options.get(osh_core::OptId::ShFileExpansion) {
         return true;
     }
     !has_brace
@@ -200,8 +200,8 @@ pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         || !first.glob_eligible
         || !first.bytes.as_bytes().starts_with(b"=")
         || !field.iter().all(|s| !s.quoted)
-        || ctx.state.policy.dialect != DialectId::Zsh
-        || !ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
+        || ctx.state.options.dialect != DialectId::Zsh
+        || !ctx.state.options.get(osh_core::OptId::Equals)
     {
         return Ok(());
     }
@@ -236,7 +236,7 @@ pub(crate) fn try_apply_magic_equal_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     field: &mut Vec<Segment>,
 ) {
-    if !ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST) {
+    if !ctx.state.options.get(osh_core::OptId::MagicEqualSubst) {
         return;
     }
     let mut seen_eq = false;
@@ -303,7 +303,7 @@ pub(crate) fn try_apply_bash_assign_arg_tildes<W: OsWorld, B: BuiltinDispatcher<
     ctx: &ExecCtx<'_, W, B>,
     field: &mut Vec<Segment>,
 ) {
-    if ctx.state.policy.dialect != DialectId::Bash || ctx.state.extra_option("posix", false) {
+    if ctx.state.options.dialect != DialectId::Bash || ctx.state.options.posix_mode() {
         return;
     }
     let mut lhs = Vec::new();

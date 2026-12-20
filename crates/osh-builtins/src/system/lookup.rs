@@ -49,8 +49,8 @@ pub(crate) fn builtin_command<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     if use_default_path
-        && state.policy.dialect == DialectId::Bash
-        && state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        && state.options.dialect == DialectId::Bash
+        && state.options.get(osh_core::OptId::Restricted)
     {
         write_builtin_stderr(state, world, "command", "-p: restricted");
         return Ok(ExitStatus::FAILURE);
@@ -58,7 +58,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
 
     let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 
-    if (describe_short || describe_long) && state.policy.dialect != DialectId::Zsh {
+    if (describe_short || describe_long) && state.options.dialect != DialectId::Zsh {
         return describe_commands(rest, describe_long, path_override, state, world);
     }
     if describe_short || describe_long {
@@ -72,9 +72,9 @@ pub(crate) fn builtin_command<W: OsWorld>(
     }
 
     let cmd = rest[0].as_bytes();
-    if (state.policy.dialect != DialectId::Zsh
-        || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
-        && is_builtin_for_world(cmd, state.policy.dialect, world)
+    if (state.options.dialect != DialectId::Zsh
+        || state.options.get(osh_core::OptId::PosixBuiltins))
+        && is_builtin_for_world(cmd, state.options.dialect, world)
     {
         if cmd == b"." || cmd == b"source" {
             return crate::control::run_source_nonfatal(
@@ -87,7 +87,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
         }
         return match dispatch_builtin(cmd, &rest[1..], state, world, host) {
             Err(VmError::Exit(st) | VmError::Aborted(st))
-                if cmd != b"exit" && state.policy.dialect != DialectId::Zsh =>
+                if cmd != b"exit" && state.options.dialect != DialectId::Zsh =>
             {
                 state.last_status = st;
                 Ok(st)
@@ -141,7 +141,7 @@ fn describe_command_v<W: OsWorld>(
         } else {
             format!("{ns}\n")
         }
-    } else if is_builtin_for_world(name, state.policy.dialect, world)
+    } else if is_builtin_for_world(name, state.options.dialect, world)
         && state.modules.is_builtin_enabled(name)
         && crate::zmodload_features::is_catalog_builtin_enabled(state, name)
         && !state.disabled_builtins.contains(name)
@@ -175,7 +175,7 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let args = if state.policy.dialect == DialectId::Bash {
+    let args = if state.options.dialect == DialectId::Bash {
         let mut fp = FlagParser::new(args);
         if let Some((_, c)) = fp.next_flag() {
             return Ok(fp.bad_option(state, world, "builtin", c));
@@ -192,13 +192,13 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     {
         return Ok(ExitStatus::FAILURE);
     }
-    if !is_builtin_for_world(name.as_bytes(), state.policy.dialect, world)
+    if !is_builtin_for_world(name.as_bytes(), state.options.dialect, world)
         || !state.modules.is_builtin_enabled(name.as_bytes())
         || !crate::zmodload_features::is_catalog_builtin_enabled(state, name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
     {
         let s = String::from_utf8_lossy(name.as_bytes());
-        let msg = if state.policy.dialect == DialectId::Bash {
+        let msg = if state.options.dialect == DialectId::Bash {
             format!("{s}: not a shell builtin")
         } else {
             format!("no such builtin: {s}")
@@ -221,7 +221,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
-    if state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+    if state.options.get(osh_core::OptId::Restricted) {
         write_builtin_stderr(
             state,
             world,
@@ -234,8 +234,8 @@ pub(crate) fn builtin_exec<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let cmd = rest[0].as_bytes();
-    if state.policy.dialect == DialectId::Zsh
-        && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+    if state.options.dialect == DialectId::Zsh
+        && !state.options.get(osh_core::OptId::PosixBuiltins)
         && state
             .interner
             .lookup(cmd)
@@ -258,8 +258,8 @@ fn spawn_external_direct<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     if cmd.contains(&b'/')
-        && state.policy.dialect == DialectId::Bash
-        && state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        && state.options.dialect == DialectId::Bash
+        && state.options.get(osh_core::OptId::Restricted)
     {
         let text = format!(
             "{}: restricted: cannot specify `/' in command names",
@@ -275,7 +275,7 @@ fn spawn_external_direct<W: OsWorld>(
     };
     let Some(program) = program else {
         return Ok(
-            LaunchError::unresolved(state.policy.dialect, cmd).report(state, world, cmd, None)
+            LaunchError::unresolved(state.options.dialect, cmd).report(state, world, cmd, None)
         );
     };
     let mut c_argv = Vec::with_capacity(argv.len());
@@ -300,7 +300,7 @@ fn spawn_external_direct<W: OsWorld>(
     let pid = match world.spawn_external(&spec) {
         Ok(pid) => pid,
         Err(error) => {
-            let error = LaunchError::new(state.policy.dialect, world, &spec.program, error);
+            let error = LaunchError::new(state.options.dialect, world, &spec.program, error);
             return Ok(error.report(state, world, cmd, None));
         }
     };
@@ -333,7 +333,7 @@ pub(crate) fn builtin_type<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect != DialectId::Zsh {
+    if state.options.dialect != DialectId::Zsh {
         return builtin_bash_type(args, state, world);
     }
     run_whence(args, true, false, state, world)
@@ -396,7 +396,7 @@ fn run_whence<W: OsWorld>(
         if pattern_mode {
             let pat = compile_pattern_bytes(
                 raw,
-                PatternOpts::of(&state.syntax, state.policy.glob_nocase),
+                PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
             );
             let mut matched = false;
             for (&sym, _) in state.functions.iter() {
@@ -518,7 +518,7 @@ fn run_whence<W: OsWorld>(
                 }
             }
 
-            if is_builtin_for_world(raw, state.policy.dialect, world)
+            if is_builtin_for_world(raw, state.options.dialect, world)
                 && state.modules.is_builtin_enabled(raw)
                 && crate::zmodload_features::is_catalog_builtin_enabled(state, raw)
                 && !state.disabled_builtins.contains(raw)

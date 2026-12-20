@@ -191,7 +191,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
 #[test]
 fn try_always_unwind_and_local_options_and_subshell_isolation() {
     let mut state = ShellState::new(DialectId::Zsh, false);
-    assert!(!state.policy.word_split_default);
+    assert!(!state.options.word_split_default());
 
     let mut unit = HirUnit::new(DialectId::Zsh);
     // fn f() { setopt localoptions shwordsplit; { return 7 } always { echo cleanup } }
@@ -312,7 +312,7 @@ fn try_always_unwind_and_local_options_and_subshell_isolation() {
         Some(Value::Scalar(SmallBytes::from("7")))
     );
     // LOCAL_OPTIONS restored SH_WORD_SPLIT back to false on function exit.
-    assert!(!state.policy.word_split_default);
+    assert!(!state.options.word_split_default());
     // Subshell variable did not leak to parent.
     assert!(state.scopes.get(sym_secret).is_none());
 }
@@ -447,7 +447,7 @@ fn recursive_shell_function_2000_deep_on_default_stack() {
     state.max_call_depth = 2500;
     let sym_n = state.intern_str("n");
     let sym_sum = state.intern_str("sum");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym_n, Value::Integer(2000), AssignScope::Default, &policy)

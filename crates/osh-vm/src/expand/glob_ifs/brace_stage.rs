@@ -75,7 +75,7 @@ pub(crate) fn expand_parts_with_braces<W: OsWorld, B: BuiltinDispatcher<W>>(
         &mut open_dyn_ids,
         &mut atom_frags,
     )?;
-    let bash_mode = ctx.state.policy.dialect == DialectId::Bash;
+    let bash_mode = ctx.state.options.dialect == DialectId::Bash;
     let stage_a_words = combine_atoms(atom_frags);
     let mut out = Vec::with_capacity(stage_a_words.len());
     for word_atoms in stage_a_words {
@@ -120,8 +120,8 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut idx = 0usize;
     while idx < parts.len() {
         let part = &parts[idx];
-        if ctx.state.policy.dialect == DialectId::Bash
-            && !ctx.state.syntax.ignore_braces
+        if ctx.state.options.dialect == DialectId::Bash
+            && !ctx.state.options.get(osh_core::OptId::IgnoreBraces)
             && let WordPart::Param(param) = part
             && !param.braced
             && param.subscript.is_none()
@@ -201,7 +201,7 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
             bytes,
             quoted: false,
         } = part
-            && !ctx.state.syntax.ignore_braces
+            && !ctx.state.options.get(osh_core::OptId::IgnoreBraces)
             && (bytes.as_bytes().contains(&b'{')
                 || (!open_dyn_ids.is_empty() && bytes.as_bytes().contains(&b'}')))
         {
@@ -251,7 +251,7 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
             continue;
         }
         if let WordPart::Brace(brace) = part
-            && !ctx.state.syntax.ignore_braces
+            && !ctx.state.options.get(osh_core::OptId::IgnoreBraces)
         {
             match brace.as_ref() {
                 BraceExpr::Alternation(words) => {

@@ -2,11 +2,10 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
+use osh_core::{ArrayBase, DialectId, NulPolicy, ShellOptions, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::option_snapshot::OptionSnapshot;
 use crate::scope_frame::CachedEnvp;
 pub use crate::scope_frame::ScopeFrame;
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
@@ -148,7 +147,7 @@ pub enum ScopeKind {
         name: Symbol,
         dialect: DialectId,
         positional: Vec<SmallBytes>,
-        saved_options: OptionSnapshot,
+        saved_options: Box<ShellOptions>,
         saved_traps: Option<Box<TrapTable>>,
         saved_trap_fns: Option<Box<SavedTrapFnSnapshot>>,
         saved_func_exit_trap: Option<Box<FuncExitTrap>>,
@@ -184,8 +183,6 @@ pub struct ScopeStack {
     pub(crate) export_epoch: u64,
     pub(crate) cached_envp: Option<CachedEnvp>,
     pub(crate) frame_storage_pool: Vec<RecycledFrameStorage>,
-    /// Mirrors Zsh `ALL_EXPORT` (`set -a` / `setopt allexport`) for O(1) assignment checks.
-    pub allexport: bool,
     /// Sticky guard set once any `VarFlags::PRIVATE` variable is declared so variable lookup
     /// skips active-local-frame scans in 1 predicted branch on scripts without private vars.
     pub has_private_vars: bool,
@@ -231,7 +228,6 @@ impl ScopeStack {
             export_epoch: 0,
             cached_envp: None,
             frame_storage_pool: Vec::new(),
-            allexport: false,
             has_private_vars: false,
             has_sub_namerefs: false,
             optind_sym: None,
@@ -342,7 +338,7 @@ impl ScopeStack {
         }
     }
 
-    /// Assigns `val` to `name` according to `scope` and `policy`.
+    /// Assigns `val` to `name` according to `scope` and `options`.
     ///
     /// Enforces `READONLY`, `INTEGER`, `FLOAT`, `LOWERCASE`/`UPPERCASE`, `UNIQUE`,
     /// `NulPolicy`, and bidirectional `tied_peer` synchronization (`typeset -T`).
@@ -351,7 +347,7 @@ impl ScopeStack {
         name: Symbol,
         val: Value,
         scope: AssignScope,
-        policy: &SemanticsPolicy,
+        options: &ShellOptions,
     ) -> Result<(), StateError> {
         let (target_name, target_frame, existing_slot) = self.locate_assign_target(name, scope)?;
         let existing_meta =
@@ -374,22 +370,29 @@ impl ScopeStack {
         let mut flags = existing_meta.map_or(VarFlags::empty(), |(f, _, _)| f);
         let justify_width = existing_meta.map_or(0, |(_, _, w)| w);
         apply_scope_flags(&mut flags, scope, target_frame);
-        if self.allexport {
+        if options.allexport() {
             flags |= VarFlags::EXPORT;
         }
         // Zsh arrays do not hold numbers.
-        if val.is_array() && policy.dialect == DialectId::Zsh {
+        if val.is_array() && options.strips_num_attr_on_array_assign() {
             flags.remove(VarFlags::INTEGER | VarFlags::FLOAT);
         }
         let is_scalar = !val.is_array() && scope != AssignScope::Array;
         let kept_array = existing_slot
-            .filter(|_| is_scalar && policy.array_base == ArrayBase::ZeroBased)
-            .and_then(|idx| self.take_array_for_scalar(target_frame, idx, policy.dialect));
+            .filter(|_| is_scalar && options.array_base() == ArrayBase::ZeroBased)
+            .and_then(|idx| {
+                self.take_array_for_scalar(
+                    target_frame,
+                    idx,
+                    options.scalar_writes_assoc_zero(),
+                    options.sparse_arrays(),
+                )
+            });
         if is_scalar && kept_array.is_none() {
             flags.remove(VarFlags::ARRAY | VarFlags::ASSOC);
         }
         let tied_peer = existing_meta.and_then(|(_, peer, _)| peer);
-        let mut val = prepare_value(val, scope, flags, policy.nul_in_scalar);
+        let mut val = prepare_value(val, scope, flags, options.nul_in_scalar());
         if let Some(mut array) = kept_array {
             array.set_first(val.to_scalar_bytes(b' '));
             val = array;

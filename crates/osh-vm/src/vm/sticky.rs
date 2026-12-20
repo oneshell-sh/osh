@@ -1,11 +1,7 @@
 //! Zsh sticky emulation (`emulate <mode> [-R] [-o opt] -c`) runtime save/apply/restore.
 
-use std::sync::Arc;
-
-use osh_core::{DialectId, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions};
-use osh_state::{
-    CallSite, EmulationMode, HotOptions, OptionSnapshot, ScopeKind, ShellState, StickyEmulation,
-};
+use osh_core::{DialectId, OptId, ShellOptions, SmallBytes, Symbol};
+use osh_state::{CallSite, ScopeKind, ShellState, StickyEmulation};
 use rustc_hash::FxHashSet;
 
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
@@ -22,7 +18,7 @@ pub(crate) fn push_call_site(state: &mut ShellState, callee: Option<Symbol>) {
 
 fn current_caller_label(state: &ShellState) -> SmallBytes {
     if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {
-        if last_ctx == b"eval" && state.hot_opt(HotOptions::EVAL_LINENO) {
+        if last_ctx == b"eval" && state.options.get(OptId::EvalLineno) {
             return SmallBytes::from("(eval)");
         }
         if last_ctx == b"file"
@@ -50,7 +46,7 @@ fn current_caller_label(state: &ShellState) -> SmallBytes {
 #[derive(Clone, Debug)]
 pub(crate) struct SavedStickyState {
     /// The options and disabled patterns. `None` if the function keeps those it changes.
-    options: Option<(OptionSnapshot, FxHashSet<SmallBytes>)>,
+    options: Option<(ShellOptions, FxHashSet<SmallBytes>)>,
     prev_sticky: Option<Box<StickyEmulation>>,
 }
 
@@ -88,7 +84,7 @@ pub(crate) fn enter_sticky_emulation(
 }
 
 /// Enters sticky emulation if either caller or callee has a sticky profile, otherwise applies
-/// dialect-switching semantics when `func_dialect` differs from `state.policy.dialect`.
+/// dialect-switching semantics when `func_dialect` differs from `state.options.dialect`.
 pub(crate) fn apply_func_emulation(
     state: &mut ShellState,
     func_dialect: DialectId,
@@ -97,13 +93,9 @@ pub(crate) fn apply_func_emulation(
     if callee_sticky.is_some() || state.active_sticky.is_some() {
         return enter_sticky_emulation(state, callee_sticky);
     }
-    if func_dialect != state.policy.dialect {
-        let mut policy = SemanticsPolicy::for_dialect(func_dialect);
-        policy.local_options = true;
-        state.policy = Arc::new(policy);
-        state.syntax = SyntaxOptions::for_dialect(func_dialect, state.interactive);
-        state.emulation = EmulationMode::for_dialect(func_dialect);
-        state.sync_hot_options();
+    if func_dialect != state.options.dialect {
+        state.options = ShellOptions::for_dialect(func_dialect, state.interactive);
+        state.options.set(osh_core::OptId::LocalOptions, true);
         if func_dialect == DialectId::Posix {
             let _ = state.set_zsh_option("posixtraps", true);
             let _ = state.set_zsh_option("posixbuiltins", true);

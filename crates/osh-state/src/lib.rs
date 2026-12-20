@@ -20,13 +20,13 @@
 //! let sym_arr = sh.intern_str("path");
 //! sh.scopes.tie_vars(sym_path, sym_arr, b':', false).unwrap();
 //!
-//! let policy = sh.policy.clone();
+//! let options = sh.options;
 //! sh.scopes
 //!     .set_var(
 //!         sym_path,
 //!         Value::Scalar(SmallBytes::from("/usr/bin:/bin")),
 //!         AssignScope::Default,
-//!         &policy,
+//!         &options,
 //!     )
 //!     .unwrap();
 //!
@@ -51,11 +51,9 @@ mod diag;
 mod emulation;
 pub mod epoch_set;
 mod exec_tables;
-pub mod hot_options;
 mod jobs;
 pub mod module_features;
 pub mod number_format;
-mod option_snapshot;
 mod option_table;
 pub mod private_fd;
 pub mod scope;
@@ -88,12 +86,10 @@ pub use bash_hash::{
     FILENAME_HASH_BUCKETS, hash_string, sort_assoc_pairs_bash, sorted_assoc_entries,
 };
 pub use diag::Message;
-pub use emulation::{EmulationMode, StickyEmulation};
+pub use emulation::StickyEmulation;
 pub use epoch_set::{EpochSet, JitProtectorKey};
-pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
-pub use option_snapshot::OptionSnapshot;
-pub use osh_core::strip_nul_bytes;
+pub use osh_core::{EmulationMode, OptId, OptionBits, ShellOptions, strip_nul_bytes};
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{
     FuncExitTrap, GLOBAL_FRAME_IDX, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack,
@@ -101,8 +97,7 @@ pub use scope::{
 };
 pub use scope_ops::InPlaceOutcome;
 pub use shell_state::{
-    CallSite, CommandSource, DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption,
-    resolve_option,
+    CallSite, CommandSource, DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, resolve_option,
 };
 pub use tables::{
     AliasChangeKind, AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable,

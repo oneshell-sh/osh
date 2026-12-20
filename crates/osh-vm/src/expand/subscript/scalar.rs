@@ -526,7 +526,7 @@ pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_source: Option<&[u8]>,
     expanded: SmallBytes,
 ) -> SmallBytes {
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return expanded;
     }
     let unquoted_tilde = if let Some(src) = raw_source {

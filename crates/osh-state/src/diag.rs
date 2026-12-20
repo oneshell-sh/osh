@@ -1,8 +1,7 @@
 //! The text in front of error messages.
 
-use osh_core::DialectId;
+use osh_core::{DialectId, OptId};
 
-use crate::hot_options::HotOptions;
 use crate::scope::{ScopeKind, StateError};
 use crate::shell_state::ShellState;
 
@@ -72,7 +71,7 @@ impl ShellState {
     /// The wording of `message` in the current dialect.
     #[must_use]
     pub fn message(&self, message: Message<'_>) -> String {
-        message.text(self.policy.dialect)
+        message.text(self.options.dialect)
     }
 
     /// Describes `err` with the names of the variables involved.
@@ -90,7 +89,7 @@ impl ShellState {
     /// The text in front of an error message, as the current dialect writes it.
     #[must_use]
     pub fn diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
-        if self.policy.dialect != DialectId::Zsh {
+        if self.options.dialect != DialectId::Zsh {
             return self.sh_diag_prefix(builtin);
         }
         let ctx = self.zsh_diag_context();
@@ -129,7 +128,7 @@ impl ShellState {
                         _ => None,
                     });
                 }
-                b"eval" if self.hot_opt(HotOptions::EVAL_LINENO) => {
+                b"eval" if self.options.get(OptId::EvalLineno) => {
                     return Some((b"(eval)".as_slice(), self.current_lineno.max(1)));
                 }
                 b"file" => {

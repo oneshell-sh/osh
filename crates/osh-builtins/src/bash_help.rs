@@ -569,7 +569,7 @@ pub(crate) fn builtin_help<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let opts = PatternOpts::of(&state.syntax, false);
+    let opts = PatternOpts::of(&state.syntax_view(), false);
     let mut found_any = false;
     for pat_arg in rest {
         let raw = pat_arg.as_bytes();

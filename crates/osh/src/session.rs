@@ -32,7 +32,7 @@ pub struct ShellSession<W: OsWorld> {
 
 fn init_params<W: OsWorld>(state: &mut ShellState, world: &W) {
     state.init_defaults();
-    if state.policy.dialect != DialectId::Zsh {
+    if state.options.dialect != DialectId::Zsh {
         let program = std::env::current_exe().unwrap_or_default();
         state.init_bash_params(&HostFacts {
             shell: SmallBytes::from_slice(program.as_os_str().as_encoded_bytes()),
@@ -217,7 +217,7 @@ impl<W: OsWorld> ShellSession<W> {
     pub fn eval_command_string(&mut self, source: &[u8]) -> ExitStatus {
         let prev_tail = self.vm.tail_exit_eligible;
         self.vm.tail_exit_eligible = !self.state.interactive && self.state.eval_context.is_empty();
-        let force_comments = self.state.policy.dialect == DialectId::Zsh;
+        let force_comments = self.state.options.dialect == DialectId::Zsh;
         let res = self.host.eval_batch(
             &mut self.state,
             &mut self.world,
@@ -280,7 +280,8 @@ impl<W: OsWorld> ShellSession<W> {
         src.extend_from_slice(trimmed);
         let source_id = self.host.alloc_source_id();
         let mut cursor = osh_parse::SourceCursor::new(source_id, &src);
-        let view = osh_parse::SyntaxView::with_options(&self.state.syntax);
+        let syntax = self.state.syntax_view();
+        let view = osh_parse::SyntaxView::with_options(&syntax);
         let frontend = AnyFrontend::for_dialect(DialectId::Bash);
         let parsed = {
             let interner = std::sync::Arc::make_mut(&mut self.state.interner);
@@ -329,7 +330,8 @@ impl<W: OsWorld> ShellSession<W> {
         let mut first = true;
         let frontend = AnyFrontend::for_dialect(DialectId::Bash);
         loop {
-            let view = osh_parse::SyntaxView::with_options(&self.state.syntax);
+            let syntax = self.state.syntax_view();
+            let view = osh_parse::SyntaxView::with_options(&syntax);
             let parsed = {
                 let interner = std::sync::Arc::make_mut(&mut self.state.interner);
                 <AnyFrontend as osh_parse::DialectFrontend>::parse_next_unit(
@@ -365,7 +367,7 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Reads and executes a script file via [`OsWorld`], honoring Zsh `PATH_SCRIPT`.
     pub fn run_file(&mut self, path: &[u8]) -> ExitStatus {
-        let is_bash = self.state.policy.dialect == DialectId::Bash;
+        let is_bash = self.state.options.dialect == DialectId::Bash;
         if is_bash
             && let Ok(nfb) = osh_core::NulFreeBytes::new(path)
             && self.world.stat(&nfb).is_ok_and(|m| m.is_dir)
@@ -579,7 +581,7 @@ impl<W: OsWorld> ShellSession<W> {
             }
             Err(VmError::Aborted(status)) => {
                 if !self.state.interactive
-                    && !self.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+                    && !self.state.options.get(osh_core::OptId::ContinueOnError)
                 {
                     self.exit_requested = true;
                 }
@@ -597,14 +599,14 @@ impl<W: OsWorld> ShellSession<W> {
                 ExitStatus::SUCCESS
             }
             Err(VmError::SyntaxError(msg)) => {
-                if self.state.policy.dialect == DialectId::Zsh {
+                if self.state.options.dialect == DialectId::Zsh {
                     let mut line = msg.into_bytes();
                     line.push(b'\n');
                     write_stderr_all(&mut self.world, &line);
                 } else {
                     write_session_stderr(&mut self.world, &msg);
                 }
-                let code = if self.state.policy.dialect == DialectId::Zsh {
+                let code = if self.state.options.dialect == DialectId::Zsh {
                     ExitStatus::FAILURE
                 } else {
                     ExitStatus::MISUSE
@@ -615,7 +617,7 @@ impl<W: OsWorld> ShellSession<W> {
             Err(err) => {
                 self.write_runtime_error(&err.to_string());
                 if !self.state.interactive
-                    && !self.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+                    && !self.state.options.get(osh_core::OptId::ContinueOnError)
                 {
                     self.exit_requested = true;
                 }
@@ -626,7 +628,7 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn write_runtime_error(&mut self, msg: &str) {
-        if self.state.policy.dialect != DialectId::Zsh {
+        if self.state.options.dialect != DialectId::Zsh {
             write_session_stderr(&mut self.world, msg);
             return;
         }
@@ -641,7 +643,7 @@ impl<W: OsWorld> ShellSession<W> {
         for frame in self.state.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" | b"file" => return self.state.diag_prefix(None),
-                b"eval" if self.state.hot_opt(osh_state::HotOptions::EVAL_LINENO) => {
+                b"eval" if self.state.options.get(osh_core::OptId::EvalLineno) => {
                     return self.state.diag_prefix(None);
                 }
                 b"toplevel" | b"cmdarg" => {

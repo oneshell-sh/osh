@@ -1,62 +1,14 @@
-use std::sync::Arc;
+use osh_core::{OptId, SmallBytes};
 
-use osh_core::{AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, SmallBytes};
-
-use crate::emulation::EmulationMode;
-use crate::hot_options::HotOptions;
 use crate::option_table::{OPTION_SPECS, find_spec};
 use crate::scope::StateError;
 use crate::shell_state::ShellState;
-
-/// Canonical Zsh option identifiers backed by [`osh_core::SemanticsPolicy`],
-/// [`osh_core::SyntaxOptions`], or [`ShellState::extra_options`].
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub enum ZshOption {
-    ShWordSplit,
-    GlobSubst,
-    NoMatch,
-    NullGlob,
-    GlobDots,
-    GlobStar,
-    CaseGlob,
-    KshArrays,
-    KshGlob,
-    LocalOptions,
-    LocalTraps,
-    Multios,
-    ExtendedGlob,
-    RcQuotes,
-    ShortLoops,
-    InteractiveComments,
-    IgnoreBraces,
-    ErrExit,
-    Unset,
-    PipeFail,
-    Clobber,
-    RcExpandParam,
-    PromptSubst,
-    ShNullCmd,
-    Aliases,
-    ShGlob,
-    PosixAliases,
-    PosixIdentifiers,
-    PosixStrings,
-    AliasFuncDef,
-    IgnoreCloseBraces,
-    CshJunkieLoops,
-    CshJunkieQuotes,
-    ShortRepeat,
-    KshTypeset,
-    Exec,
-    /// Extended Zsh 5.9.2 option stored in [`ShellState::extra_options`].
-    Extended(&'static str),
-}
 
 /// Result of normalizing a Zsh option name with case- and underscore-insensitivity plus
 /// optional single `no` prefix negation.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct ResolvedOption {
-    pub option: ZshOption,
+    pub option: OptId,
     pub negated: bool,
 }
 
@@ -64,8 +16,6 @@ pub struct ResolvedOption {
 /// underscores ignored, and a single optional leading `no` prefix flips polarity.
 #[must_use]
 pub fn resolve_option(name: &str) -> Option<ResolvedOption> {
-    // Zero-allocation normalization into a stack buffer: every canonical Zsh option name is
-    // far shorter than `MAX_OPTION_NAME`, so longer inputs can never resolve.
     const MAX_OPTION_NAME: usize = 48;
     let mut buf = [0u8; MAX_OPTION_NAME];
     let mut len = 0usize;
@@ -177,120 +127,14 @@ pub const fn resolve_short_option(letter: u8, sh_option_letters: bool) -> Option
     }
 }
 
-fn lookup_canonical_option(normalized: &str) -> Option<(ZshOption, bool)> {
+fn lookup_canonical_option(normalized: &str) -> Option<(OptId, bool)> {
     if normalized == "globstar" {
-        return Some((ZshOption::GlobStar, false));
+        return Some((OptId::GlobStar, false));
     }
     find_spec(normalized).map(|spec| (spec.option, spec.negated))
 }
 
-/// The value of the canonical option `name` as long as nothing has set it.
-pub(crate) fn unset_option_value(name: &str, interactive: bool) -> bool {
-    match name {
-        "interactive" | "zle" | "monitor" | "hashdirs" => interactive,
-        _ => find_spec(name).is_some_and(|spec| spec.on.contains(EmulationMode::Zsh)),
-    }
-}
-
-macro_rules! bool_field_opt {
-    ($($var:ident : $kind:ident . $field:ident $(inv=$inv:ident)?),* $(,)?) => {
-        fn try_set_bool_opt(&mut self, opt: ZshOption, eff: bool) -> bool {
-            match opt {
-                $(ZshOption::$var => {
-                    let v = bool_field_opt!(@val eff $(, $inv)?);
-                    bool_field_opt!(@write self, $kind, $field, v);
-                    true
-                })*
-                _ => false,
-            }
-        }
-        fn try_get_bool_opt(&self, opt: ZshOption) -> Option<bool> {
-            Some(match opt {
-                $(ZshOption::$var => bool_field_opt!(@val bool_field_opt!(@read self, $kind, $field) $(, $inv)?),)*
-                _ => return None,
-            })
-        }
-    };
-    (@val $e:expr) => { $e };
-    (@val $e:expr, invert) => { !$e };
-    (@write $self:expr, policy, $f:ident, $v:expr) => { $self.policy_mut().$f = $v; };
-    (@write $self:expr, syntax, $f:ident, $v:expr) => { $self.syntax.$f = $v; };
-    (@write $self:expr, hot, $f:ident, $v:expr) => { $self.hot_opts.set(HotOptions::$f, $v); };
-    (@write $self:expr, state, $f:ident, $v:expr) => { $self.$f = $v; };
-    (@read $self:expr, policy, $f:ident) => { $self.policy.$f };
-    (@read $self:expr, syntax, $f:ident) => { $self.syntax.$f };
-    (@read $self:expr, hot, $f:ident) => { $self.hot_opt(HotOptions::$f) };
-    (@read $self:expr, state, $f:ident) => { $self.$f };
-}
-
 impl ShellState {
-    bool_field_opt! {
-        ShWordSplit: policy.word_split_default,
-        GlobSubst: policy.glob_on_expansion,
-        GlobDots: policy.glob_dot,
-        GlobStar: policy.glob_star,
-        CaseGlob: policy.glob_nocase inv=invert,
-        KshGlob: syntax.ksh_glob,
-        LocalOptions: policy.local_options,
-        LocalTraps: policy.local_traps,
-        Multios: policy.multios,
-        ExtendedGlob: syntax.extended_glob,
-        RcQuotes: syntax.rc_quotes,
-        ShortLoops: syntax.short_loops,
-        IgnoreBraces: syntax.ignore_braces,
-        ErrExit: hot.ERR_EXIT,
-        Unset: policy.nounset inv=invert,
-        PipeFail: hot.PIPE_FAIL,
-        Clobber: hot.CLOBBER,
-        PromptSubst: state.prompt_subst,
-        ShNullCmd: policy.sh_nullcmd,
-        ShGlob: syntax.sh_glob,
-        PosixAliases: syntax.posix_aliases,
-        PosixIdentifiers: syntax.posix_identifiers,
-        PosixStrings: syntax.posix_strings,
-        AliasFuncDef: syntax.alias_func_def,
-        IgnoreCloseBraces: syntax.ignore_close_braces,
-        CshJunkieLoops: syntax.csh_junkie_loops,
-        CshJunkieQuotes: syntax.csh_junkie_quotes,
-        ShortRepeat: syntax.short_repeat,
-        KshTypeset: syntax.ksh_typeset,
-        Exec: state.no_exec inv=invert,
-    }
-
-    /// The value of the canonical option `name`, or `default` if nothing has set it.
-    #[inline]
-    #[must_use]
-    pub fn extra_option(&self, name: &str, default: bool) -> bool {
-        self.explicit_option(name).unwrap_or(default)
-    }
-
-    /// The value that a command gave the canonical option `name`.
-    fn explicit_option(&self, name: &str) -> Option<bool> {
-        if self.explicit_hot_opts.is_empty() && self.extra_options.is_empty() {
-            return None;
-        }
-        match HotOptions::from_canonical(name) {
-            Some(bit) => self
-                .explicit_hot_opts
-                .contains(bit)
-                .then(|| self.hot_opt(bit)),
-            None => self.extra_options.get(name.as_bytes()).copied(),
-        }
-    }
-
-    /// Sets the canonical option `name`, which an emulation change then leaves alone.
-    pub(crate) fn set_extra_option(&mut self, name: &str, on: bool) {
-        match HotOptions::from_canonical(name) {
-            Some(bit) => {
-                self.hot_opts.set(bit, on);
-                self.explicit_hot_opts.insert(bit);
-            }
-            None => {
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);
-            }
-        }
-    }
-
     /// Resolves a Zsh option name via [`resolve_option`].
     #[inline]
     #[must_use]
@@ -337,115 +181,39 @@ impl ShellState {
         self.set_option(resolved.option, on != resolved.negated)
     }
 
-    /// Enables or disables `option`.
+    /// Enables or disables `option` directly on [`ShellState::options`].
     ///
     /// # Errors
     ///
     /// Returns [`StateError::FixedOption`] if `option` cannot take this value now.
-    pub fn set_option(&mut self, option: ZshOption, eff: bool) -> Result<(), StateError> {
-        if self.try_set_bool_opt(option, eff) {
-            return Ok(());
-        }
+    pub fn set_option(&mut self, option: OptId, eff: bool) -> Result<(), StateError> {
         match option {
-            ZshOption::NoMatch => {
-                self.set_extra_option("nomatch", eff);
-                if self.policy.glob_nomatch != NoMatchPolicy::NullGlob {
-                    self.policy_mut().glob_nomatch = if eff {
-                        NoMatchPolicy::Error
-                    } else {
-                        NoMatchPolicy::KeepLiteral
-                    };
-                }
+            OptId::Interactive => {
+                self.interactive = eff;
+                self.options.set_explicit(OptId::Interactive, eff);
             }
-            ZshOption::NullGlob => {
-                let nomatch = self.hot_opt(HotOptions::NO_MATCH);
-                self.policy_mut().glob_nomatch = if eff {
-                    NoMatchPolicy::NullGlob
-                } else if nomatch {
-                    NoMatchPolicy::Error
-                } else {
-                    NoMatchPolicy::KeepLiteral
-                };
-            }
-            ZshOption::InteractiveComments => {
-                // Zsh always reads comments in scripts, whatever the option says.
-                let is_zsh = self.policy.dialect == DialectId::Zsh;
-                if is_zsh {
-                    self.set_extra_option("interactivecomments", eff);
-                }
-                self.syntax.interactive_comments = eff || (is_zsh && !self.interactive);
-            }
-            ZshOption::KshArrays => {
-                self.policy_mut().array_base = if eff {
-                    ArrayBase::ZeroBased
-                } else {
-                    ArrayBase::OneBased
-                };
-            }
-            ZshOption::RcExpandParam => {
-                self.policy_mut().concat_mode = if eff {
-                    ConcatMode::Cartesian
-                } else {
-                    ConcatMode::Splice
-                };
-            }
-            ZshOption::Aliases => {
-                self.syntax.alias_mode = if eff {
-                    match self.syntax.dialect {
-                        DialectId::Zsh => AliasMode::GlobalAndSuffix,
-                        DialectId::Posix | DialectId::Bash => AliasMode::CommandPosition,
-                    }
-                } else {
-                    AliasMode::Disabled
-                };
-            }
-            ZshOption::Extended("interactive") => self.interactive = eff,
-            ZshOption::Extended("allexport") => {
-                self.scopes.allexport = eff;
-                self.set_extra_option("allexport", eff);
-            }
-            ZshOption::Extended("restricted") => {
-                if !eff && self.hot_opt(HotOptions::RESTRICTED) {
+            OptId::Restricted => {
+                if !eff && self.options.get(OptId::Restricted) {
                     return Err(StateError::FixedOption { name: "restricted" });
                 }
-                self.set_extra_option("restricted", eff);
+                self.options.set_explicit(OptId::Restricted, eff);
             }
-            ZshOption::Extended("monitor") => {
+            OptId::Monitor => {
                 if eff && !self.interactive && !self.has_tty.unwrap_or(false) {
                     return Err(StateError::FixedOption { name: "monitor" });
                 }
-                self.set_extra_option("monitor", eff);
+                self.options.set_explicit(OptId::Monitor, eff);
             }
-            ZshOption::Extended(key) => self.set_extra_option(key, eff),
-            _ => unreachable!("handled by try_set_bool_opt"),
+            _ => self.options.set_explicit(option, eff),
         }
         Ok(())
     }
 
-    pub(crate) fn read_option(&self, option: ZshOption) -> bool {
-        if let Some(v) = self.try_get_bool_opt(option) {
-            return v;
-        }
+    #[inline(always)]
+    pub(crate) fn read_option(&self, option: OptId) -> bool {
         match option {
-            ZshOption::NoMatch => self.extra_option(
-                "nomatch",
-                self.policy.glob_nomatch != NoMatchPolicy::KeepLiteral,
-            ),
-            ZshOption::NullGlob => self.policy.glob_nomatch == NoMatchPolicy::NullGlob,
-            ZshOption::InteractiveComments if self.policy.dialect == DialectId::Zsh => {
-                self.extra_option("interactivecomments", false)
-            }
-            ZshOption::InteractiveComments => self.syntax.interactive_comments,
-            ZshOption::KshArrays => self.policy.array_base == ArrayBase::ZeroBased,
-            ZshOption::RcExpandParam => {
-                matches!(self.policy.concat_mode, ConcatMode::Cartesian)
-            }
-            ZshOption::Aliases => self.syntax.alias_mode != AliasMode::Disabled,
-            ZshOption::Extended("interactive") => self.interactive,
-            ZshOption::Extended(key) => self
-                .explicit_option(key)
-                .unwrap_or_else(|| unset_option_value(key, self.interactive)),
-            _ => unreachable!("handled by try_get_bool_opt"),
+            OptId::Interactive => self.interactive,
+            _ => self.options.get(option),
         }
     }
 }

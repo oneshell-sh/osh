@@ -72,12 +72,12 @@ pub(crate) fn eval_array_init_fresh<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(Value::AssocArray(Arc::new(map)))
     } else {
         let delta = eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?;
-        if ctx.state.policy.dialect == DialectId::Bash {
+        if ctx.state.options.dialect == DialectId::Bash {
             let mut map = BTreeMap::new();
             apply_sparse_delta(&mut map, delta, attr, false).map_err(VmError::Runtime)?;
             return Ok(Value::SparseArray(Box::new(map)));
         }
-        let base = ctx.state.policy.array_base;
+        let base = ctx.state.options.array_base();
         let elems = match delta {
             IndexedInitDelta::Values(v) => v,
             IndexedInitDelta::Ops(ops) => {
@@ -152,7 +152,7 @@ pub(crate) fn eval_assoc_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(delta);
     }
     match &delta {
-        AssocInitDelta::Pairs(flat) if ctx.state.policy.dialect == DialectId::Zsh => {
+        AssocInitDelta::Pairs(flat) if ctx.state.options.dialect == DialectId::Zsh => {
             let elements = flat.iter().map(|text| Element::plain(text.as_bytes()));
             xtrace::record_array(ctx, elements);
         }
@@ -201,7 +201,7 @@ fn expand_assoc_items<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Ok(AssocInitDelta::Keyed(ops));
     }
-    if ctx.state.policy.dialect == DialectId::Bash {
+    if ctx.state.options.dialect == DialectId::Bash {
         let mut raw = Vec::with_capacity(items.len());
         for item in items {
             if let ArrayInitItem::Value(w) = item {
@@ -334,7 +334,7 @@ fn expand_indexed_items<W: OsWorld, B: BuiltinDispatcher<W>>(
             ArrayInitItem::Keyed { key, value, append } => {
                 let k_str = expand_word_scalar(ctx, unit, *key)?;
                 let val = expand_word_scalar(ctx, unit, *value)?;
-                if ctx.state.policy.dialect == DialectId::Bash {
+                if ctx.state.options.dialect == DialectId::Bash {
                     if k_str.is_empty() {
                         return Err(VmError::Runtime(format!(
                             "[]={}: bad array subscript",
@@ -359,7 +359,7 @@ fn expand_indexed_items<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                 }
                 let idx = coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0)?.to_int();
-                if !ctx.state.policy.sparse_arrays {
+                if !ctx.state.options.sparse_arrays() {
                     check_dense_subscript(idx)?;
                 }
                 ops.push(IndexedInitOp::Keyed {

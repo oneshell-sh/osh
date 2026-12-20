@@ -36,7 +36,8 @@ pub(super) fn list_functions<W: OsWorld>(
         }
         all_names.sort_unstable();
         if pattern_mode && !names.is_empty() {
-            let pat_opts = osh_pattern::PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+            let pat_opts =
+                osh_pattern::PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
             for pat_arg in names {
                 let pat = osh_pattern::compile_pattern_bytes(pat_arg.as_bytes(), pat_opts);
                 for &n in &all_names {

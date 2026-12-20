@@ -232,7 +232,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
 
     let reply_sym = state.intern_str("reply");
     let saved_reply = state.scopes.get(reply_sym).and_then(|s| s.value.clone());
-    let policy = state.policy.clone();
+    let policy = state.options;
     let _ = state.scopes.set_var(
         reply_sym,
         Value::DenseArray(Vec::new()),
@@ -240,7 +240,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
         &policy,
     );
 
-    let dialect = state.policy.dialect;
+    let dialect = state.options.dialect;
     let status = host.eval_bytes(state, world, dialect, &code)?;
     let evaluated = state
         .scopes
@@ -249,7 +249,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
         .map(Value::as_slice_elements)
         .unwrap_or_default();
 
-    let restore_policy = state.policy.clone();
+    let restore_policy = state.options;
     match saved_reply {
         Some(prev) => {
             let _ = state
@@ -277,7 +277,7 @@ enum LookupMode {
 
 fn set_zstyle_var(state: &mut ShellState, param: &[u8], val: Value) -> Result<(), VmError> {
     let sym = state.intern(param);
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym, val, AssignScope::Default, &policy)?;

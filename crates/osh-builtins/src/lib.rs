@@ -420,10 +420,10 @@ mod tests {
             .unwrap(),
             ExitStatus::SUCCESS
         );
-        assert!(state.policy.word_split_default);
-        assert!(state.policy.local_options);
+        assert!(state.options.word_split_default());
+        assert!(state.options.local_options());
         state.pop_function_frame();
-        assert!(!state.policy.word_split_default);
+        assert!(!state.options.word_split_default());
 
         // `emulate sh -c 'code'` forwards to host and restores options.
         assert_eq!(
@@ -441,7 +441,7 @@ mod tests {
             host.evals.last().map(Vec::as_slice),
             Some(b"echo ok".as_slice())
         );
-        assert!(!state.policy.word_split_default);
+        assert!(!state.options.word_split_default());
     }
 
     #[test]

@@ -465,7 +465,7 @@ fn commit_results<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<(), VmError> {
-    let policy = state.policy.clone();
+    let policy = state.options;
 
     if !flags.keep_defaults {
         let mut to_clear: Vec<SmallBytes> = Vec::new();

@@ -161,8 +161,8 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut expanded_ops = Vec::with_capacity(cmd.operands.len());
     let is_traced = xtrace::is_xtrace_active(ctx.state);
     let mut traced = Vec::new();
-    let decl_glob_mode = if ctx.state.policy.dialect == osh_core::DialectId::Bash
-        || !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+    let decl_glob_mode = if ctx.state.options.dialect == osh_core::DialectId::Bash
+        || !ctx.state.options.get(osh_core::OptId::GlobAssign)
     {
         GlobMode::SuppressOnAssign
     } else {
@@ -203,7 +203,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                     // Bash `W_COMPASSIGN`: compound array operands assign during word expansion
                     // (without applying `-r` yet) so later operands observe the array value
                     // while ordinary scalar `x=new` operands still wait for builtin dispatch.
-                    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+                    if ctx.state.options.dialect == osh_core::DialectId::Bash
                         && let Some(finalize_on_err) = crate::vm::diag::precheck_bash_compound_decl(
                             ctx.state,
                             ctx.world,
@@ -284,7 +284,7 @@ fn trace_array<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Vec<u8> {
     let operator = if append { b"+=".as_slice() } else { b"=" };
     let text = [name.as_bytes(), operator, rhs].concat();
-    if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+    if ctx.state.options.dialect == osh_core::DialectId::Zsh {
         return text;
     }
     xtrace::emit_line(ctx.state, ctx.world, ctx.host, &text);
@@ -446,13 +446,13 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     scope: AssignScope,
 ) -> Result<ExitStatus, VmError> {
     let flags = lookup_target_slot(ctx.state, sym, scope).map_or(VarFlags::empty(), |s| s.flags);
-    let attr = StoreAttr::of_elements(flags, ctx.state.policy.dialect);
+    let attr = StoreAttr::of_elements(flags, ctx.state.options.dialect);
     let payload = match payload {
         ExpandedArray::Assoc(delta) => ExpandedArray::Assoc(delta.convert(ctx, attr)?),
         ExpandedArray::Indexed(delta) => ExpandedArray::Indexed(delta.convert(ctx, attr)?),
     };
     let existing = || lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref());
-    let is_bash = ctx.state.policy.dialect == osh_core::DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == osh_core::DialectId::Bash;
     let built = match payload {
         ExpandedArray::Assoc(delta) => {
             let mut map = match existing() {
@@ -471,8 +471,8 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 Vec::new()
             };
-            let ksh_zero = ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT);
-            apply_dense_decl(name, elems, delta, ctx.state.policy.array_base, ksh_zero)
+            let ksh_zero = ctx.state.options.get(osh_core::OptId::KshZeroSubscript);
+            apply_dense_decl(name, elems, delta, ctx.state.options.array_base(), ksh_zero)
         }
     };
     let val = match built {
@@ -485,7 +485,7 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     ctx.state
         .scopes
-        .set_var(sym, val, scope, &ctx.state.policy)
+        .set_var(sym, val, scope, &ctx.state.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if matches!(name.as_bytes(), b"PATH" | b"path") {
         ctx.state.path_cache.clear();
@@ -577,7 +577,7 @@ fn apply_dense_decl(
 fn array_target_scope(state: &ShellState, cmd_name: &[u8], is_global: bool) -> AssignScope {
     if is_global {
         // Zsh `-g` resolves to the innermost visible parameter; Bash `-g` to the global frame.
-        match state.policy.dialect {
+        match state.options.dialect {
             osh_core::DialectId::Bash => AssignScope::Global,
             _ => AssignScope::Default,
         }

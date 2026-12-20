@@ -63,9 +63,9 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
 ) -> Option<ExitStatus> {
     let (tval, tflags) = own_tempenv_binding(sym, state)?;
     let is_global_explicit =
-        opts.global_flag == Some(true) && state.policy.dialect == DialectId::Bash;
-    let is_posix_special = (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-        || state.extra_option("posix", false))
+        opts.global_flag == Some(true) && state.options.dialect == DialectId::Bash;
+    let is_posix_special = (state.options.get(osh_core::OptId::PosixBuiltins)
+        || state.options.get(osh_core::OptId::BashPosix))
         && matches!(cmd_name, "export" | "readonly");
     let lf = local_frame_idx(state);
     let target_fi = if is_global_explicit {
@@ -118,7 +118,7 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .or(tval)
         .or_else(|| existing_slot.as_ref().and_then(|s| s.value.clone()));
     if let Some(ref mut v) = new_val {
-        super::slot_ops::convert_stored(v, new_flags, state.policy.dialect);
+        super::slot_ops::convert_stored(v, new_flags, state.options.dialect);
     }
     if is_posix_special {
         for i in (GLOBAL_FRAME_IDX + 1..=lf).rev() {

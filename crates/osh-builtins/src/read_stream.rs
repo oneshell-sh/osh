@@ -7,7 +7,7 @@ use osh_sys::{CtypeLocale, MbStep, OsWorld, SysError};
 use crate::util::get_var_scalar;
 
 pub(crate) fn ctype_locale(state: &ShellState) -> CtypeLocale {
-    if !state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
+    if !state.options.get(osh_core::OptId::Multibyte) {
         return CtypeLocale::single_byte();
     }
     if state.is_utf8_locale() {

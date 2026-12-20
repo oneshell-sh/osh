@@ -202,7 +202,7 @@ fn compile_ignore_pat(pat: &[u8], pat_opts: PatternOpts, multibyte: bool) -> Pat
 }
 
 pub(super) fn has_glob_meta_field(state: &ShellState, field: &[Segment]) -> bool {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return has_glob_meta(state, &field_pattern(field));
     }
     let mut pat = Vec::new();
@@ -218,7 +218,7 @@ pub(super) fn has_glob_meta_field(state: &ShellState, field: &[Segment]) -> bool
             eligible.resize(pat.len(), false);
         }
     }
-    let ksh_glob = state.syntax.ksh_glob;
+    let ksh_glob = state.options.get(osh_core::OptId::KshGlob);
     let mut i = 0usize;
     while i < pat.len() {
         if !eligible[i] {

@@ -2,7 +2,7 @@
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::zsh_options::resolve_short_option;
-use osh_state::{EmulationMode, ShellState, StateError, StickyEmulation, ZshOption};
+use osh_state::{EmulationMode, OptId, ShellState, StateError, StickyEmulation};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -12,7 +12,7 @@ use crate::util::{write_all_fd, write_builtin_stderr};
 struct OptionArg {
     /// How error messages name it.
     shown: String,
-    option: ZshOption,
+    option: OptId,
     on: bool,
 }
 
@@ -128,7 +128,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     let request = match parse(args, state) {
         Ok(Some(request)) => request,
         Ok(None) => {
-            let line = format!("{}\n", state.emulation.name());
+            let line = format!("{}\n", state.options.emulation.name());
             write_all_fd(world, Fd::STDOUT, line.as_bytes())?;
             return Ok(ExitStatus::SUCCESS);
         }
@@ -158,7 +158,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     let options: Vec<_> = request.options.iter().map(|o| (o.option, o.on)).collect();
     let sticky = StickyEmulation::new(request.mode, request.reset_all, &options);
     let saved_sticky = state.active_sticky.replace(Box::new(sticky));
-    let res = host.eval_bytes(state, world, state.policy.dialect, code);
+    let res = host.eval_bytes(state, world, state.options.dialect, code);
     state.active_sticky = saved_sticky;
     state.restore_options(saved_options);
     state.disabled_patterns.replace_from(&saved_patterns);

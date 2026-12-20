@@ -21,7 +21,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
     let mut running_only = false;
     let mut stopped_only = false;
     let mut changed_only = false;
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
@@ -61,7 +61,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
 
     let mut out = Vec::new();
     let mut shown_done = Vec::new();
-    let silent_done = !is_bash && !state.interactive && state.extra_option("notify", true);
+    let silent_done = !is_bash && !state.interactive && state.options.get(osh_core::OptId::Notify);
     for (&id, entry) in state.jobs.iter() {
         if let Some(ref wanted) = filter_ids
             && !wanted.contains(&id)
@@ -83,7 +83,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
                 continue;
             }
         }
-        if pids_only && state.policy.dialect != DialectId::Zsh {
+        if pids_only && state.options.dialect != DialectId::Zsh {
             out.extend_from_slice(format!("{}\n", entry.pgid.0).as_bytes());
             continue;
         }
@@ -186,7 +186,7 @@ pub(super) fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W)
                 .get(id)
                 .is_some_and(|e| matches!(e.state, JobState::Stopped(_)));
             state.jobs.update_state(id, JobState::Stopped(sig));
-            if !was_stopped && state.policy.dialect == DialectId::Bash {
+            if !was_stopped && state.options.dialect == DialectId::Bash {
                 state.jobs.promote_to_current(id);
             }
         } else if !any_live
@@ -247,7 +247,7 @@ fn is_active_job(state: &ShellState, id: JobId) -> bool {
 }
 
 fn resolve_wait_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
-    if state.interactive || state.policy.dialect == DialectId::Bash {
+    if state.interactive || state.options.dialect == DialectId::Bash {
         return resolve_jobs_spec(state, raw);
     }
     let s = String::from_utf8_lossy(raw);
@@ -314,7 +314,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     let mut wait_any = false;
     let mut force_term = false;
     let mut pid_var: Option<SmallBytes> = None;
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let args: &[SmallBytes] = if is_bash {
         let mut fp = FlagParser::new(args);
         while let Some((_, c)) = fp.next_flag() {
@@ -406,7 +406,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let posix_builtins = state.extra_option("posixbuiltins", false);
+    let posix_builtins = state.options.get(osh_core::OptId::PosixBuiltins);
     let mut last_status = ExitStatus::SUCCESS;
     let mut last_waited_pid: Option<Pid> = None;
     for arg in args {
@@ -523,7 +523,7 @@ pub(super) fn finish_wait_chld<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
-    if state.policy.dialect == osh_core::DialectId::Zsh || completed == 0 {
+    if state.options.dialect == osh_core::DialectId::Zsh || completed == 0 {
         return Ok(());
     }
     let _ = poll_wait_interrupt(state, world, host, &mut chld_fired)?;

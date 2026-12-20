@@ -48,7 +48,7 @@ pub(super) fn try_assign_uninit_bash_nameref<W: OsWorld, B: BuiltinDispatcher<W>
     sym: Symbol,
     scope: AssignScope,
 ) -> Result<Option<AssignOutcome>, VmError> {
-    if ctx.state.policy.dialect != DialectId::Bash || scope == AssignScope::EnvPrefix {
+    if ctx.state.options.dialect != DialectId::Bash || scope == AssignScope::EnvPrefix {
         return Ok(None);
     }
     let Some((nr_fi, _, target, None, nr_flags)) = ctx.state.scopes.lookup_nameref_cell(sym) else {
@@ -178,7 +178,7 @@ pub(super) fn handle_bash_nameref_cycle_assign<W: OsWorld, B: BuiltinDispatcher<
     }
     ctx.state
         .scopes
-        .set_var(sym, val, AssignScope::Global, &ctx.state.policy)
+        .set_var(sym, val, AssignScope::Global, &ctx.state.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(AssignOutcome::Ok)
 }
@@ -193,7 +193,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
     sub_bytes: &[u8],
     scope: AssignScope,
 ) -> Result<AssignOutcome, VmError> {
-    if ctx.state.policy.dialect == DialectId::Bash && matches!(assign.rhs, AssignRhs::Array(_)) {
+    if ctx.state.options.dialect == DialectId::Bash && matches!(assign.rhs, AssignRhs::Array(_)) {
         let tname = crate::vm::assign::resolve_var_name_lossy(ctx, target);
         let msg = format!(
             "`{tname}[{}]': not a valid identifier",
@@ -202,7 +202,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         return Ok(AssignOutcome::AbortCommand);
     }
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && lhs_sym == target
         && let Some((_, _, nr_target, Some(_), _)) = ctx.state.scopes.lookup_nameref_cell(lhs_sym)
         && nr_target == lhs_sym
@@ -215,7 +215,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         return Ok(AssignOutcome::AbortCommand);
     }
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && let Some((nr_fi, _, nr_target, _, nr_flags)) =
             ctx.state.scopes.lookup_nameref_cell(target)
     {
@@ -253,7 +253,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
             SubscriptRhs::Array(parts).into_scalar()
         }
     };
-    let strip_nuls = ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent;
+    let strip_nuls = ctx.state.options.nul_in_scalar() == NulPolicy::StripSilent;
     let is_assoc = ctx.state.scopes.try_get(target)?.is_some_and(|s| {
         matches!(s.value, Some(Value::AssocArray(_)))
             || s.flags.contains(osh_state::VarFlags::ASSOC)
@@ -281,7 +281,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
                 target,
                 Value::AssocArray(Arc::new(map)),
                 scope,
-                &ctx.state.policy,
+                &ctx.state.options,
             )
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         return Ok(AssignOutcome::Ok);
@@ -292,7 +292,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         append: assign.append,
     };
     let expanded;
-    let eff_sub = if ctx.state.policy.dialect == DialectId::Bash
+    let eff_sub = if ctx.state.options.dialect == DialectId::Bash
         && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
         && (sub_bytes.contains(&b'$') || sub_bytes.contains(&b'`'))
     {
@@ -339,7 +339,7 @@ pub(super) fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(bad_subscript(ctx));
     }
     let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
-    let val = if ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent {
+    let val = if ctx.state.options.nul_in_scalar() == NulPolicy::StripSilent {
         strip_nul_bytes(val)
     } else {
         val
@@ -377,7 +377,7 @@ pub(super) fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     let outcome = ctx
         .state
         .scopes
-        .mutate_var_in_place(var, scope, &ctx.state.policy, |cur| match cur {
+        .mutate_var_in_place(var, scope, ctx.state.options.allexport(), |cur| match cur {
             Value::SparseArray(map) => {
                 insert(map);
                 true
@@ -406,7 +406,7 @@ pub(super) fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             var,
             Value::SparseArray(Box::new(map)),
             scope,
-            &ctx.state.policy,
+            &ctx.state.options,
         )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(())

@@ -34,8 +34,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if cmd.args.is_empty()
         && cmd.assigns.is_empty()
         && !cmd.redirs.is_empty()
-        && ctx.state.policy.dialect == DialectId::Zsh
-        && !ctx.state.policy.sh_nullcmd
+        && ctx.state.options.dialect == DialectId::Zsh
+        && !ctx.state.options.sh_nullcmd()
     {
         return super::nullcmd::try_exec_nullcmd(ctx, unit, &cmd.redirs);
     }
@@ -127,11 +127,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     };
 
-    if ctx.state.policy.dialect != DialectId::Zsh {
+    if ctx.state.options.dialect != DialectId::Zsh {
         crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
     }
 
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let (mut clear_env, mut login_dash, mut argv0_override) = (false, false, None);
     let mut idx = exec_pos + 1;
     while let Some(arg) = argv.get(idx).map(SmallBytes::as_bytes) {
@@ -210,12 +210,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             )?;
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
             ctx.state.last_status = ExitStatus::FAILURE;
-            if (ctx.state.policy.dialect == DialectId::Posix
-                || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-                || (ctx.state.policy.dialect == DialectId::Bash
-                    && ctx.state.extra_option("posix", false)))
+            if ctx.state.options.posix_builtins()
                 && !ctx.state.interactive
-                && !ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+                && !ctx.state.options.get(osh_core::OptId::ContinueOnError)
             {
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
@@ -226,7 +223,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
-            let assign_res = if ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS) {
+            let assign_res = if ctx.state.options.get(osh_core::OptId::PosixBuiltins) {
                 apply_assignments(ctx, unit, &cmd.assigns, false)
             } else {
                 ctx.state
@@ -252,7 +249,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     saved.extend_proc_subs(psubs);
 
-    if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+    if ctx.state.options.get(osh_core::OptId::Restricted) {
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let msg = if is_bash {
@@ -268,8 +265,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let is_zsh_fn = !clear_env
         && !login_dash
         && argv0_override.is_none()
-        && ctx.state.policy.dialect == DialectId::Zsh
-        && !ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+        && ctx.state.options.dialect == DialectId::Zsh
+        && !ctx.state.options.get(osh_core::OptId::PosixBuiltins)
         && ctx
             .state
             .interner
@@ -327,7 +324,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(program) = program else {
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
-        let error = LaunchError::unresolved(ctx.state.policy.dialect, command);
+        let error = LaunchError::unresolved(ctx.state.options.dialect, command);
         let status = error.report(ctx.state, ctx.world, command, Some("exec"));
         ctx.state.last_status = status;
         return if execfail {
@@ -377,7 +374,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(pid) => wait_for_exit_status(ctx.world, pid),
         Err(error) => {
             exec_spawn_failed = true;
-            let le = LaunchError::new(ctx.state.policy.dialect, ctx.world, &spec.program, error);
+            let le = LaunchError::new(ctx.state.options.dialect, ctx.world, &spec.program, error);
             let builtin = if is_bash && command.contains(&b'/') {
                 None
             } else {

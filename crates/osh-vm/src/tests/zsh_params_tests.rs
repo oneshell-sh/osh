@@ -82,7 +82,7 @@ fn lazy_scalars_and_virtual_tables() {
         .set_suffix(sym_s, SmallBytes::from("nvim"));
 
     state.modules.load(SmallBytes::from("zsh/datetime"));
-    let policy = state.policy.clone();
+    let policy = state.options;
     let sym_path_upper = state.intern_str("PATH");
     state
         .scopes
@@ -208,7 +208,7 @@ fn subscript_pattern_flags_filtering_and_word_count() {
     let sym_arr = state.intern_str("arr");
     let sym_words = state.intern_str("words_str");
     let sym_pats = state.intern_str("pats");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(
@@ -369,7 +369,7 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
     let sym_opt = state.intern_str("options");
     let sym_par = state.intern_str("parameters");
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     let mut assoc = rustc_hash::FxHashMap::default();
     assoc.insert(SmallBytes::from("a*b"), SmallBytes::from("star"));
     assoc.insert(SmallBytes::from("(hello)"), SmallBytes::from("paren"));
@@ -576,7 +576,7 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
     let mut builtins = TestBuiltins;
     let mut host = NoopEvalHost;
     let mut vm = ShellVm::new(None);
-    let pol = state.policy.clone();
+    let pol = state.options;
 
     let sym_w = state.intern_str("W");
     state

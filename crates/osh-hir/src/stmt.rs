@@ -628,8 +628,6 @@ pub enum BlockScopeKind {
     /// Shares the enclosing variable scope (`{ ...; }`).
     #[default]
     Shared,
-    /// Introduces a lexical scope.
-    Lexical,
 }
 
 /// Operator joining two statements in a list.

@@ -488,7 +488,7 @@ impl crate::vm::ShellVm {
         }
         for (_, pid) in items {
             let status = crate::vm::pipeline::wait_for_exit_status(world, pid);
-            if state.policy.dialect == osh_core::DialectId::Bash {
+            if state.options.dialect == osh_core::DialectId::Bash {
                 state.jobs.record_procsub_status(pid, status);
             }
         }

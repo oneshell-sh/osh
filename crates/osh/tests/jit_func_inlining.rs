@@ -24,7 +24,8 @@ impl EvalHost<MockWorld> for TestEvalHost {
         dialect: DialectId,
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
-        let view = SyntaxView::with_options(&state.syntax);
+        let syntax = state.syntax_view();
+        let view = SyntaxView::with_options(&syntax);
         let units = parse_zsh_all(
             source,
             SourceId(0),
@@ -74,7 +75,8 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
     vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut builtins = BuiltinRegistry::new();
     let mut host = TestEvalHost;
-    let view = SyntaxView::with_options(&state.syntax);
+    let syntax = state.syntax_view();
+    let view = SyntaxView::with_options(&syntax);
     let units = parse_zsh_all(
         script.as_bytes(),
         SourceId(0),

@@ -17,20 +17,22 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.extra_option("restricted", false) || state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+    if state.options.get(osh_core::OptId::Restricted)
+        || state.options.get(osh_core::OptId::Restricted)
+    {
         write_builtin_stderr(state, world, "pushd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         return bash_pushd(args, state, world, host);
     }
     let cur = logical_cwd(state, world);
     let cd_opts = CdOpts {
-        physical: state.extra_option("chaselinks", false),
+        physical: state.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
     if args.is_empty() {
-        if state.extra_option("pushdtohome", false) {
+        if state.options.get(osh_core::OptId::PushdToHome) {
             let Some(home) = get_var_scalar(state, b"HOME").filter(|h| !h.is_empty()) else {
                 write_builtin_stderr(state, world, "pushd", "HOME not set");
                 return Ok(ExitStatus::FAILURE);
@@ -61,7 +63,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             write_builtin_stderr(state, world, "pushd", "no such entry in dir stack");
             return Ok(ExitStatus::FAILURE);
         }
-        let from_left = is_plus ^ state.extra_option("pushdminus", false);
+        let from_left = is_plus ^ state.options.get(osh_core::OptId::PushdMinus);
         let pos = if from_left { n } else { stack.len() - 1 - n };
         stack.rotate_left(pos);
         let target = stack[0].clone();
@@ -118,7 +120,7 @@ fn bash_pushd<W: OsWorld>(
 
     let cur = logical_cwd(state, world);
     let cd_opts = CdOpts {
-        physical: state.extra_option("chaselinks", false),
+        physical: state.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
 
@@ -194,7 +196,7 @@ pub(crate) fn builtin_popd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         return bash_popd(args, state, world, host);
     }
     let Some(prev) = state.dir_stack.pop() else {
@@ -202,7 +204,7 @@ pub(crate) fn builtin_popd<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let cd_opts = CdOpts {
-        physical: state.extra_option("chaselinks", false),
+        physical: state.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
     change_directory_as("popd", &prev, cd_opts, state, world, host)
@@ -268,7 +270,7 @@ fn bash_popd<W: OsWorld>(
         };
         if !no_chdir {
             let cd_opts = CdOpts {
-                physical: state.extra_option("chaselinks", false),
+                physical: state.options.get(osh_core::OptId::ChaseLinks),
                 ..CdOpts::default()
             };
             let status = change_directory_as("popd", &prev, cd_opts, state, world, host)?;
@@ -293,7 +295,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let mut numbered = false;
     let mut per_line = false;
     let mut long_paths = false;
@@ -394,7 +396,7 @@ fn print_dirs_output<W: OsWorld>(
     long_paths: bool,
     single_idx: Option<usize>,
 ) -> Result<(), VmError> {
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let cur = logical_cwd(state, world);
     let home = (!long_paths)
         .then(|| get_var_scalar(state, b"HOME"))
@@ -447,7 +449,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     let mut symbolic = false;
     let mut print_reusable = false;
     let mut fp = FlagParser::new(args);
@@ -471,7 +473,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
         }
         if symbolic {
             line.push_str(&format_umask_symbolic(mask));
-        } else if state.policy.dialect == DialectId::Zsh {
+        } else if state.options.dialect == DialectId::Zsh {
             line.push_str(&format!("{mask:03o}\n"));
         } else {
             line.push_str(&format!("{mask:04o}\n"));

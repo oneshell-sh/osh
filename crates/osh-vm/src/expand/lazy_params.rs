@@ -108,7 +108,7 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
                 || (!in_double_quotes
                     && inner
                         .split_override
-                        .unwrap_or(ctx.state.policy.word_split_default))
+                        .unwrap_or(ctx.state.options.word_split_default()))
             {
                 val = split_param_val_by_ifs(ctx, val);
             }
@@ -134,7 +134,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
-    if ctx.state.policy.dialect != DialectId::Zsh && !need_meta {
+    if ctx.state.options.dialect != DialectId::Zsh && !need_meta {
         let bash_opt_name: Option<&[u8]> = match ctx.state.interner.try_resolve(sym) {
             Some(b"BASHOPTS") => Some(b"BASHOPTS"),
             Some(b"SHELLOPTS") => Some(b"SHELLOPTS"),
@@ -180,12 +180,12 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             && !is_locally_shadowed(ctx.state, sym);
         let (mut flags, justify_width, tied_peer_some) =
             (slot.flags, slot.justify_width, slot.tied_peer.is_some());
-        if ctx.state.policy.dialect != DialectId::Zsh {
+        if ctx.state.options.dialect != DialectId::Zsh {
             // The text was converted when it was stored.
             flags.remove(CaseMap::CAPITAL_FLAGS);
         }
-        let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
-        let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
+        let c_bases = ctx.state.options.get(osh_core::OptId::CBases);
+        let octal_zeroes = ctx.state.options.get(osh_core::OptId::OctalZeroes);
         let eff_val: Cow<'_, Value> = if is_float_seconds {
             Cow::Owned(Value::Float(
                 val.to_float() + ctx.state.elapsed_seconds_f64(),
@@ -237,7 +237,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let name = ctx.state.interner.resolve_small(sym).clone();
     let name_bytes = name.as_bytes();
-    if ctx.state.policy.dialect != DialectId::Zsh {
+    if ctx.state.options.dialect != DialectId::Zsh {
         let val = resolve_bash_param(ctx, name_bytes);
         return Ok(ResolvedTarget::plain(val, Some(sym)));
     }
@@ -484,7 +484,7 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"builtins" => {
             if !ctx.state.disabled_builtins.contains(k)
                 && ctx.state.modules.is_builtin_enabled(k)
-                && ctx.builtins.is_builtin(k, ctx.state.policy.dialect)
+                && ctx.builtins.is_builtin(k, ctx.state.options.dialect)
             {
                 ParamVal::Scalar(SmallBytes::from("defined"))
             } else {

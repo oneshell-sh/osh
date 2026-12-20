@@ -394,7 +394,7 @@ pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
     let pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
     let pat = compile_pattern_bytes(
         pat_bytes.as_bytes(),
-        PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase),
+        PatternOpts::of(&ctx.state.syntax_view(), ctx.state.options.glob_nocase()),
     )
     .with_multibyte(active_str_indexing(ctx).is_utf8());
 

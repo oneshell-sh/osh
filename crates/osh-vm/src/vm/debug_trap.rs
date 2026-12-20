@@ -8,7 +8,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::bash_text::CommandPart;
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, format_zsh_stmt};
-use osh_state::{HotOptions, ShellState, TrapAction, TrapTrigger, Value};
+use osh_state::{OptId, ShellState, TrapAction, TrapTrigger, Value};
 use osh_sys::OsWorld;
 
 use crate::bytecode::{BytecodeChunk, Op, UnwindKind};
@@ -115,12 +115,12 @@ pub(super) fn announce_children<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt: StmtId,
     is_async: bool,
 ) -> Result<(), VmError> {
-    if ctx.state.policy.dialect == DialectId::Zsh || !tracks_commands(ctx.state) {
+    if ctx.state.options.dialect == DialectId::Zsh || !tracks_commands(ctx.state) {
         return Ok(());
     }
     let stages = match unit.stmt(stmt) {
         Some((Stmt::Pipeline { stages, .. }, _)) if stages.len() > 1 => {
-            let stays = !is_async && ctx.state.policy.lastpipe;
+            let stays = !is_async && ctx.state.options.lastpipe();
             &stages[..stages.len() - usize::from(stays)]
         }
         _ if is_async => &[stmt],
@@ -160,8 +160,8 @@ impl ShellVm {
         world: &mut W,
         host: &mut dyn EvalHost<W>,
     ) -> Result<bool, VmError> {
-        let outcome = if state.policy.dialect == DialectId::Zsh {
-            if !state.hot_opt(HotOptions::DEBUG_BEFORE_CMD) || !has_debug_trap(state) {
+        let outcome = if state.options.dialect == DialectId::Zsh {
+            if !state.options.get(OptId::DebugBeforeCmd) || !has_debug_trap(state) {
                 return Ok(false);
             }
             let Some(hook) = chunk.debug_before_at(pc as u32) else {
@@ -248,9 +248,9 @@ impl ShellVm {
         world: &mut W,
         host: &mut dyn EvalHost<W>,
     ) -> Result<(), VmError> {
-        if state.policy.dialect != DialectId::Zsh
+        if state.options.dialect != DialectId::Zsh
             || !has_debug_trap(state)
-            || state.hot_opt(HotOptions::DEBUG_BEFORE_CMD)
+            || state.options.get(OptId::DebugBeforeCmd)
         {
             return Ok(());
         }
@@ -322,7 +322,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
 
     let saved_status = state.last_status;
     let saved_lineno = state.current_lineno;
-    let prev_errexit = state.hot_opt(HotOptions::ERR_EXIT);
+    let prev_errexit = state.options.get(OptId::ErrExit);
     let prev_noerr = state.noerrexit;
     let prev_noerrret = state.noerrreturn;
     state.current_lineno = lineno;
@@ -336,7 +336,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
         .get(debug_cmd_sym)
         .and_then(|slot| slot.value.clone());
     let cmd_text = format_zsh_stmt(unit, stmt_id, &state.interner);
-    let policy_snap = state.policy.clone();
+    let policy_snap = state.options;
     let _ = state.scopes.set_var(
         debug_cmd_sym,
         Value::Scalar(SmallBytes::from(cmd_text)),
@@ -355,8 +355,8 @@ fn run_zsh_debug_trap<W: OsWorld>(
         } else {
             match run_trap_text(state, world, host, TrapTrigger::Debug, dialect, source) {
                 Ok(_) => {
-                    if before_cmd && !prev_errexit && state.hot_opt(HotOptions::ERR_EXIT) {
-                        state.hot_opts.remove(osh_state::HotOptions::ERR_EXIT);
+                    if before_cmd && !prev_errexit && state.options.get(OptId::ErrExit) {
+                        state.options.set(osh_core::OptId::ErrExit, false);
                         skip_cmd = true;
                     }
                     Ok(None)
@@ -396,7 +396,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
     // Restore `ZSH_DEBUG_CMD`, `noerrexit`, `LINENO`, and re-arm the DEBUG trap if unchanged.
     match prev_debug_cmd {
         Some(val) => {
-            let pol = state.policy.clone();
+            let pol = state.options;
             let _ = state
                 .scopes
                 .set_var(debug_cmd_sym, val, AssignScope::Default, &pol);

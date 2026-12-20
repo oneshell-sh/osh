@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
-use osh_state::{HotOptions, InPlaceOutcome, StateError, Value, VarFlags, resolve_sparse_index};
+use osh_state::{InPlaceOutcome, OptId, StateError, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     if is_assoc {
         return Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?));
     }
-    if ctx.state.policy.dialect == DialectId::Zsh
+    if ctx.state.options.dialect == DialectId::Zsh
         && let Some((ArithExpr::Comma { lhs, rhs }, _)) = unit.arith(index)
     {
         let first = eval_arith(ctx, unit, *lhs)?.to_int();
@@ -61,7 +61,7 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     var: Symbol,
     loc: &SubscriptLoc,
 ) -> Result<ArithVal, VmError> {
-    let policy = &ctx.state.policy;
+    let policy = &ctx.state.options;
     let Some(slot) = ctx.state.scopes.try_get(var)? else {
         check_nounset(ctx.state, var, Some(loc))?;
         return Ok(ArithVal::Int(0));
@@ -83,13 +83,13 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
             let span = ElementSpan::Range(*first, Some(*last));
             let text = match val {
                 Value::DenseArray(elems) => {
-                    let range = span.resolve(elems.len(), policy.array_base);
+                    let range = span.resolve(elems.len(), policy.array_base());
                     Value::DenseArray(elems[range].to_vec()).to_scalar_bytes(b' ')
                 }
                 _ => {
                     let text = val.to_scalar_bytes(b' ');
                     let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-                    let range = span.resolve_in_text(text.as_bytes(), policy.array_base, utf8);
+                    let range = span.resolve_in_text(text.as_bytes(), policy.array_base(), utf8);
                     SmallBytes::from_slice(&text.as_bytes()[range])
                 }
             };
@@ -101,11 +101,11 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         SubscriptLoc::Index(i) => {
             let is_valid = match val {
                 Value::SparseArray(map) => {
-                    resolve_sparse_index(*i, map, policy.array_base).is_some()
+                    resolve_sparse_index(*i, map, policy.array_base()).is_some()
                 }
                 _ => true,
             };
-            (is_valid, val.get_indexed(*i, policy.array_base))
+            (is_valid, val.get_indexed(*i, policy.array_base()))
         }
     };
     if !is_valid {
@@ -150,9 +150,9 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         val
     };
-    let base = ctx.state.policy.array_base;
+    let base = ctx.state.options.array_base();
     if matches!(loc, SubscriptLoc::Index(0)) && base == osh_core::ArrayBase::OneBased {
-        if !ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
+        if !ctx.state.options.get(OptId::KshZeroSubscript) {
             let name = ctx.state.interner.resolve_small(target).as_bytes();
             let name = String::from_utf8_lossy(name);
             return Err(VmError::Arith(format!(
@@ -162,7 +162,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         loc = SubscriptLoc::Index(1);
     }
     let format = unit.arith_format(id);
-    if ctx.state.policy.dialect == DialectId::Zsh
+    if ctx.state.options.dialect == DialectId::Zsh
         && let Some(old) = existing.and_then(|s| s.value.as_ref().filter(|v| !v.is_array()))
         && let Some(span) = loc.span()
     {
@@ -174,20 +174,21 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
         let digits = number_text(ctx.state, val, format.and_then(|f| f.output));
         let text = span.replace_in_text(old.as_bytes(), digits.as_bytes(), base, utf8);
-        let policy = &ctx.state.policy;
+        let policy = &ctx.state.options;
         ctx.state
             .scopes
             .set_var(target, Value::Scalar(text), AssignScope::Default, policy)?;
         return Ok(val);
     }
 
-    let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
+    let is_zsh = ctx.state.options.dialect == DialectId::Zsh;
     let text = number_text(ctx.state, coerced, format.and_then(|f| f.output));
     let mut grown = Ok(());
+    let allexport = ctx.state.options.allexport();
     let outcome = ctx.state.scopes.mutate_var_in_place(
         target,
         AssignScope::Default,
-        &ctx.state.policy,
+        allexport,
         |container| match (container, &loc) {
             (Value::AssocArray(map), SubscriptLoc::Assoc(k)) => {
                 Arc::make_mut(map).insert(k.clone(), text.clone());
@@ -228,7 +229,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         .try_get(target)?
         .and_then(|s| s.value.clone())
         .unwrap_or_else(|| {
-            if ctx.state.policy.dialect == DialectId::Bash {
+            if ctx.state.options.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
@@ -248,7 +249,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state
         .scopes
-        .set_var(target, container, AssignScope::Default, &ctx.state.policy)?;
+        .set_var(target, container, AssignScope::Default, &ctx.state.options)?;
     Ok(coerced)
 }
 

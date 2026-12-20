@@ -115,7 +115,7 @@ impl ShellState {
     pub fn init_bash_params(&mut self, host: &HostFacts) {
         let scalar = |text: &str| Value::Scalar(SmallBytes::from(text));
         let int = |number: i64| Value::Integer(number);
-        if self.policy.dialect == DialectId::Bash {
+        if self.options.dialect == DialectId::Bash {
             self.seed("BASH", Value::Scalar(host.shell.clone()), VarFlags::empty());
             self.seed("BASH_VERSION", scalar("5.3.0(1)-osh"), VarFlags::empty());
             let machine = machine_type();

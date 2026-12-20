@@ -1,68 +1,63 @@
-//! Options of Bash's `set -o`.
+//! Options of Bash's `set -o`, backed directly by [`OptId`] bits in [`osh_core::ShellOptions`].
 
-use osh_core::SmallBytes;
+use osh_core::{OptId, SmallBytes};
 
 use crate::shell_state::{CommandSource, ShellState};
-
-/// Where the value of an option is kept.
-enum Backing {
-    /// The Zsh option with the same meaning.
-    Zsh(&'static str),
-    /// A flag of its own, with its default.
-    Flag(bool),
-}
 
 struct SetOption {
     name: &'static str,
     letter: Option<u8>,
-    backing: Backing,
+    opt: OptId,
+    negated: bool,
 }
 
-const fn zsh(name: &'static str, letter: Option<u8>, option: &'static str) -> SetOption {
+const fn opt(name: &'static str, letter: Option<u8>, opt: OptId) -> SetOption {
     SetOption {
         name,
         letter,
-        backing: Backing::Zsh(option),
+        opt,
+        negated: false,
     }
 }
 
-const fn flag(name: &'static str, letter: Option<u8>, default: bool) -> SetOption {
+const fn inv(name: &'static str, letter: Option<u8>, opt: OptId) -> SetOption {
     SetOption {
         name,
         letter,
-        backing: Backing::Flag(default),
+        opt,
+        negated: true,
     }
 }
 
 /// In the order that `set -o` lists them.
 const SET_OPTIONS: &[SetOption] = &[
-    zsh("allexport", Some(b'a'), "allexport"),
-    zsh("braceexpand", Some(b'B'), "noignorebraces"),
-    flag("emacs", None, false),
-    zsh("errexit", Some(b'e'), "errexit"),
-    flag("errtrace", Some(b'E'), false),
-    flag("functrace", Some(b'T'), false),
-    flag("hashall", Some(b'h'), true),
-    flag("histexpand", Some(b'H'), false),
-    flag("history", None, false),
-    flag("ignoreeof", None, false),
-    zsh("interactive-comments", None, "interactivecomments"),
-    flag("keyword", Some(b'k'), false),
-    zsh("monitor", Some(b'm'), "monitor"),
-    zsh("noclobber", Some(b'C'), "noclobber"),
-    zsh("noexec", Some(b'n'), "noexec"),
-    zsh("noglob", Some(b'f'), "noglob"),
-    flag("nolog", None, false),
-    flag("notify", Some(b'b'), false),
-    zsh("nounset", Some(b'u'), "nounset"),
-    flag("onecmd", Some(b't'), false),
-    zsh("physical", Some(b'P'), "chaselinks"),
-    zsh("pipefail", None, "pipefail"),
-    flag("posix", None, false),
-    zsh("privileged", Some(b'p'), "privileged"),
-    zsh("verbose", Some(b'v'), "verbose"),
-    flag("vi", None, false),
-    zsh("xtrace", Some(b'x'), "xtrace"),
+    opt("allexport", Some(b'a'), OptId::AllExport),
+    inv("braceexpand", Some(b'B'), OptId::IgnoreBraces),
+    opt("emacs", None, OptId::Emacs),
+    opt("errexit", Some(b'e'), OptId::ErrExit),
+    opt("errtrace", Some(b'E'), OptId::BashErrTrace),
+    opt("functrace", Some(b'T'), OptId::BashFuncTrace),
+    opt("hashall", Some(b'h'), OptId::BashHashAll),
+    opt("histexpand", Some(b'H'), OptId::BashHistExpand),
+    opt("history", None, OptId::BashHistory),
+    opt("ignoreeof", None, OptId::IgnoreEof),
+    opt("interactive-comments", None, OptId::InteractiveComments),
+    opt("keyword", Some(b'k'), OptId::BashKeyword),
+    opt("monitor", Some(b'm'), OptId::Monitor),
+    inv("noclobber", Some(b'C'), OptId::Clobber),
+    inv("noexec", Some(b'n'), OptId::Exec),
+    inv("noglob", Some(b'f'), OptId::Glob),
+    opt("nolog", None, OptId::BashNoLog),
+    opt("notify", Some(b'b'), OptId::Notify),
+    inv("nounset", Some(b'u'), OptId::Unset),
+    opt("onecmd", Some(b't'), OptId::BashOneCmd),
+    opt("physical", Some(b'P'), OptId::ChaseLinks),
+    opt("pipefail", None, OptId::PipeFail),
+    opt("posix", None, OptId::BashPosix),
+    opt("privileged", Some(b'p'), OptId::Privileged),
+    opt("verbose", Some(b'v'), OptId::Verbose),
+    opt("vi", None, OptId::Vi),
+    opt("xtrace", Some(b'x'), OptId::Xtrace),
 ];
 
 impl ShellState {
@@ -71,17 +66,13 @@ impl ShellState {
         let Some(option) = SET_OPTIONS.iter().find(|option| option.name == name) else {
             return false;
         };
-        match option.backing {
-            // In Bash, `set -m` / `set -o monitor` updates `monitor` even without a terminal.
-            Backing::Zsh("monitor") => self.set_extra_option("monitor", on),
-            Backing::Zsh(zsh) => drop(self.set_zsh_option(zsh, on)),
-            Backing::Flag(_) => {
-                self.set_extra_option(name, on);
-                if name == "posix" {
-                    let _ = self.set_bash_shopt("expand_aliases", on || self.interactive);
-                    self.syntax.posix_aliases = on;
-                }
-            }
+        let eff = if option.negated { !on } else { on };
+        // In Bash, `set -m` / `set -o monitor` updates `monitor` even without a terminal.
+        self.options.set_explicit(option.opt, eff);
+        if option.opt == OptId::BashPosix {
+            self.options
+                .set_explicit(OptId::Aliases, on || self.interactive);
+            self.options.set_explicit(OptId::PosixAliases, on);
         }
         true
     }
@@ -120,22 +111,15 @@ impl ShellState {
     #[must_use]
     pub fn get_bash_option(&self, name: &str) -> Option<bool> {
         let option = SET_OPTIONS.iter().find(|option| option.name == name)?;
-        Some(match option.backing {
-            Backing::Zsh("monitor") => self.extra_option("monitor", false),
-            Backing::Zsh(zsh) => self.get_zsh_option(zsh).unwrap_or(false),
-            Backing::Flag(default) => self.extra_option(option.name, default),
-        })
+        let raw = self.options.get(option.opt);
+        Some(if option.negated { !raw } else { raw })
     }
 
     /// Every `set -o` option with its value.
     pub fn list_bash_options(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
         SET_OPTIONS.iter().map(|option| {
-            let on = match option.backing {
-                Backing::Zsh("monitor") => self.extra_option("monitor", false),
-                Backing::Zsh(zsh) => self.get_zsh_option(zsh).unwrap_or(false),
-                Backing::Flag(default) => self.extra_option(option.name, default),
-            };
-            (option.name, on)
+            let raw = self.options.get(option.opt);
+            (option.name, if option.negated { !raw } else { raw })
         })
     }
 
@@ -145,24 +129,16 @@ impl ShellState {
     }
 
     /// Reads the Bash history-file sync cursor stored across `history -a/-n/-r/-w`.
+    #[inline]
     #[must_use]
-    pub fn bash_hist_cursor(&self) -> usize {
-        let mut val = 0usize;
-        for bit in 0..16 {
-            let key = format!("__bh_cur_{bit}");
-            if self.extra_option(&key, false) {
-                val |= 1 << bit;
-            }
-        }
-        val
+    pub const fn bash_hist_cursor(&self) -> usize {
+        self.history.bash_hist_cursor()
     }
 
     /// Updates the Bash history-file sync cursor stored across `history -a/-n/-r/-w`.
+    #[inline]
     pub fn set_bash_hist_cursor(&mut self, val: usize) {
-        for bit in 0..16 {
-            let key = format!("__bh_cur_{bit}");
-            self.set_extra_option(&key, ((val >> bit) & 1) != 0);
-        }
+        self.history.set_bash_hist_cursor(val);
     }
 
     /// Enables Bash restricted mode (`-r`, `--restricted`, `rbash`).
@@ -196,7 +172,7 @@ impl ShellState {
 
     /// Marks the session as a Bash login shell (`--login`, `-l`, `-bash`).
     pub fn set_bash_login(&mut self, on: bool) {
-        self.set_extra_option("login", on);
+        self.options.set_explicit(OptId::Login, on);
         let _ = self.set_bash_shopt("login_shell", on);
     }
 }
@@ -211,7 +187,6 @@ mod tests {
     fn every_option_can_be_set_and_read_back() {
         let mut state = ShellState::new(DialectId::Bash, false);
         for option in SET_OPTIONS {
-            // `noexec` and `monitor` depend on the session.
             if matches!(option.name, "monitor" | "noexec") {
                 continue;
             }

@@ -197,7 +197,7 @@ impl ZleEditor {
             b"delete-char-or-list" => {
                 if self.buffer.is_completely_empty() {
                     if state.get_zsh_option("ignore_eof").unwrap_or(false) {
-                        let msg = if state.policy.dialect == osh_core::DialectId::Bash {
+                        let msg = if state.options.dialect == osh_core::DialectId::Bash {
                             "Use \"exit\" to leave the shell."
                         } else {
                             "zsh: use 'exit' to exit."
@@ -222,7 +222,7 @@ impl ZleEditor {
                 }
             }
             // Zsh stops at the start of the next word, Bash at the end of the current one.
-            b"forward-word" if state.policy.dialect != osh_core::DialectId::Bash => {
+            b"forward-word" if state.options.dialect != osh_core::DialectId::Bash => {
                 self.buffer.move_to_next_word(&wordchars);
             }
             b"forward-word" | b"emacs-forward-word" => self.buffer.move_forward_word(&wordchars),

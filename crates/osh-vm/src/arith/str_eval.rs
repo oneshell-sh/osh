@@ -27,7 +27,7 @@ const MAX_SH_VALUE_DEPTH: u8 = 62;
 
 /// Words the syntax error `msg` of the parser.
 pub(super) fn syntax_error(state: &ShellState, msg: &str) -> VmError {
-    VmError::Arith(if state.policy.dialect == DialectId::Zsh {
+    VmError::Arith(if state.options.dialect == DialectId::Zsh {
         format_arith_error(msg)
     } else {
         msg.to_owned()
@@ -90,7 +90,7 @@ pub(crate) fn signed_int_constant(text: &[u8]) -> Option<i64> {
 
 /// Reads the integer a variable holds, if its text is a plain number in the active dialect.
 pub(crate) fn stored_int(state: &ShellState, text: &[u8]) -> Option<i64> {
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         match parse_zsh_number(text)? {
             ArithVal::Int(n) => Some(n),
             _ => None,
@@ -173,7 +173,7 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     if raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(ArithVal::Int(0));
     }
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     if dialect == DialectId::Bash && raw.contains(&b'[') {
         let key_base = ctx.state.scopes.bash_arith_keys.len();
         let prep_res = crate::arith::bash_dynamic::preprocess_bash_arith_str(ctx, raw);
@@ -210,7 +210,7 @@ pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatche
     if eff_raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(ArithVal::Int(0));
     }
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     if dialect == DialectId::Zsh
         && (depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH)
     {
@@ -222,7 +222,7 @@ pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatche
             String::from_utf8_lossy(eff_raw)
         )));
     };
-    let opts = ctx.state.syntax;
+    let opts = ctx.state.syntax_view();
     let (unit, aid) = match (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, eff_raw) {
         Ok(parsed) => parsed,
         Err(msg) => return Err(syntax_error(ctx.state, &msg)),
@@ -243,11 +243,11 @@ pub(super) fn eval_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
     if depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH {
         return Ok(Some(ArithVal::Int(0)));
     }
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Ok(None);
     };
-    let opts = ctx.state.syntax;
+    let opts = ctx.state.syntax_view();
     let Ok((unit, aid)) = (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, raw) else {
         return Ok(None);
     };
@@ -353,7 +353,7 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let (next, val) = step_rand48(seed);
     let encoded = encode_rand48_seed(next);
-    let policy = ctx.state.policy.clone();
+    let policy = ctx.state.options;
     ctx.state.scopes.set_var(
         sym,
         Value::Scalar(encoded),

@@ -39,9 +39,9 @@ pub(super) struct CodeSettings {
 impl CodeSettings {
     pub(super) fn of(state: &ShellState) -> Self {
         Self {
-            pattern_opts: PatternOpts::of(&state.syntax, state.policy.glob_nocase),
-            glob_subst: state.policy.glob_on_expansion,
-            array_base: state.policy.array_base,
+            pattern_opts: PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
+            glob_subst: state.options.glob_on_expansion(),
+            array_base: state.options.array_base(),
         }
     }
 }
@@ -162,7 +162,7 @@ impl NativeCode {
             patterns: &self.patterns,
             glob_matcher,
             nocase: self.settings.pattern_opts.nocase,
-            strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
+            strip_nuls: state.options.nul_in_scalar() == NulPolicy::StripSilent,
             arrays: &[],
             owned_arrays: &mut [],
             assoc_maps: &mut [],
@@ -215,7 +215,7 @@ impl NativeCode {
                 patterns: &self.patterns,
                 glob_matcher,
                 nocase: self.settings.pattern_opts.nocase,
-                strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
+                strip_nuls: state.options.nul_in_scalar() == NulPolicy::StripSilent,
                 arrays: &arrays,
                 owned_arrays: &mut owned_arrays,
                 assoc_maps: &mut assoc_maps,

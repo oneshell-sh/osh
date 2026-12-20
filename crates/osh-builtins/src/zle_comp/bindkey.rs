@@ -175,7 +175,7 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
         if prefix_filter.is_none()
             && !as_commands
             && matches!(resolved_km, b"emacs" | b"viins")
-            && (is_utf8_locale(state) || state.hot_opt(osh_state::HotOptions::MULTIBYTE))
+            && (is_utf8_locale(state) || state.options.get(osh_core::OptId::Multibyte))
         {
             out.extend_from_slice(b"\"\\M-^@\"-\"\\M-^?\" self-insert\n");
         }

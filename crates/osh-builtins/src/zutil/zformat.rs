@@ -88,7 +88,7 @@ fn zformat_format<W: OsWorld>(
     }
 
     let sym = state.intern(param);
-    let policy = state.policy.clone();
+    let policy = state.options;
     state.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(out)),
@@ -354,7 +354,7 @@ fn zformat_align<W: OsWorld>(
     }
 
     let sym = state.intern(arr_name);
-    let policy = state.policy.clone();
+    let policy = state.options;
     state.scopes.set_var(
         sym,
         Value::DenseArray(out_arr),

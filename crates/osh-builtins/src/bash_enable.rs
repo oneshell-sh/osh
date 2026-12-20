@@ -41,7 +41,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
 
     let rest = fp.rest();
     if let Some(filename) = load_file {
-        if state.extra_option("restricted", false) {
+        if state.options.get(osh_core::OptId::Restricted) {
             write_builtin_stderr(state, world, "enable", "restricted");
             return Ok(ExitStatus::FAILURE);
         }
@@ -288,7 +288,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let popts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+    let popts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
     let mut status = ExitStatus::SUCCESS;
     let err_prefix = if patterns {
         "invalid pattern"
@@ -374,7 +374,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
                     .filter(|rw| pat.is_match(rw))
                     .collect()
             } else {
-                BuiltinRegistry::builtin_names_for_dialect(state.policy.dialect)
+                BuiltinRegistry::builtin_names_for_dialect(state.options.dialect)
                     .filter(|b| pat.is_match(b))
                     .collect()
             };
@@ -391,7 +391,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
             } else if reswords {
                 ZSH_RESERVED_WORDS.binary_search(&bytes).is_ok()
             } else {
-                is_builtin_for_dialect(bytes, state.policy.dialect)
+                is_builtin_for_dialect(bytes, state.options.dialect)
             };
             if valid {
                 apply_name(state, bytes);

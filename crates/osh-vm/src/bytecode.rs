@@ -88,10 +88,6 @@ pub enum Op {
     PushRedirs { idx: u32, fail_target: u32 },
     /// Pops and restores the top saved-FD frame.
     PopRedirs,
-    /// Pushes a lexical variable scope (`ScopeKind::LexicalBlock`).
-    PushLexicalScope,
-    /// Pops the top lexical variable scope.
-    PopLexicalScope,
     /// Executes a `Stmt::Simple` (assignments, builtin, function push, or external spawn).
     ExecSimple(StmtId),
     /// Executes a `Stmt::DeclCmd` (declaration builtin with compound array assignments).
@@ -633,19 +629,6 @@ impl Compiler<'_> {
                 let scope = *scope;
                 self.with_redirs(redirs, |c| match scope {
                     BlockScopeKind::Shared => c.compile_sublist(body),
-                    BlockScopeKind::Lexical => {
-                        c.emit(Op::PushLexicalScope);
-                        let start_pc = c.pc();
-                        c.compile_sublist(body)?;
-                        let end_pc = c.pc();
-                        c.unwind.push(UnwindEntry {
-                            start_pc,
-                            end_pc,
-                            kind: UnwindKind::PopScope,
-                        });
-                        c.emit(Op::PopLexicalScope);
-                        Ok(())
-                    }
                 })?;
             }
             Stmt::If {

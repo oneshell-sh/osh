@@ -12,11 +12,11 @@ use crate::vm::ExecCtx;
 /// Clears `errexit` inside a Bash command/function substitution unless `inherit_errexit` or
 /// `posix` mode is active, returning the previous flag when cleared so it can be restored.
 pub(super) fn save_and_clear_bash_errexit(state: &mut osh_state::ShellState) -> Option<bool> {
-    if state.policy.dialect == DialectId::Bash
+    if state.options.dialect == DialectId::Bash
         && !state.get_bash_shopt("inherit_errexit").unwrap_or(false)
         && !state.get_bash_option("posix").unwrap_or(false)
     {
-        let prev = state.hot_opt(osh_state::HotOptions::ERR_EXIT);
+        let prev = state.options.get(osh_core::OptId::ErrExit);
         if prev {
             let _ = state.set_zsh_option("errexit", false);
         }
@@ -38,7 +38,7 @@ pub(super) fn exec_function_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     if dialect != DialectId::Bash {
         return ctx.exec_substatement_in_current_shell(unit, body);
     }
@@ -69,7 +69,7 @@ pub(super) fn exec_funsub_reply<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<(SmallBytes, ExitStatus), VmError> {
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     let name = ctx
         .state
         .enclosing_function()

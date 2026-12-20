@@ -7,11 +7,11 @@ use osh_sys::OsWorld;
 pub(crate) use osh_sys::write_all_fd;
 
 fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         for frame in state.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" | b"file" => return state.diag_prefix(builtin),
-                b"eval" if state.hot_opt(osh_state::HotOptions::EVAL_LINENO) => {
+                b"eval" if state.options.get(osh_core::OptId::EvalLineno) => {
                     return state.diag_prefix(builtin);
                 }
                 b"cmdarg" => {
@@ -90,7 +90,7 @@ pub(crate) fn write_builtin_stderr<W: OsWorld>(
 /// `LANG`) is UTF-8 rather than `C`/`POSIX`.
 #[must_use]
 pub(crate) fn is_utf8_locale(state: &ShellState) -> bool {
-    state.hot_opt(osh_state::HotOptions::MULTIBYTE) && state.is_utf8_locale()
+    state.options.get(osh_core::OptId::Multibyte) && state.is_utf8_locale()
 }
 
 /// Parses a signed decimal or prefixed (`0x`, `0`, `base#num`) integer from bytes.
@@ -375,12 +375,12 @@ fn scan_path_execs<W: OsWorld>(
     let path_bytes = match path_override {
         Some(p) => p,
         None => {
-            path_owned = (state.policy.dialect == DialectId::Zsh)
+            path_owned = (state.options.dialect == DialectId::Zsh)
                 .then(|| get_var_scalar(state, b"path"))
                 .flatten()
                 .or_else(|| get_var_scalar(state, b"PATH"))
                 .unwrap_or_else(|| {
-                    if state.policy.dialect == DialectId::Bash {
+                    if state.options.dialect == DialectId::Bash {
                         world
                             .getcwd()
                             .map(|p| SmallBytes::from_slice(p.as_bytes()))
@@ -471,7 +471,7 @@ pub(crate) fn count_arg<W: OsWorld>(
     world: &mut W,
     host: &mut dyn osh_vm::EvalHost<W>,
 ) -> Result<CountArg, osh_vm::VmError> {
-    if state.policy.dialect == osh_core::DialectId::Zsh {
+    if state.options.dialect == osh_core::DialectId::Zsh {
         return match args.first() {
             None => Ok(CountArg::Absent),
             Some(arg) => {

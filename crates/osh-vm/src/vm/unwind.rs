@@ -48,7 +48,7 @@ impl ShellVm {
             && !frames.iter().any(|f| !f.loop_stack.is_empty())
             && frames.first().is_some_and(|f| f.pushed_eval_context)
         {
-            if state.policy.dialect == osh_core::DialectId::Zsh {
+            if state.options.dialect == osh_core::DialectId::Zsh {
                 let kw = if matches!(flow, ControlFlow::Break(_)) {
                     "break"
                 } else {
@@ -143,7 +143,7 @@ impl ShellVm {
                     let was_fn = finished.is_function;
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
-                    if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
+                    if was_fn && state.options.get(osh_core::OptId::LocalLoops) {
                         crate::vm::diag::write_diag_stderr(
                             state,
                             world,
@@ -164,7 +164,7 @@ impl ShellVm {
                     let was_fn = finished.is_function;
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
-                    if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
+                    if was_fn && state.options.get(osh_core::OptId::LocalLoops) {
                         crate::vm::diag::write_diag_stderr(
                             state,
                             world,
@@ -215,7 +215,7 @@ impl ShellVm {
                     state.last_status = effective_st;
                     state.record_single_pipestatus();
                     if was_fn
-                        && state.policy.dialect == osh_core::DialectId::Zsh
+                        && state.options.dialect == osh_core::DialectId::Zsh
                         && !effective_st.is_success()
                         && state.noerrexit == 0
                         && !state.zerr_already_fired
@@ -364,7 +364,7 @@ impl ShellVm {
         if frame.is_function {
             let exit_trap = state.func_exit_trap.take();
             let return_trap = state.traps.get(osh_state::TrapTrigger::Return).cloned();
-            if state.policy.dialect == osh_core::DialectId::Bash
+            if state.options.dialect == osh_core::DialectId::Bash
                 && let Some(action) = return_trap
             {
                 if frame.pc >= frame.chunk.ops.len()
@@ -384,7 +384,7 @@ impl ShellVm {
                     Err(_) => {}
                 }
             }
-            if state.policy.dialect != osh_core::DialectId::Zsh {
+            if state.options.dialect != osh_core::DialectId::Zsh {
                 // The call fails on its own, after the command in the function.
                 state.zerr_already_fired = false;
                 state.record_single_pipestatus();
@@ -435,7 +435,7 @@ impl ShellVm {
                 sym,
                 Value::Scalar(underscore_val),
                 AssignScope::Global,
-                &state.policy,
+                &state.options,
             );
         }
         if let Some(prev_lineno) = frame.saved_lineno {
@@ -551,7 +551,7 @@ fn unwind_inner_entries_before_drop(frame: &CallFrame, pc: u32, state: &mut Shel
 
 pub(super) fn set_try_block_error(state: &mut ShellState, val: i64) -> Result<(), VmError> {
     let sym = state.intern_str("TRY_BLOCK_ERROR");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym, Value::Integer(val), AssignScope::Default, &policy)?;
@@ -592,7 +592,7 @@ pub(crate) fn save_zsh_getopts_for_call(
         let prev = state.scopes.get(sym).and_then(|s| s.value.clone())?;
         let _ = state
             .scopes
-            .set_var(sym, Value::Integer(1), AssignScope::Default, &state.policy);
+            .set_var(sym, Value::Integer(1), AssignScope::Default, &state.options);
         Some(prev)
     });
     if let Some(sym) = optind_sym {
@@ -609,7 +609,7 @@ fn restore_zsh_getopts(
         let _ = match prev_optind {
             Some(v) => state
                 .scopes
-                .set_var(sym, v, AssignScope::Default, &state.policy),
+                .set_var(sym, v, AssignScope::Default, &state.options),
             None => state.scopes.unset_var(sym).map(|_| ()),
         };
         state.scopes.set_getopts_cursor_for(sym, prev_cursor);
@@ -655,7 +655,7 @@ pub(super) fn is_tail_exit_op(
 
 /// Returns `true` when `ARGV0=` is active (Zsh dialect only) and present in `envp`.
 pub(crate) fn needs_zsh_argv0_strip(state: &ShellState, envp: &[osh_core::NulFreeBytes]) -> bool {
-    state.policy.dialect == osh_core::DialectId::Zsh
+    state.options.dialect == osh_core::DialectId::Zsh
         && state.interner.lookup(b"ARGV0").is_some()
         && envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0="))
 }
@@ -685,7 +685,7 @@ pub(crate) fn adjust_owned_child_env(
     envp: &mut Vec<osh_core::NulFreeBytes>,
     decrement_shlvl: bool,
 ) -> Option<osh_core::SmallBytes> {
-    let strip_argv0 = state.policy.dialect == osh_core::DialectId::Zsh;
+    let strip_argv0 = state.options.dialect == osh_core::DialectId::Zsh;
     if !strip_argv0 && !decrement_shlvl {
         return None;
     }

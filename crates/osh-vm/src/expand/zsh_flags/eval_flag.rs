@@ -87,11 +87,11 @@ fn parse<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !has_expansion(text) {
         return Ok(None);
     }
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Ok(None);
     };
-    let opts = ctx.state.syntax;
+    let opts = ctx.state.syntax_view();
     let interner = Arc::make_mut(&mut ctx.state.interner);
     (parser.text)(interner, &opts, text.as_bytes(), quoted)
         .map(Some)

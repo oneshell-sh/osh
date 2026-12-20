@@ -40,7 +40,7 @@ fn run_unset<W: OsWorld>(
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'f' => {
-                if state.policy.dialect == DialectId::Bash && func_mode == Some(false) {
+                if state.options.dialect == DialectId::Bash && func_mode == Some(false) {
                     write_builtin_stderr(
                         state,
                         world,
@@ -52,7 +52,7 @@ fn run_unset<W: OsWorld>(
                 func_mode = Some(true);
             }
             b'v' => {
-                if state.policy.dialect == DialectId::Bash && func_mode == Some(true) {
+                if state.options.dialect == DialectId::Bash && func_mode == Some(true) {
                     write_builtin_stderr(
                         state,
                         world,
@@ -64,7 +64,7 @@ fn run_unset<W: OsWorld>(
                 func_mode = Some(false);
             }
             b'm' => pattern_mode = true,
-            b'n' if state.policy.dialect == DialectId::Bash => unset_nameref = true,
+            b'n' if state.options.dialect == DialectId::Bash => unset_nameref = true,
             _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
@@ -72,9 +72,9 @@ fn run_unset<W: OsWorld>(
 
     let no_reexpand_indices = std::mem::take(&mut state.scopes.bash_unset_no_reexpand);
     let mut status = ExitStatus::SUCCESS;
-    let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
-    let strict_unfunc = state.policy.dialect == DialectId::Zsh
-        && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
+    let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+    let strict_unfunc =
+        state.options.strict_unfunc() && !state.options.get(osh_core::OptId::PosixBuiltins);
 
     let rest = fp.rest();
     let rest_offset = args.len().saturating_sub(rest.len());
@@ -139,7 +139,7 @@ fn run_unset<W: OsWorld>(
             continue;
         }
         if func_mode == Some(false)
-            && state.policy.dialect == DialectId::Bash
+            && state.options.dialect == DialectId::Bash
             && !is_valid_ident(raw)
         {
             let text = String::from_utf8_lossy(raw);
@@ -154,7 +154,7 @@ fn run_unset<W: OsWorld>(
             continue;
         }
 
-        if state.policy.dialect == DialectId::Bash
+        if state.options.dialect == DialectId::Bash
             && matches!(
                 raw,
                 b"BASH_LINENO" | b"BASH_SOURCE" | b"BASH_ARGC" | b"BASH_ARGV"
@@ -193,12 +193,12 @@ fn run_unset<W: OsWorld>(
             }
             let has_var = state.scopes.try_get(sym).is_ok_and(|s| s.is_some())
                 || state.scopes.lookup_nameref_cell(sym).is_some();
-            if func_mode.is_none() && state.policy.dialect == DialectId::Bash && !has_var {
+            if func_mode.is_none() && state.options.dialect == DialectId::Bash && !has_var {
                 state.functions_mut().remove(sym);
                 state.scopes.remove_exported_bash_func(sym);
                 continue;
             }
-            let unset_res = if state.policy.dialect == DialectId::Bash {
+            let unset_res = if state.options.dialect == DialectId::Bash {
                 let reveal_outer = !state.get_bash_shopt("localvar_unset").unwrap_or(false);
                 state.scopes.unset_var_bash(sym, reveal_outer)
             } else {
@@ -221,9 +221,9 @@ fn run_unset<W: OsWorld>(
         }
     }
 
-    if state.policy.dialect == DialectId::Bash
-        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-            || state.extra_option("posix", false))
+    if state.options.dialect == DialectId::Bash
+        && (state.options.get(osh_core::OptId::PosixBuiltins)
+            || state.options.get(osh_core::OptId::BashPosix))
         && !status.is_success()
     {
         return Err(VmError::Exit(status));
@@ -268,7 +268,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     }
 
     let rest = fp.rest();
-    let is_zsh = state.policy.dialect == osh_core::DialectId::Zsh;
+    let is_zsh = state.options.dialect == osh_core::DialectId::Zsh;
     let names_array = rest
         .first()
         .is_some_and(|arg| is_zsh && is_dense_array(state, arg.as_bytes()));
@@ -277,9 +277,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     } else {
         count_arg("shift", rest, state, world, host)?
     };
-    let is_bash_posix = state.policy.dialect == DialectId::Bash
-        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-            || state.extra_option("posix", false));
+    let is_bash_posix = state.options.dialect == DialectId::Bash && state.options.posix_builtins();
     let (count, targets): (usize, &[SmallBytes]) = match count {
         CountArg::Absent => (1, rest),
         CountArg::Number(n) if n >= 0 => (n as usize, &rest[1..]),
@@ -306,7 +304,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     if targets.is_empty() || !is_zsh {
         let params = state.scopes.positional_params();
         if count > params.len() {
-            if state.policy.dialect == DialectId::Bash
+            if state.options.dialect == DialectId::Bash
                 && (state.get_bash_shopt("shift_verbose") == Some(true) || is_bash_posix)
             {
                 write_builtin_stderr(
@@ -331,7 +329,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     }
 
     let mut status = ExitStatus::SUCCESS;
-    let policy = state.policy.clone();
+    let policy = state.options;
     for arr_arg in targets {
         let Some((sym, Value::DenseArray(mut elems))) =
             state.interner.lookup(arr_arg.as_bytes()).and_then(|sym| {
@@ -358,9 +356,9 @@ pub(crate) fn builtin_shift<W: OsWorld>(
             .scopes
             .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;
     }
-    if state.policy.dialect == DialectId::Bash
-        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-            || state.extra_option("posix", false))
+    if state.options.dialect == DialectId::Bash
+        && (state.options.get(osh_core::OptId::PosixBuiltins)
+            || state.options.get(osh_core::OptId::BashPosix))
         && !status.is_success()
     {
         return Err(VmError::Exit(status));
@@ -375,7 +373,7 @@ pub(crate) fn builtin_set<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.policy.dialect == DialectId::Bash {
+    if state.options.dialect == DialectId::Bash {
         if args.is_empty() {
             return list_assignments(state, world);
         }
@@ -424,8 +422,8 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 }
             },
             other => {
-                let sh_letters = state.policy.dialect == DialectId::Posix
-                    || state.extra_option("shoptionletters", false);
+                let sh_letters = state.options.dialect == DialectId::Posix
+                    || state.options.get(osh_core::OptId::ShOptionLetters);
                 if let Some(opt_name) =
                     osh_state::zsh_options::resolve_short_option(other, sh_letters)
                 {
@@ -472,8 +470,8 @@ fn apply_set_array<W: OsWorld>(
         );
         return Ok(ExitStatus::FAILURE);
     }
-    let vals = if (state.policy.array_base == ArrayBase::ZeroBased
-        || state.policy.dialect == DialectId::Posix)
+    let vals = if (state.options.array_base() == ArrayBase::ZeroBased
+        || state.options.dialect == DialectId::Posix)
         && raw_vals
             .first()
             .is_some_and(|v| matches!(v.as_bytes(), b"--" | b"-"))
@@ -509,7 +507,7 @@ fn apply_set_array<W: OsWorld>(
         _ => Value::DenseArray(vals.to_vec()),
     };
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(sym, new_val, AssignScope::Default, &policy)?;
@@ -547,7 +545,7 @@ fn run_setopt<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
-        let out = if state.hot_opt(osh_state::HotOptions::KSH_OPTION_PRINT) {
+        let out = if state.options.get(osh_core::OptId::KshOptionPrint) {
             list_set_o(state, true)
         } else {
             list_setopt(state, enable)
@@ -592,7 +590,7 @@ fn run_setopt<W: OsWorld>(
         }
 
         if pattern_mode {
-            let pat = compile_pattern_bytes(b, PatternOpts::of(&state.syntax, true));
+            let pat = compile_pattern_bytes(b, PatternOpts::of(&state.syntax_view(), true));
             let matching: Vec<SmallBytes> = state
                 .list_zsh_options()
                 .into_iter()
@@ -617,9 +615,9 @@ fn run_setopt<W: OsWorld>(
         }
         idx += 1;
     }
-    if state.policy.dialect == DialectId::Bash
-        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
-            || state.extra_option("posix", false))
+    if state.options.dialect == DialectId::Bash
+        && (state.options.get(osh_core::OptId::PosixBuiltins)
+            || state.options.get(osh_core::OptId::BashPosix))
         && !status.is_success()
     {
         return Err(VmError::Exit(status));

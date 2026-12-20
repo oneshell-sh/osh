@@ -36,7 +36,7 @@ const INLINE_HEREDOC_MAX: usize = 32 * 1024;
 
 /// Applies an ordered slice of HIR redirections, returning a [`SavedFdFrame`] for restoration.
 ///
-/// Honors Zsh `MULTIOS` when `state.policy.multios` is enabled and multiple input or output
+/// Honors Zsh `MULTIOS` when `state.options.multios()` is enabled and multiple input or output
 /// redirections target the same descriptor.
 ///
 /// # Errors
@@ -71,7 +71,7 @@ pub(crate) fn apply_redirs_unrestored<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let mut frame = SavedFdFrame::new();
-    let res = if ctx.state.policy.multios {
+    let res = if ctx.state.options.multios() {
         apply_redirs_multios(ctx, unit, redirs, &mut frame)
     } else {
         apply_redirs_sequential(ctx, unit, redirs, &mut frame)
@@ -144,7 +144,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         RedirKind::Dup { target, move_fd } => {
             let expanded = expand_redir_word(ctx, unit, *target, false, *move_fd)?;
             let raw = expanded.as_bytes();
-            let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+            let is_bash = ctx.state.options.dialect == DialectId::Bash;
             if raw == b"-" {
                 frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                 match ctx.world.close_fd(target_fd) {
@@ -307,7 +307,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
     frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let var_name = String::from_utf8_lossy(ctx.state.interner.resolve(sym)).into_owned();
     let dup_expanded = match kind {
         RedirKind::Dup { target, move_fd } => {
@@ -372,7 +372,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         )));
     }
     if !is_bash
-        && !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER)
+        && !ctx.state.options.get(osh_core::OptId::Clobber)
         && let Some(existing_fd) = param_value
             .as_ref()
             .and_then(|v| parse_fd_bytes(v.as_bytes()))
@@ -449,7 +449,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = ctx.world.close_fd(hi_fd);
         return Err(VmError::Sys(err));
     }
-    let policy = ctx.state.policy.clone();
+    let policy = ctx.state.options;
     let assigned = if is_positional_name(ctx.state, sym) {
         let text = osh_core::SmallBytes::from(hi_fd.as_raw().to_string());
         crate::vm::assign::special::assign_for_var(ctx.state, ctx.world, ctx.host, sym, text)
@@ -564,8 +564,8 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_path: &[u8],
     mode: OpenMode,
 ) -> Result<Fd, VmError> {
-    if mode != OpenMode::Read && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
-        if ctx.state.policy.dialect == DialectId::Bash {
+    if mode != OpenMode::Read && ctx.state.options.get(osh_core::OptId::Restricted) {
+        if ctx.state.options.dialect == DialectId::Bash {
             return Err(VmError::Runtime(format!(
                 "{}: restricted: cannot redirect output",
                 String::from_utf8_lossy(raw_path)
@@ -577,12 +577,12 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let path = NulFreeBytes::new(raw_path)
         .map_err(|_| VmError::Runtime("redirection path contains NUL byte".to_owned()))?;
-    if !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER)
+    if !ctx.state.options.get(osh_core::OptId::Clobber)
         && mode == OpenMode::Write
         && let Ok(meta) = ctx.world.stat(&path)
         && meta.is_file
     {
-        let allow_empty = meta.size == 0 && ctx.state.hot_opt(osh_state::HotOptions::CLOBBER_EMPTY);
+        let allow_empty = meta.size == 0 && ctx.state.options.get(osh_core::OptId::ClobberEmpty);
         if !allow_empty {
             return Err(VmError::Runtime(ctx.state.message(Message::FileExists {
                 path: &String::from_utf8_lossy(raw_path),
@@ -592,7 +592,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     let flags = match mode {
         OpenMode::Read => OpenFlags::READ_ONLY,
         OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
-        OpenMode::Append if !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER) => OpenFlags {
+        OpenMode::Append if !ctx.state.options.get(osh_core::OptId::Clobber) => OpenFlags {
             read: false,
             write: true,
             create: false,

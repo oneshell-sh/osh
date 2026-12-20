@@ -104,8 +104,8 @@ impl DialectHost {
         let mut cursor = SourceCursor::new(source_id, source);
         let mut last_status = state.last_status;
         loop {
-            let syntax_opts = state.syntax;
-            let frontend = AnyFrontend::for_dialect(state.policy.dialect);
+            let syntax_opts = state.syntax_view();
+            let frontend = AnyFrontend::for_dialect(state.options.dialect);
             let parsed = if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
                 let view = SyntaxView::with_options(&syntax_opts);
                 let interner = Arc::make_mut(&mut state.interner);
@@ -139,16 +139,16 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
         dialect: DialectId,
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
-        let prev_dialect = state.policy.dialect;
+        let prev_dialect = state.options.dialect;
         if prev_dialect != dialect {
-            state.policy_mut().dialect = dialect;
+            state.options.dialect = dialect;
         }
         let mut vm = ShellVm::new_lazy_jit(false);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
         let mut builtins = BuiltinRegistry::new();
         let res = self.eval_incremental(state, world, &mut vm, &mut builtins, source);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
+        if state.options.dialect != prev_dialect {
+            state.options.dialect = prev_dialect;
         }
         res
     }
@@ -163,7 +163,7 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
     ) -> Result<ExitStatus, VmError> {
         let (bytes, _) =
             crate::session_host::read_file_with_meta_via_world(world, path.as_bytes())?;
-        let target_dialect = dialect.unwrap_or(state.policy.dialect);
+        let target_dialect = dialect.unwrap_or(state.options.dialect);
         let prev_source = state.current_source_file.replace(path.clone());
         let prev_lineno = state.current_lineno;
         state.current_lineno = 1;
@@ -175,7 +175,7 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
             state.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
-        let saved_options = (state.policy.dialect != target_dialect).then(|| {
+        let saved_options = (state.options.dialect != target_dialect).then(|| {
             let saved = state.save_options();
             state.switch_dialect_options(target_dialect);
             saved

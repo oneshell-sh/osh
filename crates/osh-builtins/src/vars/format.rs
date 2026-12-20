@@ -134,7 +134,7 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             | PrintVarMode::PatternPrintP { .. }
     ) && let Some(pats) = filter_names
     {
-        let popts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+        let popts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
         let has_eval_ctx_arr = state
             .interner
             .lookup(b"zsh_eval_context")

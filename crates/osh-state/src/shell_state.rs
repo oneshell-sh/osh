@@ -1,18 +1,17 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use osh_core::{
-    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, Pid, SemanticsPolicy, SmallBytes,
-    Symbol, SyntaxOptions,
+    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, OptId, Pid, ShellOptions, SmallBytes,
+    SubshellExitTrapPolicy, Symbol, SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::comp_state::CompletionState;
-use crate::emulation::{EmulationMode, StickyEmulation};
+use crate::emulation::StickyEmulation;
 use crate::epoch_set::{EpochSet, JitProtectorKey};
-use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeCell, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
@@ -23,15 +22,10 @@ use crate::value::Value;
 use crate::zle_state::ZleState;
 use crate::zpty::ZptyEntry;
 use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
-pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
+pub use crate::zsh_options::{ResolvedOption, resolve_option};
 
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1000;
-
-pub(crate) fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
-    static EMPTY: OnceLock<Arc<FxHashMap<SmallBytes, bool>>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(FxHashMap::default())))
-}
 
 /// Where the shell was told to read its commands from.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -51,8 +45,7 @@ pub enum CommandSource {
 pub struct ShellState {
     pub interner: Arc<Interner>,
     pub scopes: ScopeStack,
-    pub syntax: SyntaxOptions,
-    pub policy: Arc<SemanticsPolicy>,
+    pub options: ShellOptions,
     pub aliases: Arc<AliasTable>,
     pub functions: Arc<FuncTable>,
     pub path_cache: FxHashMap<Symbol, NulFreeBytes>,
@@ -71,7 +64,6 @@ pub struct ShellState {
     pub subshell_depth: u32,
     pub max_call_depth: u32,
     pub interactive: bool,
-    pub prompt_subst: bool,
     /// The line editor, shared with logical subshells until written to.
     pub zle: Arc<ZleState>,
     /// Programmable completion, shared with logical subshells until written to.
@@ -99,16 +91,9 @@ pub struct ShellState {
     pub disabled_builtins: EpochSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub disabled_patterns: EpochSet<SmallBytes>,
-    /// Options that a command set and that have no bit in [`HotOptions`].
-    pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
-    pub hot_opts: HotOptions,
-    pub emulation: EmulationMode,
-    /// Which bits of `hot_opts` a command set, as opposed to the defaults of the dialect.
-    pub(crate) explicit_hot_opts: HotOptions,
     pub xtrace_local: bool,
     /// Preserved pre-redirection stderr sink used for `XTRACE` inside redirected builtins.
     pub xtrace_fd: TraceSink,
-    pub no_exec: bool,
     pub noerrexit: u32,
     pub noerrreturn: u32,
     pub zerr_already_fired: bool,
@@ -157,8 +142,7 @@ impl ShellState {
         Self {
             interner: Arc::new(Interner::new()),
             scopes: ScopeStack::new(),
-            syntax: SyntaxOptions::for_dialect(dialect, interactive),
-            policy: Arc::new(SemanticsPolicy::for_dialect(dialect)),
+            options: ShellOptions::for_dialect(dialect, interactive),
             aliases: Arc::new(AliasTable::new()),
             functions: Arc::new(FuncTable::new()),
             path_cache: FxHashMap::default(),
@@ -177,7 +161,6 @@ impl ShellState {
             subshell_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             interactive,
-            prompt_subst: false,
             zle: Arc::default(),
             completion: Arc::default(),
             cmd_closed_stdout: false,
@@ -198,13 +181,8 @@ impl ShellState {
             disabled_builtins: EpochSet::new(),
             disabled_reswords: FxHashSet::default(),
             disabled_patterns: EpochSet::new(),
-            extra_options: empty_extra_options(),
-            hot_opts: HotOptions::for_dialect(dialect, interactive),
-            explicit_hot_opts: HotOptions::empty(),
-            emulation: EmulationMode::for_dialect(dialect),
             xtrace_local: false,
             xtrace_fd: TraceSink::CurrentStderr,
-            no_exec: false,
             noerrexit: 0,
             noerrreturn: 0,
             zerr_already_fired: false,
@@ -262,7 +240,7 @@ impl ShellState {
             self.interner = Arc::new(Interner::with_capacity(expected_len + 32));
         }
         self.scopes.reserve_global_env(expected_len);
-        let strip_nul = self.policy.nul_in_scalar == NulPolicy::StripSilent;
+        let strip_nul = self.options.nul_in_scalar() == NulPolicy::StripSilent;
         let interner = Arc::make_mut(&mut self.interner);
         let scopes = &mut self.scopes;
         let mut seeded = false;
@@ -338,39 +316,30 @@ impl ShellState {
         Arc::make_mut(&mut self.functions)
     }
 
-    /// Returns a copy-on-write mutable handle to the active semantics policy.
-    pub fn policy_mut(&mut self) -> &mut SemanticsPolicy {
-        Arc::make_mut(&mut self.policy)
-    }
-
-    /// Fast single-cycle bitmask lookup for a single hot-path shell option.
-    #[inline(always)]
+    /// Projects the active parse-time syntax switches for `osh-parse` and `osh-pattern`.
+    #[inline]
     #[must_use]
-    pub const fn hot_opt(&self, flag: HotOptions) -> bool {
-        debug_assert!(
-            flag.bits().count_ones() == 1,
-            "hot_opt expects a single flag; use hot_opt_any for masks"
-        );
-        self.hot_opts.contains(flag)
+    pub const fn syntax_view(&self) -> SyntaxOptions {
+        self.options.syntax_view(self.interactive)
     }
 
-    /// Fast single-cycle bitmask lookup returning `true` when any flag in `mask` is enabled.
-    #[inline(always)]
+    /// Snapshots all shell options (zero-allocation `Copy`).
+    #[inline]
     #[must_use]
-    pub const fn hot_opt_any(&self, mask: HotOptions) -> bool {
-        self.hot_opts.intersects(mask)
+    pub const fn save_options(&self) -> ShellOptions {
+        self.options
     }
 
-    /// Resets the bits of `hot_opts` that no command set to the defaults of the active policy.
-    pub fn sync_hot_options(&mut self) {
-        let mut opts = HotOptions::for_dialect(self.policy.dialect, self.interactive);
-        opts.set(
-            HotOptions::NO_MATCH,
-            self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,
-        );
-        let explicit = self.explicit_hot_opts;
-        self.hot_opts = (opts - explicit) | (self.hot_opts & explicit);
-        self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
+    /// Restores all shell options from `saved`.
+    #[inline]
+    pub fn restore_options(&mut self, saved: ShellOptions) {
+        self.options = saved;
+    }
+
+    /// Switches to the default options for `target`, preserving `noexec` and session flags.
+    #[inline]
+    pub fn switch_dialect_options(&mut self, target: DialectId) {
+        self.options.switch_dialect(target, self.interactive);
     }
 
     /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.
@@ -397,7 +366,7 @@ impl ShellState {
         } else {
             self.script_name.clone()
         };
-        let function_argzero = self.hot_opt(HotOptions::FUNCTION_ARGZERO);
+        let function_argzero = self.options.get(OptId::FunctionArgzero);
         let saved_arg0 = self
             .next_arg0
             .take()
@@ -418,7 +387,7 @@ impl ShellState {
             name,
             dialect,
             positional,
-            saved_options: self.save_options(),
+            saved_options: Box::new(self.save_options()),
             saved_traps,
             saved_trap_fns,
             saved_func_exit_trap,
@@ -428,7 +397,7 @@ impl ShellState {
             saved_script_name,
         });
         self.scopes.push_frame(frame);
-        if dialect != self.policy.dialect {
+        if dialect != self.options.dialect {
             self.switch_dialect_options(dialect);
         }
     }
@@ -456,11 +425,11 @@ impl ShellState {
             self.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
             self.noerrreturn = saved_noerrreturn;
             let restore_options =
-                self.policy.local_options || saved_options.dialect() != self.policy.dialect;
-            let restore_traps = self.policy.local_traps;
+                self.options.local_options() || saved_options.dialect != self.options.dialect;
+            let restore_traps = self.options.local_traps();
             let restore_patterns = (!self.disabled_patterns.is_empty()
                 || saved_disabled_patterns.is_some())
-                && self.extra_option("localpatterns", false);
+                && self.options.get(OptId::LocalPatterns);
             if restore_patterns {
                 match saved_disabled_patterns.take() {
                     Some(saved) => self.disabled_patterns.replace_from(&saved),
@@ -468,27 +437,27 @@ impl ShellState {
                 }
             }
             let prev_ignoreeof =
-                self.policy.dialect == DialectId::Bash && self.extra_option("ignoreeof", false);
+                self.options.dialect == DialectId::Bash && self.options.get(OptId::IgnoreEof);
             if restore_options {
-                self.restore_options(saved_options.clone());
-                if self.policy.dialect == DialectId::Bash
+                self.restore_options(**saved_options);
+                if self.options.dialect == DialectId::Bash
                     && !prev_ignoreeof
-                    && self.extra_option("ignoreeof", false)
+                    && self.options.get(OptId::IgnoreEof)
                 {
                     let sym = self.intern_str("IGNOREEOF");
                     if self.scopes.get(sym).is_none() {
-                        let policy = Arc::clone(&self.policy);
+                        let options = self.options;
                         let _ = self.scopes.set_var(
                             sym,
                             Value::Scalar(SmallBytes::from("10")),
                             AssignScope::Default,
-                            &policy,
+                            &options,
                         );
                     }
                 }
             }
             if restore_traps {
-                let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);
+                let keep_posix_exit = self.options.get(OptId::PosixTraps);
                 let cur_exit_trap = keep_posix_exit
                     .then(|| self.traps.get(TrapTrigger::Exit).cloned())
                     .flatten();
@@ -582,8 +551,8 @@ impl ShellState {
     /// Takes out the traps that a Bash function or subshell does not inherit. `declare -ft` makes
     /// a function inherit those of `set -T`.
     pub fn take_uninherited_traps(&mut self, is_traced: bool) -> TrapTable {
-        let errtrace = self.extra_option("errtrace", false);
-        let functrace = is_traced || self.extra_option("functrace", false);
+        let errtrace = self.options.get(OptId::BashErrTrace);
+        let functrace = is_traced || self.options.get(OptId::BashFuncTrace);
         self.traps.take_uninherited(errtrace, functrace)
     }
 
@@ -594,7 +563,7 @@ impl ShellState {
 
     /// Resets inherited `EXIT` traps when entering a child subshell, pipeline stage, or `$(...)`.
     pub fn reset_subshell_exit_traps(&mut self) {
-        if self.policy.dialect == DialectId::Bash {
+        if self.options.subshell_exit_trap_policy() == SubshellExitTrapPolicy::InheritDeferred {
             self.take_uninherited_traps(false);
             self.traps
                 .remove(TrapTrigger::Signal(osh_core::Signal::CHLD));
@@ -666,7 +635,7 @@ impl ShellState {
                     .collect();
                 (!parts.is_empty()).then_some(parts)
             });
-        let policy = Arc::clone(&self.policy);
+        let options = self.options;
         let mut sync_lower = existing.is_none();
         if self.fpath.is_empty() {
             self.fpath = existing.unwrap_or_else(crate::zsh_options::discover_system_fpath_dirs);
@@ -677,7 +646,7 @@ impl ShellState {
                 sym_fpath_lower,
                 Value::DenseArray(self.fpath.clone()),
                 AssignScope::Global,
-                &policy,
+                &options,
             );
         }
         let _ = self
@@ -697,8 +666,8 @@ impl ShellState {
                 crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
             });
         let shlvl = i64::from(cur_shlvl.saturating_add(1));
-        let policy = Arc::clone(&self.policy);
-        let is_zsh = policy.dialect == DialectId::Zsh;
+        let options = self.options;
+        let is_zsh = options.dialect == DialectId::Zsh;
         if is_zsh {
             self.scopes.seed_global_special_int(shlvl_sym, shlvl);
         } else {
@@ -717,7 +686,7 @@ impl ShellState {
                     sym,
                     Value::Scalar(SmallBytes::from(val)),
                     AssignScope::Global,
-                    &policy,
+                    &options,
                 );
             }
         }

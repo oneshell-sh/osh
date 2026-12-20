@@ -54,7 +54,7 @@ pub(super) fn report_var_state_err_opts<W: OsWorld>(
     err: &osh_state::StateError,
 ) {
     let msg = state.describe_error(err);
-    let prefix_ro = state.policy.dialect == DialectId::Bash
+    let prefix_ro = state.options.dialect == DialectId::Bash
         && (matches!(cmd_name, "declare" | "local" | "typeset") || is_array_cmd);
     if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) && !prefix_ro {
         write_shell_stderr(state, world, &msg);
@@ -88,7 +88,7 @@ pub(super) fn update_slot_flags(
     };
     let mut resync_tied: Option<Value> = None;
     if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        let non_hide_rem = if state.policy.dialect == DialectId::Bash {
+        let non_hide_rem = if state.options.dialect == DialectId::Bash {
             remove.difference(VarFlags::HIDE_SPECIAL | VarFlags::EXPORT)
         } else {
             remove.difference(VarFlags::HIDE_SPECIAL)
@@ -109,7 +109,7 @@ pub(super) fn update_slot_flags(
             slot.justify_width = w;
         }
         if let Some(ref mut val) = slot.value {
-            convert_stored(val, slot.flags, state.policy.dialect);
+            convert_stored(val, slot.flags, state.options.dialect);
             if slot.flags.contains(VarFlags::UNIQUE) {
                 val.apply_unique();
                 if slot.tied_peer.is_some() {
@@ -122,7 +122,7 @@ pub(super) fn update_slot_flags(
         }
     }
     if let Some(val) = resync_tied {
-        let policy = state.policy.clone();
+        let policy = state.options;
         let scope = if local_only {
             AssignScope::Local
         } else {

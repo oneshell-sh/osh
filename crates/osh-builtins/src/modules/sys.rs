@@ -108,7 +108,7 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
         }
     };
     let sym = state.intern(var_name.as_bytes());
-    let policy = state.policy.clone();
+    let policy = state.options;
     if let Err(err) = state.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(fd.as_raw().to_string())),
@@ -174,7 +174,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
         }
     }
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     if let Some(secs) = timeout_secs {
         let timeout_ms = (secs * 1000.0).clamp(0.0, f64::from(i32::MAX)) as i32;
         if let Ok(ready) = world.poll_readable(&[in_fd], timeout_ms)
@@ -295,7 +295,7 @@ pub(crate) fn builtin_syswrite<W: OsWorld>(
         && is_valid_ident(cparam.as_bytes())
     {
         let sym = state.intern(cparam.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         state.scopes.set_var(
             sym,
             Value::Integer(written as i64),
@@ -512,7 +512,7 @@ fn zsystem_flock<W: OsWorld>(
         && is_valid_ident(var_name.as_bytes())
     {
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         if let Err(err) = state.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from(lock_fd.as_raw().to_string())),
@@ -653,7 +653,7 @@ pub(crate) fn builtin_zselect<W: OsWorld>(
             elems.push(SmallBytes::from(r.fd.as_raw().to_string()));
         }
         let sym = state.intern(array_name.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         state
             .scopes
             .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;

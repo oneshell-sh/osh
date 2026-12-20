@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use osh_core::{
-    ArrayBase, ConcatMode, DialectId, ExitStatus, NoMatchPolicy, Pgid, Pid, SemanticsPolicy,
+    ArrayBase, ConcatMode, DialectId, ExitStatus, NoMatchPolicy, OptId, Pgid, Pid, ShellOptions,
     Signal, SmallBytes, SourceId, Span,
 };
 use osh_hir::{AssignScope, HirUnit};
@@ -111,7 +111,7 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
     let sym_fn1 = sh.intern_str("fn1");
     let sym_fn2 = sh.intern_str("fn2");
 
-    let zsh_policy = SemanticsPolicy::zsh();
+    let zsh_policy = ShellOptions::zsh();
     sh.scopes
         .set_var(
             sym_g,
@@ -193,7 +193,7 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
     let sym_path = sh.intern_str("PATH");
     let sym_arr = sh.intern_str("path");
     let sym_fn = sh.intern_str("f");
-    let policy = SemanticsPolicy::zsh();
+    let policy = ShellOptions::zsh();
 
     sh.scopes
         .set_var(
@@ -289,15 +289,15 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
             dialect: DialectId::Zsh,
         },
     );
-    assert!(sh.policy.word_split_default);
-    assert!(sh.syntax.extended_glob);
+    assert!(sh.options.word_split_default());
+    assert!(sh.options.get(OptId::ExtendedGlob));
     assert_eq!(sh.traps.len(), 1);
 
     sh.pop_function_frame().expect("function frame popped");
     assert!(sh.scopes.scope_epoch() > e1);
-    assert!(!sh.policy.word_split_default);
-    assert!(!sh.syntax.extended_glob);
-    assert!(!sh.policy.local_options);
+    assert!(!sh.options.word_split_default());
+    assert!(!sh.options.get(OptId::ExtendedGlob));
+    assert!(!sh.options.local_options());
     assert!(sh.traps.is_empty());
 }
 
@@ -310,14 +310,14 @@ fn zsh_option_normalization_and_toggling() {
     assert_eq!(
         resolve_option("no_nomatch"),
         Some(ResolvedOption {
-            option: ZshOption::NoMatch,
+            option: OptId::NoMatch,
             negated: true,
         })
     );
     assert_eq!(
         resolve_option("nomatch"),
         Some(ResolvedOption {
-            option: ZshOption::NoMatch,
+            option: OptId::NoMatch,
             negated: false,
         })
     );
@@ -328,18 +328,18 @@ fn zsh_option_normalization_and_toggling() {
     assert_eq!(sh.get_zsh_option("no_nomatch"), Some(false));
 
     sh.set_zsh_option("no_nomatch", true).unwrap();
-    assert_eq!(sh.policy.glob_nomatch, NoMatchPolicy::KeepLiteral);
+    assert_eq!(sh.options.glob_nomatch(), NoMatchPolicy::KeepLiteral);
     assert_eq!(sh.get_zsh_option("nomatch"), Some(false));
     assert_eq!(sh.get_zsh_option("nonomatch"), Some(true));
 
     sh.set_zsh_option("nullglob", true).unwrap();
-    assert_eq!(sh.policy.glob_nomatch, NoMatchPolicy::NullGlob);
+    assert_eq!(sh.options.glob_nomatch(), NoMatchPolicy::NullGlob);
 
     sh.set_zsh_option("ksharrays", true).unwrap();
-    assert_eq!(sh.policy.array_base, ArrayBase::ZeroBased);
+    assert_eq!(sh.options.array_base(), ArrayBase::ZeroBased);
 
     sh.set_zsh_option("nounset", true).unwrap();
-    assert!(sh.policy.nounset);
+    assert!(sh.options.nounset());
     assert_eq!(sh.get_zsh_option("nounset"), Some(true));
     assert_eq!(sh.get_zsh_option("unset"), Some(false));
 
@@ -355,14 +355,14 @@ fn zsh_option_normalization_and_toggling() {
     sh.set_zsh_option("rcexpandparam", true).unwrap();
     sh.set_zsh_option("promptsubst", true).unwrap();
 
-    assert!(sh.hot_opt(HotOptions::ERR_EXIT));
-    assert!(sh.hot_opt(HotOptions::PIPE_FAIL));
-    assert!(sh.policy.glob_dot);
-    assert!(!sh.policy.multios);
-    assert!(sh.syntax.rc_quotes);
-    assert!(!sh.syntax.short_loops);
-    assert_eq!(sh.policy.concat_mode, ConcatMode::Cartesian);
-    assert!(sh.prompt_subst);
+    assert!(sh.options.get(OptId::ErrExit));
+    assert!(sh.options.get(OptId::PipeFail));
+    assert!(sh.options.glob_dot());
+    assert!(!sh.options.multios());
+    assert!(sh.options.get(OptId::RcQuotes));
+    assert!(!sh.options.get(OptId::ShortLoops));
+    assert_eq!(sh.options.concat_mode(), ConcatMode::Cartesian);
+    assert!(sh.options.prompt_subst());
     assert!(sh.set_zsh_option("not_a_real_option", true).is_err());
 }
 
@@ -378,7 +378,7 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let sym_drop = sh.intern_str("DROP_ME");
     let sym_bin = sh.intern_str("BIN");
     let sym_secret = sh.intern_str("SECRET");
-    let policy = SemanticsPolicy::zsh();
+    let policy = ShellOptions::zsh();
 
     sh.scopes
         .declare_local(
@@ -430,12 +430,12 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let mut child = sh.fork_logical();
     assert_eq!(child.subshell_depth, 1);
     assert_ne!(child.scopes.scope_epoch_ptr(), sh.scopes.scope_epoch_ptr());
-    assert!(Arc::ptr_eq(&child.policy, &sh.policy));
+    assert_eq!(child.options, sh.options);
     assert!(Arc::ptr_eq(&child.aliases, &sh.aliases));
     assert!(Arc::ptr_eq(&child.functions, &sh.functions));
 
     let sym_x = child.intern_str("CHILD_ONLY");
-    let child_policy = child.policy.clone();
+    let child_policy = child.options;
     child
         .scopes
         .set_var(
@@ -449,7 +449,7 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let sym_ll = child.intern_str("ll");
     child.aliases_mut().set_normal(sym_ll, "ls -la".into());
 
-    assert!(!sh.hot_opt(HotOptions::ERR_EXIT));
+    assert!(!sh.options.get(OptId::ErrExit));
     assert!(sh.aliases.is_empty());
     assert!(sh.interner.lookup(b"CHILD_ONLY").is_none());
 }
@@ -524,7 +524,7 @@ fn alias_fingerprint_func_job_hook_and_module_tables() {
 #[test]
 fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    let policy = sh.policy.clone();
+    let policy = sh.options;
     let foo = sh.intern_str("FOO");
     let loc = sh.intern_str("LOC");
 
@@ -584,7 +584,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     assert_eq!(std::mem::size_of::<Value>(), 32);
 
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    let policy = sh.policy.clone();
+    let policy = sh.options;
     let sym_comps = sh.intern_str("_comps");
     let sym_ro = sh.intern_str("RO_ARR");
     let sym_fn = sh.intern_str("f");
@@ -600,7 +600,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     let epoch_before = sh.scopes.scope_epoch();
     let outcome = sh
         .scopes
-        .mutate_var_in_place(sym_comps, AssignScope::Default, &policy, |val| {
+        .mutate_var_in_place(sym_comps, AssignScope::Default, false, |val| {
             val.set_assoc(SmallBytes::from("git"), SmallBytes::from("_git"));
             true
         })
@@ -626,7 +626,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
         .unwrap();
     let err = sh
         .scopes
-        .mutate_var_in_place(sym_ro, AssignScope::Default, &policy, |val| {
+        .mutate_var_in_place(sym_ro, AssignScope::Default, false, |val| {
             if let Value::DenseArray(v) = val {
                 v.push(SmallBytes::from("mutated"));
             }
@@ -642,7 +642,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
     sh.push_function_frame(sym_fn, DialectId::Zsh, vec![]);
     let local_outcome = sh
         .scopes
-        .mutate_var_in_place(sym_comps, AssignScope::Local, &policy, |val| {
+        .mutate_var_in_place(sym_comps, AssignScope::Local, false, |val| {
             val.set_assoc(SmallBytes::from("bad"), SmallBytes::from("leaked"));
             true
         })

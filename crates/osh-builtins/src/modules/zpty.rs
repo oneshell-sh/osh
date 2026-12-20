@@ -243,7 +243,7 @@ fn zpty_spawn<W: OsWorld>(
             state.interactive = false;
             state.subshell_depth = state.subshell_depth.saturating_add(1);
             let status = host
-                .eval_bytes(state, world, state.policy.dialect, &eval_cmdline)
+                .eval_bytes(state, world, state.options.dialect, &eval_cmdline)
                 .unwrap_or(ExitStatus::FAILURE);
             world.exit_subshell(status);
         }
@@ -452,7 +452,7 @@ fn zpty_read<W: OsWorld>(
     if let Some(pat_arg) = pattern {
         let pat = compile_pattern_bytes(
             pat_arg.as_bytes(),
-            PatternOpts::of(&state.syntax, state.policy.glob_nocase),
+            PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
         );
         let mut byte = [0u8; 1];
         let matched = loop {
@@ -477,7 +477,7 @@ fn zpty_read<W: OsWorld>(
         };
         if let Some(var_name) = param_name {
             let sym = state.intern(var_name.as_bytes());
-            let policy = state.policy.clone();
+            let policy = state.options;
             state.scopes.set_var(
                 sym,
                 Value::Scalar(SmallBytes::from(data)),
@@ -521,7 +521,7 @@ fn zpty_read<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.policy.clone();
+        let policy = state.options;
         state.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from(data)),

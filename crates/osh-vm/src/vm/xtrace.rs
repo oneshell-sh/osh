@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{ArithId, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
-use osh_state::{HotOptions, ScopeKind, ShellState, TraceSink};
+use osh_state::{OptId, ScopeKind, ShellState, TraceSink};
 use osh_sys::{OsWorld, write_all_fd};
 
 use crate::bytecode::{BytecodeChunk, Op, compile_hir_subroot};
@@ -36,7 +36,7 @@ const DEFAULT_PS4: &[u8] = b"+%N:%i> ";
 #[inline]
 #[must_use]
 pub(crate) fn is_xtrace_active(state: &ShellState) -> bool {
-    state.hot_opt(osh_state::HotOptions::XTRACE)
+    state.options.get(osh_core::OptId::Xtrace)
 }
 
 /// Computes the active source-file absolute line number for `%I` in `$PS4`.
@@ -123,7 +123,7 @@ fn write_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
 
 /// The descriptor in `BASH_XTRACEFD`, where Bash writes the trace.
 fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
-    if state.policy.dialect != DialectId::Bash {
+    if state.options.dialect != DialectId::Bash {
         return None;
     }
     let sym = state.interner.lookup(b"BASH_XTRACEFD")?;
@@ -134,7 +134,7 @@ fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
 
 #[inline]
 fn is_zsh(state: &ShellState) -> bool {
-    state.policy.dialect == DialectId::Zsh
+    state.options.dialect == DialectId::Zsh
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.
@@ -271,7 +271,7 @@ fn quote_xtrace_pattern(pat: &[u8], out: &mut Vec<u8>) {
 
 /// Formats raw bytes using Zsh `nicezputs` / `nicechar` visible escaping for error messages.
 pub(crate) fn format_zsh_visible_bytes(state: &ShellState, raw: &[u8]) -> Vec<u8> {
-    let utf8_locale = state.hot_opt(HotOptions::MULTIBYTE) && state.is_utf8_locale();
+    let utf8_locale = state.options.get(OptId::Multibyte) && state.is_utf8_locale();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -399,7 +399,7 @@ pub(crate) fn maybe_enter_cmdstack(
     let target = match op {
         Op::ExecSimple(id) | Op::ExecDecl(id) => {
             if !is_xtrace_active(state)
-                && (state.policy.dialect != DialectId::Zsh || !stmt_might_expand_prompt(unit, id))
+                && (state.options.dialect != DialectId::Zsh || !stmt_might_expand_prompt(unit, id))
             {
                 return None;
             }

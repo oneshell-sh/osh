@@ -25,7 +25,7 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
     let sym_bi_ok = state.intern_str("$+builtins[echo]");
     let sym_al_ok = state.intern_str("$+aliases[ll]");
 
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .declare_local(sym_f, Some(Value::Float(1.5)), VarFlags::FLOAT)
@@ -313,7 +313,7 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
     let sym_s = state.intern_str("s");
     let sym_lines = state.intern_str("lines");
     let sym_home = state.intern_str("HOME");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(
@@ -625,7 +625,7 @@ fn proc_subst_tempfile_relative_cleanup_without_getcwd_and_across_chdir() {
 
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_tmpprefix = state.intern_str("TMPPREFIX");
-    let policy = state.policy.clone();
+    let policy = state.options;
     state
         .scopes
         .set_var(

@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use osh_core::{DialectId, SmallBytes, SourceId, Span};
+use osh_core::{DialectId, OptId, SmallBytes, SourceId, Span};
 use osh_hir::{AssignScope, HirUnit};
 
 use crate::option_table::OPTION_SPECS;
 use crate::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryStore, KeymapTable, ResolvedOption,
-    ShellState, Value, VarFlags, WidgetKind, WidgetTable, ZStyleTable, ZshOption, resolve_option,
+    ShellState, Value, VarFlags, WidgetKind, WidgetTable, ZStyleTable, resolve_option,
 };
 
 #[test]
@@ -301,7 +301,7 @@ fn function_entry_source_metadata_and_shell_state_fields() {
     assert!(sh.named_dirs.is_empty());
     assert!(sh.disabled_builtins.is_empty());
     assert!(sh.disabled_reswords.is_empty());
-    assert!(sh.extra_options.is_empty());
+    assert!(sh.options.explicit.is_empty());
 
     let sym = sh.intern_str("my_func");
     let hir = Arc::new(HirUnit::new(DialectId::Zsh));
@@ -376,7 +376,7 @@ fn extended_zsh_options_polarity_aliases_list_and_localoptions() {
 
     sh.set_zsh_option("prompt_subst", true).unwrap();
     assert_eq!(sh.get_zsh_option("promptvars"), Some(true));
-    assert!(sh.prompt_subst);
+    assert!(sh.options.prompt_subst());
 
     sh.set_zsh_option("nobraceexpand", true).unwrap();
     assert_eq!(sh.get_zsh_option("brace_expand"), Some(false));
@@ -399,16 +399,16 @@ fn extended_zsh_options_polarity_aliases_list_and_localoptions() {
     assert_eq!(sh.get_zsh_option("bsd_echo"), Some(true));
     assert_eq!(sh.get_zsh_option("function_argzero"), Some(false));
 
-    // Verify Extended variant resolution preserves Copy semantics.
+    // Verify OptId resolution preserves Copy semantics.
     assert_eq!(
         resolve_option("no_beep"),
         Some(ResolvedOption {
-            option: ZshOption::Extended("beep"),
+            option: OptId::Beep,
             negated: true,
         })
     );
 
-    // LOCAL_OPTIONS restores extra_options and prompt_subst on function exit.
+    // LOCAL_OPTIONS restores options and prompt_subst on function exit.
     let fn_sym = sh.intern_str("scoped_opts");
     sh.push_function_frame(fn_sym, DialectId::Zsh, Vec::new());
     sh.set_zsh_option("local_options", true).unwrap();
@@ -457,7 +457,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
     );
 
     // Mutating `path` updates `PATH`; mutating `fpath` updates `FPATH`.
-    let policy = Arc::clone(&sh.policy);
+    let policy = sh.options;
     sh.scopes
         .set_var(
             sym_path_lower,
@@ -517,16 +517,16 @@ fn syntax_options_and_noexec_project_through_zsh_options() {
     for (opt, check) in [
         (
             "shglob",
-            (|s: &ShellState| s.syntax.sh_glob) as fn(&ShellState) -> bool,
+            (|s: &ShellState| s.syntax_view().sh_glob) as fn(&ShellState) -> bool,
         ),
-        ("posixaliases", |s| s.syntax.posix_aliases),
-        ("posixstrings", |s| s.syntax.posix_strings),
-        ("aliasfuncdef", |s| s.syntax.alias_func_def),
-        ("ignoreclosebraces", |s| s.syntax.ignore_close_braces),
-        ("cshjunkieloops", |s| s.syntax.csh_junkie_loops),
-        ("cshjunkiequotes", |s| s.syntax.csh_junkie_quotes),
-        ("shortrepeat", |s| s.syntax.short_repeat),
-        ("kshtypeset", |s| s.syntax.ksh_typeset),
+        ("posixaliases", |s| s.syntax_view().posix_aliases),
+        ("posixstrings", |s| s.syntax_view().posix_strings),
+        ("aliasfuncdef", |s| s.syntax_view().alias_func_def),
+        ("ignoreclosebraces", |s| s.syntax_view().ignore_close_braces),
+        ("cshjunkieloops", |s| s.syntax_view().csh_junkie_loops),
+        ("cshjunkiequotes", |s| s.syntax_view().csh_junkie_quotes),
+        ("shortrepeat", |s| s.syntax_view().short_repeat),
+        ("kshtypeset", |s| s.syntax_view().ksh_typeset),
     ] {
         assert!(!check(&sh), "{opt} should default false in Zsh");
         sh.set_zsh_option(opt, true).unwrap();
@@ -536,20 +536,20 @@ fn syntax_options_and_noexec_project_through_zsh_options() {
         assert!(!check(&sh), "{opt} should project false");
     }
 
-    assert!(!sh.no_exec);
+    assert!(!sh.options.no_exec());
     assert_eq!(sh.get_zsh_option("exec"), Some(true));
     assert_eq!(sh.get_zsh_option("noexec"), Some(false));
     sh.set_zsh_option("noexec", true).unwrap();
-    assert!(sh.no_exec);
+    assert!(sh.options.no_exec());
     assert_eq!(sh.get_zsh_option("exec"), Some(false));
     sh.set_zsh_option("exec", true).unwrap();
-    assert!(!sh.no_exec);
+    assert!(!sh.options.no_exec());
 }
 
 #[test]
 fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    let policy = Arc::clone(&sh.policy);
+    let policy = sh.options;
     let x = sh.intern_str("x");
     let exp = sh.intern_str("exp_priv");
     let outer_fn = sh.intern_str("outer");
@@ -673,7 +673,7 @@ fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
             .all(|p| !p.as_bytes().starts_with(b"SHLVL="))
     );
 
-    let policy = sh.policy.clone();
+    let policy = sh.options;
     sh.scopes
         .set_var(
             sym_shlvl,

@@ -323,13 +323,13 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         }
     }
 
-    let init_policy = state.policy.clone();
+    let init_policy = state.options;
     let mut cleared = origin.is_some();
     let clear_target = |state: &mut ShellState, cleared: &mut bool| -> Result<(), VmError> {
         if !*cleared {
             state.scopes.set_var(
                 sym,
-                Value::indexed(Vec::new(), state.policy.sparse_arrays),
+                Value::indexed(Vec::new(), state.options.sparse_arrays()),
                 AssignScope::Array,
                 &init_policy,
             )?;
@@ -444,7 +444,7 @@ fn deliver_mapfile_line<W: OsWorld>(
             }
         }
         cmd.push(b'\'');
-        let dialect = state.policy.dialect;
+        let dialect = state.options.dialect;
         if let Err(err @ (VmError::Exit(_) | VmError::Control(ControlFlow::Exit(_)))) =
             host.eval_bytes(state, world, dialect, &cmd)
         {
@@ -463,8 +463,8 @@ fn store_mapfile_elem(
     idx: usize,
     item: SmallBytes,
 ) -> Result<(), VmError> {
-    let policy = state.policy.clone();
-    let item = if policy.nul_in_scalar == NulPolicy::StripSilent && item.as_bytes().contains(&0) {
+    let policy = state.options;
+    let item = if policy.nul_in_scalar() == NulPolicy::StripSilent && item.as_bytes().contains(&0) {
         let stripped: Vec<u8> = item
             .as_bytes()
             .iter()
@@ -478,15 +478,16 @@ fn store_mapfile_elem(
     let index = i64::try_from(idx).unwrap_or(i64::MAX);
     let mut stored = Ok(());
     let mut item_opt = Some(item);
-    let outcome = state
-        .scopes
-        .mutate_var_in_place(sym, AssignScope::Array, &policy, |val| {
-            let Some(v) = item_opt.take() else {
-                return false;
-            };
-            stored = val.set_indexed(index, ArrayBase::ZeroBased, v);
-            true
-        })?;
+    let outcome =
+        state
+            .scopes
+            .mutate_var_in_place(sym, AssignScope::Array, policy.allexport(), |val| {
+                let Some(v) = item_opt.take() else {
+                    return false;
+                };
+                stored = val.set_indexed(index, ArrayBase::ZeroBased, v);
+                true
+            })?;
     stored?;
     if outcome == InPlaceOutcome::Fallback {
         let elems = state
@@ -495,7 +496,7 @@ fn store_mapfile_elem(
             .and_then(|s| s.value.as_ref())
             .map(Value::as_slice_elements)
             .unwrap_or_default();
-        let mut arr = Value::indexed(elems, policy.sparse_arrays);
+        let mut arr = Value::indexed(elems, policy.sparse_arrays());
         if let Some(v) = item_opt {
             arr.set_indexed(index, ArrayBase::ZeroBased, v)?;
         }

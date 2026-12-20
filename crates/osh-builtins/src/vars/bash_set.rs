@@ -64,7 +64,7 @@ pub(super) fn refresh_exported_bash_opt_var(state: &mut ShellState, name: &[u8])
 fn sync_ignoreeof_var(state: &mut ShellState, on: bool) {
     let sym = state.intern(b"IGNOREEOF");
     if on {
-        let policy = state.policy.clone();
+        let policy = state.options;
         let _ = state.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from("10")),

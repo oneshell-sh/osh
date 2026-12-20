@@ -34,23 +34,23 @@ fn parse<W: OsWorld, B: BuiltinDispatcher<W>>(
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(u32::MAX);
         return Ok(Some(VarRef {
-            unit: HirUnit::new(ctx.state.policy.dialect),
+            unit: HirUnit::new(ctx.state.options.dialect),
             param: ParamExpand::of(ParamTarget::Positional(n)),
             len: text.len(),
         }));
     }
     if is_valid_ident(text) {
         return Ok(Some(VarRef {
-            unit: HirUnit::new(ctx.state.policy.dialect),
+            unit: HirUnit::new(ctx.state.options.dialect),
             param: ParamExpand::named(ctx.state.intern(text)),
             len: text.len(),
         }));
     }
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Ok(None);
     };
-    let opts = ctx.state.syntax;
+    let opts = ctx.state.syntax_view();
     (parser.var_ref)(Arc::make_mut(&mut ctx.state.interner), &opts, text).map_err(VmError::Runtime)
 }
 
@@ -71,13 +71,13 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
     outer: &ParamExpand,
     inner: &ParamExpand,
 ) -> Result<Followed, VmError> {
-    let is_bash = ctx.state.policy.dialect != DialectId::Zsh;
+    let is_bash = ctx.state.options.dialect != DialectId::Zsh;
     // `${!ref}` on a nameref is the name it refers to.
     if let (ParamTarget::Named(sym), None) = (&inner.target, &inner.subscript)
         && let Some(name) = try_eval_bash_nameref_name(ctx, *sym)
     {
         return Ok(Followed {
-            unit: HirUnit::new(ctx.state.policy.dialect),
+            unit: HirUnit::new(ctx.state.options.dialect),
             param: ParamExpand {
                 target: inner.target.clone(),
                 ..outer.clone()
@@ -88,7 +88,7 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
     let name = if is_bash {
         let val = match eval_param_value(ctx, unit, inner, false) {
             // `set -u` does not change what the message says.
-            Err(VmError::Fatal(_)) if ctx.state.policy.nounset => ParamVal::Unset,
+            Err(VmError::Fatal(_)) if ctx.state.options.nounset() => ParamVal::Unset,
             val => val?,
         };
         if matches!(val, ParamVal::Unset) {
@@ -102,7 +102,7 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )
             {
                 return Ok(Followed {
-                    unit: HirUnit::new(ctx.state.policy.dialect),
+                    unit: HirUnit::new(ctx.state.options.dialect),
                     param: outer.clone(),
                     value: Some(ParamVal::Unset),
                 });
@@ -122,7 +122,7 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
         ) && matches!(&val, ParamVal::Array(v) if v.is_empty())
         {
             return Ok(Followed {
-                unit: HirUnit::new(ctx.state.policy.dialect),
+                unit: HirUnit::new(ctx.state.options.dialect),
                 param: outer.clone(),
                 value: Some(ParamVal::Scalar(osh_core::SmallBytes::empty())),
             });
@@ -153,7 +153,7 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
         param: target,
         ..
     } = found.unwrap_or_else(|| VarRef {
-        unit: HirUnit::new(ctx.state.policy.dialect),
+        unit: HirUnit::new(ctx.state.options.dialect),
         param: ParamExpand::named(ctx.state.intern(b"")),
         len: 0,
     });
@@ -191,7 +191,7 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     text: &[u8],
     allow_assoc_reexpand: bool,
 ) -> Result<bool, VmError> {
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && let Some(open) = text.iter().position(|&b| b == b'[')
         && text.ends_with(b"]")
         && is_valid_ident(&text[..open])
@@ -243,7 +243,7 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if len != text.len() {
         return Ok(false);
     }
-    if ctx.state.policy.dialect == DialectId::Zsh {
+    if ctx.state.options.dialect == DialectId::Zsh {
         is_set_zsh(ctx, &unit, &param)
     } else {
         is_set_bash(ctx, &unit, &param)
@@ -280,7 +280,7 @@ fn is_set_zsh<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let index = eval_arith(ctx, unit, id)?.to_int();
                 let position = if index < 0 {
                     len + index
-                } else if ctx.state.policy.array_base == ArrayBase::OneBased {
+                } else if ctx.state.options.array_base() == ArrayBase::OneBased {
                     index - 1
                 } else {
                     index
@@ -303,7 +303,7 @@ fn is_set_zsh<W: OsWorld, B: BuiltinDispatcher<W>>(
                         check_indexed_exists(
                             elems.len(),
                             index.as_bytes(),
-                            ctx.state.policy.array_base,
+                            ctx.state.options.array_base(),
                         )
                     }
                     _ => found_something(&found),

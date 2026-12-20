@@ -30,7 +30,7 @@ impl<W: OsWorld> ShellSession<W> {
             crate::interactive::install_interactive_signals(&self.state, &mut self.world);
             let is_tty = self.world.isatty(Fd::STDIN);
             let _ = crate::interactive::capture_shell_pgid(&mut self.world, is_tty);
-            if self.state.policy.dialect == osh_core::DialectId::Bash {
+            if self.state.options.dialect == osh_core::DialectId::Bash {
                 osh_builtins::modules::load_bash_histfile_on_startup(
                     &mut self.state,
                     &mut self.world,
@@ -43,7 +43,7 @@ impl<W: OsWorld> ShellSession<W> {
                 let _ =
                     osh_vm::check_interactive_exit_jobs(&mut self.state, &mut self.world, false);
             }
-            if self.state.policy.dialect == osh_core::DialectId::Bash {
+            if self.state.options.dialect == osh_core::DialectId::Bash {
                 osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
             } else {
                 self.host
@@ -76,7 +76,7 @@ impl<W: OsWorld> ShellSession<W> {
                 self.write_stdin_prompt(pending.is_empty());
             }
 
-            let echo_bash_stdin = self.state.policy.dialect == osh_core::DialectId::Bash
+            let echo_bash_stdin = self.state.options.dialect == osh_core::DialectId::Bash
                 && self.state.interactive
                 && !self.world.isatty(Fd::STDIN);
             line.clear();
@@ -135,7 +135,7 @@ impl<W: OsWorld> ShellSession<W> {
             let cmd_bytes = std::mem::take(&mut pending);
             let status = self.exec_stdin_unit(&cmd_bytes);
             self.state.jobs.finish_command_turn();
-            if self.state.interactive && self.state.extra_option("notify", true) {
+            if self.state.interactive && self.state.options.get(osh_core::OptId::Notify) {
                 osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             }
 
@@ -144,7 +144,7 @@ impl<W: OsWorld> ShellSession<W> {
             }
             if !self.state.interactive
                 && status != ExitStatus::SUCCESS
-                && self.state.hot_opt(osh_state::HotOptions::ERR_EXIT)
+                && self.state.options.get(osh_core::OptId::ErrExit)
             {
                 // `errexit` is handled inside the VM; stop only on explicit exit.
             }
@@ -177,7 +177,7 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn exec_stdin_unit(&mut self, source: &[u8]) -> ExitStatus {
-        let is_bash = self.state.policy.dialect == osh_core::DialectId::Bash;
+        let is_bash = self.state.options.dialect == osh_core::DialectId::Bash;
         let (effective_src, did_expand, print_only) = if is_bash {
             if self.state.interactive && self.state.get_bash_option("histexpand") == Some(true) {
                 let cwd = self.world.getcwd().map_or_else(
@@ -566,7 +566,7 @@ fn read_bash_nontty_readline<W: OsWorld>(
                 }
             }
             Err(e) if e.is_interrupted() => {
-                if state.interactive && state.extra_option("notify", true) {
+                if state.interactive && state.options.get(osh_core::OptId::Notify) {
                     osh_vm::reap_and_notify_bg_jobs(state, world);
                 }
                 continue;
@@ -594,7 +594,7 @@ fn read_stdin_line<W: OsWorld>(
                 }
             }
             Err(e) if e.is_interrupted() => {
-                if state.interactive && state.extra_option("notify", true) {
+                if state.interactive && state.options.get(osh_core::OptId::Notify) {
                     osh_vm::reap_and_notify_bg_jobs(state, world);
                 }
                 continue;
@@ -649,7 +649,7 @@ fn is_stdin_unit_complete(buf: &[u8], state: &ShellState, host: &mut SessionHost
         return false;
     }
 
-    let opts = state.syntax;
+    let opts = state.syntax_view();
     let use_aliases = !state.aliases.is_empty() || !state.disabled_reswords.is_empty();
     if use_aliases {
         host.aliases.sync(&state.aliases, &state.interner);

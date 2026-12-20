@@ -49,7 +49,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
     assigns: &[Assignment],
     env_prefix: bool,
 ) -> Result<AssignOutcome, VmError> {
-    let restricted = ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED);
+    let restricted = ctx.state.options.get(osh_core::OptId::Restricted);
     let apply = |ctx: &mut ExecCtx<'_, W, B>, assign: &Assignment| {
         let scope = if env_prefix {
             AssignScope::EnvPrefix
@@ -94,7 +94,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let plain = StoreAttr::Plain;
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
-            let msg = if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+            let msg = if ctx.state.options.dialect == osh_core::DialectId::Bash {
                 ctx.state.message(Message::Readonly {
                     name: &String::from_utf8_lossy(name),
                 })
@@ -115,7 +115,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if !env_prefix
-        && ctx.state.policy.dialect == osh_core::DialectId::Bash
+        && ctx.state.options.dialect == osh_core::DialectId::Bash
         && let Some(name) = ctx.state.interner.try_resolve(sym)
     {
         if bash_special::is_bash_noassign_var(name) {
@@ -146,7 +146,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if !env_prefix
-        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+        && ctx.state.options.dialect == osh_core::DialectId::Zsh
         && ctx.state.interner.try_resolve(sym) == Some(b"argv")
         && ctx.state.scopes.try_get(sym)?.is_none()
     {
@@ -178,7 +178,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+        && ctx.state.options.dialect == osh_core::DialectId::Zsh
         && ctx.state.scopes.try_get(sym)?.is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"functions")
     {
@@ -191,7 +191,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+        && ctx.state.options.dialect == osh_core::DialectId::Zsh
         && ctx.state.scopes.try_get(sym)?.is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"options")
     {
@@ -210,7 +210,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sub_nr = match ctx.state.scopes.resolve_nameref_subscript(sym) {
         Ok(res) => res,
         Err(osh_state::StateError::NamerefCycle { .. })
-            if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+            if ctx.state.options.dialect == osh_core::DialectId::Bash =>
         {
             None
         }
@@ -240,7 +240,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         let existing = match ctx.state.scopes.try_get(sym) {
             Ok(slot) => slot,
             Err(osh_state::StateError::NamerefCycle { .. })
-                if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+                if ctx.state.options.dialect == osh_core::DialectId::Bash =>
             {
                 return crate::vm::assign::sparse::handle_bash_nameref_cycle_assign(
                     ctx, unit, assign, sym, plain,
@@ -294,7 +294,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let (uid_name, tied_name, path_kind) = classify_special_var_name(ctx, sym);
-    let dialect = ctx.state.policy.dialect;
+    let dialect = ctx.state.options.dialect;
     let is_zsh = dialect == osh_core::DialectId::Zsh;
     let attr = if env_prefix && !is_zsh {
         plain
@@ -383,7 +383,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && scope == AssignScope::Default
-        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+        && ctx.state.options.dialect == osh_core::DialectId::Zsh
         && let Some(name_bytes) = tied_name
     {
         ensure_special_tied_on_assign(ctx.state, name_bytes);
@@ -397,7 +397,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if existing_is_readonly {
         let var_name = resolve_var_name_lossy(ctx, existing_slot_name.unwrap_or(sym));
         let msg = ctx.state.message(Message::Readonly { name: &var_name });
-        if ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR) {
+        if ctx.state.options.get(osh_core::OptId::ContinueOnError) {
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }
@@ -411,18 +411,18 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         if let Some(rem) = ctx
             .state
             .scopes
-            .try_set_plain_scalar(sym, s, scope, &ctx.state.policy)
+            .try_set_plain_scalar(sym, s, scope, &ctx.state.options)
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
         {
             ctx.state
                 .scopes
-                .set_var(sym, Value::Scalar(rem), scope, &ctx.state.policy)
+                .set_var(sym, Value::Scalar(rem), scope, &ctx.state.options)
                 .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         }
     } else {
         ctx.state
             .scopes
-            .set_var(sym, val, scope, &ctx.state.policy)
+            .set_var(sym, val, scope, &ctx.state.options)
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     }
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
@@ -476,7 +476,7 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         PathVarKind::None => {}
         PathVarKind::Upper => {
             ctx.state.path_cache.clear();
-            if ctx.state.policy.dialect == osh_core::DialectId::Zsh && !env_prefix {
+            if ctx.state.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
                 let scalar = ctx
                     .state
                     .scopes
@@ -498,12 +498,12 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                     path_sym,
                     Value::DenseArray(elems),
                     scope,
-                    &ctx.state.policy,
+                    &ctx.state.options,
                 );
             }
         }
         PathVarKind::Lower => {
-            if ctx.state.policy.dialect == osh_core::DialectId::Zsh && !env_prefix {
+            if ctx.state.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
                 ctx.state.path_cache.clear();
                 let joined = ctx
                     .state
@@ -517,7 +517,7 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                     path_upper,
                     Value::Scalar(joined),
                     scope,
-                    &ctx.state.policy,
+                    &ctx.state.options,
                 );
             }
         }
@@ -587,7 +587,7 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(Value, bool), VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => {
-            if ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN) && !existing_is_assoc {
+            if ctx.state.options.get(osh_core::OptId::GlobAssign) && !existing_is_assoc {
                 let raw_word = expand_word_scalar(ctx, unit, *word_id)?;
                 xtrace::record_scalar(ctx, raw_word.as_bytes());
                 if raw_word
@@ -667,8 +667,8 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     assigns: &[Assignment],
 ) -> Result<bool, VmError> {
     if assigns.len() != 1
-        || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
-        || ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+        || ctx.state.options.get(osh_core::OptId::Restricted)
+        || ctx.state.options.get(osh_core::OptId::GlobAssign)
         || xtrace::is_xtrace_active(ctx.state)
     {
         return Ok(false);
@@ -683,9 +683,12 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     if is_special_assign_name(name)
         || matches!(name, b"IFS" | b"BASH_ARGV0" | b"BASH_XTRACEFD")
-        || (ctx.state.policy.dialect == osh_core::DialectId::Bash
+        || (ctx.state.options.dialect == osh_core::DialectId::Bash
             && bash_special::is_bash_noassign_var(name))
-        || !ctx.state.scopes.is_plain_scalar_slot(*sym)
+        || !ctx
+            .state
+            .scopes
+            .is_plain_scalar_slot(*sym, ctx.state.options.allexport())
     {
         return Ok(false);
     }
@@ -704,7 +707,7 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(rem) = ctx
         .state
         .scopes
-        .try_set_plain_scalar(*sym, s, AssignScope::Default, &ctx.state.policy)
+        .try_set_plain_scalar(*sym, s, AssignScope::Default, &ctx.state.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
     {
         ctx.state
@@ -713,7 +716,7 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 *sym,
                 Value::Scalar(rem),
                 AssignScope::Default,
-                &ctx.state.policy,
+                &ctx.state.options,
             )
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     }

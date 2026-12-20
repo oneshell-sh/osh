@@ -139,8 +139,8 @@ impl<T> EpochSet<T> {
 
 /// Compact structural protector key covering the shell state checked by Whole-Function JIT.
 ///
-/// Any change to scopes, functions, traps, disabled builtins/patterns, hot options, or
-/// native-relevant policy bits changes this key in O(1).
+/// Any change to scopes, functions, traps, disabled builtins/patterns, or option bits
+/// changes this key in O(1).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct JitProtectorKey {
     pub scope_epoch: u64,
@@ -148,42 +148,29 @@ pub struct JitProtectorKey {
     pub trap_epoch: u64,
     pub disabled_builtins_epoch: u64,
     pub disabled_patterns_epoch: u64,
-    pub hot_opts_bits: u64,
-    pub policy_bits: u16,
+    pub option_words: [u64; osh_core::OPTION_WORDS],
+    pub meta_bits: u8,
 }
 
 pub(crate) fn compute_jit_protector_key(state: &crate::ShellState) -> JitProtectorKey {
-    use osh_core::{ArrayBase, DialectId, NulPolicy};
+    use osh_core::DialectId;
 
-    let p = &state.policy;
-    let dialect = match p.dialect {
-        DialectId::Zsh => 0u16,
+    let dialect = match state.options.dialect {
+        DialectId::Zsh => 0u8,
         DialectId::Posix => 1,
         DialectId::Bash => 2,
     };
-    let nul = match p.nul_in_scalar {
-        NulPolicy::Allow => 0u16,
-        NulPolicy::StripSilent => 1,
-    };
-    let policy_bits = dialect
-        | (u16::from(p.array_base == ArrayBase::OneBased) << 2)
-        | (u16::from(p.word_split_default) << 3)
-        | (u16::from(p.glob_on_expansion) << 4)
-        | (u16::from(p.glob_nocase) << 6)
-        | (u16::from(state.syntax.posix_identifiers) << 7)
-        | (u16::from(p.nounset) << 8)
-        | (nul << 9)
-        | (u16::from(state.scopes.allexport) << 11)
-        | (u16::from(state.xtrace_local) << 12)
-        | (u16::from(state.func_exit_trap.is_some()) << 13);
+    let meta_bits = dialect
+        | (u8::from(state.xtrace_local) << 2)
+        | (u8::from(state.func_exit_trap.is_some()) << 3);
     JitProtectorKey {
         scope_epoch: state.scopes.scope_epoch(),
         func_epoch: state.functions.epoch(),
         trap_epoch: state.traps.epoch(),
         disabled_builtins_epoch: state.disabled_builtins.epoch(),
         disabled_patterns_epoch: state.disabled_patterns.epoch(),
-        hot_opts_bits: state.hot_opts.bits(),
-        policy_bits,
+        option_words: state.options.bits.words(),
+        meta_bits,
     }
 }
 

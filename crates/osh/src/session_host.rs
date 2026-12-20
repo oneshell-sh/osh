@@ -30,12 +30,12 @@ use osh_parse::diag::{
 #[inline]
 pub(crate) fn diag_context(state: &ShellState) -> DiagContext<'_> {
     DiagContext {
-        dialect: state.policy.dialect,
+        dialect: state.options.dialect,
         arg0: state.arg0.as_bytes(),
         sh_diag_label: state.sh_diag_label(),
         interactive: state.interactive,
         text_line_base: state.text_line_base,
-        eval_lineno: state.hot_opt(osh_state::HotOptions::EVAL_LINENO),
+        eval_lineno: state.options.get(osh_core::OptId::EvalLineno),
         in_eval_frame: state
             .eval_context
             .last()
@@ -190,7 +190,7 @@ impl SessionHost {
         let allow_tail = vm.tail_exit_eligible;
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
-        if !state.no_exec
+        if !state.options.no_exec()
             && let Some(fctx) = file_ctx
             && fctx.meta.is_file
         {
@@ -207,7 +207,7 @@ impl SessionHost {
             let cached_entries = if zwc_hit.is_some() {
                 zwc_hit
             } else {
-                let mut init_opts = state.syntax;
+                let mut init_opts = state.syntax_view();
                 if force_comments {
                     init_opts.interactive_comments = true;
                 }
@@ -233,13 +233,13 @@ impl SessionHost {
                 let mut fallback_pos: Option<usize> = None;
                 let mut last_end_and_comments: Option<(u32, bool)> = None;
                 for entry in cached_entries {
-                    let mut cur_opts = state.syntax;
+                    let mut cur_opts = state.syntax_view();
                     if force_comments {
                         cur_opts.interactive_comments = true;
                     }
                     let cur_alias_fp = self.current_alias_content_fp(state);
                     let cur_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
-                    let bash_hist_active = state.policy.dialect == DialectId::Bash
+                    let bash_hist_active = state.options.dialect == DialectId::Bash
                         && (state.get_bash_option("history") == Some(true)
                             || state.get_bash_option("histexpand") == Some(true));
                     if !bash_hist_active && entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp)
@@ -258,7 +258,7 @@ impl SessionHost {
                     && let Some((end_byte, prev_comments)) = last_end_and_comments
                     && (end_byte as usize) < source.len()
                 {
-                    let cur_comments = force_comments || state.syntax.interactive_comments;
+                    let cur_comments = force_comments || state.syntax_view().interactive_comments;
                     if cur_comments != prev_comments {
                         fallback_pos = Some(end_byte as usize);
                     }
@@ -356,7 +356,7 @@ impl SessionHost {
                 }
             }
             let start_byte = cursor.pos() as u32;
-            let mut syntax_opts = state.syntax;
+            let mut syntax_opts = state.syntax_view();
             if force_comments {
                 syntax_opts.interactive_comments = true;
             }
@@ -380,13 +380,13 @@ impl SessionHost {
                 };
 
             if let Some((pos, count)) = cursor.take_comsub_unterminated_heredoc()
-                && state.policy.dialect != DialectId::Zsh
+                && state.options.dialect != DialectId::Zsh
             {
                 let msg = format_comsub_heredoc_warning(diag_context(state), source, pos, count);
                 write_stderr_all(world, &msg);
             }
             if let Some(open) = cursor.take_open_heredoc()
-                && state.policy.dialect != DialectId::Zsh
+                && state.options.dialect != DialectId::Zsh
             {
                 saw_open_heredoc = true;
                 let msg = format_open_heredoc_warning(diag_context(state), source, &open);
@@ -400,7 +400,7 @@ impl SessionHost {
                     u
                 }
                 Ok(None) => break,
-                Err(diag) if state.policy.dialect != DialectId::Zsh => {
+                Err(diag) if state.options.dialect != DialectId::Zsh => {
                     let msg = format_sh_syntax_error(diag_context(state), source, &diag, origin);
                     write_stderr_all(world, &msg);
                     if diag.discards_line {
@@ -434,7 +434,7 @@ impl SessionHost {
                 let end_pos = cursor.pos().min(source.len());
                 let raw_slice = &source[(start_byte as usize).min(end_pos)..end_pos];
                 if raw_slice.contains(&b'\n')
-                    && state.policy.dialect == DialectId::Bash
+                    && state.options.dialect == DialectId::Bash
                     && state.get_bash_option("histexpand") == Some(true)
                 {
                     let start_ln = (source[..(start_byte as usize).min(source.len())]
@@ -479,7 +479,7 @@ impl SessionHost {
                 }
                 crate::bash_script_hist::record_bash_unit_source(raw_slice, state, world);
             }
-            if state.no_exec {
+            if state.options.no_exec() {
                 osh_vm::report_no_exec_bad_subst(&unit, state, world);
                 last_status = state.last_status;
                 if cache_miss.is_some() {

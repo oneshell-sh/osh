@@ -41,7 +41,7 @@ pub(crate) fn expand_arith_string<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<(SmallBytes, Result<ArithVal, VmError>), VmError> {
-    if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+    if ctx.state.options.dialect == osh_core::DialectId::Bash {
         bash_dynamic::expand_and_eval_bash_arith_word(ctx, unit, word_id)
     } else {
         let text = expand_word_scalar(ctx, unit, word_id)?;
@@ -175,17 +175,16 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: ArithId,
 ) -> Result<ArithVal, VmError> {
-    let id = if !unit.arith_c_prec.is_empty()
-        && ctx.state.hot_opt(osh_state::HotOptions::C_PRECEDENCES)
-    {
-        unit.c_prec_arith_for(id).unwrap_or(id)
-    } else {
-        id
-    };
+    let id =
+        if !unit.arith_c_prec.is_empty() && ctx.state.options.get(osh_core::OptId::CPrecedences) {
+            unit.c_prec_arith_for(id).unwrap_or(id)
+        } else {
+            id
+        };
     let (expr, _) = unit
         .arith(id)
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?;
-    let force_float = ctx.state.hot_opt(osh_state::HotOptions::FORCE_FLOAT);
+    let force_float = ctx.state.options.get(osh_core::OptId::ForceFloat);
 
     match expr {
         ArithExpr::Int(n) => Ok(if force_float {
@@ -215,7 +214,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             coerce_scalar_to_arith(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::Dynamic(word_id) => {
-            if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+            if ctx.state.options.dialect == osh_core::DialectId::Bash {
                 bash_dynamic::eval_bash_arith_dynamic(ctx, unit, *word_id)
             } else {
                 let expanded = expand_word_scalar(ctx, unit, *word_id)?;
@@ -225,7 +224,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         ArithExpr::LeadingZeroInt(raw) => {
             let val = str_eval::eval_leading_zero_int(
                 raw.as_bytes(),
-                ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES),
+                ctx.state.options.get(osh_core::OptId::OctalZeroes),
             )?;
             Ok(if force_float {
                 ArithVal::Float(val as f64)

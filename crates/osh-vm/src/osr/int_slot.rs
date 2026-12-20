@@ -21,7 +21,7 @@ pub(super) fn store_int(
         let text = Value::Scalar(val.to_small_bytes());
         state
             .scopes
-            .set_var(sym, text, AssignScope::Default, &state.policy)?;
+            .set_var(sym, text, AssignScope::Default, &state.options)?;
         return Ok(());
     }
     NumberStore::plan(state, sym, val, None)?.commit(state, sym, val)?;

@@ -63,7 +63,7 @@ pub trait EvalHost<W: OsWorld> {
         args: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
         let words = std::iter::once(name).chain(args.iter().map(SmallBytes::as_bytes));
-        let unit = HirUnit::command(state.policy.dialect, words);
+        let unit = HirUnit::command(state.options.dialect, words);
         // The call is the shell's, not a command of the script.
         state.suppress_next_xtrace = true;
         let result = self.exec_hir_unit(state, world, &unit);

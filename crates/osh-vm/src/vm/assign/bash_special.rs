@@ -24,7 +24,7 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
     name: &[u8],
     val: &Value,
 ) {
-    if state.policy.dialect != DialectId::Bash || name != b"BASH_XTRACEFD" {
+    if state.options.dialect != DialectId::Bash || name != b"BASH_XTRACEFD" {
         return;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -49,7 +49,7 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
 /// Turns on `set -o ignoreeof` when `IGNOREEOF` is assigned in Bash.
 pub(super) fn sync_bash_ignoreeof(state: &mut ShellState, sym: Symbol, env_prefix: bool) {
     if !env_prefix
-        && state.policy.dialect == DialectId::Bash
+        && state.options.dialect == DialectId::Bash
         && state.interner.try_resolve(sym) == Some(b"IGNOREEOF")
     {
         state.set_bash_option("ignoreeof", true);
@@ -115,7 +115,7 @@ pub(super) fn assign_bash_cmds_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         SmallBytes::from_slice(rhs)
     };
-    if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+    if ctx.state.options.get(osh_core::OptId::Restricted) {
         let bytes = next_val.as_bytes();
         if bytes.contains(&b'/') {
             let msg = format!("{}: restricted", String::from_utf8_lossy(bytes));

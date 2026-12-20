@@ -55,9 +55,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
         self.enter_eval()?;
-        let prev_dialect = state.policy.dialect;
+        let prev_dialect = state.options.dialect;
         if prev_dialect != dialect {
-            state.policy_mut().dialect = dialect;
+            state.options.dialect = dialect;
         }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
@@ -72,8 +72,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             ParseOrigin::Eval,
         );
         self.return_vm(nested_vm);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
+        if state.options.dialect != prev_dialect {
+            state.options.dialect = prev_dialect;
         }
         self.eval_depth -= 1;
         res
@@ -90,7 +90,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
         self.enter_eval()?;
         let zwc_prefix = state.diag_prefix(None);
-        let target_dialect = dialect.unwrap_or(state.policy.dialect);
+        let target_dialect = dialect.unwrap_or(state.options.dialect);
         let prev_source = state.current_source_file.replace(path.clone());
         let prev_script_name = state.script_name.replace(path.clone());
         let prev_lineno = state.current_lineno;
@@ -109,12 +109,12 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
-        let saved_options = (state.policy.dialect != target_dialect).then(|| {
+        let saved_options = (state.options.dialect != target_dialect).then(|| {
             let saved = state.save_options();
             state.switch_dialect_options(target_dialect);
             saved
         });
-        let uninherited_traps = (state.policy.dialect == DialectId::Bash
+        let uninherited_traps = (state.options.dialect == DialectId::Bash
             && !state.traps.is_empty())
         .then(|| state.take_uninherited_traps(false));
         let mut nested_vm = self.take_vm();
@@ -169,7 +169,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             })
             .cloned();
         if let Ok(st) = out
-            && state.policy.dialect == DialectId::Bash
+            && state.options.dialect == DialectId::Bash
             && let Some(action) = return_trap
         {
             state.last_status = st;
@@ -271,9 +271,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         source: &[u8],
         wrapped: bool,
     ) -> Result<ExitStatus, VmError> {
-        let prev_dialect = state.policy.dialect;
+        let prev_dialect = state.options.dialect;
         if prev_dialect != dialect {
-            state.policy_mut().dialect = dialect;
+            state.options.dialect = dialect;
         }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
@@ -288,8 +288,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             wrapped,
         );
         self.return_vm(nested_vm);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
+        if state.options.dialect != prev_dialect {
+            state.options.dialect = prev_dialect;
         }
         res
     }
@@ -309,7 +309,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             ..FileMeta::default()
         });
         let source_id = self.alloc_source_id();
-        let mut syntax_opts = state.syntax;
+        let mut syntax_opts = state.syntax_view();
         syntax_opts.interactive_comments = true;
         if unaliased {
             syntax_opts.alias_mode = AliasMode::Disabled;

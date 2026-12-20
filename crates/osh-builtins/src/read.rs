@@ -40,8 +40,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
     fn get_locale<'a>(cached: &'a mut Option<CtypeLocale>, st: &ShellState) -> &'a CtypeLocale {
         cached.get_or_insert_with(|| ctype_locale(st))
     }
-    let bash = state.policy.dialect == DialectId::Bash;
-    let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
+    let bash = state.options.dialect == DialectId::Bash;
+    let multibyte = state.options.get(osh_core::OptId::Multibyte);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
     while let Some((_, c)) = fp.next_flag() {
         match c {
@@ -77,7 +77,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 }
             }
             b'E' => echo_output = true,
-            b'p' if state.policy.dialect == DialectId::Bash => {
+            b'p' if state.options.dialect == DialectId::Bash => {
                 match fp.take_arg_or_err(state, world, "read", b'p') {
                     Ok(prompt) => {
                         if state.interactive {
@@ -186,10 +186,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     let target = single_var.unwrap_or(b"reply");
                     if is_valid_ident(target) {
                         let sym = state.intern(target);
-                        let policy = state.policy.clone();
+                        let policy = state.options;
                         let _ = state.scopes.set_var(
                             sym,
-                            Value::indexed(Vec::new(), state.policy.sparse_arrays),
+                            Value::indexed(Vec::new(), state.options.sparse_arrays()),
                             AssignScope::Default,
                             &policy,
                         );
@@ -412,10 +412,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
             for field in fields {
                 elements.push(element_text(sym, field, state, world, host)?);
             }
-            let policy = state.policy.clone();
+            let policy = state.options;
             state.scopes.set_var(
                 sym,
-                Value::indexed(elements, state.policy.sparse_arrays),
+                Value::indexed(elements, state.options.sparse_arrays()),
                 AssignScope::Default,
                 &policy,
             )?;
@@ -457,7 +457,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     restore_read_scratch(state, s);
                 }
                 let text = String::from_utf8_lossy(name);
-                if state.policy.dialect == DialectId::Zsh {
+                if state.options.dialect == DialectId::Zsh {
                     crate::util::write_shell_stderr(
                         state,
                         world,
@@ -556,7 +556,7 @@ fn check_bash_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.policy.dialect != DialectId::Bash
+    if state.options.dialect != DialectId::Bash
         || !target.contains(&b'[')
         || (state.get_bash_shopt("assoc_expand_once") == Some(true)
             && arg_idx.is_some_and(|idx| state.is_bash_unquoted_array_ref(idx)))
@@ -623,7 +623,7 @@ fn valid_bash_subscript_syntax(target: &[u8], open_idx: usize) -> bool {
 
 /// Reports that the input could not be read. Zsh only returns the status.
 fn read_failed<W: OsWorld>(state: &ShellState, world: &mut W, fd: Fd, err: SysError) -> ExitStatus {
-    if state.policy.dialect != DialectId::Zsh && !err.is_bad_fd() {
+    if state.options.dialect != DialectId::Zsh && !err.is_bad_fd() {
         let text = format!("{}: read error: {}", fd.as_raw(), err.reason());
         write_builtin_stderr(state, world, "read", &text);
     }
@@ -651,7 +651,7 @@ fn validate_ifs<W: OsWorld>(
         );
         let default_ifs = SmallBytes::from(" \t\n\0");
         let sym = state.intern_str("IFS");
-        let policy = state.policy.clone();
+        let policy = state.options;
         let _ = state.scopes.set_var(
             sym,
             Value::Scalar(default_ifs.clone()),

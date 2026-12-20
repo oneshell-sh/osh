@@ -2,7 +2,7 @@
 //! and UTF-8 character decoding shared by expansion, regex, arithmetic, and `IFS` validation.
 
 use osh_core::SmallBytes;
-use osh_state::{HotOptions, ShellState};
+use osh_state::{OptId, ShellState};
 use osh_sys::OsWorld;
 
 use crate::traits::BuiltinDispatcher;
@@ -100,7 +100,7 @@ fn multibyte_char_boundaries(loc: &osh_sys::CtypeLocale, bytes: &[u8]) -> Vec<us
 pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> StrIndexing {
-    if !ctx.state.hot_opt(HotOptions::MULTIBYTE) {
+    if !ctx.state.options.get(OptId::Multibyte) {
         return StrIndexing::Bytes;
     }
     if ctx.state.is_utf8_locale() {
@@ -152,7 +152,7 @@ pub(crate) fn expand_unicode_escape<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     ch: char,
 ) -> Result<crate::expand::WordFragment, crate::error::VmError> {
-    if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+    if ctx.state.options.dialect == osh_core::DialectId::Zsh {
         if !ctx.state.is_utf8_locale() {
             return Err(crate::error::VmError::Runtime(
                 "character not in range".to_owned(),

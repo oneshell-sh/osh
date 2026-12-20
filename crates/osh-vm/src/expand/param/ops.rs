@@ -21,23 +21,24 @@ use crate::vm::assign::assign_element;
 
 /// The error for using an unset parameter under `set -u`.
 pub(crate) fn unset_error(state: &ShellState, label: Option<&str>) -> VmError {
-    let text = match state.policy.dialect {
-        DialectId::Zsh => "parameter not set",
-        _ => "unbound variable",
+    let (text, is_zsh) = match state.options.nounset_error_kind() {
+        osh_core::NounsetErrorKind::ZshParameterNotSet => ("parameter not set", true),
+        osh_core::NounsetErrorKind::UnboundVariable => ("unbound variable", false),
     };
     let message = match label {
         Some(label) => format!("{label}: {text}"),
         None => text.to_owned(),
     };
-    match state.policy.dialect {
+    if is_zsh {
         // `(( $name ))` fails like any other math error.
-        DialectId::Zsh => VmError::Arith(message),
-        _ => VmError::Fatal(message),
+        VmError::Arith(message)
+    } else {
+        VmError::Fatal(message)
     }
 }
 
 pub(super) fn missing_value_error(state: &ShellState, message: String) -> VmError {
-    match state.policy.dialect {
+    match state.options.dialect {
         DialectId::Zsh => VmError::Runtime(message),
         _ => VmError::Fatal(message),
     }
@@ -64,7 +65,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     word: WordId,
     param: &ParamExpand,
 ) -> Result<ParamVal, VmError> {
-    if place.sym.is_none() && ctx.state.policy.dialect != DialectId::Zsh {
+    if place.sym.is_none() && ctx.state.options.dialect != DialectId::Zsh {
         let label = match &param.target {
             osh_hir::ParamTarget::Positional(n) => format!("${n}"),
             osh_hir::ParamTarget::Special(sp) => format!(
@@ -95,7 +96,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     if param.flags().assign_array {
         let elems = expand_assign_array_elems(ctx, unit, word, param.split_override)?;
         if let Some(sym) = place.sym {
-            let policy = ctx.state.policy.clone();
+            let policy = ctx.state.options;
             ctx.state.scopes.set_var(
                 sym,
                 Value::DenseArray(elems.clone()),
@@ -107,7 +108,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let fallback = crate::expand::bash_ops::expand_bash_word_scalar(ctx, unit, word)?;
     if let Some(sym) = place.sym {
-        let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+        let is_bash = ctx.state.options.dialect == DialectId::Bash;
         if let Some(sub) = &param.subscript {
             let eff_val = if is_bash {
                 let flags = crate::store_attr::StoreAttr::flags_of(ctx.state, sym);
@@ -135,7 +136,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     sym,
                     Value::AssocArray(Arc::new(map)),
                     AssignScope::Default,
-                    &ctx.state.policy,
+                    &ctx.state.options,
                 )?;
                 return Ok(ParamVal::Scalar(eff_val));
             }
@@ -203,7 +204,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(ParamVal::Scalar(fallback));
         }
         store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
-        if ctx.state.policy.dialect != DialectId::Zsh {
+        if ctx.state.options.dialect != DialectId::Zsh {
             return Ok(resolve_named(ctx, sym)?.val);
         }
     }
@@ -235,12 +236,12 @@ pub(super) fn combine_arrays<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Ok(())
     };
-    check_set(val, lhs_label, ctx.state.policy.nounset)?;
+    check_set(val, lhs_label, ctx.state.options.nounset())?;
     let other_val = match ctx.state.interner.lookup(other_name.as_bytes()) {
         Some(sym) => resolve_named(ctx, sym)?.val,
         None => ParamVal::Unset,
     };
-    check_set(&other_val, Some(&other_label), ctx.state.policy.nounset)?;
+    check_set(&other_val, Some(&other_label), ctx.state.options.nounset())?;
     let other: Vec<SmallBytes> = other_val.into_elements();
     let mut lhs = match val {
         ParamVal::Unset => Vec::new(),
@@ -475,7 +476,7 @@ pub(super) fn as_tested_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ParamVal,
     joined: bool,
 ) -> ParamVal {
-    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let is_bash = ctx.state.options.dialect == DialectId::Bash;
     let len = match &val {
         ParamVal::Array(elems) => elems.len(),
         ParamVal::Assoc(pairs) => pairs.len(),
@@ -506,11 +507,11 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Option<Symbol>,
     val: &ParamVal,
 ) -> Result<bool, VmError> {
-    if !ctx.state.policy.nounset {
+    if !ctx.state.options.nounset() {
         return Ok(false);
     }
     let is_unset = matches!(val, ParamVal::Unset);
-    if ctx.state.policy.dialect != DialectId::Bash {
+    if ctx.state.options.dialect != DialectId::Bash {
         return Ok(is_unset);
     }
     let is_at_nameref = matches!(param.target, osh_hir::ParamTarget::Named(named) if ctx

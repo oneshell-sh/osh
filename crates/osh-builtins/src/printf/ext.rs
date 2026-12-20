@@ -140,7 +140,7 @@ pub(super) fn format_time_spec<W: OsWorld>(
         lc_time.as_ref().map(SmallBytes::as_bytes),
     )
     .unwrap_or_default();
-    let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
+    let multibyte = state.options.get(osh_core::OptId::Multibyte);
     let utf8 = crate::util::is_utf8_locale(state);
     format_string_spec(&formatted, spec, multibyte, utf8, out);
 }
@@ -334,7 +334,7 @@ pub(super) fn store_printf_scalar<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.policy.dialect == DialectId::Bash;
+    let is_bash = state.options.dialect == DialectId::Bash;
     if is_bash
         && let Ok((_, None, true, _)) = state.scopes.resolve_nameref_for_declare(sym, false, false)
     {
@@ -375,7 +375,7 @@ pub(super) fn check_printf_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.policy.dialect != DialectId::Bash
+    if state.options.dialect != DialectId::Bash
         || !target.contains(&b'[')
         || (state.get_bash_shopt("assoc_expand_once") == Some(true)
             && !state.scopes.bash_unquoted_array_refs.is_empty())

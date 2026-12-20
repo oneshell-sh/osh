@@ -1,7 +1,7 @@
 //! How Bash writes a trace: the prompt in front of a line and the quoting of words.
 
 use osh_core::SmallBytes;
-use osh_state::{HotOptions, ShellState};
+use osh_state::{OptId, ShellState};
 use osh_sys::OsWorld;
 
 use crate::expand::bash_ops::transform::expand_bash_prompt_escapes;
@@ -42,9 +42,9 @@ fn expand_prompt<W: OsWorld>(
     }
     let text = expand_bash_prompt_escapes(state, world, raw.as_bytes());
     let status = state.last_status;
-    state.hot_opts.remove(HotOptions::XTRACE);
+    state.options.set(OptId::Xtrace, false);
     let expanded = host.expand_text(state, world, text.clone());
-    state.hot_opts.insert(HotOptions::XTRACE);
+    state.options.set(OptId::Xtrace, true);
     state.last_status = status;
     expanded.unwrap_or(text)
 }

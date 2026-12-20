@@ -76,7 +76,7 @@ pub(super) fn apply_hist_subst_glob_mods<W: OsWorld, B: BuiltinDispatcher<W>>(
     mut matches: Vec<SmallBytes>,
     mods: &[GlobSubstMod],
 ) -> Result<Vec<SmallBytes>, VmError> {
-    let ext_glob = ctx.state.syntax.extended_glob;
+    let ext_glob = ctx.state.options.get(osh_core::OptId::ExtendedGlob);
     for m in mods {
         let (eff_pat, mode) = parse_hist_subst_anchors(&m.pat, m.global);
         let (has_b, has_m) = if ext_glob {
@@ -84,8 +84,9 @@ pub(super) fn apply_hist_subst_glob_mods<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             (false, false)
         };
-        let compiled = (!has_b && !has_m)
-            .then(|| compile_pattern_bytes(eff_pat, PatternOpts::of(&ctx.state.syntax, false)));
+        let compiled = (!has_b && !has_m).then(|| {
+            compile_pattern_bytes(eff_pat, PatternOpts::of(&ctx.state.syntax_view(), false))
+        });
         for item in &mut matches {
             let max_iters = if m.repeat { 10_000 } else { 1 };
             for _ in 0..max_iters {

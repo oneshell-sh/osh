@@ -125,7 +125,7 @@ fn zle_invoke_widget<W: OsWorld>(
             let saved_widget = if set_widget_name {
                 let sym = state.intern(b"WIDGET");
                 let prev = state.scopes.get(sym).and_then(|s| s.value.clone());
-                let policy = std::sync::Arc::clone(&state.policy);
+                let policy = state.options;
                 let _ = state.scopes.set_var(
                     sym,
                     Value::Scalar(widget.clone()),
@@ -138,7 +138,7 @@ fn zle_invoke_widget<W: OsWorld>(
             };
             let status_res = host.call_function(state, world, func_name.as_bytes(), rest);
             if let Some((sym, prev)) = saved_widget {
-                let policy = std::sync::Arc::clone(&state.policy);
+                let policy = state.options;
                 match prev {
                     Some(val) => {
                         let _ = state
@@ -419,7 +419,7 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
     }
     let quote_char = crate::comp::read_compstate_entry(state, b"quote");
     let q = quote_char.as_bytes().first().copied();
-    let policy = state.policy.clone();
+    let policy = state.options;
     for name in fp.rest() {
         let Some(sym) = state.interner.lookup(name.as_bytes()) else {
             continue;

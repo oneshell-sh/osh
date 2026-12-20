@@ -30,7 +30,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     depth: u8,
 ) -> Result<ArithVal, VmError> {
-    if ctx.state.policy.dialect != DialectId::Zsh {
+    if ctx.state.options.dialect != DialectId::Zsh {
         return crate::arith::str_eval::eval_sh_value(ctx, raw);
     }
     let trimmed = raw.trim_ascii();
@@ -42,7 +42,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let allow_inf_nan = !is_posix_sh_arith(ctx.state);
     if let Some(num) = parse_zsh_number_opts(trimmed, allow_inf_nan) {
-        return Ok(if ctx.state.hot_opt(osh_state::HotOptions::FORCE_FLOAT) {
+        return Ok(if ctx.state.options.get(osh_core::OptId::ForceFloat) {
             ArithVal::Float(num.to_float())
         } else {
             num
@@ -102,11 +102,11 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
 #[must_use]
 pub(super) fn is_posix_sh_arith(state: &osh_state::ShellState) -> bool {
     (matches!(
-        state.policy.dialect,
+        state.options.dialect,
         osh_core::DialectId::Posix | osh_core::DialectId::Bash
-    ) || (state.policy.word_split_default
+    ) || (state.options.word_split_default()
         && state.get_zsh_option("shoptionletters") == Some(true)))
-        && !state.syntax.ksh_glob
+        && !state.options.get(osh_core::OptId::KshGlob)
 }
 
 /// Returns `true` when `sym` is a reserved Zsh `inf`/`nan` floating-point keyword in the active
@@ -272,7 +272,7 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     depth: u8,
 ) -> Result<Option<ArithVal>, VmError> {
-    if ctx.state.policy.dialect != DialectId::Zsh {
+    if ctx.state.options.dialect != DialectId::Zsh {
         let name = ctx.state.interner.resolve_small(sym).clone();
         return match resolve_bash_param(ctx, name.as_bytes()) {
             ParamVal::Scalar(text) => coerce_scalar_to_arith(ctx, text.as_bytes(), depth).map(Some),
@@ -312,14 +312,14 @@ pub(super) fn check_nounset(
     sym: Symbol,
     element: Option<&SubscriptLoc>,
 ) -> Result<(), VmError> {
-    if !state.policy.nounset {
+    if !state.options.nounset() {
         return Ok(());
     }
     let mut label = state
         .interner
         .try_resolve(sym)
         .map(|name| String::from_utf8_lossy(name).into_owned());
-    if state.policy.dialect == DialectId::Zsh
+    if state.options.dialect == DialectId::Zsh
         && let Some(name) = &mut label
     {
         match element {
@@ -336,7 +336,7 @@ pub(super) fn check_nounset(
 
 /// Reports a variable that was declared without a value, which only Zsh gives one.
 pub(super) fn check_declared_only(state: &ShellState, sym: Symbol) -> Result<(), VmError> {
-    if state.policy.dialect == DialectId::Zsh {
+    if state.options.dialect == DialectId::Zsh {
         return Ok(());
     }
     check_nounset(state, sym, None)
@@ -381,7 +381,7 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     next_byte: Option<u8>,
 ) -> Result<i64, VmError> {
-    if !ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
+    if !ctx.state.options.get(osh_core::OptId::Multibyte) {
         if raw.len() == 1 {
             return Ok(i64::from(raw[0]));
         }
@@ -409,7 +409,7 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ArithVal,
     format: Option<&ArithNumberFormat>,
 ) -> Result<ArithVal, VmError> {
-    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+    if ctx.state.options.dialect == osh_core::DialectId::Bash
         && let Some((_, _, nr_target, None, nr_flags)) =
             ctx.state.scopes.lookup_nameref_cell(target)
         && ctx.state.scopes.is_empty_nameref_target(nr_target)

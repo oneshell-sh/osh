@@ -59,7 +59,7 @@ impl<'a> SessionZleHost<'a> {
             return 1;
         }
         let words = std::iter::once(fn_name).chain(args.iter().map(SmallBytes::as_bytes));
-        let unit = HirUnit::command(state.policy.dialect, words);
+        let unit = HirUnit::command(state.options.dialect, words);
         match self
             .vm
             .exec_hir_arc(state, world, self.builtins, self.host, Arc::new(unit))
@@ -78,7 +78,7 @@ impl<'a> SessionZleHost<'a> {
 impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     fn expand_prompt(&mut self, state: &mut ShellState, world: &mut W, spec: &[u8]) -> SmallBytes {
         let saved_status = state.last_status;
-        if state.prompt_subst && (spec.contains(&b'$') || spec.contains(&b'`')) {
+        if state.options.prompt_subst() && (spec.contains(&b'$') || spec.contains(&b'`')) {
             let subst = self
                 .host
                 .expand_text(state, world, SmallBytes::from_slice(spec));
@@ -210,7 +210,7 @@ impl SessionZleHost<'_> {
         for item in items.drain(..) {
             merged.entry(item.insertion.clone()).or_insert(item);
         }
-        for builtin in BuiltinRegistry::builtin_names_for_dialect(state.policy.dialect) {
+        for builtin in BuiltinRegistry::builtin_names_for_dialect(state.options.dialect) {
             if builtin.starts_with(word_bytes) && !state.disabled_builtins.contains(builtin) {
                 let key = SmallBytes::from_slice(builtin);
                 merged

@@ -10,7 +10,7 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, SourceId, Span};
 use osh_hir::{AssignScope, HirUnit};
 use osh_parse::SyntaxView;
 use osh_parse::zsh::{RUNTIME_PARSER, parse_zsh_all};
-use osh_state::{HotOptions, ShellState, TrapAction, TrapTrigger, Value, VarFlags};
+use osh_state::{OptId, ShellState, TrapAction, TrapTrigger, Value, VarFlags};
 use osh_sys::{FdIo, MockWorld};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
@@ -24,7 +24,8 @@ impl EvalHost<MockWorld> for TestEvalHost {
         dialect: DialectId,
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
-        let view = SyntaxView::with_options(&state.syntax);
+        let syntax = state.syntax_view();
+        let view = SyntaxView::with_options(&syntax);
         let units = parse_zsh_all(
             source,
             SourceId(0),
@@ -74,7 +75,8 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
     vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut builtins = BuiltinRegistry::new();
     let mut host = TestEvalHost;
-    let view = SyntaxView::with_options(&state.syntax);
+    let syntax = state.syntax_view();
+    let view = SyntaxView::with_options(&syntax);
     let units = parse_zsh_all(
         script.as_bytes(),
         SourceId(0),
@@ -133,18 +135,18 @@ fn jit_protector_key_tracks_every_structural_mutation() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut prev = state.jit_protector_key();
 
-    // Hot option change.
-    state.hot_opts.insert(HotOptions::ERR_RETURN);
+    // Option bit change (errreturn).
+    state.options.set(OptId::ErrReturn, true);
     let next = state.jit_protector_key();
-    assert_ne!(next, prev, "hot_opts change must bump protector key");
-    assert_ne!(next.hot_opts_bits, prev.hot_opts_bits);
+    assert_ne!(next, prev, "option change must bump protector key");
+    assert_ne!(next.option_words, prev.option_words);
     prev = next;
 
-    // Policy bit change.
-    state.policy_mut().nounset = true;
+    // Nounset bit change.
+    state.options.set(OptId::Unset, false);
     let next = state.jit_protector_key();
-    assert_ne!(next, prev, "policy change must bump protector key");
-    assert_ne!(next.policy_bits, prev.policy_bits);
+    assert_ne!(next, prev, "nounset change must bump protector key");
+    assert_ne!(next.option_words, prev.option_words);
     prev = next;
 
     // Trap set and remove.
@@ -240,7 +242,7 @@ fn jit_protector_key_tracks_every_structural_mutation() {
 
     // Local shadowing variable bumps scope_epoch.
     let x_sym = state.intern_str("x");
-    let policy = Arc::clone(&state.policy);
+    let policy = state.options;
     state
         .scopes
         .set_var(x_sym, Value::Integer(1), AssignScope::Global, &policy)

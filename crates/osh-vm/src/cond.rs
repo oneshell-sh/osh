@@ -99,7 +99,7 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Some((CondExpr::Unary { .. } | CondExpr::Binary { .. }, _))
             );
             // Bash shows `!` with a term only.
-            if is_term || ctx.state.policy.dialect == DialectId::Zsh {
+            if is_term || ctx.state.options.dialect == DialectId::Zsh {
                 xtrace::cond_operator(ctx, b"! ");
             }
             Ok(match eval_cond_outcome(ctx, unit, *inner)? {
@@ -232,7 +232,7 @@ pub(crate) fn is_inproc_pure_subshell(
                     }
             });
             let redirs_ok = sc.redirs.is_empty()
-                || ((sc.redirs.len() == 1 || !state.policy.multios)
+                || ((sc.redirs.len() == 1 || !state.options.multios())
                     && sc.redirs.iter().all(|&rid| {
                         unit.redir(rid).is_some_and(|(r, _)| match &r.kind {
                             RedirKind::Close => true,
@@ -249,8 +249,8 @@ pub(crate) fn is_inproc_pure_subshell(
             }
             if sc.args.is_empty() {
                 return sc.redirs.is_empty()
-                    || state.policy.dialect != osh_core::DialectId::Zsh
-                    || state.policy.sh_nullcmd;
+                    || state.options.dialect != osh_core::DialectId::Zsh
+                    || state.options.sh_nullcmd();
             }
             if !sc.args.iter().all(|&w| pure_w(w)) {
                 return false;
@@ -329,7 +329,7 @@ fn expand_cond_word_maybe_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    let has_forced_qual = ctx.state.syntax.extended_glob
+    let has_forced_qual = ctx.state.options.get(osh_core::OptId::ExtendedGlob)
         && unit.word(word_id).is_some_and(|(w, _)| {
             w.parts.iter().any(|p| match p {
                 osh_hir::WordPart::Literal { bytes, quoted } => {
@@ -379,7 +379,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
     }
-    if op == b"-t" && ctx.state.policy.dialect == DialectId::Bash && !is_bash_int(raw) {
+    if op == b"-t" && ctx.state.options.cond_validates_fd_int() && !is_bash_int(raw) {
         let msg = format!("[[: {}: integer expected", String::from_utf8_lossy(raw));
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         return Ok(CondOutcome::BadPattern);
@@ -403,9 +403,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 crate::expand::var_ref::is_set(ctx, raw)?
             }
         }
-        b"-R" if ctx.state.policy.dialect == osh_core::DialectId::Bash => {
-            is_nameref(ctx.state, raw)
-        }
+        b"-R" if ctx.state.options.cond_supports_nameref_test() => is_nameref(ctx.state, raw),
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {
                 let _ = crate::vm::mod_autoload::try_autoload_module_feature(
@@ -442,7 +440,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             CondOutcome::False
         }
     };
-    if ctx.state.policy.dialect == DialectId::Bash
+    if ctx.state.options.dialect == DialectId::Bash
         && matches!(op, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
     {
         let (lhs_text, lhs_res) = crate::arith::expand_arith_string(ctx, unit, lhs_id)?;
@@ -460,14 +458,14 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
-            let pat_bytes = if ctx.state.policy.dialect == DialectId::Bash {
+            let pat_bytes = if ctx.state.options.bash_cond_pattern_escapes() {
                 expand_bash_cond_pattern(ctx, unit, rhs_id)?
             } else {
                 expand_word_pattern(ctx, unit, rhs_id)?
             };
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, pat_bytes.as_bytes());
             let pb = pat_bytes.as_bytes();
-            let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
+            let nocase = ctx.state.options.glob_nocase() || ctx.state.bash_nocasematch();
             if !nocase
                 && !pb.iter().any(|&c| {
                     matches!(
@@ -479,7 +477,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let matched = lhs.as_bytes() == pb;
                 return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
             }
-            if ctx.state.syntax.extended_glob
+            if ctx.state.options.get(osh_core::OptId::ExtendedGlob)
                 && !ctx
                     .state
                     .disabled_patterns
@@ -491,15 +489,16 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                 return Ok(CondOutcome::BadPattern);
             }
-            if ctx.state.syntax.extended_glob
+            if ctx.state.options.get(osh_core::OptId::ExtendedGlob)
                 && has_backref_or_match_flag(pb).0
                 && let Some(matched) = try_match_glob_backrefs(ctx, lhs.as_bytes(), pb)?
             {
                 return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
             }
-            let mut opts = PatternOpts::of(&ctx.state.syntax, nocase);
+            let mut opts = PatternOpts::of(&ctx.state.syntax_view(), nocase);
             // `[[` of Bash has extended globs without `extglob` too.
-            opts.ksh_glob |= ctx.state.policy.dialect == DialectId::Bash;
+            opts.ksh_glob |=
+                ctx.state.options.cond_glob_mode() == osh_core::CondGlobMode::AlwaysKshGlob;
             let disabled_mask = if ctx.state.disabled_patterns.is_empty() {
                 0
             } else {
@@ -536,7 +535,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let penv = PatternEnv {
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
                 wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
-                posix_identifiers: ctx.state.syntax.posix_identifiers,
+                posix_identifiers: ctx.state.options.get(osh_core::OptId::PosixIdentifiers),
             };
             let mb = crate::expand::locale::active_str_indexing(ctx).is_utf8();
             let pat =
@@ -545,7 +544,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(to_outcome(if op == b"!=" { !matched } else { matched }))
         }
         b"=~" => {
-            let regex_word = if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+            let regex_word = if ctx.state.options.bash_regex_word_quotes() {
                 crate::cond_regex::expand_bash_regex_word(ctx, unit, rhs_id)?
             } else {
                 expand_word_scalar(ctx, unit, rhs_id)?
@@ -553,7 +552,9 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, regex_word.as_bytes());
             match eval_regex_match(ctx, lhs.as_bytes(), regex_word.as_bytes()) {
                 Ok(matched) => Ok(to_outcome(matched)),
-                Err(VmError::Runtime(msg)) if ctx.state.policy.dialect == DialectId::Bash => {
+                Err(VmError::Runtime(msg))
+                    if ctx.state.options.cond_regex_error_is_bad_pattern() =>
+                {
                     let formatted = format!("[[: {msg}");
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -583,7 +584,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|a| Ok((a, coerce_scalar_to_arith(ctx, rhs.as_bytes(), 0)?)));
             let (a, b) = match operands {
                 Ok(operands) => operands,
-                Err(err) if ctx.state.policy.dialect == osh_core::DialectId::Zsh => {
+                Err(err) if ctx.state.options.cond_arith_error_is_fatal() => {
                     return Err(err);
                 }
                 Err(err) => {
@@ -601,7 +602,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 b"-nt" => TestBinaryOp::Newer,
                 _ => TestBinaryOp::Older,
             };
-            let dialect = ctx.state.policy.dialect;
+            let dialect = ctx.state.options.dialect;
             let matched = eval_file_binary(op, lhs.as_bytes(), rhs.as_bytes(), dialect, ctx.world);
             Ok(to_outcome(matched == Some(true)))
         }
@@ -638,12 +639,10 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
-            let prev = ctx.state.hot_opts;
-            ctx.state
-                .hot_opts
-                .set(osh_state::HotOptions::REMATCH_PCRE, true);
+            let prev = ctx.state.options.get(osh_core::OptId::RematchPcre);
+            ctx.state.options.set(osh_core::OptId::RematchPcre, true);
             let res = eval_regex_match(ctx, lhs.as_bytes(), rhs.as_bytes());
-            ctx.state.hot_opts = prev;
+            ctx.state.options.set(osh_core::OptId::RematchPcre, prev);
             Ok(to_outcome(res?))
         }
         other => {
