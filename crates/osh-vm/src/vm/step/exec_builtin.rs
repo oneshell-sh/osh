@@ -211,7 +211,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
             ctx.state.last_status = ExitStatus::FAILURE;
             if (ctx.state.policy.dialect == DialectId::Posix
-                || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
+                || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+                || (ctx.state.policy.dialect == DialectId::Bash
+                    && ctx.state.extra_option("posix", false)))
                 && !ctx.state.interactive
                 && !ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
             {

@@ -1,6 +1,6 @@
 //! `unset 'name[subscript]'`.
 
-use osh_core::{DialectId, Symbol};
+use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, Value, VarFlags, resolve_sparse_index};
@@ -9,6 +9,80 @@ use osh_vm::{EvalHost, VmError};
 use std::sync::Arc;
 
 use crate::util::{eval_arith_int_arg, write_builtin_stderr, write_shell_stderr};
+
+fn expand_bash_unset_subscript<W: OsWorld>(
+    key: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<SmallBytes, VmError> {
+    let mut out = Vec::with_capacity(key.len());
+    let mut i = 0usize;
+    let mut unquoted_start = 0usize;
+    let mut in_dq = false;
+    while i < key.len() {
+        let b = key[i];
+        if b == b'\\' && i + 1 < key.len() {
+            if !in_dq {
+                if unquoted_start < i {
+                    let seg = host.expand_text(
+                        state,
+                        world,
+                        SmallBytes::from_slice(&key[unquoted_start..i]),
+                    )?;
+                    out.extend_from_slice(seg.as_bytes());
+                }
+                out.push(key[i + 1]);
+                i += 2;
+                unquoted_start = i;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            if unquoted_start < i {
+                let seg = host.expand_text(
+                    state,
+                    world,
+                    SmallBytes::from_slice(&key[unquoted_start..i]),
+                )?;
+                out.extend_from_slice(seg.as_bytes());
+            }
+            in_dq = !in_dq;
+            i += 1;
+            unquoted_start = i;
+            continue;
+        }
+        if b == b'\'' && !in_dq {
+            if unquoted_start < i {
+                let seg = host.expand_text(
+                    state,
+                    world,
+                    SmallBytes::from_slice(&key[unquoted_start..i]),
+                )?;
+                out.extend_from_slice(seg.as_bytes());
+            }
+            i += 1;
+            let sq_start = i;
+            while i < key.len() && key[i] != b'\'' {
+                i += 1;
+            }
+            out.extend_from_slice(&key[sq_start..i]);
+            if i < key.len() {
+                i += 1;
+            }
+            unquoted_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if unquoted_start < key.len() {
+        let seg = host.expand_text(state, world, SmallBytes::from_slice(&key[unquoted_start..]))?;
+        out.extend_from_slice(seg.as_bytes());
+    }
+    Ok(SmallBytes::from(out))
+}
 
 fn bash_compat_level(state: &ShellState) -> u32 {
     let Some(sym) = state.interner.lookup(b"BASH_COMPAT") else {
@@ -39,6 +113,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
     sym: Symbol,
     key: &[u8],
     from_nameref: bool,
+    no_reexpand: bool,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -112,22 +187,16 @@ pub(super) fn unset_array_element<W: OsWorld>(
         Value::AssocArray(map) => {
             let expanded;
             let eff_key = if is_bash
+                && !no_reexpand
                 && !state.get_bash_shopt("assoc_expand_once").unwrap_or(false)
-                && !map.contains_key(key)
                 && (key.contains(&b'$')
                     || key.contains(&b'`')
                     || key.contains(&b'\\')
                     || key.contains(&b'"')
                     || key.contains(&b'\''))
             {
-                match host.expand_text(state, world, osh_core::SmallBytes::from_slice(key)) {
-                    Ok(res) => {
-                        expanded = res;
-                        expanded.as_bytes()
-                    }
-                    Err(_) if map.contains_key(key) => key,
-                    Err(err) => return Err(err),
-                }
+                expanded = expand_bash_unset_subscript(key, state, world, host)?;
+                expanded.as_bytes()
             } else {
                 key
             };
@@ -238,7 +307,81 @@ fn unset_whole<W: OsWorld>(
         report_unset_err(state, world, "unset", &err);
         return Ok(false);
     }
+    if state.policy.dialect == DialectId::Bash
+        && state.interner.try_resolve(sym) == Some(b"IGNOREEOF")
+    {
+        state.set_bash_option("ignoreeof", false);
+    }
     Ok(true)
+}
+
+/// Handles Zsh `zsh/parameter` special read-only or unloadable module parameters in `unset`.
+/// Returns `Some(true)` if handled as read-only error, `Some(false)` if unset normally/cleared,
+/// or `None` if `raw` is not an active `zsh/parameter` parameter.
+pub(super) fn check_zsh_param_module_unset<W: OsWorld>(
+    raw: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Option<bool> {
+    if !state.modules.is_loaded(b"zsh/parameter") || !state.modules.is_param_feature_enabled(raw) {
+        return None;
+    }
+    if matches!(
+        raw,
+        b"builtins"
+            | b"reswords"
+            | b"dis_reswords"
+            | b"patchars"
+            | b"dis_patchars"
+            | b"funcstack"
+            | b"functrace"
+            | b"funcfiletrace"
+            | b"funcsourcetrace"
+            | b"parameters"
+            | b"modules"
+            | b"history"
+            | b"historywords"
+            | b"jobtexts"
+            | b"jobdirs"
+            | b"jobstates"
+            | b"userdirs"
+    ) {
+        crate::util::write_shell_stderr(
+            state,
+            world,
+            &state.message(osh_state::Message::Readonly {
+                name: &String::from_utf8_lossy(raw),
+            }),
+        );
+        return Some(true);
+    }
+    if matches!(
+        raw,
+        b"options"
+            | b"aliases"
+            | b"galiases"
+            | b"saliases"
+            | b"dis_aliases"
+            | b"dis_galiases"
+            | b"dis_saliases"
+            | b"functions"
+            | b"dis_functions"
+            | b"functions_source"
+            | b"commands"
+            | b"nameddirs"
+            | b"usergroups"
+    ) {
+        let mut cur = crate::zmodload_features::current_enabled_features(state, b"zsh/parameter")
+            .unwrap_or_default();
+        cur.retain(|f| {
+            !(f.kind == osh_state::ModuleFeatureKind::Param && f.name.as_bytes() == raw)
+        });
+        state
+            .modules
+            .features
+            .set_enabled_features(osh_core::SmallBytes::from("zsh/parameter"), cur);
+    }
+    None
 }
 
 pub(super) fn unset_func_arg<W: OsWorld>(

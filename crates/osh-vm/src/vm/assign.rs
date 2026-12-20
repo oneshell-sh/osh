@@ -5,7 +5,7 @@ pub(crate) mod array_init;
 mod bash_array_init;
 pub(super) mod bash_special;
 pub(crate) mod slice;
-mod sparse;
+pub(crate) mod sparse;
 pub(crate) mod special;
 mod subscript;
 
@@ -446,6 +446,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     }
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+    bash_special::sync_bash_ignoreeof(ctx.state, sym, env_prefix);
     Ok(AssignOutcome::Ok)
 }
 

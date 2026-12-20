@@ -350,22 +350,12 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
-                let ksym = ctx.state.intern(key.as_bytes());
-                let next_val = if append {
-                    let mut buf = ctx
-                        .state
-                        .path_cache
-                        .get(&ksym)
-                        .map(|p| p.as_bytes().to_vec())
-                        .unwrap_or_default();
-                    buf.extend_from_slice(rhs_scalar.as_bytes());
-                    SmallBytes::from(buf)
-                } else {
-                    rhs_scalar
-                };
-                if let Ok(nfb) = osh_core::NulFreeBytes::new(next_val.as_bytes().to_vec()) {
-                    ctx.state.path_cache.insert(ksym, nfb);
-                }
+                crate::vm::assign::bash_special::assign_bash_cmds_entry(
+                    ctx,
+                    key.as_bytes(),
+                    rhs_scalar.as_bytes(),
+                    append,
+                );
                 return Ok(());
             }
             if ctx.state.policy.dialect == osh_core::DialectId::Zsh

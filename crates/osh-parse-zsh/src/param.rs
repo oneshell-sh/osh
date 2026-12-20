@@ -113,7 +113,12 @@ pub(crate) fn parse_braced_param_with_quote(
                 prefix_len = true;
                 pos += 1;
             }
-            b'!' if pos + 1 < body.len() && is_param_start(body[pos + 1]) => {
+            b'!' if !(ctx.view.options.sh_glob
+                && ctx.view.options.ignore_braces
+                && ctx.view.options.posix_strings)
+                && pos + 1 < body.len()
+                && is_param_start(body[pos + 1]) =>
+            {
                 prefix_bang = true;
                 pos += 1;
             }

@@ -233,11 +233,15 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|v| v.get_assoc(eff_sub))
                 .is_some());
         }
-        if let Some(slot) = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?
+        if ctx
+            .state
+            .scopes
+            .try_get(sym, ctx.state.policy.scope_mode)?
+            .is_some()
             && ctx.state.get_bash_shopt("array_expand_once") == Some(true)
             && (sub.windows(2).any(|w| w == b"$(") || sub.contains(&b'`'))
         {
-            let _ = slot;
+            crate::arith::str_eval::eval_arith_str_strict_preprocessed(ctx, sub, 0)?;
             return Ok(false);
         }
     }

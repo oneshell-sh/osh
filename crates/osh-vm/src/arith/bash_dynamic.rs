@@ -32,7 +32,10 @@ fn flatten_parts<'a>(parts: &'a [WordPart], out: &mut Vec<FlatPart<'a>>) {
     }
 }
 
-fn is_assoc_var<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>, name: &[u8]) -> bool {
+pub(super) fn is_assoc_var<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    name: &[u8],
+) -> bool {
     let Some(sym) = ctx.state.interner.lookup(name) else {
         return false;
     };
@@ -159,6 +162,21 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
                     byte_off += 1;
                     continue;
                 }
+                if in_sq
+                    && !in_dq
+                    && b == b'['
+                    && let Some(ident) = trailing_ident(&out)
+                    && is_assoc_var(ctx, ident)
+                    && let Some((escaped_sub, next_idx, next_off)) =
+                        extract_sq_assoc_display(ctx, unit, flat, idx, byte_off + 1)?
+                {
+                    out.push(b'[');
+                    out.extend_from_slice(&escaped_sub);
+                    out.push(b']');
+                    idx = next_idx;
+                    byte_off = next_off;
+                    continue;
+                }
                 // Check for `ident[` when `ident` was just emitted into `out`.
                 if !in_sq
                     && !in_dq
@@ -251,7 +269,9 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
         let msg = if is_assign {
             format!("`{empty_ref}': not a valid identifier")
         } else {
-            format!("{empty_ref}: bad array subscript")
+            let m = format!("{empty_ref}: bad array subscript");
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, m.as_bytes());
+            m
         };
         return Ok((display, Err(VmError::Arith(msg))));
     }
@@ -263,7 +283,50 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok((display, eval_res))
 }
 
-fn trailing_ident(buf: &[u8]) -> Option<&[u8]> {
+fn extract_sq_assoc_display<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    flat: &[FlatPart<'_>],
+    start_idx: usize,
+    start_off: usize,
+) -> Result<Option<(Vec<u8>, usize, usize)>, VmError> {
+    let mut buf = Vec::new();
+    let mut idx = start_idx;
+    let mut off = start_off;
+    let mut quals = Vec::new();
+    while idx < flat.len() {
+        match flat[idx] {
+            FlatPart::Lit(bytes) => {
+                if off >= bytes.len() {
+                    idx += 1;
+                    off = 0;
+                    continue;
+                }
+                if bytes[off] == b']' {
+                    return Ok(Some((buf, idx, off + 1)));
+                }
+                buf.push(bytes[off]);
+                off += 1;
+            }
+            FlatPart::Other(part) => {
+                let mut part_buf = Vec::new();
+                let frag = expand_part(ctx, unit, part, true, &mut quals)?;
+                append_fragment_scalar(&frag, b" ", &mut part_buf);
+                for ch in part_buf {
+                    if matches!(ch, b'"' | b'\\' | b'[' | b']' | b'$' | b'`') {
+                        buf.push(b'\\');
+                    }
+                    buf.push(ch);
+                }
+                idx += 1;
+                off = 0;
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn trailing_ident(buf: &[u8]) -> Option<&[u8]> {
     let mut start = buf.len();
     while start > 0 && (buf[start - 1].is_ascii_alphanumeric() || buf[start - 1] == b'_') {
         start -= 1;
@@ -519,202 +582,4 @@ pub(super) fn resolve_placeholder_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state.scopes.bash_arith_keys.get(idx).cloned()
 }
 
-/// Preprocesses an already-expanded Bash arithmetic string (e.g. `let` or dynamic scalar arith)
-/// to handle associative-array subscripts, `assoc_expand_once` quote preservation, and `$var`
-/// expansion inside indexed-array subscripts (`b[$d]`, `a[$key]`).
-pub(super) fn preprocess_bash_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    raw: &[u8],
-) -> Result<Vec<u8>, VmError> {
-    let assoc_once = ctx.state.get_bash_shopt("assoc_expand_once") == Some(true);
-    let array_once = ctx.state.get_bash_shopt("array_expand_once") == Some(true);
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    let mut in_sq = false;
-    let mut in_dq = false;
-
-    while i < raw.len() {
-        let b = raw[i];
-        if !in_sq && b == b'\\' && i + 1 < raw.len() {
-            out.push(b);
-            out.push(raw[i + 1]);
-            i += 2;
-            continue;
-        }
-        if b == b'\'' && !in_dq {
-            in_sq = !in_sq;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if b == b'"' && !in_sq {
-            in_dq = !in_dq;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if !in_sq
-            && !in_dq
-            && b == b'['
-            && let Some(ident) = trailing_ident(&out)
-            && !ident.starts_with(b"__oshk_")
-        {
-            if is_assoc_var(ctx, ident) {
-                if let Some((key, next_i)) = extract_str_assoc_sub(raw, i + 1, assoc_once) {
-                    let key_idx = ctx.state.scopes.bash_arith_keys.len();
-                    ctx.state.scopes.bash_arith_keys.push(key);
-                    out.extend_from_slice(format!("[__oshk_{key_idx}]").as_bytes());
-                    i = next_i;
-                    continue;
-                }
-            } else if let Some((sub_end, has_nested_close)) = find_matching_bracket(raw, i + 1)
-                && has_nested_close
-            {
-                let sub = &raw[i + 1..sub_end];
-                if assoc_once && (sub.contains(&b'"') || sub.contains(&b'\'')) {
-                    let tok = String::from_utf8_lossy(sub);
-                    return Err(VmError::Arith(format!(
-                        "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
-                    )));
-                }
-                if array_once && (sub.windows(2).any(|w| w == b"$(") || sub.contains(&b'`')) {
-                    let tok = String::from_utf8_lossy(sub);
-                    return Err(VmError::Arith(format!(
-                        "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
-                    )));
-                }
-                let unquoted = if !assoc_once && (sub.contains(&b'"') || sub.contains(&b'\'')) {
-                    let stripped: Vec<u8> = sub
-                        .iter()
-                        .copied()
-                        .filter(|&c| !matches!(c, b'"' | b'\''))
-                        .collect();
-                    if stripped.is_empty() {
-                        vec![b' ']
-                    } else {
-                        stripped
-                    }
-                } else {
-                    sub.to_vec()
-                };
-                let expanded = if !array_once && unquoted.contains(&b'$') {
-                    let sub_expanded = expand_simple_dollar_vars(ctx, &unquoted);
-                    let idx_val =
-                        str_eval::eval_arith_str_strict_preprocessed(ctx, &sub_expanded, 0)?
-                            .to_int();
-                    idx_val.to_string().into_bytes()
-                } else {
-                    unquoted
-                };
-                out.push(b'[');
-                out.extend_from_slice(&expanded);
-                out.push(b']');
-                i = sub_end + 1;
-                continue;
-            }
-        }
-        out.push(b);
-        i += 1;
-    }
-    Ok(out)
-}
-
-fn find_matching_bracket(raw: &[u8], start: usize) -> Option<(usize, bool)> {
-    let mut depth = 1usize;
-    let mut i = start;
-    while i < raw.len() {
-        match raw[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((i, true));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn extract_str_assoc_sub(
-    raw: &[u8],
-    start: usize,
-    assoc_once: bool,
-) -> Option<(SmallBytes, usize)> {
-    let mut i = start;
-    if assoc_once {
-        while i < raw.len() {
-            if raw[i] == b']' {
-                return Some((SmallBytes::from_slice(&raw[start..i]), i + 1));
-            }
-            i += 1;
-        }
-        return None;
-    }
-    let mut depth = 1usize;
-    while i < raw.len() {
-        match raw[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    let sub = &raw[start..i];
-                    let stripped = if sub.len() >= 2
-                        && ((sub[0] == b'"' && sub[sub.len() - 1] == b'"')
-                            || (sub[0] == b'\'' && sub[sub.len() - 1] == b'\''))
-                    {
-                        &sub[1..sub.len() - 1]
-                    } else {
-                        sub
-                    };
-                    return Some((SmallBytes::from_slice(stripped), i + 1));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn expand_simple_dollar_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    raw: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'$' && i + 1 < raw.len() {
-            let (name, next_i) = if raw[i + 1] == b'{' {
-                if let Some(rel) = raw[i + 2..].iter().position(|&b| b == b'}') {
-                    (&raw[i + 2..i + 2 + rel], i + 3 + rel)
-                } else {
-                    out.push(b'$');
-                    i += 1;
-                    continue;
-                }
-            } else {
-                let mut end = i + 1;
-                while end < raw.len() && (raw[end].is_ascii_alphanumeric() || raw[end] == b'_') {
-                    end += 1;
-                }
-                (&raw[i + 1..end], end)
-            };
-            if is_valid_ident(name) {
-                if let Some(sym) = ctx.state.interner.lookup(name)
-                    && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-                    && let Some(val) = &slot.value
-                {
-                    out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
-                }
-                i = next_i;
-                continue;
-            }
-        }
-        out.push(raw[i]);
-        i += 1;
-    }
-    out
-}
+pub(super) use crate::arith::bash_dynamic_str::preprocess_bash_arith_str;

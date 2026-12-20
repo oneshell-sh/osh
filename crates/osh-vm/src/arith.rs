@@ -1,6 +1,7 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
 mod bash_dynamic;
+mod bash_dynamic_str;
 mod element;
 pub(crate) mod mathfunc;
 mod ops;

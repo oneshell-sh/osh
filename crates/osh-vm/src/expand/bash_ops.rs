@@ -499,38 +499,36 @@ pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut qualifiers = Vec::new();
     let mut buf = Vec::new();
     for part in &parts {
-        match part {
-            osh_hir::WordPart::DoubleQuoted(inner) => {
-                for sub in inner {
-                    let frag = crate::expand::expand_part(ctx, unit, sub, true, &mut qualifiers)?;
-                    let elem_sep = if matches!(
-                        sub,
-                        osh_hir::WordPart::Param(p)
-                            if crate::expand::param::keeps_elements_in_dquotes(unit, p)
-                    ) {
-                        b" ".as_slice()
-                    } else {
-                        sep.as_bytes()
-                    };
-                    crate::expand::append_fragment_scalar(&frag, elem_sep, &mut buf);
-                }
-            }
-            other => {
-                let frag = crate::expand::expand_part(ctx, unit, other, true, &mut qualifiers)?;
-                let elem_sep = if matches!(
-                    other,
-                    osh_hir::WordPart::Param(p)
-                        if crate::expand::param::keeps_elements_in_dquotes(unit, p)
-                ) {
-                    b" ".as_slice()
-                } else {
-                    sep.as_bytes()
-                };
-                crate::expand::append_fragment_scalar(&frag, elem_sep, &mut buf);
-            }
-        }
+        append_bash_scalar_part(ctx, unit, part, sep.as_bytes(), &mut qualifiers, &mut buf)?;
     }
     Ok(SmallBytes::from(buf))
+}
+
+fn append_bash_scalar_part<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    part: &osh_hir::WordPart,
+    ifs_sep: &[u8],
+    qualifiers: &mut Vec<crate::expand::ZshGlobQualifier>,
+    buf: &mut Vec<u8>,
+) -> Result<(), VmError> {
+    if let osh_hir::WordPart::DoubleQuoted(inner) = part {
+        for sub in inner {
+            append_bash_scalar_part(ctx, unit, sub, ifs_sep, qualifiers, buf)?;
+        }
+        return Ok(());
+    }
+    let frag = crate::expand::expand_part(ctx, unit, part, true, qualifiers)?;
+    let elem_sep = if matches!(
+        part,
+        osh_hir::WordPart::Param(p) if crate::expand::param::keeps_elements_in_dquotes(unit, p)
+    ) {
+        b" ".as_slice()
+    } else {
+        ifs_sep
+    };
+    crate::expand::append_fragment_scalar(&frag, elem_sep, buf);
+    Ok(())
 }
 
 fn part_has_param(part: &osh_hir::WordPart) -> bool {

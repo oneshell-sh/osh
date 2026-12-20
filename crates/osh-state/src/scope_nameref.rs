@@ -518,12 +518,20 @@ impl ScopeStack {
         }
         let mut visible: FxHashMap<Symbol, Option<ExportItem<'_>>> = FxHashMap::default();
         for frame in &self.frames {
+            let is_bash_fn = matches!(
+                frame.kind,
+                ScopeKind::Function {
+                    dialect: osh_core::DialectId::Bash,
+                    ..
+                }
+            );
             if let Some(ref index) = frame.index {
                 for (&sym, &slot_idx) in index {
                     match &frame.slots[slot_idx as usize] {
                         ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
                             visible.insert(sym, Some(ExportItem::Slot(slot)));
                         }
+                        ScopeCell::Slot(slot) if is_bash_fn && slot.value.is_none() => {}
                         ScopeCell::Nameref {
                             target,
                             subscript,
@@ -546,7 +554,7 @@ impl ScopeStack {
                     if let ScopeCell::Slot(slot) = cell {
                         if slot.flags.contains(VarFlags::EXPORT) {
                             visible.insert(slot.name, Some(ExportItem::Slot(slot)));
-                        } else {
+                        } else if !(is_bash_fn && slot.value.is_none()) {
                             visible.insert(slot.name, None);
                         }
                     }

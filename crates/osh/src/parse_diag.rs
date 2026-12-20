@@ -102,17 +102,15 @@ pub(crate) fn format_sh_syntax_error(
     let end = (diag.span.end as usize).clamp(start, source.len());
     let newlines = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'\n').count() as u32;
     let first_line = 1 + state.text_line_base;
+    let in_eval = origin == ParseOrigin::Eval
+        && state
+            .eval_context
+            .last()
+            .is_some_and(|c| c.as_bytes() == b"eval");
     let mut label = state.sh_diag_label().to_vec();
     match origin {
         ParseOrigin::CommandString => label.extend_from_slice(b": -c"),
-        ParseOrigin::Eval
-            if state
-                .eval_context
-                .last()
-                .is_some_and(|c| c.as_bytes() == b"eval") =>
-        {
-            label.extend_from_slice(b": eval");
-        }
+        ParseOrigin::Eval if in_eval => label.extend_from_slice(b": eval"),
         _ => {}
     }
     let mut out = Vec::new();
@@ -181,14 +179,16 @@ pub(crate) fn format_sh_syntax_error(
         return out;
     }
     if let DiagnosticKind::Unclosed(close) = diag.kind {
-        let line = first_line + newlines(&source[..start]);
+        let eval_bump = u32::from(in_eval);
+        let line = first_line + newlines(&source[..start]) + eval_bump;
         let what = b"unexpected EOF while looking for matching `";
         report(line, &[what, &[close], b"'"]);
         return out;
     }
     if source[start..].iter().all(u8::is_ascii_whitespace) && !source[start..].starts_with(b"\n") {
         let open_line = u32::from(!source.ends_with(b"\n"));
-        let line = first_line + newlines(source) + open_line;
+        let trailing_bs = u32::from(in_eval && ends_with_unescaped_backslash(&source[..start]));
+        let line = first_line + newlines(source) + open_line + trailing_bs;
         if let DiagnosticDetail::OpenCommand {
             keyword,
             open_offset,
@@ -295,4 +295,9 @@ pub(crate) fn format_comsub_heredoc_warning(
             .as_bytes(),
     );
     out
+}
+
+fn ends_with_unescaped_backslash(bytes: &[u8]) -> bool {
+    let trailing = bytes.iter().rev().take_while(|&&b| b == b'\\').count();
+    trailing % 2 == 1
 }

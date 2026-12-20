@@ -64,13 +64,18 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
     let (tval, tflags) = own_tempenv_binding(sym, state)?;
     let is_global_explicit =
         opts.global_flag == Some(true) && state.policy.dialect == DialectId::Bash;
+    let is_posix_special = (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+        || state.extra_option("posix", false))
+        && matches!(cmd_name, "export" | "readonly");
     let lf = local_frame_idx(state);
     let target_fi = if is_global_explicit {
         GLOBAL_FRAME_IDX
     } else {
         (0..=lf)
             .rev()
-            .filter(|&i| !matches!(state.scopes.frames[i].kind, ScopeKind::TempEnv))
+            .filter(|&i| {
+                !is_posix_special || !matches!(state.scopes.frames[i].kind, ScopeKind::TempEnv)
+            })
             .find(|&i| {
                 state.scopes.frames[i].find_slot(sym).is_some_and(|si| {
                     matches!(state.scopes.frames[i].slots[si], ScopeCell::Slot(_))
@@ -104,7 +109,9 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .map_or(VarFlags::empty(), |s| s.flags)
         .union(effective_add)
         .difference(effective_remove);
-    if target_fi > GLOBAL_FRAME_IDX {
+    if target_fi > GLOBAL_FRAME_IDX
+        && !matches!(state.scopes.frames[target_fi].kind, ScopeKind::TempEnv)
+    {
         new_flags |= VarFlags::LOCAL;
     }
     let mut new_val = initial_val
@@ -112,6 +119,17 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .or_else(|| existing_slot.as_ref().and_then(|s| s.value.clone()));
     if let Some(ref mut v) = new_val {
         super::slot_ops::convert_stored(v, new_flags, state.policy.dialect);
+    }
+    if is_posix_special {
+        for i in (GLOBAL_FRAME_IDX + 1..=lf).rev() {
+            if matches!(state.scopes.frames[i].kind, ScopeKind::TempEnv)
+                && let Some(si) = state.scopes.frames[i].find_slot(sym)
+                && let ScopeCell::Slot(ref mut ts) = state.scopes.frames[i].slots[si]
+            {
+                ts.value = new_val.clone();
+                ts.flags |= effective_add;
+            }
+        }
     }
     let mut slot = VarSlot::new(sym, new_val, new_flags);
     slot.justify_width = opts

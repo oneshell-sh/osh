@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol, is_valid_ident};
-use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirKind, Stmt, WordId};
+use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirId, RedirKind, Stmt, WordId};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{OsWorld, write_all_fd};
 
@@ -185,21 +185,30 @@ fn strip_subscript_quotes(sub: &[u8]) -> &[u8] {
     }
 }
 
-/// Reads `(readonly, scalar_fd_text)` when `{name[subscript]}` targets a Bash array element.
+/// Reads `(readonly, scalar_fd_text)` when `{name[subscript]}` or a subscripted nameref
+/// targets a Bash array element.
 pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> Result<Option<(bool, Option<SmallBytes>)>, VmError> {
-    let Some((base_owned, sub_owned)) = ctx
+    let resolved = ctx
         .state
         .interner
         .try_resolve(sym)
         .and_then(split_var_alloc_subscript)
-        .map(|(b, s)| (b.to_vec(), s.to_vec()))
-    else {
-        return Ok(None);
+        .map(|(b, s)| (b.to_vec(), s.to_vec()));
+    let (base_sym, sub_owned) = match resolved {
+        Some((base, sub)) => (ctx.state.intern(&base), sub),
+        None => match ctx
+            .state
+            .scopes
+            .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
+        {
+            Ok(Some((base, sub))) => (base, sub.as_bytes().to_vec()),
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(VmError::State(err)),
+        },
     };
-    let base_sym = ctx.state.intern(&base_owned);
     let (readonly, is_assoc) = match ctx.state.scopes.get(base_sym, ctx.state.policy.scope_mode) {
         Some(slot) => (
             slot.flags.contains(VarFlags::READONLY),
@@ -225,20 +234,13 @@ pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(Some((readonly, value)))
 }
 
-/// Writes `hi_fd` to `{name[subscript]}` when `sym` targets a Bash array element.
-pub(super) fn write_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
+fn write_var_alloc_subscript_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
-    sym: Symbol,
+    base_sym: Symbol,
+    sub_owned: &[u8],
     hi_fd: Fd,
     var_name: &str,
-) -> Option<Result<(), VmError>> {
-    let (base_owned, sub_owned) = ctx
-        .state
-        .interner
-        .try_resolve(sym)
-        .and_then(split_var_alloc_subscript)
-        .map(|(b, s)| (b.to_vec(), s.to_vec()))?;
-    let base_sym = ctx.state.intern(&base_owned);
+) -> Result<(), VmError> {
     let fd_text = SmallBytes::from(hi_fd.as_raw().to_string());
     let existing = ctx
         .state
@@ -247,26 +249,97 @@ pub(super) fn write_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         .and_then(|s| s.value.clone());
     let mut val = existing.unwrap_or_else(|| Value::SparseArray(Box::default()));
     if let Value::AssocArray(map) = &mut val {
-        let key = SmallBytes::from_slice(strip_subscript_quotes(&sub_owned));
+        let key = SmallBytes::from_slice(strip_subscript_quotes(sub_owned));
         Arc::make_mut(map).insert(key, fd_text);
     } else {
-        let idx = match coerce_scalar_to_arith(ctx, &sub_owned, 0) {
-            Ok(v) => v.to_int(),
-            Err(e) => return Some(Err(e)),
-        };
+        let idx = coerce_scalar_to_arith(ctx, sub_owned, 0)?.to_int();
         if let Err(err) = val.set_indexed(idx, ArrayBase::ZeroBased, fd_text) {
-            return Some(Err(report_var_alloc_assign_err(
+            return Err(report_var_alloc_assign_err(
                 ctx.state, ctx.world, var_name, &err,
-            )));
+            ));
         }
     }
     let policy = ctx.state.policy.clone();
-    Some(
-        ctx.state
-            .scopes
-            .set_var(base_sym, val, AssignScope::Default, &policy)
-            .map_err(|e| report_var_alloc_assign_err(ctx.state, ctx.world, var_name, &e)),
-    )
+    ctx.state
+        .scopes
+        .set_var(base_sym, val, AssignScope::Default, &policy)
+        .map_err(|e| report_var_alloc_assign_err(ctx.state, ctx.world, var_name, &e))
+}
+
+fn var_alloc_cmd_prefix(unit: &HirUnit, redir_id: Option<RedirId>) -> Option<String> {
+    let redir_id = redir_id?;
+    for (stmt, _) in &unit.stmts {
+        if let Stmt::Simple(cmd) = stmt
+            && cmd.redirs.contains(&redir_id)
+            && let Some(&first_wid) = cmd.args.first()
+        {
+            let first = unit.written_text(first_wid);
+            if (first == b"builtin" || first == b"command")
+                && let Some(&second_wid) = cmd.args.get(1)
+                && unit.written_text(second_wid) == b"exec"
+            {
+                return Some("exec".to_owned());
+            }
+            if !first.is_empty() {
+                return Some(String::from_utf8_lossy(first).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Assigns `hi_fd` to a Bash `{var}` target when it is a literal array element or nameref.
+pub(super) fn assign_bash_var_alloc_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    redir_id: Option<RedirId>,
+    sym: Symbol,
+    hi_fd: Fd,
+    var_name: &str,
+) -> Option<Result<(), VmError>> {
+    if let Some((base_owned, sub_owned)) = ctx
+        .state
+        .interner
+        .try_resolve(sym)
+        .and_then(split_var_alloc_subscript)
+        .map(|(b, s)| (b.to_vec(), s.to_vec()))
+    {
+        let base_sym = ctx.state.intern(&base_owned);
+        return Some(write_var_alloc_subscript_parts(
+            ctx, base_sym, &sub_owned, hi_fd, var_name,
+        ));
+    }
+    let Ok((target_sym, sub_opt, is_empty, _)) = ctx.state.scopes.resolve_nameref_for_declare(
+        sym,
+        ctx.state.policy.scope_mode,
+        false,
+        false,
+    ) else {
+        return None;
+    };
+    if let Some(sub) = sub_opt {
+        return Some(write_var_alloc_subscript_parts(
+            ctx,
+            target_sym,
+            sub.as_bytes(),
+            hi_fd,
+            var_name,
+        ));
+    }
+    if is_empty {
+        if target_sym == sym {
+            let fd_str = hi_fd.as_raw().to_string();
+            let msg = match var_alloc_cmd_prefix(unit, redir_id) {
+                Some(prefix) => format!("{prefix}: `{fd_str}': not a valid identifier"),
+                None => format!("`{fd_str}': not a valid identifier"),
+            };
+            write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+        }
+        return Some(Err(VmError::Runtime(format!(
+            "{var_name}: cannot assign fd to variable"
+        ))));
+    }
+    None
 }
 
 /// Evaluates Bash `$(< file)` command substitution using full Bash redirection word expansion

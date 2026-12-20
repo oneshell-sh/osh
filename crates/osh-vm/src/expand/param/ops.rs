@@ -149,6 +149,65 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             store_text(sym, eff_val.clone(), ctx.state, ctx.world, ctx.host)?;
             return Ok(resolve_named(ctx, sym)?.val);
         }
+        if is_bash
+            && let Some((nr_fi, _, target, None, nr_flags)) = ctx
+                .state
+                .scopes
+                .lookup_nameref_cell(sym, ctx.state.policy.scope_mode)
+            && ctx.state.scopes.is_empty_nameref_target(target)
+        {
+            let vname = ctx
+                .state
+                .interner
+                .try_resolve(sym)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if nr_flags.contains(osh_state::VarFlags::READONLY) {
+                return Err(VmError::Runtime(format!("{vname}: readonly variable")));
+            }
+            let rhs = fallback.as_bytes();
+            if !crate::vm::assign::sparse::is_valid_bash_nameref_rhs(rhs) {
+                let rstr = String::from_utf8_lossy(rhs);
+                return Err(VmError::Runtime(format!(
+                    "`{rstr}': not a valid identifier"
+                )));
+            }
+            let self_ref = rhs == vname.as_bytes()
+                || rhs
+                    .iter()
+                    .position(|&b| b == b'[')
+                    .is_some_and(|o| &rhs[..o] == vname.as_bytes());
+            if self_ref {
+                if !ctx.state.in_function() {
+                    return Err(VmError::Runtime(format!(
+                        "{vname}: nameref variable self references not allowed"
+                    )));
+                }
+                let msg = format!("warning: {vname}: circular name reference");
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            }
+            if let Some(open) = rhs.iter().position(|&b| b == b'[') {
+                let nt = ctx.state.intern(&rhs[..open]);
+                let sub = SmallBytes::from_slice(&rhs[open + 1..rhs.len() - 1]);
+                ctx.state.scopes.update_nameref_cell(
+                    nr_fi,
+                    sym,
+                    Some((nt, Some(sub))),
+                    osh_state::VarFlags::empty(),
+                    osh_state::VarFlags::empty(),
+                );
+            } else {
+                let nt = ctx.state.intern(rhs);
+                ctx.state.scopes.update_nameref_cell(
+                    nr_fi,
+                    sym,
+                    Some((nt, None)),
+                    osh_state::VarFlags::empty(),
+                    osh_state::VarFlags::empty(),
+                );
+            }
+            return Ok(ParamVal::Scalar(fallback));
+        }
         store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
         if ctx.state.policy.dialect != DialectId::Zsh {
             return Ok(resolve_named(ctx, sym)?.val);

@@ -101,7 +101,15 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             ops::apply_assign_default_op(ctx, unit, place, val, None, *word, param)
         }
         ParamOp::ErrorIfUnset { colon_null, msg } => {
-            if !ops::is_missing(&val, *colon_null) {
+            let is_sh_empty_all = ctx.state.emulation == osh_state::EmulationMode::Sh
+                && matches!(
+                    param.target,
+                    osh_hir::ParamTarget::Special(
+                        osh_hir::SpecialParam::AllAt | osh_hir::SpecialParam::AllStar
+                    )
+                )
+                && matches!(&val, ParamVal::Array(v) if v.is_empty());
+            if !is_sh_empty_all && !ops::is_missing(&val, *colon_null) {
                 return Ok(val);
             }
             let message = match msg {

@@ -332,16 +332,6 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             return Ok(None);
         }
         if let Some(existing_rhs) = existing_scalar_val {
-            if existing_rhs.is_empty() {
-                let empty_sym = state.intern(b"");
-                state.scopes.declare_nameref_empty(
-                    sym,
-                    empty_sym,
-                    merged_flags,
-                    opts.global_flag == Some(true) || !make_local,
-                );
-                return Ok(None);
-            }
             if !valid_nameref_value(existing_rhs.as_bytes()) {
                 let text = String::from_utf8_lossy(existing_rhs.as_bytes());
                 write_builtin_stderr(

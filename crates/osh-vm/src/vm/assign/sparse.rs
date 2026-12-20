@@ -22,7 +22,7 @@ use crate::vm::assign::special::AssignOutcome;
 use crate::vm::assign::subscript::{ElementWrite, convert_for, insert_assoc_entry};
 use crate::vm::xtrace;
 
-fn is_valid_bash_nameref_rhs(val: &[u8]) -> bool {
+pub(crate) fn is_valid_bash_nameref_rhs(val: &[u8]) -> bool {
     if val.is_empty() {
         return false;
     }
@@ -195,6 +195,15 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
     sub_bytes: &[u8],
     scope: AssignScope,
 ) -> Result<AssignOutcome, VmError> {
+    if ctx.state.policy.dialect == DialectId::Bash && matches!(assign.rhs, AssignRhs::Array(_)) {
+        let tname = crate::vm::assign::resolve_var_name_lossy(ctx, target);
+        let msg = format!(
+            "`{tname}[{}]': not a valid identifier",
+            String::from_utf8_lossy(sub_bytes)
+        );
+        crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+        return Ok(AssignOutcome::AbortCommand);
+    }
     if ctx.state.policy.dialect == DialectId::Bash
         && lhs_sym == target
         && let Some((_, _, nr_target, Some(_), _)) = ctx

@@ -114,6 +114,8 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     argv.clear();
     argv.reserve(args.len());
+    let mut unset_cmd_pos: Option<usize> = None;
+    let mut unset_no_reexpand: Vec<usize> = Vec::new();
     for &word_id in args {
         if argv.is_empty() && dialect == DialectId::Zsh {
             if is_unquoted_literal(unit, word_id, b"noglob") {
@@ -132,6 +134,12 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             GlobMode::Normal
         };
+        let is_unquoted_arr_ref = unset_cmd_pos.is_some()
+            && dialect == DialectId::Bash
+            && unit
+                .word(word_id)
+                .is_some_and(|(w, _)| is_unquoted_bash_array_ref(&w.parts));
+        let prev_len = argv.len();
         expand_word_fields_with_glob_tracked(
             ctx,
             unit,
@@ -140,30 +148,88 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
             Some(&mut csh_tracker),
             argv,
         )?;
+        if is_unquoted_arr_ref
+            && argv.len() == prev_len + 1
+            && let Some(pos) = unset_cmd_pos
+        {
+            unset_no_reexpand.push(prev_len - pos - 1);
+        }
+        if dialect == DialectId::Bash
+            && unset_cmd_pos.is_none()
+            && let Some(last) = argv.last()
+            && last.as_bytes() == b"unset"
+            && (argv.len() == 1
+                || (argv.len() == 2 && matches!(argv[0].as_bytes(), b"builtin" | b"command")))
+        {
+            unset_cmd_pos = Some(argv.len() - 1);
+        }
         if was_empty_check(argv, was_empty, dialect, ctx.state) {
             decl_suppress_assign_glob = true;
         }
     }
+    ctx.state.scopes.bash_unset_no_reexpand = unset_no_reexpand;
     if csh_tracker.active && csh_tracker.any_nomatch && !csh_tracker.any_match {
         return Err(VmError::Runtime("no match".to_owned()));
     }
     Ok(())
 }
 
-fn starts_with_assign_literal(parts: &[WordPart]) -> bool {
+fn is_unquoted_bash_array_ref(parts: &[WordPart]) -> bool {
     let Some(WordPart::Literal {
-        bytes,
+        bytes: head,
         quoted: false,
     }) = parts.first()
     else {
         return false;
     };
-    let b = bytes.as_bytes();
-    let Some(eq_pos) = b.iter().position(|&c| c == b'=') else {
+    let Some(WordPart::Literal {
+        bytes: tail,
+        quoted: false,
+    }) = parts.last()
+    else {
         return false;
     };
-    let name = b[..eq_pos].strip_suffix(b"+").unwrap_or(&b[..eq_pos]);
-    osh_core::is_valid_ident(name)
+    if !tail.as_bytes().ends_with(b"]") {
+        return false;
+    }
+    let hb = head.as_bytes();
+    let Some(open) = hb.iter().position(|&b| b == b'[') else {
+        return false;
+    };
+    osh_core::is_valid_ident(&hb[..open])
+}
+
+fn starts_with_assign_literal(parts: &[WordPart]) -> bool {
+    let slice = match parts {
+        [WordPart::DoubleQuoted(inner)] => inner.as_slice(),
+        _ => parts,
+    };
+    match slice {
+        [
+            WordPart::Literal {
+                bytes,
+                quoted: false,
+            },
+            ..,
+        ] => {
+            let b = bytes.as_bytes();
+            let Some(eq_pos) = b.iter().position(|&c| c == b'=') else {
+                return false;
+            };
+            let name = b[..eq_pos].strip_suffix(b"+").unwrap_or(&b[..eq_pos]);
+            osh_core::is_valid_ident(name)
+        }
+        [
+            WordPart::Literal { bytes: lhs, .. },
+            WordPart::Literal { bytes: op, .. },
+            ..,
+        ] if matches!(op.as_bytes(), b"=" | b"+=") => {
+            let b = lhs.as_bytes();
+            let name = b.strip_suffix(b"+").unwrap_or(b);
+            osh_core::is_valid_ident(name)
+        }
+        _ => false,
+    }
 }
 
 fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool {

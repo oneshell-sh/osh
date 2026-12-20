@@ -13,8 +13,8 @@ use osh_state::{Message, Value, VarFlags};
 
 pub(crate) use self::bash::try_exec_bash_read_subst;
 use self::bash::{
-    bad_fd_error, bash_redir_label, expand_redir_word, map_var_alloc_dup_error, on_fd_closed,
-    read_var_alloc_subscript, report_var_alloc_assign_err, write_var_alloc_subscript,
+    assign_bash_var_alloc_fd, bad_fd_error, bash_redir_label, expand_redir_word,
+    map_var_alloc_dup_error, on_fd_closed, read_var_alloc_subscript, report_var_alloc_assign_err,
 };
 pub use self::frame::SavedFdFrame;
 use self::frame::install_opened_fd;
@@ -95,7 +95,7 @@ fn apply_redirs_sequential<W: OsWorld, B: BuiltinDispatcher<W>>(
             .ok_or_else(|| VmError::Runtime(format!("invalid redir handle {redir_id}")))?
             .0
             .clone();
-        apply_single_redir(ctx, unit, &redir, frame)?;
+        apply_single_redir(ctx, unit, Some(redir_id), &redir, frame)?;
     }
     Ok(())
 }
@@ -103,11 +103,12 @@ fn apply_redirs_sequential<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    redir_id: Option<RedirId>,
     redir: &Redir,
     frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
     if let RedirFd::VarAlloc(sym) = redir.fd {
-        return apply_var_alloc_redir(ctx, unit, sym, &redir.kind, frame);
+        return apply_var_alloc_redir(ctx, unit, redir_id, sym, &redir.kind, frame);
     }
 
     let target_fd = match redir.fd {
@@ -299,6 +300,7 @@ fn install_both_out<W: OsWorld>(
 fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    redir_id: Option<RedirId>,
     sym: osh_core::Symbol,
     kind: &RedirKind,
     frame: &mut SavedFdFrame,
@@ -449,7 +451,9 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     let assigned = if is_positional_name(ctx.state, sym) {
         let text = osh_core::SmallBytes::from(hi_fd.as_raw().to_string());
         crate::vm::assign::special::assign_for_var(ctx.state, ctx.world, ctx.host, sym, text)
-    } else if is_bash && let Some(res) = write_var_alloc_subscript(ctx, sym, hi_fd, &var_name) {
+    } else if is_bash
+        && let Some(res) = assign_bash_var_alloc_fd(ctx, unit, redir_id, sym, hi_fd, &var_name)
+    {
         res
     } else {
         ctx.state

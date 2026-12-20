@@ -208,6 +208,8 @@ pub struct ScopeStack {
     pub bash_exported_funcs: Vec<(Symbol, SmallBytes)>,
     /// Readonly Bash functions (`readonly -f` / `declare -rf`).
     pub bash_readonly_funcs: Vec<Symbol>,
+    /// Argument indices (relative to `unset`) with unquoted outer brackets `ident[...]`.
+    pub bash_unset_no_reexpand: Vec<usize>,
 }
 
 impl Default for ScopeStack {
@@ -237,6 +239,7 @@ impl ScopeStack {
             bash_arith_keys: Vec::new(),
             bash_exported_funcs: Vec::new(),
             bash_readonly_funcs: Vec::new(),
+            bash_unset_no_reexpand: Vec::new(),
         }
     }
 

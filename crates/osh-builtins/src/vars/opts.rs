@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use super::unset::report_unset_err;
 use crate::flags::FlagParser;
-use crate::util::{
-    CountArg, count_arg, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
-};
+use crate::util::{CountArg, count_arg, is_valid_ident, write_all_fd, write_builtin_stderr};
 use crate::vars::bash_list::list_assignments;
 use crate::vars::bash_set::builtin_bash_set;
 use crate::vars::print_vars_matching;
@@ -72,12 +70,16 @@ fn run_unset<W: OsWorld>(
     }
     let funcs = func_mode.unwrap_or(false);
 
+    let no_reexpand_indices = std::mem::take(&mut state.scopes.bash_unset_no_reexpand);
     let mut status = ExitStatus::SUCCESS;
     let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
     let strict_unfunc = state.policy.dialect == DialectId::Zsh
         && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
 
-    for arg in fp.rest() {
+    let rest = fp.rest();
+    let rest_offset = args.len().saturating_sub(rest.len());
+    for (idx, arg) in rest.iter().enumerate() {
+        let no_reexpand = no_reexpand_indices.contains(&(rest_offset + idx));
         let raw = arg.as_bytes();
         if funcs {
             if !super::unset::unset_func_arg(
@@ -126,6 +128,7 @@ fn run_unset<W: OsWorld>(
                     super::unset::resolve_unset_array_sym(state, sym),
                     key,
                     false,
+                    no_reexpand,
                     state,
                     world,
                     host,
@@ -135,66 +138,20 @@ fn run_unset<W: OsWorld>(
             }
             continue;
         }
-
-        if state.modules.is_loaded(b"zsh/parameter") && state.modules.is_param_feature_enabled(raw)
+        if func_mode == Some(false)
+            && state.policy.dialect == DialectId::Bash
+            && !is_valid_ident(raw)
         {
-            if matches!(
-                raw,
-                b"builtins"
-                    | b"reswords"
-                    | b"dis_reswords"
-                    | b"patchars"
-                    | b"dis_patchars"
-                    | b"funcstack"
-                    | b"functrace"
-                    | b"funcfiletrace"
-                    | b"funcsourcetrace"
-                    | b"parameters"
-                    | b"modules"
-                    | b"history"
-                    | b"historywords"
-                    | b"jobtexts"
-                    | b"jobdirs"
-                    | b"jobstates"
-                    | b"userdirs"
-            ) {
-                write_shell_stderr(
-                    state,
-                    world,
-                    &state.message(Message::Readonly {
-                        name: &String::from_utf8_lossy(raw),
-                    }),
-                );
-                status = ExitStatus::FAILURE;
-                continue;
-            }
-            if matches!(
-                raw,
-                b"options"
-                    | b"aliases"
-                    | b"galiases"
-                    | b"saliases"
-                    | b"dis_aliases"
-                    | b"dis_galiases"
-                    | b"dis_saliases"
-                    | b"functions"
-                    | b"dis_functions"
-                    | b"functions_source"
-                    | b"commands"
-                    | b"nameddirs"
-                    | b"usergroups"
-            ) {
-                let mut cur =
-                    crate::zmodload_features::current_enabled_features(state, b"zsh/parameter")
-                        .unwrap_or_default();
-                cur.retain(|f| {
-                    !(f.kind == osh_state::ModuleFeatureKind::Param && f.name.as_bytes() == raw)
-                });
-                state
-                    .modules
-                    .features
-                    .set_enabled_features(SmallBytes::from("zsh/parameter"), cur);
-            }
+            let text = String::from_utf8_lossy(raw);
+            let msg = state.message(Message::NotIdentifier { text: &text });
+            write_builtin_stderr(state, world, cmd_name, &msg);
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+
+        if super::unset::check_zsh_param_module_unset(raw, state, world) == Some(true) {
+            status = ExitStatus::FAILURE;
+            continue;
         }
 
         if state.policy.dialect == DialectId::Bash
@@ -231,6 +188,7 @@ fn run_unset<W: OsWorld>(
                     target_sym,
                     sub.as_bytes(),
                     true,
+                    no_reexpand,
                     state,
                     world,
                     host,
@@ -277,6 +235,13 @@ fn run_unset<W: OsWorld>(
         }
     }
 
+    if state.policy.dialect == DialectId::Bash
+        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            || state.extra_option("posix", false))
+        && !status.is_success()
+    {
+        return Err(VmError::Exit(status));
+    }
     Ok(status)
 }
 
@@ -326,6 +291,9 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     } else {
         count_arg("shift", rest, state, world, host)?
     };
+    let is_bash_posix = state.policy.dialect == DialectId::Bash
+        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            || state.extra_option("posix", false));
     let (count, targets): (usize, &[SmallBytes]) = match count {
         CountArg::Absent => (1, rest),
         CountArg::Number(n) if n >= 0 => (n as usize, &rest[1..]),
@@ -336,17 +304,24 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         CountArg::Number(n) => {
             let msg = format!("{n}: shift count out of range");
             write_builtin_stderr(state, world, "shift", &msg);
+            if is_bash_posix {
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
             return Ok(ExitStatus::FAILURE);
         }
-        CountArg::Invalid => return Ok(ExitStatus::MISUSE),
+        CountArg::Invalid => {
+            if is_bash_posix {
+                return Err(VmError::Exit(ExitStatus::MISUSE));
+            }
+            return Ok(ExitStatus::MISUSE);
+        }
     };
 
     if targets.is_empty() || !is_zsh {
         let params = state.scopes.positional_params();
         if count > params.len() {
             if state.policy.dialect == DialectId::Bash
-                && (state.get_bash_shopt("shift_verbose") == Some(true)
-                    || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
+                && (state.get_bash_shopt("shift_verbose") == Some(true) || is_bash_posix)
             {
                 write_builtin_stderr(
                     state,
@@ -354,6 +329,9 @@ pub(crate) fn builtin_shift<W: OsWorld>(
                     "shift",
                     &format!("{count}: shift count out of range"),
                 );
+            }
+            if is_bash_posix {
+                return Err(VmError::Exit(ExitStatus::FAILURE));
             }
             return Ok(ExitStatus::FAILURE);
         }
@@ -393,6 +371,13 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         state
             .scopes
             .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;
+    }
+    if state.policy.dialect == DialectId::Bash
+        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            || state.extra_option("posix", false))
+        && !status.is_success()
+    {
+        return Err(VmError::Exit(status));
     }
     Ok(status)
 }
@@ -648,6 +633,13 @@ fn run_setopt<W: OsWorld>(
             }
         }
         idx += 1;
+    }
+    if state.policy.dialect == DialectId::Bash
+        && (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            || state.extra_option("posix", false))
+        && !status.is_success()
+    {
+        return Err(VmError::Exit(status));
     }
     Ok(status)
 }

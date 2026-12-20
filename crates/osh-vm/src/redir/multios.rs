@@ -228,7 +228,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                     install_opened_fd(ctx.state, ctx.world, frame, opened, *fd)?;
                 }
                 ExpandedRedir::DupOutMulti { redir, .. } | ExpandedRedir::Single(redir) => {
-                    apply_single_redir(ctx, unit, redir, frame)?;
+                    apply_single_redir(ctx, unit, None, redir, frame)?;
                 }
             }
         }
@@ -347,7 +347,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                             .register(PrivateFdKind::MultioStage, dup_copy);
                         staging.out_groups.entry(*fd).or_default().push(h);
                     } else {
-                        apply_single_redir(ctx, unit, redir, frame)?;
+                        apply_single_redir(ctx, unit, None, redir, frame)?;
                     }
                 }
                 ExpandedRedir::Single(redir) => {
@@ -367,7 +367,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                             continue;
                         }
                     }
-                    apply_single_redir(ctx, unit, redir, frame)?;
+                    apply_single_redir(ctx, unit, None, redir, frame)?;
                 }
             }
         }

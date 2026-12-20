@@ -202,7 +202,7 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     eval_arith_str_strict_preprocessed(ctx, raw, depth)
 }
 
-pub(super) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     eff_raw: &[u8],
     depth: u8,

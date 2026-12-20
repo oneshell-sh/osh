@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use osh_core::{DialectId, ExitStatus, Fd, Pgid, SmallBytes, is_valid_ident};
 use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
-use osh_state::{Message, PrivateFdKind, Value};
+use osh_state::{Message, PrivateFdKind, Value, VarFlags};
 use osh_sys::{ForkOutcome, OsWorld};
 
 use crate::error::{ControlFlow, VmError};
@@ -146,10 +146,28 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
                 map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
                 let policy = ctx.state.policy.clone();
+                if let Some((nr_fi, _, target, None, _)) = ctx
+                    .state
+                    .scopes
+                    .lookup_nameref_cell(arr_sym, policy.scope_mode)
+                    && ctx.state.scopes.is_empty_nameref_target(target)
+                {
+                    let vname = String::from_utf8_lossy(ctx.state.interner.resolve(pid_base_sym))
+                        .into_owned();
+                    let warn = format!("warning: {vname}: removing nameref attribute");
+                    write_diag_stderr(ctx.state, ctx.world, None, warn.as_bytes());
+                    ctx.state.scopes.remove_nameref_attr(
+                        nr_fi,
+                        arr_sym,
+                        None,
+                        VarFlags::empty(),
+                        VarFlags::empty(),
+                    );
+                }
                 if let Err(err) = ctx.state.scopes.set_var(
                     arr_sym,
                     Value::SparseArray(Box::new(map)),
-                    AssignScope::Global,
+                    AssignScope::Default,
                     &policy,
                 ) {
                     let msg = ctx.state.describe_error(&err);
@@ -250,7 +268,7 @@ fn resolve_bash_coproc_syms(
         return Err(state.message(Message::NotIdentifier { text: &text }));
     }
     if is_empty {
-        return Ok((sym, sym));
+        return Ok((target_sym, sym));
     }
     let target_bytes = state.interner.resolve(target_sym);
     if !is_valid_ident(target_bytes) {

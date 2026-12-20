@@ -78,6 +78,14 @@ pub(crate) fn format_autoload_entry(
     out.extend_from_slice(b"\n}\n");
 }
 
+fn is_bash_assignment_func_name(name: &[u8]) -> bool {
+    let Some(eq) = name.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    let lhs = name[..eq].strip_suffix(b"+").unwrap_or(&name[..eq]);
+    crate::util::is_valid_ident(lhs)
+}
+
 /// Formats a shell function definition the way the shell of the dialect prints it.
 pub(crate) fn format_function_entry(
     name: &[u8],
@@ -89,6 +97,9 @@ pub(crate) fn format_function_entry(
     if state.policy.dialect != DialectId::Zsh {
         if let Ok(hir) = entry.try_hir() {
             let text = format_bash_function(name, hir, entry.root, &state.interner);
+            if is_bash_assignment_func_name(name) && !text.starts_with(b"function ") {
+                out.extend_from_slice(b"function ");
+            }
             out.extend_from_slice(&text);
             out.push(b'\n');
         }

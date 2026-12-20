@@ -590,6 +590,7 @@ impl ParamEval<'_> {
                     | ParamOp::Slice { .. }
                     | ParamOp::SliceText(_)
                     | ParamOp::Transform(_)
+                    | ParamOp::CaseMod { .. }
             )
         {
             let label =
