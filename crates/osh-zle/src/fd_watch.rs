@@ -48,14 +48,25 @@ impl ZleEditor {
         host: &mut H,
         out_fd: Fd,
     ) -> FdPollStep {
-        self.fd_consec_errors
-            .retain(|raw_fd, _| state.zle.fd_handlers.contains_key(raw_fd));
-        self.fd_burst_cycles
-            .retain(|raw_fd, _| state.zle.fd_handlers.contains_key(raw_fd));
-        let mut poll_fds = Vec::with_capacity(1 + state.zle.fd_handlers.len());
+        self.fd_consec_errors.retain(|raw_fd, _| {
+            state
+                .zle_ref()
+                .is_some_and(|z| z.fd_handlers.contains_key(raw_fd))
+        });
+        self.fd_burst_cycles.retain(|raw_fd, _| {
+            state
+                .zle_ref()
+                .is_some_and(|z| z.fd_handlers.contains_key(raw_fd))
+        });
+        let mut poll_fds =
+            Vec::with_capacity(1 + state.zle_ref().map_or(0, |z| z.fd_handlers.len()));
         poll_fds.push(Fd::STDIN);
         let mut throttled_any = false;
-        for &raw_fd in state.zle.fd_handlers.keys() {
+        for &raw_fd in state
+            .zle_ref()
+            .into_iter()
+            .flat_map(|z| z.fd_handlers.keys())
+        {
             if raw_fd == Fd::STDIN.as_raw() {
                 continue;
             }
@@ -128,18 +139,21 @@ impl ZleEditor {
             }
             let raw_fd = ev.fd.as_raw();
             if ev.error {
-                state.zle_mut().fd_handlers.remove(&raw_fd);
+                state.ensure_zle_mut().fd_handlers.remove(&raw_fd);
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
                 continue;
             }
-            let Some(handler) = state.zle.fd_handlers.get(&raw_fd).cloned() else {
+            let Some(handler) = state
+                .zle_ref()
+                .and_then(|z| z.fd_handlers.get(&raw_fd).cloned())
+            else {
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
                 continue;
             };
             let is_hup = ev.hangup && !ev.readable;
-            let prev_unread_len = state.zle.unread_keys.len();
+            let prev_unread_len = state.zle_ref().map_or(0, |z| z.unread_keys.len());
 
             let status = self.invoke_fd_handler_synced(
                 handler.as_bytes(),
@@ -149,15 +163,18 @@ impl ZleEditor {
                 raw_guard.world_mut(),
                 host,
             );
-            let injected_unread = state.zle.unread_keys.len() > prev_unread_len;
+            let injected_unread = state
+                .zle_ref()
+                .is_some_and(|z| z.unread_keys.len() > prev_unread_len);
             if injected_unread {
                 self.fd_injected_unread = true;
             }
-            let same_handler = state.zle.fd_handlers.get(&raw_fd) == Some(&handler);
+            let same_handler =
+                state.zle_ref().and_then(|z| z.fd_handlers.get(&raw_fd)) == Some(&handler);
             let mut still_readable = false;
             let mut evicted_on_error = false;
             if is_hup && same_handler {
-                state.zle_mut().fd_handlers.remove(&raw_fd);
+                state.ensure_zle_mut().fd_handlers.remove(&raw_fd);
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
             } else if same_handler {
@@ -180,7 +197,7 @@ impl ZleEditor {
                     let errs = self.fd_consec_errors.entry(raw_fd).or_insert(0);
                     *errs = errs.saturating_add(1);
                     if *errs >= MAX_CONSECUTIVE_FD_ERRORS {
-                        state.zle_mut().fd_handlers.remove(&raw_fd);
+                        state.ensure_zle_mut().fd_handlers.remove(&raw_fd);
                         self.fd_consec_errors.remove(&raw_fd);
                         self.fd_burst_cycles.remove(&raw_fd);
                         evicted_on_error = true;
@@ -199,16 +216,20 @@ impl ZleEditor {
                     injected_unread,
                     consec_errors: self.fd_consec_errors.get(&raw_fd).copied().unwrap_or(0),
                     burst_cycles: self.fd_burst_cycles.get(&raw_fd).copied().unwrap_or(0),
-                    handler_registered: state.zle.fd_handlers.contains_key(&raw_fd),
+                    handler_registered: state
+                        .zle_ref()
+                        .is_some_and(|z| z.fd_handlers.contains_key(&raw_fd)),
                     evicted_on_error,
                     evicted_healthy: status.is_success()
                         && same_handler
                         && !is_hup
-                        && !state.zle.fd_handlers.contains_key(&raw_fd),
+                        && !state
+                            .zle_ref()
+                            .is_some_and(|z| z.fd_handlers.contains_key(&raw_fd)),
                 },
             );
             handled_any = true;
-            match state.zle_mut().take_line_end() {
+            match state.ensure_zle_mut().take_line_end() {
                 Some(LineEnd::Interrupt) => return FdPollStep::Interrupt,
                 Some(LineEnd::Accept) => return FdPollStep::Accept,
                 None => {}
@@ -245,7 +266,7 @@ impl ZleEditor {
             invalidate,
             redraw,
             clear_list,
-        } = std::mem::take(&mut state.zle_mut().display);
+        } = std::mem::take(&mut state.ensure_zle_mut().display);
         if clear_list {
             self.completion.clear();
         }

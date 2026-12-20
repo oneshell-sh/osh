@@ -128,7 +128,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let pipe_in = std::mem::replace(&mut ctx.vm.pipe_multio_in, false);
     let pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
-    let glob_redirs = ctx.state.options.dialect == DialectId::Zsh;
+    let glob_redirs = ctx.state.core.options.dialect == DialectId::Zsh;
 
     let mut out_counts: BTreeMap<Fd, usize> = BTreeMap::new();
     let mut in_counts: BTreeMap<Fd, usize> = BTreeMap::new();
@@ -251,7 +251,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut temp_reserved: SmallVec<[Fd; 4]> = SmallVec::new();
     let mut reserve_once = |state: &mut ShellState, fd: Fd| {
         if !temp_reserved.contains(&fd) {
-            state.private_fds.reserve_pending_target(fd);
+            state.core.private_fds.reserve_pending_target(fd);
             temp_reserved.push(fd);
         }
     };
@@ -278,6 +278,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             let dup_in = dup_high_unreserved(ctx.state, ctx.world, Fd::STDIN, min_fd, None)?;
             let h = ctx
                 .state
+                .core
                 .private_fds
                 .register(PrivateFdKind::MultioStage, dup_in);
             staging.in_groups.entry(Fd::STDIN).or_default().push(h);
@@ -286,6 +287,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             let dup_out = dup_high_unreserved(ctx.state, ctx.world, Fd::STDOUT, min_fd, None)?;
             let h = ctx
                 .state
+                .core
                 .private_fds
                 .register(PrivateFdKind::MultioStage, dup_out);
             staging.out_groups.entry(Fd::STDOUT).or_default().push(h);
@@ -343,6 +345,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                                 })?;
                         let h = ctx
                             .state
+                            .core
                             .private_fds
                             .register(PrivateFdKind::MultioStage, dup_copy);
                         staging.out_groups.entry(*fd).or_default().push(h);
@@ -375,7 +378,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     })();
 
     for fd in temp_reserved {
-        ctx.state.private_fds.release_pending_target(fd);
+        ctx.state.core.private_fds.release_pending_target(fd);
     }
 
     if let Err(err) = stage_res {

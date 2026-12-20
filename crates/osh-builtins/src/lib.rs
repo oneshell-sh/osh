@@ -269,9 +269,9 @@ mod tests {
             ExitStatus::SUCCESS
         );
         assert!(world.stdout_bytes().is_empty());
-        let sym = state.interner.lookup(b"outvar").unwrap();
+        let sym = state.core.interner.lookup(b"outvar").unwrap();
         assert_eq!(
-            state.scopes.get(sym).unwrap().value,
+            state.core.scopes.get(sym).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("k=9")))
         );
 
@@ -293,14 +293,14 @@ mod tests {
             ExitStatus::SUCCESS
         );
         world.close_fd(rfd).unwrap();
-        let first_sym = state.interner.lookup(b"first").unwrap();
-        let rest_sym = state.interner.lookup(b"rest").unwrap();
+        let first_sym = state.core.interner.lookup(b"first").unwrap();
+        let rest_sym = state.core.interner.lookup(b"rest").unwrap();
         assert_eq!(
-            state.scopes.get(first_sym).unwrap().value,
+            state.core.scopes.get(first_sym).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("alpha")))
         );
         assert_eq!(
-            state.scopes.get(rest_sym).unwrap().value,
+            state.core.scopes.get(rest_sym).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("beta gamma")))
         );
     }
@@ -324,14 +324,14 @@ mod tests {
             .unwrap(),
             ExitStatus::SUCCESS
         );
-        let sym_s = state.interner.lookup(b"FOO").unwrap();
-        let sym_a = state.interner.lookup(b"foo").unwrap();
+        let sym_s = state.core.interner.lookup(b"FOO").unwrap();
+        let sym_a = state.core.interner.lookup(b"foo").unwrap();
         assert_eq!(
-            state.scopes.get(sym_s).unwrap().value,
+            state.core.scopes.get(sym_s).unwrap().value,
             Some(Value::Scalar(SmallBytes::from("a:b")))
         );
         assert_eq!(
-            state.scopes.get(sym_a).unwrap().value,
+            state.core.scopes.get(sym_a).unwrap().value,
             Some(Value::DenseArray(sb(&["a", "b"])))
         );
 
@@ -352,7 +352,7 @@ mod tests {
                 .unwrap(),
             ExitStatus::SUCCESS
         );
-        assert_eq!(state.scopes.positional_params(), sb(&["c"]).as_slice());
+        assert_eq!(state.core.scopes.positional_params(), sb(&["c"]).as_slice());
 
         // `typeset -gi X=` / `typeset -gF F=` / `typeset -gE E=` treat empty RHS as 0 without math error.
         assert_eq!(
@@ -390,19 +390,19 @@ mod tests {
         );
         assert!(world.stderr_bytes().is_empty());
         assert!(host.evals.is_empty());
-        let sym_i = state.interner.lookup(b"EMPTY_I").unwrap();
+        let sym_i = state.core.interner.lookup(b"EMPTY_I").unwrap();
         assert_eq!(
-            state.scopes.get(sym_i).unwrap().value,
+            state.core.scopes.get(sym_i).unwrap().value,
             Some(Value::Integer(0))
         );
-        let sym_f = state.interner.lookup(b"EMPTY_F").unwrap();
+        let sym_f = state.core.interner.lookup(b"EMPTY_F").unwrap();
         assert_eq!(
-            state.scopes.get(sym_f).unwrap().value,
+            state.core.scopes.get(sym_f).unwrap().value,
             Some(Value::Float(0.0))
         );
-        let sym_e = state.interner.lookup(b"EMPTY_E").unwrap();
+        let sym_e = state.core.interner.lookup(b"EMPTY_E").unwrap();
         assert_eq!(
-            state.scopes.get(sym_e).unwrap().value,
+            state.core.scopes.get(sym_e).unwrap().value,
             Some(Value::Float(0.0))
         );
 
@@ -420,10 +420,10 @@ mod tests {
             .unwrap(),
             ExitStatus::SUCCESS
         );
-        assert!(state.options.word_split_default());
-        assert!(state.options.local_options());
+        assert!(state.core.options.word_split_default());
+        assert!(state.core.options.local_options());
         state.pop_function_frame();
-        assert!(!state.options.word_split_default());
+        assert!(!state.core.options.word_split_default());
 
         // `emulate sh -c 'code'` forwards to host and restores options.
         assert_eq!(
@@ -441,7 +441,7 @@ mod tests {
             host.evals.last().map(Vec::as_slice),
             Some(b"echo ok".as_slice())
         );
-        assert!(!state.options.word_split_default());
+        assert!(!state.core.options.word_split_default());
     }
 
     #[test]
@@ -496,7 +496,7 @@ mod tests {
             ExitStatus::SUCCESS
         );
         assert!(matches!(
-            state.traps.get(TrapTrigger::Exit),
+            state.core.traps.get(TrapTrigger::Exit),
             Some(TrapAction::Run { source, .. }) if source.as_bytes() == b"echo bye"
         ));
 
@@ -582,7 +582,7 @@ mod tests {
             .unwrap(),
             ExitStatus::SUCCESS
         );
-        assert!(state.modules.is_loaded(b"zsh/stat"));
+        assert!(state.session.modules.is_loaded(b"zsh/stat"));
 
         // `whence -w`
         let mut world = MockWorld::new();

@@ -110,6 +110,7 @@ pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> ParamVal {
     let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
         .state
+        .session
         .modules
         .iter()
         .map(|(k, st)| {
@@ -120,7 +121,7 @@ pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             (k.clone(), SmallBytes::from(v))
         })
         .collect();
-    if ctx.state.modules.features.is_main_loaded()
+    if ctx.state.session.modules.features.is_main_loaded()
         && !pairs.iter().any(|(k, _)| k.as_bytes() == b"zsh/main")
     {
         pairs.push((SmallBytes::from("zsh/main"), SmallBytes::from("loaded")));
@@ -216,9 +217,10 @@ pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     source_only: bool,
 ) -> Result<ParamVal, crate::error::VmError> {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = Vec::with_capacity(ctx.state.functions.len());
-    for (&k, entry) in ctx.state.functions.iter() {
-        let Some(kname) = ctx.state.interner.try_resolve(k) else {
+    let mut pairs: Vec<(SmallBytes, SmallBytes)> =
+        Vec::with_capacity(ctx.state.core.functions.len());
+    for (&k, entry) in ctx.state.core.functions.iter() {
+        let Some(kname) = ctx.state.core.interner.try_resolve(k) else {
             continue;
         };
         let val = if source_only {
@@ -230,15 +232,15 @@ pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
                 hir,
                 entry.root,
-                &ctx.state.interner,
+                &ctx.state.core.interner,
                 b"\t",
             ))
         };
         pairs.push((SmallBytes::from_slice(kname), val));
     }
-    for (&k, spec) in ctx.state.autoloads.iter() {
-        if !ctx.state.functions.contains(k)
-            && let Some(kname) = ctx.state.interner.try_resolve(k)
+    for (&k, spec) in ctx.state.session.autoloads.iter() {
+        if !ctx.state.core.functions.contains(k)
+            && let Some(kname) = ctx.state.core.interner.try_resolve(k)
         {
             let val = if source_only {
                 spec.explicit_path.clone().unwrap_or_default()
@@ -263,6 +265,7 @@ pub(super) fn build_funcstack<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> ParamVal {
     ParamVal::Array(
         ctx.state
+            .core
             .scopes
             .frames
             .iter()
@@ -270,6 +273,7 @@ pub(super) fn build_funcstack<W: OsWorld, B: BuiltinDispatcher<W>>(
             .filter_map(|frame| match frame.kind {
                 ScopeKind::Function { name, .. } => ctx
                     .state
+                    .core
                     .interner
                     .try_resolve(name)
                     .map(SmallBytes::from_slice),
@@ -290,9 +294,10 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
         buf.extend_from_slice(line.to_string().as_bytes());
         SmallBytes::from(buf)
     };
-    if mode == TraceMode::Call && !ctx.state.call_trace.is_empty() {
+    if mode == TraceMode::Call && !ctx.state.core.call_trace.is_empty() {
         return ParamVal::Array(
             ctx.state
+                .core
                 .call_trace
                 .iter()
                 .rev()
@@ -302,15 +307,16 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let fallback_file = ctx
         .state
+        .core
         .current_source_file
         .clone()
-        .or_else(|| (!ctx.state.arg0.is_empty()).then(|| ctx.state.arg0.clone()))
+        .or_else(|| (!ctx.state.core.arg0.is_empty()).then(|| ctx.state.core.arg0.clone()))
         .unwrap_or_else(|| SmallBytes::from("osh"));
 
-    if mode == TraceMode::File && !ctx.state.call_trace.is_empty() {
-        let mut out = Vec::with_capacity(ctx.state.call_trace.len());
+    if mode == TraceMode::File && !ctx.state.core.call_trace.is_empty() {
+        let mut out = Vec::with_capacity(ctx.state.core.call_trace.len());
         let mut prev_resolved: Option<(SmallBytes, u32)> = None;
-        for site in &ctx.state.call_trace {
+        for site in &ctx.state.core.call_trace {
             let (label, call_line) = (&site.caller, site.line);
             let (file, abs_line) = if label.as_bytes() == b"(eval)" {
                 if let Some((ref outer_file, outer_line)) = prev_resolved {
@@ -321,8 +327,8 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
                 } else {
                     (fallback_file.clone(), call_line)
                 }
-            } else if let Some(sym) = ctx.state.interner.lookup(label.as_bytes())
-                && let Some(entry) = ctx.state.functions.get(sym)
+            } else if let Some(sym) = ctx.state.core.interner.lookup(label.as_bytes())
+                && let Some(entry) = ctx.state.core.functions.get(sym)
             {
                 let file = entry
                     .source_file
@@ -341,19 +347,20 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let mut entries: Vec<SmallBytes> = ctx
         .state
+        .core
         .scopes
         .frames
         .iter()
         .rev()
         .filter_map(|frame| match frame.kind {
             ScopeKind::Function { name, .. } => {
-                let fn_name = ctx.state.interner.try_resolve(name)?;
-                let entry = ctx.state.functions.get(name);
+                let fn_name = ctx.state.core.interner.try_resolve(name)?;
+                let entry = ctx.state.core.functions.get(name);
                 let line = match mode {
                     TraceMode::Source => entry.map_or(0, |e| e.source_line),
                     TraceMode::Call | TraceMode::File => {
-                        if ctx.state.current_lineno > 0 {
-                            ctx.state.current_lineno
+                        if ctx.state.core.current_lineno > 0 {
+                            ctx.state.core.current_lineno
                         } else {
                             entry.map_or(0, |e| e.source_line)
                         }
@@ -371,8 +378,8 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
         })
         .collect();
     if mode == TraceMode::Source
-        && ctx.state.eval_context.last().map(SmallBytes::as_bytes) == Some(b"file")
-        && let Some(ref sf) = ctx.state.current_source_file
+        && ctx.state.core.eval_context.last().map(SmallBytes::as_bytes) == Some(b"file")
+        && let Some(ref sf) = ctx.state.core.current_source_file
     {
         entries.insert(0, fmt_line(sf.as_bytes(), 0));
     }
@@ -382,10 +389,10 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> ParamVal {
-    let visible = ctx.state.scopes.visible_slots();
+    let visible = ctx.state.core.scopes.visible_slots();
     sorted_assoc(visible.into_values().flatten().filter_map(|slot| {
         let val = slot.value.as_ref()?;
-        let name = ctx.state.interner.try_resolve(slot.name)?;
+        let name = ctx.state.core.interner.try_resolve(slot.name)?;
         Some((
             SmallBytes::from_slice(name),
             describe_slot_param_type(ctx.state, name, val, slot.flags, slot.tied_peer.is_some()),
@@ -442,10 +449,10 @@ pub(super) fn build_fpath_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(elems) = build_colon_array(ctx, b"FPATH") {
         return ParamVal::Array(elems);
     }
-    if ctx.state.fpath.is_empty() {
+    if ctx.state.core.fpath.is_empty() {
         ctx.state.init_default_fpath();
     }
-    ParamVal::Array(ctx.state.fpath.clone())
+    ParamVal::Array(ctx.state.core.fpath.clone())
 }
 
 pub(super) fn build_fpath_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -454,10 +461,10 @@ pub(super) fn build_fpath_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(val) = lookup_scope_scalar_sep(ctx, b"fpath", b':') {
         return ParamVal::Scalar(val);
     }
-    if ctx.state.fpath.is_empty() {
+    if ctx.state.core.fpath.is_empty() {
         ctx.state.init_default_fpath();
     }
-    ParamVal::Scalar(join_with_bytes(&ctx.state.fpath, b":"))
+    ParamVal::Scalar(join_with_bytes(&ctx.state.core.fpath, b":"))
 }
 
 pub(super) fn lookup_scope_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -472,8 +479,8 @@ pub(super) fn lookup_scope_scalar_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
     sep: u8,
 ) -> Option<SmallBytes> {
-    let sym = ctx.state.interner.lookup(name)?;
-    let slot = ctx.state.scopes.get(sym)?;
+    let sym = ctx.state.core.interner.lookup(name)?;
+    let slot = ctx.state.core.scopes.get(sym)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(sep))
 }
 
@@ -510,30 +517,33 @@ pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: ArrayBase) -> b
 
 /// `$$`: the process that the shell was started as, also in a subshell.
 pub(super) fn shell_pid<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> Pid {
-    ctx.state.shell_pid.unwrap_or_else(|| ctx.world.pid())
+    ctx.state.core.shell_pid.unwrap_or_else(|| ctx.world.pid())
 }
 
 /// The value of `$-`: the letters of the options that are on.
 pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
-    if state.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect != DialectId::Zsh {
         return state.bash_flag_letters();
     }
     let table: [(char, bool); 15] = [
-        ('5', state.options.get(OptId::Notify)),
-        ('6', state.options.get(OptId::BgNice)),
-        ('9', state.options.get(OptId::GlobalRcs)),
-        ('C', !state.options.get(OptId::Clobber)),
-        ('F', !state.options.get(OptId::Glob)),
-        ('G', state.options.glob_nomatch() == NoMatchPolicy::NullGlob),
-        ('a', state.options.get(OptId::AllExport)),
-        ('e', state.options.get(OptId::ErrExit)),
-        ('f', !state.options.get(OptId::Rcs)),
-        ('i', state.interactive),
-        ('m', state.options.get(OptId::Monitor)),
-        ('u', state.options.nounset()),
-        ('v', state.options.get(OptId::Verbose)),
-        ('x', state.options.get(OptId::Xtrace)),
-        ('y', state.options.word_split_default()),
+        ('5', state.core.options.get(OptId::Notify)),
+        ('6', state.core.options.get(OptId::BgNice)),
+        ('9', state.core.options.get(OptId::GlobalRcs)),
+        ('C', !state.core.options.get(OptId::Clobber)),
+        ('F', !state.core.options.get(OptId::Glob)),
+        (
+            'G',
+            state.core.options.glob_nomatch() == NoMatchPolicy::NullGlob,
+        ),
+        ('a', state.core.options.get(OptId::AllExport)),
+        ('e', state.core.options.get(OptId::ErrExit)),
+        ('f', !state.core.options.get(OptId::Rcs)),
+        ('i', state.core.interactive),
+        ('m', state.core.options.get(OptId::Monitor)),
+        ('u', state.core.options.nounset()),
+        ('v', state.core.options.get(OptId::Verbose)),
+        ('x', state.core.options.get(OptId::Xtrace)),
+        ('y', state.core.options.word_split_default()),
     ];
     let mut flags = String::with_capacity(12);
     for (ch, on) in table {
@@ -572,13 +582,13 @@ pub(super) fn lazy_special_type_meta(
             VarFlags::READONLY | VarFlags::SPECIAL,
             true,
         )),
-        b"EPOCHSECONDS" if state.modules.is_param_feature_enabled(name) => {
+        b"EPOCHSECONDS" if state.session.modules.is_param_feature_enabled(name) => {
             Some((Value::Integer(0), RO_HIDE_SPECIAL, false))
         }
-        b"EPOCHREALTIME" if state.modules.is_param_feature_enabled(name) => {
+        b"EPOCHREALTIME" if state.session.modules.is_param_feature_enabled(name) => {
             Some((Value::Scalar(SmallBytes::empty()), RO_HIDE_SPECIAL, false))
         }
-        b"epochtime" if state.modules.is_param_feature_enabled(name) => {
+        b"epochtime" if state.session.modules.is_param_feature_enabled(name) => {
             Some((Value::DenseArray(Vec::new()), RO_HIDE_SPECIAL, false))
         }
         _ => None,
@@ -588,6 +598,7 @@ pub(super) fn lazy_special_type_meta(
 /// Returns `true` if `sym` is shadowed in a local (non-global) scope frame.
 pub(super) fn is_locally_shadowed(state: &ShellState, sym: Symbol) -> bool {
     state
+        .core
         .scopes
         .frames
         .iter()
@@ -608,8 +619,8 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
     ctx: &mut ExecCtx<'_, W, B>,
     name: &[u8],
 ) -> ParamVal {
-    if let Some(sym) = ctx.state.interner.lookup(name)
-        && let Some(slot) = ctx.state.scopes.get(sym)
+    if let Some(sym) = ctx.state.core.interner.lookup(name)
+        && let Some(slot) = ctx.state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         return ParamVal::Scalar(describe_slot_param_type(
@@ -627,7 +638,7 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
         return ParamVal::Unset;
     }
     if (spec.kind == LazyKind::Assoc || spec.module_gated)
-        && !ctx.state.modules.is_param_feature_enabled(name)
+        && !ctx.state.session.modules.is_param_feature_enabled(name)
     {
         return ParamVal::Unset;
     }
@@ -637,8 +648,8 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
 pub(super) fn resolve_arg0<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> SmallBytes {
-    if !ctx.state.arg0.is_empty() || ctx.state.arg0_explicit {
-        ctx.state.arg0.clone()
+    if !ctx.state.core.arg0.is_empty() || ctx.state.core.arg0_explicit {
+        ctx.state.core.arg0.clone()
     } else {
         SmallBytes::from("osh")
     }
@@ -650,19 +661,19 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> ParamVal {
     match sp {
         SpecialParam::AllAt | SpecialParam::AllStar => {
-            ParamVal::Array(ctx.state.scopes.positional_params().to_vec())
+            ParamVal::Array(ctx.state.core.scopes.positional_params().to_vec())
         }
         SpecialParam::ArgCount => ParamVal::Scalar(SmallBytes::from(
-            ctx.state.scopes.positional_params().len().to_string(),
+            ctx.state.core.scopes.positional_params().len().to_string(),
         )),
-        SpecialParam::Status => {
-            ParamVal::Scalar(SmallBytes::from(ctx.state.last_status.code().to_string()))
-        }
+        SpecialParam::Status => ParamVal::Scalar(SmallBytes::from(
+            ctx.state.core.last_status.code().to_string(),
+        )),
         SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(shell_pid(ctx).0.to_string())),
-        SpecialParam::LastBgPid => match ctx.state.last_bg_pid {
+        SpecialParam::LastBgPid => match ctx.state.core.last_bg_pid {
             Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
-            None if ctx.state.options.dialect != DialectId::Zsh
-                || ctx.state.options.emulation == osh_state::EmulationMode::Sh =>
+            None if ctx.state.core.options.dialect != DialectId::Zsh
+                || ctx.state.core.options.emulation == osh_state::EmulationMode::Sh =>
             {
                 ParamVal::Unset
             }

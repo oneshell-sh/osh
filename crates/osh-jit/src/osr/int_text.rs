@@ -81,6 +81,7 @@ impl Analyzer<'_> {
         }
         let slot = self
             .state
+            .core
             .scopes
             .try_get(self.footprint.int_vars[idx].global()?)
             .ok()?;

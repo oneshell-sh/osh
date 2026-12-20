@@ -212,16 +212,16 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
         submatches.push(val);
     }
 
-    let policy = state.options;
+    let policy = state.core.options;
     let var_sym = state.intern(match_var.as_bytes());
     let arr_sym = state.intern(submatch_arr.as_bytes());
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         var_sym,
         Value::Scalar(whole_bytes),
         AssignScope::Default,
         &policy,
     )?;
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         arr_sym,
         Value::DenseArray(submatches),
         AssignScope::Default,
@@ -231,7 +231,7 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
     if want_offsets {
         let (start, end) = spans.whole;
         let op_sym = state.intern_str("ZPCRE_OP");
-        state.scopes.set_var(
+        state.core.scopes.set_var(
             op_sym,
             Value::Scalar(SmallBytes::from(format!("{start} {end}"))),
             AssignScope::Default,
@@ -371,14 +371,14 @@ fn store_pcre_spec(state: &mut ShellState, flags: u8, pattern: &[u8]) -> Result<
     let mut encoded = Vec::with_capacity(1 + pattern.len());
     encoded.push(flags);
     encoded.extend_from_slice(pattern);
-    let policy = state.options;
-    state.scopes.set_var(
+    let policy = state.core.options;
+    state.core.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(encoded)),
         AssignScope::Global,
         &policy,
     )?;
-    if let Some(fi) = state.scopes.frames.first_mut()
+    if let Some(fi) = state.core.scopes.frames.first_mut()
         && let Some(si) = fi.find_slot(sym)
         && let ScopeCell::Slot(ref mut slot) = fi.slots[si]
     {
@@ -388,8 +388,8 @@ fn store_pcre_spec(state: &mut ShellState, flags: u8, pattern: &[u8]) -> Result<
 }
 
 fn load_pcre_spec(state: &ShellState) -> Option<(u8, Vec<u8>)> {
-    let sym = state.interner.lookup(PCRE_SPEC_VAR.as_bytes())?;
-    let frame = state.scopes.frames.first()?;
+    let sym = state.core.interner.lookup(PCRE_SPEC_VAR.as_bytes())?;
+    let frame = state.core.scopes.frames.first()?;
     let si = frame.find_slot(sym)?;
     let ScopeCell::Slot(slot) = &frame.slots[si] else {
         return None;
@@ -413,9 +413,10 @@ mod tests {
 
     fn make_state(locale: &str) -> ShellState {
         let mut state = ShellState::new(DialectId::Zsh, false);
-        let policy = state.options;
+        let policy = state.core.options;
         let sym = state.intern_str("LC_ALL");
         state
+            .core
             .scopes
             .set_var(
                 sym,
@@ -433,7 +434,12 @@ mod tests {
 
     fn get_scalar(state: &mut ShellState, name: &str) -> Option<Vec<u8>> {
         let sym = state.intern_str(name);
-        match state.scopes.get(sym).and_then(|slot| slot.value.as_ref()) {
+        match state
+            .core
+            .scopes
+            .get(sym)
+            .and_then(|slot| slot.value.as_ref())
+        {
             Some(Value::Scalar(s)) => Some(s.as_bytes().to_vec()),
             _ => None,
         }
@@ -441,7 +447,12 @@ mod tests {
 
     fn get_array(state: &mut ShellState, name: &str) -> Option<Vec<Vec<u8>>> {
         let sym = state.intern_str(name);
-        match state.scopes.get(sym).and_then(|slot| slot.value.as_ref()) {
+        match state
+            .core
+            .scopes
+            .get(sym)
+            .and_then(|slot| slot.value.as_ref())
+        {
             Some(Value::DenseArray(arr)) => {
                 Some(arr.iter().map(|s| s.as_bytes().to_vec()).collect())
             }

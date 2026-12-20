@@ -526,7 +526,7 @@ pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_source: Option<&[u8]>,
     expanded: SmallBytes,
 ) -> SmallBytes {
-    if ctx.state.options.dialect != DialectId::Bash {
+    if ctx.state.core.options.dialect != DialectId::Bash {
         return expanded;
     }
     let unquoted_tilde = if let Some(src) = raw_source {
@@ -556,9 +556,10 @@ pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     if prefix_end == 1
         && let Some(home) = ctx
             .state
+            .core
             .interner
             .lookup(b"HOME")
-            .and_then(|sym| ctx.state.scopes.get(sym))
+            .and_then(|sym| ctx.state.core.scopes.get(sym))
             .and_then(|s| s.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '))
     {

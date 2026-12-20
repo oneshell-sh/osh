@@ -155,21 +155,22 @@ pub struct JitProtectorKey {
 pub(crate) fn compute_jit_protector_key(state: &crate::ShellState) -> JitProtectorKey {
     use osh_core::DialectId;
 
-    let dialect = match state.options.dialect {
+    let core = &state.core;
+    let dialect = match core.options.dialect {
         DialectId::Zsh => 0u8,
         DialectId::Posix => 1,
         DialectId::Bash => 2,
     };
     let meta_bits = dialect
-        | (u8::from(state.xtrace_local) << 2)
-        | (u8::from(state.func_exit_trap.is_some()) << 3);
+        | (u8::from(core.xtrace_local) << 2)
+        | (u8::from(core.func_exit_trap.is_some()) << 3);
     JitProtectorKey {
-        scope_epoch: state.scopes.scope_epoch(),
-        func_epoch: state.functions.epoch(),
-        trap_epoch: state.traps.epoch(),
-        disabled_builtins_epoch: state.disabled_builtins.epoch(),
-        disabled_patterns_epoch: state.disabled_patterns.epoch(),
-        option_words: state.options.bits.words(),
+        scope_epoch: core.scopes.scope_epoch(),
+        func_epoch: core.functions.epoch(),
+        trap_epoch: core.traps.epoch(),
+        disabled_builtins_epoch: core.disabled_builtins.epoch(),
+        disabled_patterns_epoch: core.disabled_patterns.epoch(),
+        option_words: core.options.bits.words(),
         meta_bits,
     }
 }

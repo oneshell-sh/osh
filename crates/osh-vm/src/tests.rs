@@ -120,8 +120,8 @@ impl<W: OsWorld> BuiltinDispatcher<W> for TestBuiltins {
                 }
                 if let Some(var_name) = args.first() {
                     let sym = state.intern(var_name.as_bytes());
-                    let policy = state.options;
-                    state.scopes.set_var(
+                    let policy = state.core.options;
+                    state.core.scopes.set_var(
                         sym,
                         osh_state::Value::Scalar(SmallBytes::from(data)),
                         osh_hir::AssignScope::Default,
@@ -133,8 +133,8 @@ impl<W: OsWorld> BuiltinDispatcher<W> for TestBuiltins {
             b"set_var" => {
                 if args.len() >= 2 {
                     let sym = state.intern(args[0].as_bytes());
-                    let policy = state.options;
-                    state.scopes.set_var(
+                    let policy = state.core.options;
+                    state.core.scopes.set_var(
                         sym,
                         osh_state::Value::Scalar(args[1].clone()),
                         osh_hir::AssignScope::Default,

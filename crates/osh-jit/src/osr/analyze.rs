@@ -124,12 +124,16 @@ impl<'a> Analyzer<'a> {
     }
 
     fn is_forbidden_sym(&self, sym: Symbol) -> bool {
-        self.state.interner.try_resolve(sym).is_some_and(|name| {
-            name.is_empty()
-                || name.iter().all(u8::is_ascii_digit)
-                || is_lazy_special_name(name)
-                || name.starts_with(b"$+")
-        })
+        self.state
+            .core
+            .interner
+            .try_resolve(sym)
+            .is_some_and(|name| {
+                name.is_empty()
+                    || name.iter().all(u8::is_ascii_digit)
+                    || is_lazy_special_name(name)
+                    || name.starts_with(b"$+")
+            })
     }
 
     fn can_be_int(&self, sym: Symbol) -> bool {
@@ -329,6 +333,7 @@ impl<'a> Analyzer<'a> {
 
     pub fn runtime_value_kind(&self, sym: Symbol) -> Option<&Value> {
         self.state
+            .core
             .scopes
             .try_get(sym)
             .ok()

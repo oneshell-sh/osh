@@ -125,14 +125,14 @@ fn selected_legacy_kind(opts: &ZmodloadOpts) -> Option<ModuleFeatureKind> {
 }
 
 pub(crate) fn resolve_module_name(state: &ShellState, raw: &[u8]) -> SmallBytes {
-    SmallBytes::from_slice(state.modules.features.resolve_alias(raw))
+    SmallBytes::from_slice(state.session.modules.features.resolve_alias(raw))
 }
 
 pub(crate) fn is_module_loaded(state: &ShellState, canon: &[u8]) -> bool {
     if canon == b"zsh/main" {
-        state.modules.features.is_main_loaded()
+        state.session.modules.features.is_main_loaded()
     } else {
-        state.modules.is_loaded(canon)
+        state.session.modules.is_loaded(canon)
     }
 }
 
@@ -144,6 +144,7 @@ fn handle_aliases<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if rest.is_empty() {
         let mut pairs: Vec<(&[u8], &[u8])> = state
+            .session
             .modules
             .features
             .aliases()
@@ -163,11 +164,12 @@ fn handle_aliases<W: OsWorld>(
     for arg in rest {
         let b = arg.as_bytes();
         if let Some(eq) = b.iter().position(|&c| c == b'=') {
-            state.modules.features.set_alias(
+            state.session.modules.features.set_alias(
                 SmallBytes::from_slice(&b[..eq]),
                 SmallBytes::from_slice(&b[eq + 1..]),
             );
         } else if let Some(t) = state
+            .session
             .modules
             .features
             .aliases()
@@ -213,6 +215,7 @@ fn handle_remove_aliases<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     for arg in rest {
         if state
+            .session
             .modules
             .features
             .remove_alias(arg.as_bytes())
@@ -241,6 +244,7 @@ fn handle_deps<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if rest.is_empty() {
         let mut entries: Vec<(&[u8], &[SmallBytes])> = state
+            .session
             .modules
             .features
             .all_deps()
@@ -269,11 +273,16 @@ fn handle_deps<W: OsWorld>(
     let mod_name = rest[0].clone();
     if opts.unload {
         state
+            .session
             .modules
             .features
             .remove_deps(mod_name.as_bytes(), &rest[1..]);
     } else if rest.len() > 1 {
-        state.modules.features.add_deps(mod_name, &rest[1..]);
+        state
+            .session
+            .modules
+            .features
+            .add_deps(mod_name, &rest[1..]);
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -291,12 +300,14 @@ fn handle_legacy_autoloads<W: OsWorld>(
         for name in rest {
             let feat = ModuleFeature::new(kind, name.clone());
             let removed = state
+                .session
                 .modules
                 .features
                 .remove_legacy_autoload(&feat)
                 .is_some()
                 || (kind == ModuleFeatureKind::Condition
                     && state
+                        .session
                         .modules
                         .features
                         .remove_legacy_autoload(&ModuleFeature::new(
@@ -322,6 +333,7 @@ fn handle_legacy_autoloads<W: OsWorld>(
 
     if rest.is_empty() {
         let mut items: Vec<(&[u8], &[u8])> = state
+            .session
             .modules
             .features
             .legacy_autoloads()
@@ -358,6 +370,7 @@ fn handle_legacy_autoloads<W: OsWorld>(
     };
     for name in targets {
         state
+            .session
             .modules
             .features
             .add_legacy_autoload(ModuleFeature::new(kind, name.clone()), mod_name.clone());
@@ -385,7 +398,7 @@ fn handle_unload<W: OsWorld>(
     for m in rest {
         let canon = resolve_module_name(state, m.as_bytes());
         if canon.as_bytes() == b"zsh/main" {
-            if !state.modules.features.is_main_loaded() {
+            if !state.session.modules.features.is_main_loaded() {
                 if !opts.ignore_errors {
                     write_builtin_stderr(
                         state,
@@ -396,12 +409,12 @@ fn handle_unload<W: OsWorld>(
                     status = ExitStatus::FAILURE;
                 }
             } else {
-                state.modules.features.set_main_unloaded(true);
+                state.session.modules.features.set_main_unloaded(true);
             }
             continue;
         }
-        if !state.modules.is_loaded(canon.as_bytes()) {
-            let is_autoloaded = state.modules.state(canon.as_bytes())
+        if !state.session.modules.is_loaded(canon.as_bytes()) {
+            let is_autoloaded = state.session.modules.state(canon.as_bytes())
                 == Some(ModuleState::Autoloaded)
                 || !crate::zmodload_features::effective_autoloads_for_module(
                     state,
@@ -409,7 +422,7 @@ fn handle_unload<W: OsWorld>(
                 )
                 .is_empty();
             if is_autoloaded {
-                state.modules.unload(canon.as_bytes());
+                state.session.modules.unload(canon.as_bytes());
                 continue;
             }
             if !opts.ignore_errors {
@@ -428,8 +441,9 @@ fn handle_unload<W: OsWorld>(
                 apply_feature_disable(feat, state);
             }
         }
-        state.modules.unload(canon.as_bytes());
+        state.session.modules.unload(canon.as_bytes());
         state
+            .session
             .modules
             .features
             .clear_enabled_features(canon.as_bytes());
@@ -443,11 +457,13 @@ fn handle_list_loaded<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut loaded: Vec<&[u8]> = state
+        .session
         .modules
         .iter()
         .filter_map(|(name, &st)| (st == ModuleState::Loaded).then_some(name.as_bytes()))
         .collect();
-    if state.modules.features.is_main_loaded() && !loaded.contains(&b"zsh/main".as_slice()) {
+    if state.session.modules.features.is_main_loaded() && !loaded.contains(&b"zsh/main".as_slice())
+    {
         loaded.push(b"zsh/main");
     }
     loaded.sort_unstable();
@@ -470,19 +486,20 @@ pub(crate) fn load_single_module<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut status = ExitStatus::SUCCESS;
-    let was_loaded = state.modules.is_loaded(canon.as_bytes());
+    let was_loaded = state.session.modules.is_loaded(canon.as_bytes());
     let mut enabled = if was_loaded {
         current_enabled_features(state, canon.as_bytes()).unwrap_or_default()
     } else {
         Vec::new()
     };
-    state.modules.load(canon.clone());
+    state.session.modules.load(canon.clone());
     if canon.as_bytes() == b"zsh/complist" {
-        let _ = state.zle_mut().keymaps.new_keymap("menuselect");
+        let _ = state.ensure_zle_mut().keymaps.new_keymap("menuselect");
     }
 
     if let Some(all_feats) = catalog_features(entry) {
         let disabled_autoloads: Vec<ModuleFeature> = state
+            .session
             .modules
             .features
             .autoload_features(canon.as_bytes())
@@ -504,7 +521,11 @@ pub(crate) fn load_single_module<W: OsWorld>(
                 }
             }
         }
-        state.modules.features.set_enabled_features(canon, enabled);
+        state
+            .session
+            .modules
+            .features
+            .set_enabled_features(canon, enabled);
     }
     Ok(status)
 }
@@ -529,7 +550,7 @@ fn handle_load<W: OsWorld>(
     for m in rest {
         let canon = resolve_module_name(state, m.as_bytes());
         if canon.as_bytes() == b"zsh/main" {
-            state.modules.features.set_main_unloaded(false);
+            state.session.modules.features.set_main_unloaded(false);
             continue;
         }
         let Some(entry) = lookup_module(canon.as_bytes()) else {
@@ -545,7 +566,7 @@ fn handle_load<W: OsWorld>(
             continue;
         };
         if opts.autoload {
-            state.modules.autoload(canon);
+            state.session.modules.autoload(canon);
             continue;
         }
         let code = load_single_module(canon, entry, state, world)?;

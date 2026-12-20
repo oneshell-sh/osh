@@ -38,11 +38,11 @@ impl SessionHost {
             |r| chunk_is_noop(&r.chunk),
             |vm, state, rec| {
                 if track_eval_lineno
-                    && !state.options.get(osh_core::OptId::EvalLineno)
+                    && !state.core.options.get(osh_core::OptId::EvalLineno)
                     && let Some(&line) = rec.chunk.pc_lines.first()
                     && line > 0
                 {
-                    state.current_lineno = line;
+                    state.core.current_lineno = line;
                 }
                 vm.exec_chunk(state, world, builtins, self, rec.chunk)
             },
@@ -65,10 +65,10 @@ impl SessionHost {
             |e| matches!(e, CachedEntry::Chunk(c) if chunk_is_noop(&c.chunk)),
             |vm, state, entry| {
                 if let Some(src) = eval_lineno_source
-                    && !state.options.get(osh_core::OptId::EvalLineno)
+                    && !state.core.options.get(osh_core::OptId::EvalLineno)
                     && let Some(line) = cached_entry_start_line(src, &entry)
                 {
-                    state.current_lineno = line;
+                    state.core.current_lineno = line;
                 }
                 exec_cached_entry(vm, state, world, builtins, self, entry)
             },
@@ -102,7 +102,7 @@ impl SessionHost {
             stamp,
             source,
             source_id,
-            Arc::make_mut(&mut state.interner),
+            Arc::make_mut(&mut state.core.interner),
         );
         let miss = (hit.is_none() && !self.bc_cache.is_disabled()).then_some((key, stamp));
         (hit, miss)
@@ -125,12 +125,12 @@ impl SessionHost {
         origin: ParseOrigin,
     ) -> Result<Vec<RecordedChunk>, VmError> {
         let mut cursor = SourceCursor::new(source_id, source);
-        let use_aliases =
-            allow_aliases && (!state.aliases.is_empty() || !state.disabled_reswords.is_empty());
+        let use_aliases = allow_aliases
+            && (!state.core.aliases.is_empty() || !state.core.disabled_reswords.is_empty());
         if use_aliases {
-            self.aliases.sync(&state.aliases, &state.interner);
+            self.aliases.sync(&state.core.aliases, &state.core.interner);
             self.aliases
-                .sync_disabled_reswords(&state.disabled_reswords);
+                .sync_disabled_reswords(&state.core.disabled_reswords);
         }
         let view = if use_aliases {
             SyntaxView::new(&syntax_opts, &self.aliases)
@@ -142,7 +142,7 @@ impl SessionHost {
         loop {
             let start_byte = cursor.pos() as u32;
             let parsed = {
-                let interner = Arc::make_mut(&mut state.interner);
+                let interner = Arc::make_mut(&mut state.core.interner);
                 frontend.parse_next_unit(&mut cursor, &view, interner)
             };
             let Some(u) = parsed.map_err(|d| {
@@ -190,7 +190,7 @@ impl SessionHost {
         origin: ParseOrigin,
     ) -> Result<ExitStatus, VmError> {
         // Only Zsh parses the whole text before it runs the first command.
-        if state.options.dialect != DialectId::Zsh {
+        if state.core.options.dialect != DialectId::Zsh {
             return self.eval_incremental_with_origin(
                 state,
                 world,
@@ -205,7 +205,7 @@ impl SessionHost {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let track_eval_lineno =
-            origin == ParseOrigin::Eval && state.options.get(osh_core::OptId::EvalLineno);
+            origin == ParseOrigin::Eval && state.core.options.get(osh_core::OptId::EvalLineno);
         let mut syntax_opts = state.syntax_view();
         if force_comments {
             syntax_opts.interactive_comments = true;
@@ -228,7 +228,7 @@ impl SessionHost {
 
         let cache_miss = if self.bc_cache.is_eligible(source.len()) {
             let init_alias_fp = self.current_alias_content_fp(state);
-            let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+            let init_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
             let content_hash = fast_hash64(source);
             let (eval_fp, key) = compute_eval_cache_key(
                 content_hash,
@@ -251,7 +251,7 @@ impl SessionHost {
                 stamp,
                 source,
                 source_id,
-                Arc::make_mut(&mut state.interner),
+                Arc::make_mut(&mut state.core.interner),
             ) && entries
                 .iter()
                 .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
@@ -297,7 +297,7 @@ impl SessionHost {
             && self.bc_cache.check_or_record_eval_seen(eval_fp)
         {
             self.bc_cache
-                .store_recorded(&key, stamp, &recorded, &state.interner);
+                .store_recorded(&key, stamp, &recorded, &state.core.interner);
         }
 
         self.exec_chunks(state, world, vm, builtins, recorded, track_eval_lineno)
@@ -324,7 +324,7 @@ impl SessionHost {
         let mut syntax_opts = state.syntax_view();
         syntax_opts.interactive_comments = true;
         let init_alias_fp = self.current_alias_content_fp(state);
-        let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+        let init_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
         let mode = if wrapped {
             CacheMode::AutoloadWrapped
         } else {
@@ -342,7 +342,7 @@ impl SessionHost {
                     meta,
                     source,
                     source_id,
-                    Arc::make_mut(&mut state.interner),
+                    Arc::make_mut(&mut state.core.interner),
                 )
                 .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect())
             });
@@ -396,7 +396,7 @@ impl SessionHost {
         };
         if let Some((key, stamp)) = cache_miss {
             self.bc_cache
-                .store_recorded(&key, stamp, &recorded, &state.interner);
+                .store_recorded(&key, stamp, &recorded, &state.core.interner);
         }
         self.exec_chunks(state, world, vm, builtins, recorded, false)
     }

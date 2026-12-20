@@ -33,7 +33,7 @@ impl EvalHost<MockWorld> for TestEvalHost {
             source,
             SourceId(0),
             &view,
-            std::sync::Arc::make_mut(&mut state.interner),
+            std::sync::Arc::make_mut(&mut state.core.interner),
         )
         .map_err(|d| VmError::Runtime(d.message))?;
         let mut vm = ShellVm::new_lazy_jit(true);
@@ -84,7 +84,7 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
         script.as_bytes(),
         SourceId(0),
         &view,
-        std::sync::Arc::make_mut(&mut state.interner),
+        std::sync::Arc::make_mut(&mut state.core.interner),
     )
     .expect("valid Zsh script");
     let mut st = ExitStatus::SUCCESS;

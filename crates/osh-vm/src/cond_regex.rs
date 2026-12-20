@@ -61,9 +61,9 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<bool, VmError> {
     let pat_str = std::str::from_utf8(pattern)
         .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
-    let rematch_pcre = ctx.state.options.rematch_uses_pcre();
+    let rematch_pcre = ctx.state.core.options.rematch_uses_pcre();
     if !rematch_pcre
-        && ctx.state.options.dialect != DialectId::Bash
+        && ctx.state.core.options.dialect != DialectId::Bash
         && pat_str.contains("[:ascii:]")
     {
         crate::vm::diag::write_diag_stderr(
@@ -78,7 +78,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(false);
     }
     let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-    let translated = if !rematch_pcre && ctx.state.options.dialect == DialectId::Bash {
+    let translated = if !rematch_pcre && ctx.state.core.options.dialect == DialectId::Bash {
         std::borrow::Cow::Owned(
             crate::cond::posix_ere::translate_posix_ere(pat_str)
                 .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?,
@@ -86,7 +86,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         translate_regex_pattern(pat_str, rematch_pcre)
     };
-    let nocase = ctx.state.options.glob_nocase() || ctx.state.bash_nocasematch();
+    let nocase = ctx.state.core.options.glob_nocase() || ctx.state.bash_nocasematch();
     let regex = RegexBuilder::new(&translated)
         .unicode(unicode_mode)
         .case_insensitive(nocase)
@@ -94,10 +94,10 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?;
 
     let Some(caps) = regex.captures(haystack) else {
-        if ctx.state.options.rematch_mode() == osh_core::RematchMode::BashRematch {
-            let policy = ctx.state.options;
+        if ctx.state.core.options.rematch_mode() == osh_core::RematchMode::BashRematch {
+            let policy = ctx.state.core.options;
             let sym_bash_rematch = ctx.state.intern_str("BASH_REMATCH");
-            let _ = ctx.state.scopes.set_var(
+            let _ = ctx.state.core.scopes.set_var(
                 sym_bash_rematch,
                 Value::DenseArray(Vec::new()),
                 AssignScope::Default,
@@ -133,7 +133,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    let policy = ctx.state.options;
+    let policy = ctx.state.core.options;
     let sym_match_upper = ctx.state.intern_str("MATCH");
     let sym_match_lower = ctx.state.intern_str("match");
     let sym_mbegin_lower = ctx.state.intern_str("mbegin");
@@ -142,31 +142,31 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sym_mbegin = ctx.state.intern_str("MBEGIN");
     let sym_mend = ctx.state.intern_str("MEND");
 
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_match_upper,
         Value::Scalar(matched_bytes),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_match_lower,
         Value::DenseArray(zsh_match),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_mbegin_lower,
         Value::DenseArray(zsh_mbegin),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_mend_lower,
         Value::DenseArray(zsh_mend),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_bash_rematch,
         Value::DenseArray(bash_rematch),
         AssignScope::Default,
@@ -175,13 +175,13 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     let whole_start = byte_offset_to_pos_1based(haystack, whole.start(), unicode_mode) as i64;
     let whole_end =
         (byte_offset_to_pos_1based(haystack, whole.end(), unicode_mode).saturating_sub(1)) as i64;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_mbegin,
         Value::Integer(whole_start),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_mend,
         Value::Integer(whole_end),
         AssignScope::Default,
@@ -211,7 +211,7 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
     let re_str =
         crate::expand::param::ops::glob_to_capture_regex(pat_bytes, osh_hir::ReplaceMode::Whole);
     let Ok(re) = RegexBuilder::new(&re_str)
-        .case_insensitive(ctx.state.options.glob_nocase())
+        .case_insensitive(ctx.state.core.options.glob_nocase())
         .dot_matches_new_line(true)
         .unicode(false)
         .build()
@@ -238,23 +238,23 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
             zsh_mend.push(SmallBytes::from("-1"));
         }
     }
-    let policy = ctx.state.options;
+    let policy = ctx.state.core.options;
     let sym_match = ctx.state.intern_str("match");
     let sym_mbegin = ctx.state.intern_str("mbegin");
     let sym_mend = ctx.state.intern_str("mend");
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_match,
         Value::DenseArray(zsh_match),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_mbegin,
         Value::DenseArray(zsh_mbegin),
         AssignScope::Default,
         &policy,
     )?;
-    ctx.state.scopes.set_var(
+    ctx.state.core.scopes.set_var(
         sym_mend,
         Value::DenseArray(zsh_mend),
         AssignScope::Default,

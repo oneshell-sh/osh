@@ -25,8 +25,8 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
     key: Option<&[u8]>,
 ) -> bool {
-    if let Some(sym) = ctx.state.interner.lookup(name)
-        && let Some(slot) = ctx.state.scopes.get(sym)
+    if let Some(sym) = ctx.state.core.interner.lookup(name)
+        && let Some(slot) = ctx.state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         return match key {
@@ -37,18 +37,18 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
                     .is_some_and(|idx| {
-                        val.get_indexed(idx, ctx.state.options.array_base())
+                        val.get_indexed(idx, ctx.state.core.options.array_base())
                             .is_some()
                     }),
             },
         };
     }
 
-    if ctx.state.options.dialect != DialectId::Zsh {
+    if ctx.state.core.options.dialect != DialectId::Zsh {
         return match (resolve_bash_param(ctx, name), key) {
             (ParamVal::Unset, _) => false,
             (ParamVal::Array(elements), Some(key)) => {
-                check_indexed_exists(elements.len(), key, ctx.state.options.array_base())
+                check_indexed_exists(elements.len(), key, ctx.state.core.options.array_base())
             }
             (ParamVal::Assoc(pairs), Some(key)) => pairs.iter().any(|(k, _)| k.as_bytes() == key),
             (ParamVal::Scalar(_), Some(key)) => key == b"0",
@@ -62,18 +62,20 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
         return if name == b"PATH" {
             lookup_scope_scalar(ctx, b"path").is_some()
         } else {
-            ctx.state.modules.is_param_feature_enabled(name)
+            ctx.state.session.modules.is_param_feature_enabled(name)
         };
     };
-    if !ctx.state.modules.is_param_feature_enabled(name) {
+    if !ctx.state.session.modules.is_param_feature_enabled(name) {
         return false;
     }
 
     match spec.kind {
         LazyKind::Assoc => match name {
-            b"functions" | b"functions_source" => ctx.state.interner.lookup(k).is_some_and(|s| {
-                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
-            }),
+            b"functions" | b"functions_source" => {
+                ctx.state.core.interner.lookup(k).is_some_and(|s| {
+                    ctx.state.core.functions.contains(s) || ctx.state.session.autoloads.contains(s)
+                })
+            }
             b"parameters" => k == b"parameters" || eval_lazy_exists(ctx, k, None),
             _ => !matches!(
                 lookup_lazy_assoc_entry(ctx, name, k),
@@ -84,7 +86,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             let Some(len) = lazy_array_len(ctx, name) else {
                 return false;
             };
-            check_indexed_exists(len, k, ctx.state.options.array_base())
+            check_indexed_exists(len, k, ctx.state.core.options.array_base())
         }
         LazyKind::Scalar | LazyKind::Integer => false,
     }
@@ -95,16 +97,17 @@ fn lazy_array_len<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
 ) -> Option<usize> {
     Some(match name {
-        b"pipestatus" => ctx.state.pipestatus.len(),
-        b"argv" => ctx.state.scopes.positional_params().len(),
-        b"dirstack" => ctx.state.dir_stack.len(),
+        b"pipestatus" => ctx.state.core.pipestatus.len(),
+        b"argv" => ctx.state.core.scopes.positional_params().len(),
+        b"dirstack" => ctx.state.session.dir_stack.len(),
         b"reswords" => ZSH_RESWORDS
             .iter()
-            .filter(|&&rw| !ctx.state.disabled_reswords.contains(rw.as_bytes()))
+            .filter(|&&rw| !ctx.state.core.disabled_reswords.contains(rw.as_bytes()))
             .count(),
-        b"dis_reswords" => ctx.state.disabled_reswords.len(),
+        b"dis_reswords" => ctx.state.core.disabled_reswords.len(),
         b"funcstack" | b"functrace" | b"funcfiletrace" | b"funcsourcetrace" => ctx
             .state
+            .core
             .scopes
             .frames
             .iter()
@@ -115,7 +118,7 @@ fn lazy_array_len<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Array(v) => v.len(),
             _ => 0,
         },
-        b"zsh_eval_context" => ctx.state.eval_context.len(),
+        b"zsh_eval_context" => ctx.state.core.eval_context.len(),
         b"historywords" => match history::build_historywords(ctx.state) {
             ParamVal::Array(v) => v.len(),
             _ => 0,
@@ -133,17 +136,24 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<bool, VmError> {
     match target {
         ParamTarget::Named(sym) => {
-            let Some(name_bytes) = ctx.state.interner.try_resolve(*sym).map(<[u8]>::to_vec) else {
+            let Some(name_bytes) = ctx
+                .state
+                .core
+                .interner
+                .try_resolve(*sym)
+                .map(<[u8]>::to_vec)
+            else {
                 return Ok(false);
             };
             let is_assoc = ctx
                 .state
+                .core
                 .scopes
                 .get(*sym)
                 .and_then(|s| s.value.as_ref())
                 .is_some_and(|v| matches!(v, Value::AssocArray(_)))
                 || is_lazy_assoc_table(&name_bytes);
-            if ctx.state.options.dialect == DialectId::Zsh
+            if ctx.state.core.options.dialect == DialectId::Zsh
                 && let Some(sub) = subscript
                 && selects_from_set_param(ctx, unit, *sym, sub, is_assoc)?
             {
@@ -181,7 +191,9 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             ))
         }
         ParamTarget::Positional(0) | ParamTarget::Special(_) => Ok(true),
-        ParamTarget::Positional(n) => Ok(ctx.state.scopes.positional_params().len() >= *n as usize),
+        ParamTarget::Positional(n) => {
+            Ok(ctx.state.core.scopes.positional_params().len() >= *n as usize)
+        }
         ParamTarget::Nested(_) | ParamTarget::Indirect(_) => Ok(!matches!(
             resolve_target(ctx, unit, target, false, false)?.val,
             ParamVal::Unset
@@ -208,6 +220,7 @@ fn selects_from_set_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(matches!(sub, Subscript::Slice { .. })
         || matches!(
             ctx.state
+                .core
                 .scopes
                 .get(sym)
                 .and_then(|slot| slot.value.as_ref()),

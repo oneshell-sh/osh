@@ -1,7 +1,6 @@
 //! Sibling-lockfile advisory `flock(2)` guard for `$HISTFILE` cross-session synchronization.
 
-use osh_core::Fd;
-use osh_core::NulFreeBytes;
+use osh_core::{Fd, NulFreeBytes};
 use osh_sys::{OpenFlags, OsWorld, SysError};
 
 pub(crate) struct HistFileLock<'w, W: OsWorld> {

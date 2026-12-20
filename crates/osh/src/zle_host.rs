@@ -59,14 +59,14 @@ impl<'a> SessionZleHost<'a> {
             return 1;
         }
         let words = std::iter::once(fn_name).chain(args.iter().map(SmallBytes::as_bytes));
-        let unit = HirUnit::command(state.options.dialect, words);
+        let unit = HirUnit::command(state.core.options.dialect, words);
         match self
             .vm
             .exec_hir_arc(state, world, self.builtins, self.host, Arc::new(unit))
         {
             Ok(status) | Err(VmError::Control(ControlFlow::Return(status))) => status.code(),
             Err(VmError::Exit(status)) => {
-                state.last_status = status;
+                state.core.last_status = status;
                 self.exit_requested = Some(status);
                 status.code()
             }
@@ -77,18 +77,18 @@ impl<'a> SessionZleHost<'a> {
 
 impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     fn expand_prompt(&mut self, state: &mut ShellState, world: &mut W, spec: &[u8]) -> SmallBytes {
-        let saved_status = state.last_status;
-        if state.options.prompt_subst() && (spec.contains(&b'$') || spec.contains(&b'`')) {
+        let saved_status = state.core.last_status;
+        if state.core.options.prompt_subst() && (spec.contains(&b'$') || spec.contains(&b'`')) {
             let subst = self
                 .host
                 .expand_text(state, world, SmallBytes::from_slice(spec));
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             if let Ok(expanded) = subst {
                 return vm_expand_prompt(expanded.as_bytes(), state, world);
             }
         }
         let out = vm_expand_prompt(spec, state, world);
-        state.last_status = saved_status;
+        state.core.last_status = saved_status;
         out
     }
 
@@ -99,7 +99,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         hook_name: &[u8],
         args: &[SmallBytes],
     ) {
-        let saved_status = state.last_status;
+        let saved_status = state.core.last_status;
         let targets = collect_hook_targets(state, hook_name);
         for target in targets {
             let _ = self.invoke_shell_function(state, world, target.as_bytes(), args);
@@ -107,7 +107,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
                 return;
             }
         }
-        state.last_status = saved_status;
+        state.core.last_status = saved_status;
     }
 
     fn invoke_widget_fn(
@@ -128,11 +128,13 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         fd: Fd,
         is_hup: bool,
     ) -> ExitStatus {
-        let saved_status = state.last_status;
+        let saved_status = state.core.last_status;
         let fd_arg = SmallBytes::from(fd.as_raw().to_string());
         let target = if is_callable_function(state, handler) {
             SmallBytes::from_slice(handler)
-        } else if let Some(WidgetKind::User(func_name)) = state.zle.widgets.get(handler) {
+        } else if let Some(WidgetKind::User(func_name)) =
+            state.zle_ref().and_then(|z| z.widgets.get(handler))
+        {
             func_name.clone()
         } else {
             SmallBytes::from_slice(handler)
@@ -145,7 +147,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
             self.invoke_shell_function(state, world, target.as_bytes(), &args)
         };
         if self.exit_requested.is_none() {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
         }
         ExitStatus(code)
     }
@@ -170,7 +172,9 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
 
         // Argument position: check `state.completion.defs` before falling back to path completion.
         if let Some(cmd_name) = extract_command_name(line, word_start)
-            && let Some(handler) = state.completion.defs.get(cmd_name).cloned()
+            && let Some(handler) = state
+                .completion_ref()
+                .and_then(|c| c.defs.get(cmd_name).cloned())
             && let Some(items) = self.complete_via_compdef(
                 state,
                 world,
@@ -210,8 +214,8 @@ impl SessionZleHost<'_> {
         for item in items.drain(..) {
             merged.entry(item.insertion.clone()).or_insert(item);
         }
-        for builtin in BuiltinRegistry::builtin_names_for_dialect(state.options.dialect) {
-            if builtin.starts_with(word_bytes) && !state.disabled_builtins.contains(builtin) {
+        for builtin in BuiltinRegistry::builtin_names_for_dialect(state.core.options.dialect) {
+            if builtin.starts_with(word_bytes) && !state.core.disabled_builtins.contains(builtin) {
                 let key = SmallBytes::from_slice(builtin);
                 merged
                     .entry(key.clone())
@@ -254,30 +258,31 @@ impl SessionZleHost<'_> {
         }
 
         // Only invoke already-defined user functions (avoid triggering slow external compsys autoloads).
-        let fn_sym = state.interner.lookup(handler)?;
-        if !state.functions.contains(fn_sym) {
+        let fn_sym = state.core.interner.lookup(handler)?;
+        if !state.core.functions.contains(fn_sym) {
             return None;
         }
 
-        let saved_status = state.last_status;
+        let saved_status = state.core.last_status;
         let prefix_sym = state.intern(b"PREFIX");
         let reply_sym = state.intern(b"reply");
         let compreply_sym = state.intern(b"COMPREPLY");
 
         state
+            .core
             .scopes
             .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
-        let _ = state.scopes.declare_local(
+        let _ = state.core.scopes.declare_local(
             prefix_sym,
             Some(Value::Scalar(SmallBytes::from_slice(word_bytes))),
             VarFlags::LOCAL,
         );
-        let _ = state.scopes.declare_local(
+        let _ = state.core.scopes.declare_local(
             reply_sym,
             Some(Value::DenseArray(Vec::new())),
             VarFlags::LOCAL,
         );
-        let _ = state.scopes.declare_local(
+        let _ = state.core.scopes.declare_local(
             compreply_sym,
             Some(Value::DenseArray(Vec::new())),
             VarFlags::LOCAL,
@@ -287,7 +292,7 @@ impl SessionZleHost<'_> {
 
         let mut merged: BTreeMap<SmallBytes, CompletionItem> = BTreeMap::new();
         for sym in [reply_sym, compreply_sym] {
-            if let Some(slot) = state.scopes.get(sym)
+            if let Some(slot) = state.core.scopes.get(sym)
                 && let Some(val) = slot.value.as_ref()
             {
                 for elem in val.as_slice_elements() {
@@ -299,19 +304,19 @@ impl SessionZleHost<'_> {
                 }
             }
         }
-        let _ = state.scopes.pop_frame();
-        state.last_status = saved_status;
+        let _ = state.core.scopes.pop_frame();
+        state.core.last_status = saved_status;
         Some(merged.into_values().collect())
     }
 }
 
 fn complete_bare_var_names(state: &ShellState, prefix: &[u8]) -> Vec<CompletionItem> {
     let mut merged: BTreeMap<SmallBytes, CompletionItem> = BTreeMap::new();
-    for frame in &state.scopes.frames {
+    for frame in &state.core.scopes.frames {
         for cell in &frame.slots {
             if let ScopeCell::Slot(slot) = cell
                 && slot.value.is_some()
-                && let Some(raw) = state.interner.try_resolve(slot.name)
+                && let Some(raw) = state.core.interner.try_resolve(slot.name)
                 && raw.starts_with(prefix)
             {
                 let key = SmallBytes::from_slice(raw);
@@ -341,10 +346,10 @@ fn extract_command_name(line: &[u8], word_start: usize) -> Option<&[u8]> {
 }
 
 fn is_callable_function(state: &ShellState, name: &[u8]) -> bool {
-    let Some(sym) = state.interner.lookup(name) else {
+    let Some(sym) = state.core.interner.lookup(name) else {
         return false;
     };
-    state.functions.contains(sym) || state.autoloads.contains(sym)
+    state.core.functions.contains(sym) || state.session.autoloads.contains(sym)
 }
 
 fn collect_hook_targets(state: &ShellState, hook_name: &[u8]) -> Vec<SmallBytes> {
@@ -356,8 +361,8 @@ fn collect_hook_targets(state: &ShellState, hook_name: &[u8]) -> Vec<SmallBytes>
     let mut arr_name = Vec::with_capacity(hook_name.len() + 10);
     arr_name.extend_from_slice(hook_name);
     arr_name.extend_from_slice(b"_functions");
-    if let Some(arr_sym) = state.interner.lookup(&arr_name)
-        && let Some(slot) = state.scopes.get(arr_sym)
+    if let Some(arr_sym) = state.core.interner.lookup(&arr_name)
+        && let Some(slot) = state.core.scopes.get(arr_sym)
         && let Some(val) = slot.value.as_ref()
     {
         for elem in val.as_slice_elements() {
@@ -368,11 +373,11 @@ fn collect_hook_targets(state: &ShellState, hook_name: &[u8]) -> Vec<SmallBytes>
     }
 
     let registered = match hook_name {
-        b"precmd" => state.hooks.precmd.as_slice(),
-        b"preexec" => state.hooks.preexec.as_slice(),
-        b"chpwd" => state.hooks.chpwd.as_slice(),
-        b"periodic" => state.hooks.periodic.as_slice(),
-        b"zshexit" => state.hooks.zshexit.as_slice(),
+        b"precmd" => state.session.hooks.precmd.as_slice(),
+        b"preexec" => state.session.hooks.preexec.as_slice(),
+        b"chpwd" => state.session.hooks.chpwd.as_slice(),
+        b"periodic" => state.session.hooks.periodic.as_slice(),
+        b"zshexit" => state.session.hooks.zshexit.as_slice(),
         _ => &[],
     };
     for elem in registered {

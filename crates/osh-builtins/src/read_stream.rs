@@ -7,7 +7,7 @@ use osh_sys::{CtypeLocale, MbStep, OsWorld, SysError};
 use crate::util::get_var_scalar;
 
 pub(crate) fn ctype_locale(state: &ShellState) -> CtypeLocale {
-    if !state.options.get(osh_core::OptId::Multibyte) {
+    if !state.core.options.get(osh_core::OptId::Multibyte) {
         return CtypeLocale::single_byte();
     }
     if state.is_utf8_locale() {
@@ -26,7 +26,7 @@ pub(crate) fn restore_read_scratch(state: &mut ShellState, mut buf: Vec<u8>) {
     if buf.capacity() > READ_SCRATCH_MAX_CAP {
         buf = Vec::new();
     }
-    state.read_scratch = buf;
+    state.core.read_scratch = buf;
 }
 
 pub(crate) fn is_timeout_arg(raw: &[u8]) -> bool {

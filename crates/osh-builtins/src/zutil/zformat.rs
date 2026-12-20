@@ -74,22 +74,22 @@ fn zformat_format<W: OsWorld>(
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
         if pos == 0 {
-            state.arg0 = SmallBytes::from(out);
+            state.core.arg0 = SmallBytes::from(out);
         } else {
-            let mut params = state.scopes.positional_params().to_vec();
+            let mut params = state.core.scopes.positional_params().to_vec();
             if params.len() < pos {
                 osh_state::check_dense_subscript(i64::try_from(pos).unwrap_or(i64::MAX))?;
                 params.resize(pos, SmallBytes::empty());
             }
             params[pos - 1] = SmallBytes::from(out);
-            state.scopes.set_positional_params(params);
+            state.core.scopes.set_positional_params(params);
         }
         return Ok(ExitStatus::SUCCESS);
     }
 
     let sym = state.intern(param);
-    let policy = state.options;
-    state.scopes.set_var(
+    let policy = state.core.options;
+    state.core.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(out)),
         AssignScope::Default,
@@ -344,18 +344,19 @@ fn zformat_align<W: OsWorld>(
 
     if arr_name == b"argv"
         && state
+            .core
             .interner
             .lookup(b"argv")
-            .and_then(|s| state.scopes.get(s))
+            .and_then(|s| state.core.scopes.get(s))
             .is_none()
     {
-        state.scopes.set_positional_params(out_arr);
+        state.core.scopes.set_positional_params(out_arr);
         return Ok(ExitStatus::SUCCESS);
     }
 
     let sym = state.intern(arr_name);
-    let policy = state.options;
-    state.scopes.set_var(
+    let policy = state.core.options;
+    state.core.scopes.set_var(
         sym,
         Value::DenseArray(out_arr),
         AssignScope::Default,

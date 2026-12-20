@@ -32,16 +32,16 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt: StmtId,
 ) -> Result<ExitStatus, VmError> {
     let Some(&(Stmt::Coproc { name, body }, _)) = unit.stmt(stmt) else {
-        return Ok(ctx.state.last_status);
+        return Ok(ctx.state.core.last_status);
     };
-    let is_bash = ctx.state.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
     let text = name
-        .and_then(|name| ctx.state.interner.try_resolve(name))
+        .and_then(|name| ctx.state.core.interner.try_resolve(name))
         .map(String::from_utf8_lossy);
     if let Some(text) = text.filter(|text| !is_valid_ident(text.as_bytes())) {
         let msg = ctx.state.message(Message::NotIdentifier { text: &text });
         write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-        ctx.state.last_status = ExitStatus::FAILURE;
+        ctx.state.core.last_status = ExitStatus::FAILURE;
         return Ok(ExitStatus::FAILURE);
     }
     let bash_syms = if is_bash {
@@ -49,7 +49,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(pair) => Some(pair),
             Err(msg) => {
                 write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 return Ok(ExitStatus::FAILURE);
             }
         }
@@ -95,7 +95,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
-            ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
             ctx.vm
                 .prepare_forked_child(ctx.state, ctx.world, ForkChildPolicy::HELPER);
@@ -135,6 +135,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 });
                 let mut pid_name = ctx
                     .state
+                    .core
                     .interner
                     .try_resolve(pid_base_sym)
                     .unwrap_or(b"COPROC")
@@ -144,16 +145,16 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let mut map = BTreeMap::new();
                 map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
                 map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
-                let policy = ctx.state.options;
-                if let Some((nr_fi, _, target, None, _)) =
-                    ctx.state.scopes.lookup_nameref_cell(arr_sym)
-                    && ctx.state.scopes.is_empty_nameref_target(target)
+                let policy = ctx.state.core.options;
+                if let Some((nr_fi, _, None, None, _)) =
+                    ctx.state.core.scopes.lookup_nameref_cell(arr_sym)
                 {
-                    let vname = String::from_utf8_lossy(ctx.state.interner.resolve(pid_base_sym))
-                        .into_owned();
+                    let vname =
+                        String::from_utf8_lossy(ctx.state.core.interner.resolve(pid_base_sym))
+                            .into_owned();
                     let warn = format!("warning: {vname}: removing nameref attribute");
                     write_diag_stderr(ctx.state, ctx.world, None, warn.as_bytes());
-                    ctx.state.scopes.remove_nameref_attr(
+                    ctx.state.core.scopes.remove_nameref_attr(
                         nr_fi,
                         arr_sym,
                         None,
@@ -161,7 +162,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                         VarFlags::empty(),
                     );
                 }
-                if let Err(err) = ctx.state.scopes.set_var(
+                if let Err(err) = ctx.state.core.scopes.set_var(
                     arr_sym,
                     Value::SparseArray(Box::new(map)),
                     AssignScope::Default,
@@ -169,7 +170,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ) {
                     let msg = ctx.state.describe_error(&err);
                     write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-                } else if let Err(err) = ctx.state.scopes.set_var(
+                } else if let Err(err) = ctx.state.core.scopes.set_var(
                     pid_sym,
                     Value::Scalar(SmallBytes::from(child.0.to_string())),
                     AssignScope::Global,
@@ -181,38 +182,45 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let cmd_text = SmallBytes::from(format_bash_command(
                     unit,
                     CommandPart::Whole(stmt),
-                    &ctx.state.interner,
+                    &ctx.state.core.interner,
                 ));
                 let cwd = ctx.world.getcwd().map_or_else(
                     |_| SmallBytes::from("."),
                     |c| SmallBytes::from_slice(c.as_bytes()),
                 );
-                let id = ctx.state.jobs.insert_with_context(
+                let id = ctx.state.session.jobs.insert_with_context(
                     Pgid(child.0),
                     vec![child],
                     cmd_text,
                     true,
                     cwd,
-                    ctx.state.subshell_depth == 0,
+                    ctx.state.core.subshell_depth == 0,
                 );
                 ctx.state
+                    .session
                     .jobs
-                    .set_job_control(id, ctx.state.options.get(osh_core::OptId::Monitor));
-                ctx.state
-                    .jobs
-                    .push_bash_coproc(arr_sym, pid_sym, child, from_child_r, to_child_w);
+                    .set_job_control(id, ctx.state.core.options.get(osh_core::OptId::Monitor));
+                ctx.state.session.jobs.push_bash_coproc(
+                    arr_sym,
+                    pid_sym,
+                    child,
+                    from_child_r,
+                    to_child_w,
+                );
             } else {
                 // Both endpoints were placed in unreserved protected slots before `fork_subshell()`,
                 // so post-fork registration is purely in-memory and infallible.
                 let read_h = ctx
                     .state
+                    .core
                     .private_fds
                     .register(PrivateFdKind::CoprocPipe, from_child_r);
                 let write_h = ctx
                     .state
+                    .core
                     .private_fds
                     .register(PrivateFdKind::CoprocPipe, to_child_w);
-                if let Some((old_in, old_out)) = ctx.state.coproc_fds.take() {
+                if let Some((old_in, old_out)) = ctx.state.session.coproc_fds.take() {
                     if let Some(h) = old_in {
                         close_private_handle(ctx.state, ctx.world, &h);
                     }
@@ -220,10 +228,10 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                         close_private_handle(ctx.state, ctx.world, &h);
                     }
                 }
-                ctx.state.coproc_fds = Some((Some(read_h), Some(write_h)));
+                ctx.state.session.coproc_fds = Some((Some(read_h), Some(write_h)));
             }
-            ctx.state.last_bg_pid = Some(child);
-            ctx.state.last_status = ExitStatus::SUCCESS;
+            ctx.state.core.last_bg_pid = Some(child);
+            ctx.state.core.last_status = ExitStatus::SUCCESS;
             Ok(ExitStatus::SUCCESS)
         }
         Err(err) if is_enosys(err) => {
@@ -252,11 +260,12 @@ fn resolve_bash_coproc_syms(
         return Ok((s, s));
     };
     let (target_sym, sub_opt, is_empty, _) = state
+        .core
         .scopes
         .resolve_nameref_for_declare(sym, false, false)
         .map_err(|e| state.describe_error(&e))?;
     if let Some(sub) = sub_opt {
-        let base = state.interner.resolve(target_sym);
+        let base = state.core.interner.resolve(target_sym);
         let text = format!(
             "{}[{}]",
             String::from_utf8_lossy(base),
@@ -267,7 +276,7 @@ fn resolve_bash_coproc_syms(
     if is_empty {
         return Ok((target_sym, sym));
     }
-    let target_bytes = state.interner.resolve(target_sym);
+    let target_bytes = state.core.interner.resolve(target_sym);
     if !is_valid_ident(target_bytes) {
         let text = String::from_utf8_lossy(target_bytes).into_owned();
         return Err(state.message(Message::NotIdentifier { text: &text }));
@@ -283,8 +292,8 @@ fn move_fd_down_from_63<W: OsWorld>(state: &osh_state::ShellState, world: &mut W
         let Ok(cand) = Fd::new(raw_num) else {
             continue;
         };
-        if state.private_fds.contains_fd(cand)
-            || state.private_fds.is_reserved(cand)
+        if state.core.private_fds.contains_fd(cand)
+            || state.core.private_fds.is_reserved(cand)
             || world.fstat_fd(cand).is_ok()
         {
             continue;

@@ -87,12 +87,12 @@ fn with_subshell_depth<W: OsWorld, B: BuiltinDispatcher<W>, T>(
     inc: bool,
     f: impl FnOnce(&mut ExecCtx<'_, W, B>) -> T,
 ) -> T {
-    let saved = ctx.state.subshell_depth;
+    let saved = ctx.state.core.subshell_depth;
     if inc {
-        ctx.state.subshell_depth = saved.saturating_add(1);
+        ctx.state.core.subshell_depth = saved.saturating_add(1);
     }
     let res = f(ctx);
-    ctx.state.subshell_depth = saved;
+    ctx.state.core.subshell_depth = saved;
     res
 }
 
@@ -103,15 +103,13 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
     mut fg: Option<&mut FgJobControl>,
     mut on_stage_pipes: impl FnMut(&mut W, usize),
 ) -> Option<Vec<Result<Pid, ExitStatus>>> {
-    let envp = ctx
-        .state
-        .scopes
-        .export_env_pairs_cached(&ctx.state.interner);
+    let core = &mut ctx.state.core;
+    let envp = core.scopes.export_env_pairs_cached(&core.interner);
     if crate::vm::unwind::needs_zsh_argv0_strip(ctx.state, &envp) {
         return None;
     }
     let mut stage_envp = Vec::new();
-    let is_bash = ctx.state.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
         let pgid = fg.as_deref().map(FgJobControl::next_spawn_pgid);
@@ -181,8 +179,8 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
     if n < 2
         || ctx.vm.pipe_multio_in
         || ctx.vm.pipe_multio_out
-        || ctx.state.options.get(OptId::Xtrace)
-        || ctx.state.traps.get(TrapTrigger::Debug).is_some()
+        || ctx.state.core.options.get(OptId::Xtrace)
+        || ctx.state.core.traps.get(TrapTrigger::Debug).is_some()
         || !pipes.iter().all(|&(r, w)| r.as_raw() > 2 && w.as_raw() > 2)
     {
         return Ok(None);
@@ -194,7 +192,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         pipes,
     };
     let mut prepared = Vec::with_capacity(n);
-    let lastpipe = ctx.state.options.lastpipe();
+    let lastpipe = ctx.state.core.options.lastpipe();
     for (i, &stage_id) in stages.iter().enumerate() {
         let in_subshell = i + 1 < n || !lastpipe;
         let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
@@ -218,21 +216,21 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         return Ok(None);
     };
 
-    if ctx.state.options.lastpipe()
+    if ctx.state.core.options.lastpipe()
         && let Some(arg) = last_arg
     {
         let sym_underscore = *ctx
             .vm
             .sym_underscore
             .get_or_insert_with(|| ctx.state.intern_str("_"));
-        ctx.state
-            .scopes
-            .set_global_underscore(sym_underscore, arg, &ctx.state.options);
+        let core = &mut ctx.state.core;
+        core.scopes
+            .set_global_underscore(sym_underscore, arg, &core.options);
     }
 
     let statuses = match fg.as_mut() {
         Some(job) => job.wait_children(ctx.state, ctx.world, &children, false, |st| {
-            SmallBytes::from(osh_hir::format_zsh_stmt(unit, stmt_id, &st.interner))
+            SmallBytes::from(osh_hir::format_zsh_stmt(unit, stmt_id, &st.core.interner))
         }),
         None => children
             .into_iter()
@@ -258,9 +256,9 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
 ) -> Result<Option<SmallBytes>, VmError> {
     let n = stages.len();
     if n < 2
-        || ctx.state.options.get(OptId::Xtrace)
-        || ctx.state.traps.get(TrapTrigger::Debug).is_some()
-        || ctx.state.traps.get(TrapTrigger::Zerr).is_some()
+        || ctx.state.core.options.get(OptId::Xtrace)
+        || ctx.state.core.traps.get(TrapTrigger::Debug).is_some()
+        || ctx.state.core.traps.get(TrapTrigger::Zerr).is_some()
         || !stages.iter().all(|&sid| {
             matches!(
                 unit.stmt(sid),
@@ -308,7 +306,7 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let start_idx = usize::from(inproc_stage0.is_some());
 
-    let lastpipe = ctx.state.options.lastpipe();
+    let lastpipe = ctx.state.core.options.lastpipe();
     for (i, &stage_id) in stages.iter().enumerate().skip(1) {
         let in_subshell = i + 1 < n || !lastpipe;
         let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
@@ -368,14 +366,14 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     }
 
-    let final_st = if ctx.state.options.get(OptId::PipeFail) {
+    let final_st = if ctx.state.core.options.get(OptId::PipeFail) {
         statuses.iter().rev().find(|st| !st.is_success())
     } else {
         statuses.last()
     }
     .copied()
     .unwrap_or(ExitStatus::SUCCESS);
-    ctx.state.last_status = final_st;
+    ctx.state.core.last_status = final_st;
     Ok(Some(strip_trailing_newlines(raw)))
 }
 
@@ -466,11 +464,11 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
     let cmd = slice[0].as_bytes();
     if !matches!(cmd, b"echo" | b"print")
         || (!forced_builtin
-            && ctx.state.interner.lookup(cmd).is_some_and(|sym| {
-                ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym)
+            && ctx.state.core.interner.lookup(cmd).is_some_and(|sym| {
+                ctx.state.core.functions.contains(sym) || ctx.state.session.autoloads.contains(sym)
             }))
-        || ctx.state.disabled_builtins.contains(cmd)
-        || !ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
+        || ctx.state.core.disabled_builtins.contains(cmd)
+        || !ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
     {
         return None;
     }
@@ -588,7 +586,9 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                     RedirFd::Explicit(fd) => fd,
                     RedirFd::VarAlloc(_) => return None,
                 };
-                if *mode != OpenMode::Read && ctx.state.options.get(osh_core::OptId::Restricted) {
+                if *mode != OpenMode::Read
+                    && ctx.state.core.options.get(osh_core::OptId::Restricted)
+                {
                     return None;
                 }
                 if !claim_fd(&mut seen_fds, dst) {
@@ -596,7 +596,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 let mut flags = match mode {
                     OpenMode::Read => OpenFlags::READ_ONLY,
-                    OpenMode::Write if !ctx.state.options.get(OptId::Clobber) => return None,
+                    OpenMode::Write if !ctx.state.core.options.get(OptId::Clobber) => return None,
                     OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
                     OpenMode::ReadWrite => OpenFlags {
@@ -625,8 +625,8 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
             } => {
                 let both_mask = (1u64 << Fd::STDOUT.as_raw()) | (1u64 << Fd::STDERR.as_raw());
                 if (seen_fds & both_mask) != 0
-                    || ctx.state.options.get(osh_core::OptId::Restricted)
-                    || (!*clobber && !*append && !ctx.state.options.get(OptId::Clobber))
+                    || ctx.state.core.options.get(osh_core::OptId::Restricted)
+                    || (!*clobber && !*append && !ctx.state.core.options.get(OptId::Clobber))
                 {
                     return None;
                 }
@@ -714,21 +714,20 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
         return None;
     }
     if !bypass_fn_builtin {
-        let shadowed =
-            ctx.state.interner.lookup(cmd).is_some_and(|s| {
-                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
-            });
+        let shadowed = ctx.state.core.interner.lookup(cmd).is_some_and(|s| {
+            ctx.state.core.functions.contains(s) || ctx.state.session.autoloads.contains(s)
+        });
         if shadowed
-            || (!ctx.state.disabled_builtins.contains(cmd)
-                && ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
-                && ctx.state.modules.is_builtin_enabled(cmd))
+            || (!ctx.state.core.disabled_builtins.contains(cmd)
+                && ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
+                && ctx.state.session.modules.is_builtin_enabled(cmd))
         {
             return None;
         }
     }
     let program = if !cmd.contains(&b'/') {
         resolve_command_path(ctx, cmd)?
-    } else if ctx.state.options.get(OptId::Restricted) {
+    } else if ctx.state.core.options.get(OptId::Restricted) {
         return None;
     } else {
         let nfb = NulFreeBytes::new(cmd).ok()?;

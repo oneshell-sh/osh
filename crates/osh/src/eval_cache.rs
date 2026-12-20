@@ -47,13 +47,13 @@ impl SmallEvalKey {
         source: &[u8],
     ) -> Self {
         Self {
-            dialect: state.options.dialect,
+            dialect: state.core.options.dialect,
             syntax_opts,
             alias_fp,
             disabled_reswords_fp,
             force_comments,
-            eval_lineno: state.options.get(OptId::EvalLineno),
-            text_line_base: state.text_line_base,
+            eval_lineno: state.core.options.get(OptId::EvalLineno),
+            text_line_base: state.core.text_line_base,
             content_hash: fast_hash64(source),
         }
     }
@@ -84,8 +84,8 @@ impl SmallEvalCache {
     pub(crate) fn is_eligible(state: &ShellState, source: &[u8]) -> bool {
         !source.is_empty()
             && source.len() < MIN_CACHE_SOURCE_LEN
-            && !state.options.no_exec()
-            && !state.interactive
+            && !state.core.options.no_exec()
+            && !state.core.interactive
     }
 
     /// Builds a [`SmallEvalKey`] from `state` and `host`, returning `None` when ineligible.
@@ -106,7 +106,7 @@ impl SmallEvalCache {
             state,
             syntax_opts,
             host.current_alias_content_fp(state),
-            crate::bc_cache::disabled_reswords_fp(&state.disabled_reswords),
+            crate::bc_cache::disabled_reswords_fp(&state.core.disabled_reswords),
             force_comments,
             source,
         ))
@@ -159,12 +159,12 @@ pub(crate) fn exec_batch_items<T>(
     let last_exec = allow_tail
         .then(|| items.iter().rposition(|it| !is_noop(it)))
         .flatten();
-    let mut res = Ok(state.last_status);
+    let mut res = Ok(state.core.last_status);
     for (idx, item) in items.into_iter().enumerate() {
         vm.tail_exit_eligible = allow_tail && last_exec == Some(idx);
         res = run_one(vm, state, item);
         match res {
-            Ok(st) => state.last_status = st,
+            Ok(st) => state.core.last_status = st,
             Err(_) => break,
         }
     }
@@ -185,19 +185,19 @@ pub(crate) fn exec_cached_chunks<W: OsWorld>(
     let last_exec = allow_tail
         .then(|| chunks.iter().rposition(|c| !chunk_is_noop(c)))
         .flatten();
-    let mut res = Ok(state.last_status);
+    let mut res = Ok(state.core.last_status);
     for (idx, chunk) in chunks.iter().enumerate() {
         vm.tail_exit_eligible = allow_tail && last_exec == Some(idx);
         if track_eval_lineno
-            && !state.options.get(OptId::EvalLineno)
+            && !state.core.options.get(OptId::EvalLineno)
             && let Some(&line) = chunk.pc_lines.first()
             && line > 0
         {
-            state.current_lineno = line;
+            state.core.current_lineno = line;
         }
         res = vm.exec_chunk(state, world, builtins, host, Arc::clone(chunk));
         match res {
-            Ok(st) => state.last_status = st,
+            Ok(st) => state.core.last_status = st,
             Err(_) => break,
         }
     }
@@ -227,8 +227,8 @@ pub(crate) fn resume_after_discard(
     result: Result<ExitStatus, VmError>,
 ) -> Result<ExitStatus, VmError> {
     match result {
-        Err(VmError::Aborted(status)) if state.options.dialect != DialectId::Zsh => {
-            if state.subshell_depth > 0 {
+        Err(VmError::Aborted(status)) if state.core.options.dialect != DialectId::Zsh => {
+            if state.core.subshell_depth > 0 {
                 Err(VmError::Exit(status))
             } else {
                 Ok(status)

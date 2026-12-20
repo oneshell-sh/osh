@@ -130,7 +130,7 @@ fn eval_bash_subscript_idx<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<i64, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         if state.get_bash_shopt("array_expand_once") == Some(true)
             && (key.windows(2).any(|w| w == b"$(") || key.contains(&b'`'))
         {
@@ -166,22 +166,23 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let sym = state.intern(name_b);
-    let is_global = opts.global_flag == Some(true) && state.options.dialect == DialectId::Bash;
+    let is_global = opts.global_flag == Some(true) && state.core.options.dialect == DialectId::Bash;
     let existing_readonly = if make_local {
         find_slot_location(state, sym, true).is_some_and(|(fi, si)| {
-            matches!(&state.scopes.frames[fi].slots[si], ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY))
+            matches!(&state.core.scopes.frames[fi].slots[si], ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY))
         })
     } else if is_global {
-        state.scopes.frames[GLOBAL_FRAME_IDX]
+        state.core.scopes.frames[GLOBAL_FRAME_IDX]
             .find_slot(sym)
             .is_some_and(|si| {
                 matches!(
-                    &state.scopes.frames[GLOBAL_FRAME_IDX].slots[si],
+                    &state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[si],
                     ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY)
                 )
             })
     } else {
         state
+            .core
             .scopes
             .get(sym)
             .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
@@ -217,7 +218,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
         let mut effective_add = non_ro_add;
         let mut inherited_val = None;
         if loc.is_none()
-            && state.options.dialect == DialectId::Bash
+            && state.core.options.dialect == DialectId::Bash
             && let Some((ov, oflags)) = super::inherit::inherited_slot_for_local(sym, opts, state)
         {
             inherited_val = ov;
@@ -231,63 +232,71 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
             } else {
                 inherited_val
             };
-            if let Err(err) = state.scopes.declare_local(sym, empty_val, effective_add) {
+            if let Err(err) = state
+                .core
+                .scopes
+                .declare_local(sym, empty_val, effective_add)
+            {
                 report_var_state_err(state, world, cmd_name, &err);
                 return Ok(ExitStatus::FAILURE);
             }
         }
         let _ = update_slot_flags(state, sym, effective_add, opts.remove_flags, None, true);
     } else if is_global {
-        let exists = state.scopes.frames[GLOBAL_FRAME_IDX]
+        let exists = state.core.scopes.frames[GLOBAL_FRAME_IDX]
             .find_slot(sym)
             .is_some_and(|si| {
                 matches!(
-                    &state.scopes.frames[GLOBAL_FRAME_IDX].slots[si],
+                    &state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[si],
                     ScopeCell::Slot(_)
                 )
             });
         if !exists {
             let slot = VarSlot::new(sym, Some(ensure_empty(opts.assoc)), non_ro_add);
-            state.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
-        } else if let Some(si) = state.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
-            && let ScopeCell::Slot(ref mut slot) = state.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
+            state.core.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
+        } else if let Some(si) = state.core.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+            && let ScopeCell::Slot(ref mut slot) =
+                state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
         {
             slot.flags.remove(opts.remove_flags);
             slot.flags |= non_ro_add;
-            state.scopes.mark_export_change(GLOBAL_FRAME_IDX);
+            state.core.scopes.mark_export_change(GLOBAL_FRAME_IDX);
         }
     } else {
-        let exists = state.scopes.get(sym).is_some();
+        let exists = state.core.scopes.get(sym).is_some();
         if !exists {
             let slot = VarSlot::new(sym, Some(ensure_empty(opts.assoc)), non_ro_add);
-            state.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
+            state.core.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
         }
         let _ = update_slot_flags(state, sym, non_ro_add, opts.remove_flags, None, false);
     }
 
     let hidden_locals = if is_global {
-        state.scopes.hide_non_global_cells(sym)
+        state.core.scopes.hide_non_global_cells(sym)
     } else {
         Vec::new()
     };
 
-    let pad = state.current_lineno.saturating_sub(1) as usize;
+    let pad = state.core.current_lineno.saturating_sub(1) as usize;
     let mut script = vec![b'\n'; pad];
     script.reserve(name_b.len() + rhs.len() + 4);
     script.extend_from_slice(name_b);
     script.extend_from_slice(if append { b"+=" } else { b"=" });
     script.extend_from_slice(rhs);
     let eval_res = host.eval_bytes(state, world, DialectId::Bash, &script);
-    state.scopes.restore_non_global_cells(sym, hidden_locals);
+    state
+        .core
+        .scopes
+        .restore_non_global_cells(sym, hidden_locals);
     let st = eval_res?;
     if !st.is_success() {
         return Ok(st);
     }
     if opts.add_flags.contains(VarFlags::READONLY) {
         if is_global {
-            if let Some(si) = state.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+            if let Some(si) = state.core.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
                 && let ScopeCell::Slot(ref mut slot) =
-                    state.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
+                    state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
             {
                 slot.flags |= VarFlags::READONLY;
             }
@@ -322,7 +331,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    if state.options.dialect == DialectId::Bash && key.is_empty() {
+    if state.core.options.dialect == DialectId::Bash && key.is_empty() {
         write_shell_stderr(
             state,
             world,
@@ -330,26 +339,26 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         );
         return Ok(false);
     }
-    let base_idx = state.options.array_base();
-    if state.options.dialect == DialectId::Bash
-        && let Some(base_sym) = state.interner.lookup(base)
+    let base_idx = state.core.options.array_base();
+    if state.core.options.dialect == DialectId::Bash
+        && let Some(base_sym) = state.core.interner.lookup(base)
     {
         let nr = if make_local && opts.global_flag != Some(true) && state.in_function() {
             let lf = super::apply::local_frame_idx(state);
             state
+                .core
                 .scopes
                 .lookup_nameref_in_frame(lf, base_sym)
                 .map(|(_, t, _, f)| (lf, t, f))
         } else {
             state
+                .core
                 .scopes
                 .lookup_nameref_cell(base_sym)
                 .map(|(fi, _, t, _, f)| (fi, t, f))
         };
         if let Some((nr_fi, nr_target, nr_flags)) = nr {
-            if nr_flags.contains(VarFlags::READONLY)
-                && !state.scopes.is_empty_nameref_target(nr_target)
-            {
+            if nr_flags.contains(VarFlags::READONLY) && nr_target.is_some() {
                 let text = String::from_utf8_lossy(base);
                 write_builtin_stderr(
                     state,
@@ -367,7 +376,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                     String::from_utf8_lossy(base)
                 ),
             );
-            state.scopes.remove_nameref_attr(
+            state.core.scopes.remove_nameref_attr(
                 nr_fi,
                 base_sym,
                 None,
@@ -377,22 +386,23 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         }
     }
     let existing_loc = state
+        .core
         .interner
         .lookup(base)
         .and_then(|sym| find_slot_location(state, sym, make_local));
 
     let old_flags = existing_loc.map_or(VarFlags::empty(), |(fi, si)| {
-        match &state.scopes.frames[fi].slots[si] {
+        match &state.core.scopes.frames[fi].slots[si] {
             ScopeCell::Slot(slot) => slot.flags,
             _ => VarFlags::empty(),
         }
     });
-    let attr = StoreAttr::of_elements(opts.applied_to(old_flags), state.options.dialect);
+    let attr = StoreAttr::of_elements(opts.applied_to(old_flags), state.core.options.dialect);
     let val = attr.element(SmallBytes::from_slice(val), |raw| {
         host.eval_arith(state, world, raw)
     })?;
     let Some((fi, si)) = existing_loc else {
-        if make_local && state.options.dialect != DialectId::Bash {
+        if make_local && state.core.options.dialect != DialectId::Bash {
             write_builtin_stderr(
                 state,
                 world,
@@ -414,9 +424,9 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             let n = match eval_bash_subscript_idx(key, state, world, host) {
                 Ok(n) => n,
                 Err(err) => {
-                    if state.options.dialect == DialectId::Bash && !make_local {
-                        let policy = state.options;
-                        let _ = state.scopes.set_var(
+                    if state.core.options.dialect == DialectId::Bash && !make_local {
+                        let policy = state.core.options;
+                        let _ = state.core.scopes.set_var(
                             sym,
                             Value::SparseArray(Box::default()),
                             AssignScope::Global,
@@ -434,7 +444,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                     return Err(err);
                 }
             };
-            let mut arr = if state.options.dialect == DialectId::Bash {
+            let mut arr = if state.core.options.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
@@ -451,14 +461,15 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                 } else {
                     VarFlags::ARRAY
                 };
-            if let Err(err) = state.scopes.declare_local(sym, Some(new_val), flags) {
+            if let Err(err) = state.core.scopes.declare_local(sym, Some(new_val), flags) {
                 report_var_state_err(state, world, cmd_name, &err);
                 return Ok(false);
             }
             return Ok(true);
         }
-        let policy = state.options;
+        let policy = state.core.options;
         if let Err(err) = state
+            .core
             .scopes
             .set_var(sym, new_val, AssignScope::Global, &policy)
         {
@@ -468,14 +479,14 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         return Ok(true);
     };
 
-    let (is_readonly, kind) = match &state.scopes.frames[fi].slots[si] {
+    let (is_readonly, kind) = match &state.core.scopes.frames[fi].slots[si] {
         ScopeCell::Slot(slot) => (
             slot.flags.contains(VarFlags::READONLY),
             match slot.value.as_ref() {
                 Some(Value::AssocArray(_)) => 0u8,
                 Some(Value::DenseArray(_) | Value::SparseArray(_)) => 1u8,
                 Some(Value::Scalar(_)) => 2u8,
-                Some(_) if state.options.dialect == DialectId::Bash => 2u8,
+                Some(_) if state.core.options.dialect == DialectId::Bash => 2u8,
                 None if opts.assoc || slot.flags.contains(VarFlags::ASSOC) => 0u8,
                 None => 1u8,
                 _ => 3u8,
@@ -497,8 +508,8 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         let n = match eval_bash_subscript_idx(key, state, world, host) {
             Ok(n) => n,
             Err(err) => {
-                if state.options.dialect == DialectId::Bash
-                    && let ScopeCell::Slot(slot) = &mut state.scopes.frames[fi].slots[si]
+                if state.core.options.dialect == DialectId::Bash
+                    && let ScopeCell::Slot(slot) = &mut state.core.scopes.frames[fi].slots[si]
                 {
                     slot.flags = opts.applied_to(slot.flags);
                 }
@@ -510,7 +521,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         None
     };
 
-    let old = match &state.scopes.frames[fi].slots[si] {
+    let old = match &state.core.scopes.frames[fi].slots[si] {
         ScopeCell::Slot(slot) if append => slot.value.as_ref().and_then(|value| match parsed_idx {
             None => value.get_assoc(key),
             Some(0) if !value.is_array() => Some(value.to_scalar_bytes(b' ')),
@@ -523,13 +534,13 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         Some(old) => attr.join(old, &val, |raw| host.eval_arith(state, world, raw))?,
         None => val,
     };
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let mut stored = Ok(());
-    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
+    if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
         let cur = slot.value.get_or_insert_with(|| {
             if kind == 0 {
                 Value::AssocArray(Arc::default())
-            } else if state.options.dialect == DialectId::Bash {
+            } else if state.core.options.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())

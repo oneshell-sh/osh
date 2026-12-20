@@ -84,14 +84,14 @@ fn zregexparse_zmodload_features_private_zstyle_and_strftime_extensions() {
         .unwrap(),
         ExitStatus::SUCCESS
     );
-    let p1 = state.interner.lookup(b"p1").unwrap();
-    let p2 = state.interner.lookup(b"p2").unwrap();
+    let p1 = state.core.interner.lookup(b"p1").unwrap();
+    let p2 = state.core.interner.lookup(b"p2").unwrap();
     assert_eq!(
-        state.scopes.get(p1).unwrap().value,
+        state.core.scopes.get(p1).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("6")))
     );
     assert_eq!(
-        state.scopes.get(p2).unwrap().value,
+        state.core.scopes.get(p2).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("6")))
     );
     assert_eq!(host.evals, vec![b"print A".to_vec(), b"print B".to_vec()]);
@@ -247,9 +247,9 @@ fn zregexparse_zmodload_features_private_zstyle_and_strftime_extensions() {
         .unwrap(),
         ExitStatus::SUCCESS
     );
-    let zout = state.interner.lookup(b"zout").unwrap();
+    let zout = state.core.interner.lookup(b"zout").unwrap();
     assert_eq!(
-        state.scopes.get(zout).unwrap().value,
+        state.core.scopes.get(zout).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("one")))
     );
 

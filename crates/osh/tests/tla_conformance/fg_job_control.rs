@@ -188,6 +188,7 @@ fn real_fg_job_control_trace_conforms_to_tla_spec() {
     );
     assert!(
         sess.state
+            .session
             .jobs
             .iter()
             .any(|(_, j)| matches!(j.state, JobState::Stopped(Signal::TSTP)))
@@ -217,7 +218,7 @@ fn real_fg_job_control_trace_conforms_to_tla_spec() {
 
     let first_fg = std::mem::take(&mut *fg_events.lock().expect("fg_events"));
     assert_eq!(sess.eval_source(b"fg %1\n"), ExitStatus::SUCCESS);
-    let cleared = sess.state.jobs.iter().next().is_none();
+    let cleared = sess.state.session.jobs.iter().next().is_none();
     assert!(cleared, "fg %1 must clear stopped job");
     assert_eq!(sess.eval_source(b"/bin/work\n"), ExitStatus::SUCCESS);
     assert_eq!(

@@ -36,25 +36,32 @@ const DEFAULT_PS4: &[u8] = b"+%N:%i> ";
 #[inline]
 #[must_use]
 pub(crate) fn is_xtrace_active(state: &ShellState) -> bool {
-    state.options.get(osh_core::OptId::Xtrace)
+    state.core.options.get(osh_core::OptId::Xtrace)
 }
 
 /// Computes the active source-file absolute line number for `%I` in `$PS4`.
 fn active_source_lineno(state: &ShellState) -> u32 {
     if state
+        .core
         .eval_context
         .last()
         .is_some_and(|tok| tok.as_bytes() == b"shfunc")
-        && let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => Some(name),
-            _ => None,
-        })
-        && let Some(entry) = state.functions.get(fn_sym)
+        && let Some(fn_sym) = state
+            .core
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| match f.kind {
+                ScopeKind::Function { name, .. } => Some(name),
+                _ => None,
+            })
+        && let Some(entry) = state.core.functions.get(fn_sym)
         && entry.source_line > 0
     {
-        return entry.source_line.saturating_add(state.current_lineno);
+        return entry.source_line.saturating_add(state.core.current_lineno);
     }
-    state.current_lineno
+    state.core.current_lineno
 }
 
 /// Rewrites unescaped `%I` escapes in `ps4` to the source-file absolute line number.
@@ -87,9 +94,10 @@ fn rewrite_ps4_source_line(ps4: &[u8], abs_line: u32) -> SmallBytes {
 /// Expands `$PS4` (default `+%N:%i> `) via Zsh prompt expansion.
 fn expand_ps4<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
     let raw = state
+        .core
         .interner
         .lookup(b"PS4")
-        .and_then(|sym| state.scopes.get(sym))
+        .and_then(|sym| state.core.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '));
     let ps4 = raw.as_ref().map_or(DEFAULT_PS4, SmallBytes::as_bytes);
@@ -111,7 +119,7 @@ fn start_line<W: OsWorld>(
 }
 
 fn write_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
-    let out_fd = match &state.xtrace_fd {
+    let out_fd = match &state.core.xtrace_fd {
         TraceSink::CurrentStderr => bash_xtrace_fd(state).or(Some(Fd::STDERR)),
         TraceSink::Saved(h) => bash_xtrace_fd(state).or_else(|| h.current()),
         TraceSink::Closed => bash_xtrace_fd(state),
@@ -123,18 +131,18 @@ fn write_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
 
 /// The descriptor in `BASH_XTRACEFD`, where Bash writes the trace.
 fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return None;
     }
-    let sym = state.interner.lookup(b"BASH_XTRACEFD")?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(b"BASH_XTRACEFD")?;
+    let slot = state.core.scopes.get(sym)?;
     let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
     Fd::new(std::str::from_utf8(text.as_bytes()).ok()?.parse().ok()?).ok()
 }
 
 #[inline]
 fn is_zsh(state: &ShellState) -> bool {
-    state.options.dialect == DialectId::Zsh
+    state.core.options.dialect == DialectId::Zsh
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.
@@ -271,7 +279,7 @@ fn quote_xtrace_pattern(pat: &[u8], out: &mut Vec<u8>) {
 
 /// Formats raw bytes using Zsh `nicezputs` / `nicechar` visible escaping for error messages.
 pub(crate) fn format_zsh_visible_bytes(state: &ShellState, raw: &[u8]) -> Vec<u8> {
-    let utf8_locale = state.options.get(OptId::Multibyte) && state.is_utf8_locale();
+    let utf8_locale = state.core.options.get(OptId::Multibyte) && state.is_utf8_locale();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -399,7 +407,8 @@ pub(crate) fn maybe_enter_cmdstack(
     let target = match op {
         Op::ExecSimple(id) | Op::ExecDecl(id) => {
             if !is_xtrace_active(state)
-                && (state.options.dialect != DialectId::Zsh || !stmt_might_expand_prompt(unit, id))
+                && (state.core.options.dialect != DialectId::Zsh
+                    || !stmt_might_expand_prompt(unit, id))
             {
                 return None;
             }
@@ -436,7 +445,7 @@ pub(crate) fn push_cmdstack_for(
 ) -> Vec<&'static str> {
     let mut stack = Vec::new();
     let _ = find_cmdstack_path(unit, unit.root, target, &mut stack);
-    std::mem::replace(&mut state.prompt_cmdstack, stack)
+    std::mem::replace(&mut state.core.prompt_cmdstack, stack)
 }
 
 fn find_cmdstack_path(

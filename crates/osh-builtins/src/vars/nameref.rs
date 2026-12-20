@@ -18,7 +18,7 @@ pub(super) fn report_invalid_ident<W: OsWorld>(
     name_b: &[u8],
 ) {
     let text = String::from_utf8_lossy(shown_bytes);
-    let message = if state.options.dialect != osh_core::DialectId::Zsh
+    let message = if state.core.options.dialect != osh_core::DialectId::Zsh
         || name_b.first().is_some_and(u8::is_ascii_digit)
     {
         state.message(osh_state::Message::NotIdentifier { text: &text })
@@ -43,11 +43,15 @@ fn is_self_ref(name: &[u8], rhs: &[u8]) -> bool {
     rhs == name || split_bash_subscript(rhs, false).is_some_and(|(base, _)| base == name)
 }
 
-fn format_nameref_str(state: &ShellState, target: Symbol, sub: Option<&SmallBytes>) -> SmallBytes {
-    if state.scopes.is_empty_nameref_target(target) {
+fn format_nameref_str(
+    state: &ShellState,
+    target: Option<Symbol>,
+    sub: Option<&SmallBytes>,
+) -> SmallBytes {
+    let Some(target) = target else {
         return SmallBytes::empty();
-    }
-    let Some(t) = state.interner.try_resolve(target) else {
+    };
+    let Some(t) = state.core.interner.try_resolve(target) else {
         return SmallBytes::empty();
     };
     match sub {
@@ -72,7 +76,7 @@ fn bind_nameref_value(
 ) {
     if let Some((base, sub)) = split_bash_subscript(rhs, false) {
         let target = state.intern(base);
-        state.scopes.declare_nameref_in_frame(
+        state.core.scopes.declare_nameref_in_frame(
             frame_idx,
             sym,
             target,
@@ -82,6 +86,7 @@ fn bind_nameref_value(
     } else {
         let target = state.intern(rhs);
         state
+            .core
             .scopes
             .declare_nameref_in_frame(frame_idx, sym, target, None, flags);
     }
@@ -96,28 +101,30 @@ fn target_frame_for_noref(
     let is_global = global_flag == Some(true) || !make_local || !state.in_function();
     if !is_global {
         let lf = local_frame_idx(state);
-        let loc = state.scopes.frames[lf].find_slot(sym).map(|si| (lf, si));
+        let loc = state.core.scopes.frames[lf]
+            .find_slot(sym)
+            .map(|si| (lf, si));
         if loc.is_some() {
             return (lf, loc);
         }
         if lf > GLOBAL_FRAME_IDX
             && matches!(
-                state.scopes.frames[lf - 1].kind,
+                state.core.scopes.frames[lf - 1].kind,
                 osh_state::ScopeKind::TempEnv
             )
-            && let Some(ti) = state.scopes.frames[lf - 1].find_slot(sym)
+            && let Some(ti) = state.core.scopes.frames[lf - 1].find_slot(sym)
         {
             return (lf, Some((lf - 1, ti)));
         }
         return (lf, None);
     }
     if global_flag == Some(true) {
-        let loc = state.scopes.frames[GLOBAL_FRAME_IDX]
+        let loc = state.core.scopes.frames[GLOBAL_FRAME_IDX]
             .find_slot(sym)
             .map(|si| (GLOBAL_FRAME_IDX, si));
         return (GLOBAL_FRAME_IDX, loc);
     }
-    let loc = state.scopes.find_cell_in_visible_frames(sym);
+    let loc = state.core.scopes.find_cell_in_visible_frames(sym);
     let fi = loc.map_or(GLOBAL_FRAME_IDX, |(f, _)| f);
     (fi, loc)
 }
@@ -167,7 +174,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         let sym = state.intern(name_b);
         let (target_fi, existing_loc) =
             target_frame_for_noref(state, sym, make_local, opts.global_flag);
-        let existing_cell = existing_loc.map(|(fi, si)| &state.scopes.frames[fi].slots[si]);
+        let existing_cell = existing_loc.map(|(fi, si)| &state.core.scopes.frames[fi].slots[si]);
 
         match existing_cell {
             Some(ScopeCell::Slot(s)) if s.flags.contains(VarFlags::READONLY) => {
@@ -321,7 +328,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
 
         // `declare -n foo` without `=value`.
         if existing_is_nameref {
-            state.scopes.update_nameref_cell(
+            state.core.scopes.update_nameref_cell(
                 target_fi,
                 sym,
                 None,
@@ -369,10 +376,8 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             bind_nameref_value(state, target_fi, sym, existing_rhs.as_bytes(), merged_flags);
             return Ok(None);
         }
-        let empty_sym = state.intern(b"");
-        state.scopes.declare_nameref_empty(
+        state.core.scopes.declare_nameref_empty(
             sym,
-            empty_sym,
             merged_flags,
             opts.global_flag == Some(true) || !make_local,
         );
@@ -381,17 +386,19 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
 
     // Handle `declare +n`.
     if opts.remove_nameref {
-        let Some(sym) = state.interner.lookup(name_b) else {
+        let Some(sym) = state.core.interner.lookup(name_b) else {
             return Ok(Some(SmallBytes::from_slice(name_b)));
         };
         let nr_info = if make_local && opts.global_flag != Some(true) && state.in_function() {
             let lf = local_frame_idx(state);
             state
+                .core
                 .scopes
                 .lookup_nameref_in_frame(lf, sym)
                 .map(|(_, t, sub, f)| (lf, t, sub.cloned(), f))
         } else {
             state
+                .core
                 .scopes
                 .lookup_nameref_cell(sym)
                 .map(|(fi, _, t, sub, f)| (fi, t, sub.cloned(), f))
@@ -399,7 +406,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         let Some((nr_fi, target, sub_opt, nr_flags)) = nr_info else {
             return Ok(Some(SmallBytes::from_slice(name_b)));
         };
-        let has_target = !state.scopes.is_empty_nameref_target(target);
+        let has_target = target.is_some();
         if nr_flags.contains(VarFlags::READONLY) && has_target {
             let text = String::from_utf8_lossy(name_b);
             write_builtin_stderr(
@@ -415,7 +422,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         let applies_to_target =
             val_opt.is_some() || !opts.add_flags.is_empty() || !opts.remove_flags.is_empty();
         if has_target && sub_opt.is_none() && applies_to_target {
-            state.scopes.remove_nameref_attr(
+            state.core.scopes.remove_nameref_attr(
                 nr_fi,
                 sym,
                 old_str,
@@ -426,12 +433,13 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             return Ok(Some(target_str));
         }
         if let Some(new_val) = val_opt
-            && has_target
+            && let Some(target_sym) = target
             && let Some(sub) = sub_opt
         {
             let target_b = state
+                .core
                 .interner
-                .try_resolve(target)
+                .try_resolve(target_sym)
                 .unwrap_or_default()
                 .to_vec();
             let _ = apply_typeset_subscript(
@@ -446,7 +454,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                 world,
                 host,
             )?;
-            state.scopes.remove_nameref_attr(
+            state.core.scopes.remove_nameref_attr(
                 nr_fi,
                 sym,
                 old_str,
@@ -455,22 +463,24 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             );
             return Ok(None);
         }
-        state
-            .scopes
-            .remove_nameref_attr(nr_fi, sym, old_str, opts.add_flags, opts.remove_flags);
+        state.core.scopes.remove_nameref_attr(
+            nr_fi,
+            sym,
+            old_str,
+            opts.add_flags,
+            opts.remove_flags,
+        );
         return Ok(None);
     }
 
     // Neither `-n` nor `+n`: check subscripted nameref removal or follow nameref chain.
     let assoc_noexpand = state.get_bash_shopt("assoc_expand_once") == Some(true);
     if let Some((base, _)) = split_bash_subscript(name_b, assoc_noexpand) {
-        if let Some(base_sym) = state.interner.lookup(base)
+        if let Some(base_sym) = state.core.interner.lookup(base)
             && let Some((nr_fi, _, target, _, nr_flags)) =
-                state.scopes.lookup_nameref_cell(base_sym)
+                state.core.scopes.lookup_nameref_cell(base_sym)
         {
-            if nr_flags.contains(VarFlags::READONLY)
-                && !state.scopes.is_empty_nameref_target(target)
-            {
+            if nr_flags.contains(VarFlags::READONLY) && target.is_some() {
                 let text = String::from_utf8_lossy(base);
                 write_builtin_stderr(
                     state,
@@ -488,7 +498,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                 cmd_name,
                 &format!("warning: {text}: removing nameref attribute"),
             );
-            state.scopes.remove_nameref_attr(
+            state.core.scopes.remove_nameref_attr(
                 nr_fi,
                 base_sym,
                 None,
@@ -499,10 +509,11 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         return Ok(Some(SmallBytes::from_slice(name_b)));
     }
 
-    let Some(sym) = state.interner.lookup(name_b) else {
+    let Some(sym) = state.core.interner.lookup(name_b) else {
         return Ok(Some(SmallBytes::from_slice(name_b)));
     };
     let (target_sym, sub_opt, is_empty_nr, nr_frame) = match state
+        .core
         .scopes
         .resolve_nameref_for_declare(sym, make_local, opts.global_flag == Some(true))
     {
@@ -522,12 +533,18 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
     if is_empty_nr {
         let nr_fi = nr_frame.unwrap_or(GLOBAL_FRAME_IDX);
         let nr_flags = state
+            .core
             .scopes
             .lookup_nameref_in_frame(nr_fi, target_sym)
             .map_or(VarFlags::empty(), |(_, _, _, f)| f);
         if nr_flags.contains(VarFlags::READONLY) && val_opt.is_some() {
-            let text =
-                String::from_utf8_lossy(state.interner.try_resolve(target_sym).unwrap_or(name_b));
+            let text = String::from_utf8_lossy(
+                state
+                    .core
+                    .interner
+                    .try_resolve(target_sym)
+                    .unwrap_or(name_b),
+            );
             write_builtin_stderr(
                 state,
                 world,
@@ -538,7 +555,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             return Ok(None);
         }
         if (opts.array || opts.assoc) && val_opt.is_none() {
-            state.scopes.remove_nameref_attr(
+            state.core.scopes.remove_nameref_attr(
                 nr_fi,
                 target_sym,
                 None,
@@ -550,7 +567,11 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
         if let Some(raw_rhs) = val_opt {
             if opts.array || opts.assoc || (raw_rhs.starts_with(b"(") && raw_rhs.ends_with(b")")) {
                 let text = String::from_utf8_lossy(
-                    state.interner.try_resolve(target_sym).unwrap_or(name_b),
+                    state
+                        .core
+                        .interner
+                        .try_resolve(target_sym)
+                        .unwrap_or(name_b),
                 );
                 write_builtin_stderr(
                     state,
@@ -558,7 +579,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                     cmd_name,
                     &format!("warning: {text}: removing nameref attribute"),
                 );
-                state.scopes.remove_nameref_attr(
+                state.core.scopes.remove_nameref_attr(
                     nr_fi,
                     target_sym,
                     None,
@@ -588,13 +609,17 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                         &format!("`{text}': not a valid identifier"),
                     );
                     if !state.in_function() {
-                        let _ = state.scopes.unset_nameref_self(target_sym);
+                        let _ = state.core.scopes.unset_nameref_self(target_sym);
                     }
                 }
                 *status = ExitStatus::FAILURE;
                 return Ok(None);
             }
-            let target_b = state.interner.try_resolve(target_sym).unwrap_or(name_b);
+            let target_b = state
+                .core
+                .interner
+                .try_resolve(target_sym)
+                .unwrap_or(name_b);
             if is_self_ref(target_b, raw_rhs) {
                 let text = String::from_utf8_lossy(target_b);
                 if !state.in_function() || opts.global_flag == Some(true) {
@@ -616,7 +641,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             }
             if let Some((base, sub)) = split_bash_subscript(raw_rhs, false) {
                 let nt = state.intern(base);
-                state.scopes.update_nameref_cell(
+                state.core.scopes.update_nameref_cell(
                     nr_fi,
                     target_sym,
                     Some((nt, Some(SmallBytes::from_slice(sub)))),
@@ -625,7 +650,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                 );
             } else {
                 let nt = state.intern(raw_rhs);
-                state.scopes.update_nameref_cell(
+                state.core.scopes.update_nameref_cell(
                     nr_fi,
                     target_sym,
                     Some((nt, None)),
@@ -635,7 +660,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             }
             return Ok(None);
         }
-        state.scopes.update_nameref_cell(
+        state.core.scopes.update_nameref_cell(
             nr_fi,
             target_sym,
             None,
@@ -648,6 +673,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
     if let Some(sub) = sub_opt {
         if let Some(v) = val_opt {
             let target_b = state
+                .core
                 .interner
                 .try_resolve(target_sym)
                 .unwrap_or_default()
@@ -667,13 +693,18 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
                 *status = ExitStatus::FAILURE;
             }
         } else if matches!(cmd_name, "readonly" | "export") {
-            return Ok(Some(format_nameref_str(state, target_sym, Some(&sub))));
+            return Ok(Some(format_nameref_str(
+                state,
+                Some(target_sym),
+                Some(&sub),
+            )));
         }
         return Ok(None);
     }
 
     if target_sym != sym {
         let resolved = state
+            .core
             .interner
             .try_resolve(target_sym)
             .map(SmallBytes::from_slice)

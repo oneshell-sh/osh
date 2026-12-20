@@ -258,11 +258,13 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
     // variables, nameref chains, and associative-array targets) and input FD openness BEFORE
     // consuming any stream bytes or mutating the destination array.
     let sym = state.intern(target_name);
-    if let Ok((tsym, sub_opt, is_empty_nr, _)) =
-        state.scopes.resolve_nameref_for_declare(sym, false, false)
+    if let Ok((tsym, sub_opt, is_empty_nr, _)) = state
+        .core
+        .scopes
+        .resolve_nameref_for_declare(sym, false, false)
     {
         if let Some(sub) = sub_opt {
-            let base = state.interner.try_resolve(tsym).unwrap_or(target_name);
+            let base = state.core.interner.try_resolve(tsym).unwrap_or(target_name);
             write_builtin_stderr(
                 state,
                 world,
@@ -286,7 +288,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
             );
         }
     }
-    let existing_slot = match state.scopes.check_writable(sym, AssignScope::Array) {
+    let existing_slot = match state.core.scopes.check_writable(sym, AssignScope::Array) {
         Ok(slot) => slot,
         Err(err) => {
             write_builtin_stderr(state, world, "mapfile", &state.describe_error(&err));
@@ -323,13 +325,13 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         }
     }
 
-    let init_policy = state.options;
+    let init_policy = state.core.options;
     let mut cleared = origin.is_some();
     let clear_target = |state: &mut ShellState, cleared: &mut bool| -> Result<(), VmError> {
         if !*cleared {
-            state.scopes.set_var(
+            state.core.scopes.set_var(
                 sym,
-                Value::indexed(Vec::new(), state.options.sparse_arrays()),
+                Value::indexed(Vec::new(), state.core.options.sparse_arrays()),
                 AssignScope::Array,
                 &init_policy,
             )?;
@@ -444,7 +446,7 @@ fn deliver_mapfile_line<W: OsWorld>(
             }
         }
         cmd.push(b'\'');
-        let dialect = state.options.dialect;
+        let dialect = state.core.options.dialect;
         if let Err(err @ (VmError::Exit(_) | VmError::Control(ControlFlow::Exit(_)))) =
             host.eval_bytes(state, world, dialect, &cmd)
         {
@@ -463,7 +465,7 @@ fn store_mapfile_elem(
     idx: usize,
     item: SmallBytes,
 ) -> Result<(), VmError> {
-    let policy = state.options;
+    let policy = state.core.options;
     let item = if policy.nul_in_scalar() == NulPolicy::StripSilent && item.as_bytes().contains(&0) {
         let stripped: Vec<u8> = item
             .as_bytes()
@@ -478,19 +480,22 @@ fn store_mapfile_elem(
     let index = i64::try_from(idx).unwrap_or(i64::MAX);
     let mut stored = Ok(());
     let mut item_opt = Some(item);
-    let outcome =
-        state
-            .scopes
-            .mutate_var_in_place(sym, AssignScope::Array, policy.allexport(), |val| {
-                let Some(v) = item_opt.take() else {
-                    return false;
-                };
-                stored = val.set_indexed(index, ArrayBase::ZeroBased, v);
-                true
-            })?;
+    let outcome = state.core.scopes.mutate_var_in_place(
+        sym,
+        AssignScope::Array,
+        policy.allexport(),
+        |val| {
+            let Some(v) = item_opt.take() else {
+                return false;
+            };
+            stored = val.set_indexed(index, ArrayBase::ZeroBased, v);
+            true
+        },
+    )?;
     stored?;
     if outcome == InPlaceOutcome::Fallback {
         let elems = state
+            .core
             .scopes
             .get(sym)
             .and_then(|s| s.value.as_ref())
@@ -501,6 +506,7 @@ fn store_mapfile_elem(
             arr.set_indexed(index, ArrayBase::ZeroBased, v)?;
         }
         state
+            .core
             .scopes
             .set_var(sym, arr, AssignScope::Array, &policy)?;
     }

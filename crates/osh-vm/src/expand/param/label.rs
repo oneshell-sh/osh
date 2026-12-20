@@ -19,14 +19,16 @@ pub(in crate::expand) fn param_label(
     param: &ParamExpand,
 ) -> Option<String> {
     let mut name = match &param.target {
-        ParamTarget::Indirect(inner) if state.options.dialect != DialectId::Zsh => {
+        ParamTarget::Indirect(inner) if state.core.options.dialect != DialectId::Zsh => {
             let sym = match inner.target {
                 ParamTarget::Named(sym) => Some(sym),
                 _ => None,
             };
             format!("!{}", param_label(state, unit, sym, inner)?)
         }
-        ParamTarget::Positional(n) if state.options.dialect == DialectId::Bash && !param.braced => {
+        ParamTarget::Positional(n)
+            if state.core.options.dialect == DialectId::Bash && !param.braced =>
+        {
             format!("${n}")
         }
         ParamTarget::Positional(n) => n.to_string(),
@@ -44,7 +46,7 @@ pub(in crate::expand) fn param_label(
         target => {
             let sym = match target {
                 ParamTarget::Named(named) => {
-                    if state.options.dialect != DialectId::Zsh {
+                    if state.core.options.dialect != DialectId::Zsh {
                         Some(*named)
                     } else {
                         sym.or(Some(*named))
@@ -52,7 +54,7 @@ pub(in crate::expand) fn param_label(
                 }
                 _ => sym,
             };
-            String::from_utf8_lossy(state.interner.try_resolve(sym?)?).into_owned()
+            String::from_utf8_lossy(state.core.interner.try_resolve(sym?)?).into_owned()
         }
     };
     if let Some(subscript) = &param.subscript {
@@ -70,7 +72,7 @@ pub(in crate::expand) fn evaluated_label(
     param: (&HirUnit, &ParamExpand),
     sym: Option<Symbol>,
 ) -> Option<String> {
-    let (unit, shown) = match state.options.dialect {
+    let (unit, shown) = match state.core.options.dialect {
         DialectId::Zsh => param,
         _ => written,
     };
@@ -106,7 +108,7 @@ pub(crate) fn arith_subscript_source(
         return source.text.clone();
     }
     match unit.arith(index) {
-        Some((ArithExpr::Var(sym), _)) => state.interner.resolve_small(*sym).clone(),
+        Some((ArithExpr::Var(sym), _)) => state.core.interner.resolve_small(*sym).clone(),
         Some((ArithExpr::Int(n), _)) => SmallBytes::from(n.to_string()),
         _ => SmallBytes::empty(),
     }

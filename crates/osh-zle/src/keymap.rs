@@ -15,12 +15,13 @@ pub(crate) fn lookup_binding_with_overlay<'a>(
     overlay_keymap: Option<&[u8]>,
     seq: &[u8],
 ) -> Option<&'a KeyBinding> {
+    let zle = state.zle_ref()?;
     if let Some(ov) = overlay_keymap
-        && let Some(binding) = state.zle.keymaps.lookup_binding(ov, seq)
+        && let Some(binding) = zle.keymaps.lookup_binding(ov, seq)
     {
         return Some(binding);
     }
-    state.zle.keymaps.lookup_binding(active_keymap, seq)
+    zle.keymaps.lookup_binding(active_keymap, seq)
 }
 
 /// Returns `true` if `prefix` has a longer binding in `overlay_keymap` or `active_keymap`.
@@ -31,8 +32,11 @@ pub(crate) fn has_longer_prefix_with_overlay(
     overlay_keymap: Option<&[u8]>,
     prefix: &[u8],
 ) -> bool {
-    overlay_keymap.is_some_and(|ov| state.zle.keymaps.has_longer_prefix(ov, prefix))
-        || state.zle.keymaps.has_longer_prefix(active_keymap, prefix)
+    let Some(zle) = state.zle_ref() else {
+        return false;
+    };
+    overlay_keymap.is_some_and(|ov| zle.keymaps.has_longer_prefix(ov, prefix))
+        || zle.keymaps.has_longer_prefix(active_keymap, prefix)
 }
 
 /// Resolves the widget name bound to `event` in `overlay_keymap` / `active_keymap`,
@@ -48,18 +52,16 @@ pub(crate) fn resolve_widget_name_with_overlay(
         return Some(SmallBytes::from("bracketed-paste"));
     }
 
-    if let Some(ov) = overlay_keymap
-        && let Some(bound) = state.zle.keymaps.lookup(ov, event.raw.as_bytes())
-    {
-        return Some(bound.clone());
-    }
+    if let Some(zle) = state.zle_ref() {
+        if let Some(ov) = overlay_keymap
+            && let Some(bound) = zle.keymaps.lookup(ov, event.raw.as_bytes())
+        {
+            return Some(bound.clone());
+        }
 
-    if let Some(bound) = state
-        .zle
-        .keymaps
-        .lookup(active_keymap, event.raw.as_bytes())
-    {
-        return Some(bound.clone());
+        if let Some(bound) = zle.keymaps.lookup(active_keymap, event.raw.as_bytes()) {
+            return Some(bound.clone());
+        }
     }
 
     let fallback = match active_keymap {
@@ -75,7 +77,7 @@ pub(crate) fn resolve_widget_name_with_overlay(
 /// in the lazy default table.
 #[must_use]
 pub(crate) fn resolve_widget_kind(state: &ShellState, widget_name: &[u8]) -> WidgetKind {
-    if let Some(kind) = state.zle.widgets.get(widget_name) {
+    if let Some(kind) = state.zle_ref().and_then(|z| z.widgets.get(widget_name)) {
         return kind.clone();
     }
     let stripped = widget_name.strip_prefix(b".").unwrap_or(widget_name);
@@ -86,9 +88,10 @@ pub(crate) fn resolve_widget_kind(state: &ShellState, widget_name: &[u8]) -> Wid
 #[must_use]
 pub(crate) fn read_keytimeout_ms(state: &ShellState) -> i32 {
     let cs = state
+        .core
         .interner
         .lookup(b"KEYTIMEOUT")
-        .and_then(|s| state.scopes.get(s))
+        .and_then(|s| state.core.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_int())
         .unwrap_or(40);
@@ -99,7 +102,10 @@ pub(crate) fn read_keytimeout_ms(state: &ShellState) -> i32 {
 /// widget trigger (such as `vi-cmd-mode` in `viins`).
 #[must_use]
 pub(crate) fn keymap_uses_standalone_esc(state: &ShellState, active_keymap: &[u8]) -> bool {
-    if let Some(bound) = state.zle.keymaps.lookup(active_keymap, b"\x1b") {
+    if let Some(bound) = state
+        .zle_ref()
+        .and_then(|z| z.keymaps.lookup(active_keymap, b"\x1b"))
+    {
         return bound.as_bytes() == b"vi-cmd-mode";
     }
     active_keymap == b"viins"

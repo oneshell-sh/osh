@@ -31,7 +31,7 @@ pub(crate) fn run_printf<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     out_fd: Fd,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let mut target_var: Option<&[u8]> = None;
     let mut fp = FlagParser::new(args);
     while is_bash
@@ -99,7 +99,7 @@ pub(crate) fn run_printf<W: OsWorld>(
             combined.extend_from_slice(p);
         }
         if !check_printf_target(var_name, state, world) {
-            return Ok(if state.options.dialect == DialectId::Zsh {
+            return Ok(if state.core.options.dialect == DialectId::Zsh {
                 ExitStatus::FAILURE
             } else {
                 ExitStatus::MISUSE
@@ -112,6 +112,7 @@ pub(crate) fn run_printf<W: OsWorld>(
         }
         let sym = state.intern(var_name);
         let existing_is_array = state
+            .core
             .scopes
             .get(sym)
             .and_then(|s| s.value.as_ref())
@@ -119,9 +120,10 @@ pub(crate) fn run_printf<W: OsWorld>(
         if pass_outputs.len() <= 1 || !existing_is_array {
             return store_printf_scalar(sym, combined, status, state, world, host);
         }
-        let policy = state.options;
+        let policy = state.core.options;
         let val = Value::DenseArray(pass_outputs.into_iter().map(SmallBytes::from).collect());
         state
+            .core
             .scopes
             .set_var(sym, val, AssignScope::Default, &policy)?;
         return Ok(status);
@@ -146,7 +148,7 @@ fn format_once<W: OsWorld>(
     world: &mut W,
     direct_out_fd: Option<Fd>,
 ) -> Result<bool, VmError> {
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let lc_ctype = ext::effective_locale_var(state, b"LC_CTYPE");
     let mut i = 0;
     while i < fmt.len() {
@@ -259,7 +261,7 @@ fn report_number<W: OsWorld>(
     let Some(msg) = error else {
         return;
     };
-    if state.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect == DialectId::Zsh {
         write_shell_stderr(state, world, &msg);
     } else {
         write_builtin_stderr(state, world, "printf", &msg);
@@ -439,7 +441,7 @@ fn format_arg<W: OsWorld>(
             ext::format_wide_char(raw, spec, utf8, out);
         }
         b's' => {
-            let multibyte = state.options.get(osh_core::OptId::Multibyte);
+            let multibyte = state.core.options.get(osh_core::OptId::Multibyte);
             let utf8 = crate::util::is_utf8_locale(state);
             if spec.long {
                 ext::format_wide_string(raw, spec, multibyte && utf8, out);
@@ -449,7 +451,7 @@ fn format_arg<W: OsWorld>(
         }
         b'b' => {
             let mut expanded = Vec::with_capacity(raw.len());
-            let allow_bare_octal = state.options.dialect != DialectId::Zsh;
+            let allow_bare_octal = state.core.options.dialect != DialectId::Zsh;
             let lc_ctype = ext::effective_locale_var(state, b"LC_CTYPE");
             let (stop, missing_hex) = unescape_bytes_ex(
                 raw,
@@ -459,18 +461,21 @@ fn format_arg<W: OsWorld>(
                 false,
                 lc_ctype.as_ref().map(SmallBytes::as_bytes),
             );
-            if missing_hex && state.options.dialect == DialectId::Bash {
+            if missing_hex && state.core.options.dialect == DialectId::Bash {
                 write_builtin_stderr(state, world, "printf", "missing hex digit for \\x");
                 *status = ExitStatus::FAILURE;
             }
-            let multibyte = state.options.get(osh_core::OptId::Multibyte);
+            let multibyte = state.core.options.get(osh_core::OptId::Multibyte);
             let utf8 = crate::util::is_utf8_locale(state);
             format_string_spec(&expanded, spec, multibyte, utf8, out);
             return Ok(stop);
         }
         b'q' | b'Q' => {
             let utf8 = crate::util::is_utf8_locale(state);
-            if spec.conv == b'Q' && spec.prec_overflow && state.options.dialect != DialectId::Zsh {
+            if spec.conv == b'Q'
+                && spec.prec_overflow
+                && state.core.options.dialect != DialectId::Zsh
+            {
                 write_builtin_stderr(
                     state,
                     world,
@@ -494,7 +499,7 @@ fn format_arg<W: OsWorld>(
             } else {
                 raw
             };
-            let quoted = if state.options.dialect == DialectId::Bash {
+            let quoted = if state.core.options.dialect == DialectId::Bash {
                 let mut quoted = Vec::new();
                 let quoter = state.bash_quoter();
                 if spec.alt {
@@ -528,8 +533,8 @@ fn format_arg<W: OsWorld>(
         b'n' => {
             if is_valid_ident(raw) {
                 let sym = state.intern(raw);
-                let policy = state.options;
-                state.scopes.set_var(
+                let policy = state.core.options;
+                state.core.scopes.set_var(
                     sym,
                     Value::Integer(out.len() as i64),
                     AssignScope::Default,
@@ -543,7 +548,7 @@ fn format_arg<W: OsWorld>(
                     out.clear();
                 }
                 let text = String::from_utf8_lossy(raw);
-                if state.options.dialect == DialectId::Zsh {
+                if state.core.options.dialect == DialectId::Zsh {
                     write_shell_stderr(
                         state,
                         world,
@@ -653,7 +658,7 @@ fn format_arg<W: OsWorld>(
                 b'g' | b'G' => format_general(abs, prec, spec.conv == b'G'),
                 _ => unreachable!(),
             };
-            if state.options.dialect != DialectId::Zsh {
+            if state.core.options.dialect != DialectId::Zsh {
                 ext::localize_decimal_point(state, &mut body);
             }
             let mut full = String::with_capacity(sign.len() + body.len());

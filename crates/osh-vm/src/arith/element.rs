@@ -37,6 +37,7 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let is_assoc = ctx
         .state
+        .core
         .scopes
         .try_get(target)?
         .is_some_and(|s| match &s.value {
@@ -46,7 +47,7 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     if is_assoc {
         return Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?));
     }
-    if ctx.state.options.dialect == DialectId::Zsh
+    if ctx.state.core.options.dialect == DialectId::Zsh
         && let Some((ArithExpr::Comma { lhs, rhs }, _)) = unit.arith(index)
     {
         let first = eval_arith(ctx, unit, *lhs)?.to_int();
@@ -61,8 +62,8 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     var: Symbol,
     loc: &SubscriptLoc,
 ) -> Result<ArithVal, VmError> {
-    let policy = &ctx.state.options;
-    let Some(slot) = ctx.state.scopes.try_get(var)? else {
+    let policy = &ctx.state.core.options;
+    let Some(slot) = ctx.state.core.scopes.try_get(var)? else {
         check_nounset(ctx.state, var, Some(loc))?;
         return Ok(ArithVal::Int(0));
     };
@@ -109,7 +110,7 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
     if !is_valid {
-        let name = ctx.state.interner.resolve_small(var).clone();
+        let name = ctx.state.core.interner.resolve_small(var).clone();
         warn_bad_subscript(ctx.state, ctx.world, name.as_bytes());
     }
     let num = match elem {
@@ -144,16 +145,16 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     mut loc: SubscriptLoc,
     val: ArithVal,
 ) -> Result<ArithVal, VmError> {
-    let existing = ctx.state.scopes.try_get(target)?;
+    let existing = ctx.state.core.scopes.try_get(target)?;
     let coerced = if existing.is_some_and(|s| s.flags.contains(VarFlags::FLOAT)) {
         ArithVal::Float(val.to_float())
     } else {
         val
     };
-    let base = ctx.state.options.array_base();
+    let base = ctx.state.core.options.array_base();
     if matches!(loc, SubscriptLoc::Index(0)) && base == osh_core::ArrayBase::OneBased {
-        if !ctx.state.options.get(OptId::KshZeroSubscript) {
-            let name = ctx.state.interner.resolve_small(target).as_bytes();
+        if !ctx.state.core.options.get(OptId::KshZeroSubscript) {
+            let name = ctx.state.core.interner.resolve_small(target).as_bytes();
             let name = String::from_utf8_lossy(name);
             return Err(VmError::Arith(format!(
                 "{name}: assignment to invalid subscript range"
@@ -162,7 +163,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         loc = SubscriptLoc::Index(1);
     }
     let format = unit.arith_format(id);
-    if ctx.state.options.dialect == DialectId::Zsh
+    if ctx.state.core.options.dialect == DialectId::Zsh
         && let Some(old) = existing.and_then(|s| s.value.as_ref().filter(|v| !v.is_array()))
         && let Some(span) = loc.span()
     {
@@ -174,18 +175,19 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
         let digits = number_text(ctx.state, val, format.and_then(|f| f.output));
         let text = span.replace_in_text(old.as_bytes(), digits.as_bytes(), base, utf8);
-        let policy = &ctx.state.options;
+        let policy = &ctx.state.core.options;
         ctx.state
+            .core
             .scopes
             .set_var(target, Value::Scalar(text), AssignScope::Default, policy)?;
         return Ok(val);
     }
 
-    let is_zsh = ctx.state.options.dialect == DialectId::Zsh;
+    let is_zsh = ctx.state.core.options.dialect == DialectId::Zsh;
     let text = number_text(ctx.state, coerced, format.and_then(|f| f.output));
     let mut grown = Ok(());
-    let allexport = ctx.state.options.allexport();
-    let outcome = ctx.state.scopes.mutate_var_in_place(
+    let allexport = ctx.state.core.options.allexport();
+    let outcome = ctx.state.core.scopes.mutate_var_in_place(
         target,
         AssignScope::Default,
         allexport,
@@ -225,11 +227,12 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     // New variables, scalars promoted to arrays, and element attributes rebuild the value.
     let mut container = ctx
         .state
+        .core
         .scopes
         .try_get(target)?
         .and_then(|s| s.value.clone())
         .unwrap_or_else(|| {
-            if ctx.state.options.dialect == DialectId::Bash {
+            if ctx.state.core.options.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
@@ -247,9 +250,12 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-    ctx.state
-        .scopes
-        .set_var(target, container, AssignScope::Default, &ctx.state.options)?;
+    ctx.state.core.scopes.set_var(
+        target,
+        container,
+        AssignScope::Default,
+        &ctx.state.core.options,
+    )?;
     Ok(coerced)
 }
 
@@ -272,7 +278,7 @@ fn warn_bad_element<W: OsWorld, B: BuiltinDispatcher<W>>(
     index: ArithId,
 ) {
     let source = arith_subscript_source(ctx.state, unit, index);
-    let name = ctx.state.interner.resolve_small(target).as_bytes();
+    let name = ctx.state.core.interner.resolve_small(target).as_bytes();
     let element = [name, b"[", source.as_bytes(), b"]"].concat();
     warn_bad_subscript(ctx.state, ctx.world, &element);
 }
@@ -286,7 +292,7 @@ pub(super) fn read_subscript_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     if is_zsh_inf_or_nan_ident(ctx.state, var) {
         return Err(VmError::Arith("bad base syntax".to_owned()));
     }
-    if let Some(name) = ctx.state.interner.try_resolve(var)
+    if let Some(name) = ctx.state.core.interner.try_resolve(var)
         && let Some(table) = name.strip_prefix(b"$+")
     {
         let table_owned = table.to_vec();

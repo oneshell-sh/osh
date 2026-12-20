@@ -108,7 +108,7 @@ fn mock_tty(stdin: &[u8]) -> MockWorld {
 
 fn set_scalar(state: &mut ShellState, name: &str, value: &str) {
     let sym = state.intern_str(name);
-    let _ = state.scopes.declare_local(
+    let _ = state.core.scopes.declare_local(
         sym,
         Some(Value::Scalar(SmallBytes::from(value))),
         VarFlags::empty(),
@@ -118,6 +118,7 @@ fn set_scalar(state: &mut ShellState, name: &str, value: &str) {
 fn set_int(state: &mut ShellState, name: &str, value: i64) {
     let sym = state.intern_str(name);
     let _ = state
+        .core
         .scopes
         .declare_local(sym, Some(Value::Integer(value)), VarFlags::empty());
 }
@@ -126,13 +127,14 @@ fn set_array(state: &mut ShellState, name: &str, values: &[&str]) {
     let sym = state.intern_str(name);
     let elems = values.iter().map(|s| SmallBytes::from(*s)).collect();
     let _ = state
+        .core
         .scopes
         .declare_local(sym, Some(Value::DenseArray(elems)), VarFlags::empty());
 }
 
 fn get_scalar(state: &ShellState, name: &str) -> Option<SmallBytes> {
-    let sym = state.interner.lookup(name.as_bytes())?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name.as_bytes())?;
+    let slot = state.core.scopes.get(sym)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(b' '))
 }
 
@@ -151,8 +153,8 @@ fn editing_cursor_kill_yank_transpose_and_undo() {
 
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("hello world")));
     assert!(!world.is_raw_mode(Fd::STDIN), "raw mode must be restored");
-    assert_eq!(state.history.len(), 1);
-    assert_eq!(state.history.entries()[0].command, "hello world");
+    assert_eq!(state.session.history.len(), 1);
+    assert_eq!(state.session.history.entries()[0].command, "hello world");
 
     // Test word motions (M-b, M-f), backward-kill-word (^W), transpose (^T), UTF-8, bracketed paste.
     let input2 = b"ab\x14 foo bar\x17\x1b[200~baz\x1b[201~\r";
@@ -165,10 +167,10 @@ fn editing_cursor_kill_yank_transpose_and_undo() {
 #[test]
 fn history_navigation_and_incremental_reverse_search() {
     let mut state = ShellState::new(DialectId::Zsh, true);
-    state.history.push(1, "echo alpha");
-    state.history.push(2, "cargo test --workspace");
-    state.history.push(3, "git status");
-    state.history.push(4, "cargo check");
+    state.session.history.push(1, "echo alpha");
+    state.session.history.push(2, "cargo test --workspace");
+    state.session.history.push(3, "git status");
+    state.session.history.push(4, "cargo check");
 
     let mut editor = ZleEditor::new();
     let mut host = MockHost::default();
@@ -215,7 +217,7 @@ fn history_respects_ignore_space_and_ignore_dups() {
     let mut world = mock_tty(b" secret\r");
     let _ = editor.read_line(&mut state, &mut world, &mut host);
     assert!(
-        state.history.is_empty(),
+        state.session.history.is_empty(),
         "leading space should be skipped with HIST_IGNORE_SPACE"
     );
 
@@ -224,7 +226,7 @@ fn history_respects_ignore_space_and_ignore_dups() {
     world.set_stdin(b"ls\r");
     let _ = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(
-        state.history.len(),
+        state.session.history.len(),
         1,
         "consecutive duplicate should be suppressed with HIST_IGNORE_DUPS"
     );
@@ -284,7 +286,7 @@ fn ctrl_d_exits_on_empty_line_and_deletes_char_when_non_empty() {
     // ^D on empty line still returns Eof even when `delete-char-or-list` is wrapped by a user
     // or completion widget (e.g. `compinit`, `zsh-autosuggestions`, `zsh-syntax-highlighting`).
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("delete-char-or-list", "_wrapped_delete_char_or_list");
     world.set_stdin(b"\x04");
@@ -315,23 +317,23 @@ fn user_widgets_sync_zle_vars_highlight_and_postdisplay_ansi() {
     set_scalar(&mut state, "RPROMPT", "\x1b[36m[main]\x1b[0m");
 
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("zle-line-init", "_on_line_init");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("zle-line-pre-redraw", "_on_pre_redraw");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("zle-line-finish", "_on_line_finish");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("my-accept-suggest", "_accept_suggest");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .keymaps
         .bind(b"main", b"\x18", "my-accept-suggest");
 
@@ -462,9 +464,9 @@ fn tab_completion_inserts_unique_match_and_common_prefix() {
 fn vi_mode_switches_keymaps_edits_and_fires_zle_keymap_select() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state.set_zsh_option("bang_hist", false).unwrap();
-    assert!(state.zle_mut().keymaps.select_main("viins"));
+    assert!(state.ensure_zle_mut().keymaps.select_main("viins"));
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("zle-keymap-select", "_on_keymap_select");
 
@@ -551,8 +553,14 @@ fn widget_cursor_and_highlight_parsing_and_visible_width() {
 
     // Custom widget mutating BUFFER + CURSOR directly
     let mut state = ShellState::new(DialectId::Zsh, true);
-    state.zle_mut().widgets.define_user("jump-mid", "_jump_mid");
-    state.zle_mut().keymaps.bind(b"main", b"\x18", "jump-mid");
+    state
+        .ensure_zle_mut()
+        .widgets
+        .define_user("jump-mid", "_jump_mid");
+    state
+        .ensure_zle_mut()
+        .keymaps
+        .bind(b"main", b"\x18", "jump-mid");
     let mut host = MockHost {
         on_widget: Some(Box::new(|st, _w, fn_name, _args| {
             if fn_name == b"_jump_mid" {
@@ -573,7 +581,7 @@ fn widget_cursor_and_highlight_parsing_and_visible_width() {
 fn utf8_editing_clear_screen_quoted_insert_and_reset_prompt() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .keymaps
         .bind(b"main", b"\x18", "reset-prompt");
     set_scalar(&mut state, "PROMPT", "v1> ");

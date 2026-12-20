@@ -128,7 +128,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     let request = match parse(args, state) {
         Ok(Some(request)) => request,
         Ok(None) => {
-            let line = format!("{}\n", state.options.emulation.name());
+            let line = format!("{}\n", state.core.options.emulation.name());
             write_all_fd(world, Fd::STDOUT, line.as_bytes())?;
             return Ok(ExitStatus::SUCCESS);
         }
@@ -153,15 +153,15 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     };
 
     let saved_options = state.save_options();
-    let saved_patterns = state.disabled_patterns.clone_inner();
+    let saved_patterns = state.core.disabled_patterns.clone_inner();
     switch(&request, state, world);
     let options: Vec<_> = request.options.iter().map(|o| (o.option, o.on)).collect();
     let sticky = StickyEmulation::new(request.mode, request.reset_all, &options);
-    let saved_sticky = state.active_sticky.replace(Box::new(sticky));
-    let res = host.eval_bytes(state, world, state.options.dialect, code);
-    state.active_sticky = saved_sticky;
+    let saved_sticky = state.core.active_sticky.replace(Box::new(sticky));
+    let res = host.eval_bytes(state, world, state.core.options.dialect, code);
+    state.core.active_sticky = saved_sticky;
     state.restore_options(saved_options);
-    state.disabled_patterns.replace_from(&saved_patterns);
+    state.core.disabled_patterns.replace_from(&saved_patterns);
     res
 }
 

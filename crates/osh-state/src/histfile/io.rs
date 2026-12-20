@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 
 use osh_core::{Fd, NulFreeBytes};
-use osh_state::HistoryEntry;
 use osh_sys::{OpenFlags, OsWorld, SysError};
+
+use crate::zsh_ext::{HistoryEntry, HistoryStore};
 
 pub(crate) type FileStamp = (u64, u64, i64, i64);
 
@@ -97,7 +98,7 @@ pub(crate) fn select_entries_for_save(
 pub(crate) fn format_entries(entries: &[&HistoryEntry], extended: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(entries.len().saturating_mul(32));
     for e in entries {
-        osh_state::HistoryStore::format_entry_for_file(e, extended, &mut out);
+        HistoryStore::format_entry_for_file(e, extended, &mut out);
     }
     out
 }

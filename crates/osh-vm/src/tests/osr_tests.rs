@@ -211,14 +211,15 @@ fn scalar(s: &str) -> Option<Value> {
 }
 
 fn get_val(state: &ShellState, name: &str) -> Option<Value> {
-    let sym = state.interner.lookup(name.as_bytes())?;
-    state.scopes.get(sym).and_then(|s| s.value.clone())
+    let sym = state.core.interner.lookup(name.as_bytes())?;
+    state.core.scopes.get(sym).and_then(|s| s.value.clone())
 }
 
 fn set_val(state: &mut ShellState, name: &str, val: Value) -> Symbol {
     let sym = state.intern_str(name);
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(sym, val, AssignScope::Default, &policy)
         .unwrap();
@@ -234,11 +235,11 @@ fn run_diff(
         ShellState::new(DialectId::Zsh, false),
         ShellState::new(DialectId::Zsh, false),
     );
-    s_jit.options.set(
+    s_jit.core.options.set(
         osh_core::OptId::KshArrays,
         base == osh_core::ArrayBase::ZeroBased,
     );
-    s_t1.options.set(
+    s_t1.core.options.set(
         osh_core::OptId::KshArrays,
         base == osh_core::ArrayBase::ZeroBased,
     );
@@ -541,6 +542,7 @@ fn osr_for_in_dense_array_with_assoc_lookup_store_and_array_get() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_ro = state.intern_str("ro_map");
     state
+        .core
         .scopes
         .declare_local(
             sym_ro,
@@ -627,7 +629,7 @@ fn osr_overflow_and_signal_deopt_preserve_slots_and_assoc_writes() {
     }
 
     let mut state2 = ShellState::new(DialectId::Zsh, false);
-    state2.traps.set(
+    state2.core.traps.set(
         TrapTrigger::Signal(Signal::USR1),
         TrapAction::Run {
             source: SmallBytes::from("sig"),

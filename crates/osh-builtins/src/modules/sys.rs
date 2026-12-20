@@ -108,8 +108,8 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
         }
     };
     let sym = state.intern(var_name.as_bytes());
-    let policy = state.options;
-    if let Err(err) = state.scopes.set_var(
+    let policy = state.core.options;
+    if let Err(err) = state.core.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(fd.as_raw().to_string())),
         AssignScope::Default,
@@ -174,7 +174,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
         }
     }
 
-    let policy = state.options;
+    let policy = state.core.options;
     if let Some(secs) = timeout_secs {
         let timeout_ms = (secs * 1000.0).clamp(0.0, f64::from(i32::MAX)) as i32;
         if let Ok(ready) = world.poll_readable(&[in_fd], timeout_ms)
@@ -194,9 +194,12 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
                     && is_valid_ident(cparam.as_bytes())
                 {
                     let sym = state.intern(cparam.as_bytes());
-                    state
-                        .scopes
-                        .set_var(sym, Value::Integer(-1), AssignScope::Default, &policy)?;
+                    state.core.scopes.set_var(
+                        sym,
+                        Value::Integer(-1),
+                        AssignScope::Default,
+                        &policy,
+                    )?;
                 }
                 return Ok(ExitStatus(2));
             }
@@ -209,6 +212,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
     {
         let sym = state.intern(cparam.as_bytes());
         state
+            .core
             .scopes
             .set_var(sym, Value::Integer(n as i64), AssignScope::Default, &policy)?;
     }
@@ -223,7 +227,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
                 && is_valid_ident(param.as_bytes())
             {
                 let sym = state.intern(param.as_bytes());
-                state.scopes.set_var(
+                state.core.scopes.set_var(
                     sym,
                     Value::Scalar(SmallBytes::from(buf)),
                     AssignScope::Default,
@@ -242,7 +246,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(param);
-        state.scopes.set_var(
+        state.core.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from(buf)),
             AssignScope::Default,
@@ -295,8 +299,8 @@ pub(crate) fn builtin_syswrite<W: OsWorld>(
         && is_valid_ident(cparam.as_bytes())
     {
         let sym = state.intern(cparam.as_bytes());
-        let policy = state.options;
-        state.scopes.set_var(
+        let policy = state.core.options;
+        state.core.scopes.set_var(
             sym,
             Value::Integer(written as i64),
             AssignScope::Default,
@@ -450,7 +454,7 @@ fn zsystem_flock<W: OsWorld>(
             );
             return Ok(ExitStatus::FAILURE);
         }
-        let _ = state.private_fds.take_proc_sub_by_fd(fd);
+        let _ = state.core.private_fds.take_proc_sub_by_fd(fd);
         let _ = world.close_fd(fd);
         return Ok(ExitStatus::SUCCESS);
     }
@@ -512,8 +516,8 @@ fn zsystem_flock<W: OsWorld>(
         && is_valid_ident(var_name.as_bytes())
     {
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.options;
-        if let Err(err) = state.scopes.set_var(
+        let policy = state.core.options;
+        if let Err(err) = state.core.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from(lock_fd.as_raw().to_string())),
             AssignScope::Default,
@@ -524,6 +528,7 @@ fn zsystem_flock<W: OsWorld>(
         }
     } else {
         let _ = state
+            .core
             .private_fds
             .register(PrivateFdKind::FlockLock, lock_fd);
     }
@@ -653,8 +658,9 @@ pub(crate) fn builtin_zselect<W: OsWorld>(
             elems.push(SmallBytes::from(r.fd.as_raw().to_string()));
         }
         let sym = state.intern(array_name.as_bytes());
-        let policy = state.options;
+        let policy = state.core.options;
         state
+            .core
             .scopes
             .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;
     }

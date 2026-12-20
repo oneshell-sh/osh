@@ -68,8 +68,8 @@ fn run_osh_bash(script: &str, cwd: Option<&Path>) -> (Vec<u8>, Vec<u8>, i32) {
                 .unwrap_or_else(|| SmallBytes::from("/usr/bin:/bin"));
             let pairs = vec![(SmallBytes::from("PATH"), path_env)];
             let mut state = ShellState::from_env_pairs_with(DialectId::Bash, false, &pairs);
-            state.command_source = osh_state::CommandSource::Argument;
-            state.arg0 = SmallBytes::from("bash");
+            state.core.command_source = osh_state::CommandSource::Argument;
+            state.core.arg0 = SmallBytes::from("bash");
             let mut vm = ShellVm::new_lazy_jit(false);
             vm.set_runtime_parser(|_| osh_parse::bash::RUNTIME_PARSER);
             let mut builtins = BuiltinRegistry::new();
@@ -92,8 +92,9 @@ fn run_osh_bash(script: &str, cwd: Option<&Path>) -> (Vec<u8>, Vec<u8>, i32) {
                     ExitStatus::FAILURE
                 }
             };
-            state.last_status = status;
-            if let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit)
+            state.core.last_status = status;
+            if let Some(TrapAction::Run { source, dialect }) =
+                state.core.traps.remove(TrapTrigger::Exit)
                 && let Err(VmError::Exit(st) | VmError::Control(ControlFlow::Exit(st))) =
                     host.eval_bytes(&mut state, &mut world, dialect, source.as_bytes())
             {

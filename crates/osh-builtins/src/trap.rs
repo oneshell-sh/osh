@@ -16,13 +16,13 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return builtin_bash_trap(args, state, world);
     }
     if args.is_empty() || (args.len() == 1 && args[0].as_bytes() == b"-p") {
         probe_all_startup_signals_ignored(state, world);
         let mut entries: Vec<(TrapTrigger, &TrapAction)> =
-            state.traps.iter().map(|(&t, a)| (t, a)).collect();
+            state.core.traps.iter().map(|(&t, a)| (t, a)).collect();
         entries.sort_unstable_by_key(|(t, _)| *t);
         let mut out = Vec::new();
         for (trigger, action) in entries {
@@ -35,10 +35,10 @@ pub(crate) fn builtin_trap<W: OsWorld>(
                 }
             }
             out.push(b' ');
-            out.extend_from_slice(format_trigger(trigger, state.options.dialect).as_bytes());
+            out.extend_from_slice(format_trigger(trigger, state.core.options.dialect).as_bytes());
             out.push(b'\n');
         }
-        if let Some(ref func_exit) = state.func_exit_trap {
+        if let Some(ref func_exit) = state.core.func_exit_trap {
             match func_exit {
                 osh_state::FuncExitTrap::Cmd { source, .. } => {
                     out.extend_from_slice(b"trap -- ");
@@ -50,9 +50,9 @@ pub(crate) fn builtin_trap<W: OsWorld>(
                 }
             }
         }
-        for &sym in &state.active_trap_fns {
-            if let Some(entry) = state.functions.get(sym)
-                && let Some(name) = state.interner.try_resolve(sym)
+        for &sym in &state.core.active_trap_fns {
+            if let Some(entry) = state.core.functions.get(sym)
+                && let Some(name) = state.core.interner.try_resolve(sym)
             {
                 format_trap_fn_body(name, entry, &mut out);
             }
@@ -62,15 +62,15 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     }
 
     if args.len() == 1 && args[0].as_bytes() == b"-" {
-        let triggers: Vec<TrapTrigger> = state.traps.iter().map(|(&t, _)| t).collect();
+        let triggers: Vec<TrapTrigger> = state.core.traps.iter().map(|(&t, _)| t).collect();
         for trigger in triggers {
             if let TrapTrigger::Signal(sig) = trigger {
                 let _ = world.set_signal_disposition(sig, SigDisp::Default);
             }
         }
-        state.traps.clear();
-        state.func_exit_trap = None;
-        let trap_syms = std::mem::take(&mut state.active_trap_fns);
+        state.core.traps.clear();
+        state.core.func_exit_trap = None;
+        let trap_syms = std::mem::take(&mut state.core.active_trap_fns);
         for sym in trap_syms {
             state.functions_mut().remove(sym);
         }
@@ -85,7 +85,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         (Some(args[0].as_bytes()), &args[1..])
     };
 
-    let posix_traps = state.options.get(osh_core::OptId::PosixTraps);
+    let posix_traps = state.core.options.get(osh_core::OptId::PosixTraps);
     let in_fn = state.in_function();
 
     for sig_arg in sig_args {
@@ -95,9 +95,9 @@ pub(crate) fn builtin_trap<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         };
         if trigger == TrapTrigger::Exit && in_fn && !posix_traps {
-            state.func_exit_trap = action_opt.map(|code| osh_state::FuncExitTrap::Cmd {
+            state.core.func_exit_trap = action_opt.map(|code| osh_state::FuncExitTrap::Cmd {
                 source: SmallBytes::from_slice(code),
-                dialect: state.options.dialect,
+                dialect: state.core.options.dialect,
             });
             continue;
         }
@@ -112,21 +112,21 @@ pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) {
-    if state.interactive
-        || state.options.dialect == DialectId::Zsh
-        || state.traps.is_startup_probed(sig)
+    if state.core.interactive
+        || state.core.options.dialect == DialectId::Zsh
+        || state.core.traps.is_startup_probed(sig)
     {
         return;
     }
     // SIGKILL and SIGSTOP cannot be ignored, and Rust `std` ignores SIGPIPE by itself.
     let ignored =
         !matches!(sig, Signal::KILL | Signal::PIPE | Signal::STOP) && world.is_signal_ignored(sig);
-    state.traps.record_startup_probe(sig, ignored);
+    state.core.traps.record_startup_probe(sig, ignored);
 }
 
 /// Lazily probes signals `1..=31` when listing traps in non-interactive POSIX/Bash shells.
 pub(crate) fn probe_all_startup_signals_ignored<W: OsWorld>(state: &mut ShellState, world: &W) {
-    if state.interactive || state.options.dialect == DialectId::Zsh {
+    if state.core.interactive || state.core.options.dialect == DialectId::Zsh {
         return;
     }
     for s in 1..=31 {
@@ -143,34 +143,37 @@ pub(crate) fn install_trap<W: OsWorld>(
 ) {
     if let TrapTrigger::Signal(sig) = trigger {
         probe_startup_signal_ignored(sig, state, world);
-        if !state.interactive && state.traps.is_startup_ignored(sig) {
+        if !state.core.interactive && state.core.traps.is_startup_ignored(sig) {
             return;
         }
     }
     if let TrapTrigger::Signal(sig) = trigger {
         state.remove_trap_fn(sig);
     } else {
-        let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.options.dialect));
-        if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {
+        let trap_fn_name = format!(
+            "TRAP{}",
+            format_trigger(trigger, state.core.options.dialect)
+        );
+        if let Some(sym) = state.core.interner.lookup(trap_fn_name.as_bytes()) {
             state.functions_mut().remove(sym);
             state.unrecord_trap_fn(sym);
         }
     }
     let disp = match action {
         None => {
-            state.traps.remove(trigger);
+            state.core.traps.remove(trigger);
             SigDisp::Default
         }
         Some(b"") => {
-            state.traps.set(trigger, TrapAction::Ignore);
+            state.core.traps.set(trigger, TrapAction::Ignore);
             SigDisp::Ignore
         }
         Some(code) => {
-            state.traps.set(
+            state.core.traps.set(
                 trigger,
                 TrapAction::Run {
                     source: SmallBytes::from_slice(code),
-                    dialect: state.options.dialect,
+                    dialect: state.core.options.dialect,
                 },
             );
             SigDisp::Catch

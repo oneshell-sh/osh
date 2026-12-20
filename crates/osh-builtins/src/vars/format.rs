@@ -58,8 +58,9 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
     prefix: &str,
     mode: PrintVarMode<'_>,
 ) -> Result<ExitStatus, VmError> {
-    let visible = state.scopes.visible_slots();
+    let visible = state.core.scopes.visible_slots();
     let in_fn = state
+        .core
         .scopes
         .frames
         .iter()
@@ -71,12 +72,14 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
 
     let synth_eval_ctx_arr = VarSlot {
         name: state
+            .core
             .interner
             .lookup(b"zsh_eval_context")
             .unwrap_or(osh_core::Symbol(0)),
-        value: Some(Value::DenseArray(state.eval_context.clone())),
+        value: Some(Value::DenseArray(state.core.eval_context.clone())),
         flags: VarFlags::ARRAY | VarFlags::READONLY | VarFlags::SPECIAL,
         tied_peer: state
+            .core
             .interner
             .lookup(b"ZSH_EVAL_CONTEXT")
             .map(|s| (s, b':')),
@@ -84,7 +87,7 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
     };
     let synth_eval_ctx_scalar = {
         let mut joined = Vec::new();
-        for (idx, tok) in state.eval_context.iter().enumerate() {
+        for (idx, tok) in state.core.eval_context.iter().enumerate() {
             if idx > 0 {
                 joined.push(b':');
             }
@@ -92,12 +95,14 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
         }
         VarSlot {
             name: state
+                .core
                 .interner
                 .lookup(b"ZSH_EVAL_CONTEXT")
                 .unwrap_or(osh_core::Symbol(0)),
             value: Some(Value::Scalar(SmallBytes::from(joined))),
             flags: VarFlags::READONLY | VarFlags::SPECIAL,
             tied_peer: state
+                .core
                 .interner
                 .lookup(b"zsh_eval_context")
                 .map(|s| (s, b':')),
@@ -113,7 +118,7 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             if matches!(want, b"zsh_eval_context" | b"ZSH_EVAL_CONTEXT") {
                 continue;
             }
-            if let Some(sym) = state.interner.lookup(want)
+            if let Some(sym) = state.core.interner.lookup(want)
                 && let Some(Some(slot)) = visible.get(&sym)
             {
                 entries.push((want, slot));
@@ -134,12 +139,14 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             | PrintVarMode::PatternPrintP { .. }
     ) && let Some(pats) = filter_names
     {
-        let popts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+        let popts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
         let has_eval_ctx_arr = state
+            .core
             .interner
             .lookup(b"zsh_eval_context")
             .is_some_and(|sym| visible.contains_key(&sym));
         let has_eval_ctx_scalar = state
+            .core
             .interner
             .lookup(b"ZSH_EVAL_CONTEXT")
             .is_some_and(|sym| visible.contains_key(&sym));
@@ -148,7 +155,7 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             if !slot.flags.contains(required) {
                 continue;
             }
-            if let Some(name) = state.interner.try_resolve(slot.name) {
+            if let Some(name) = state.core.interner.try_resolve(slot.name) {
                 all_slots.push((name, slot));
             }
         }
@@ -181,7 +188,7 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             if slot.flags.contains(VarFlags::HIDE) && mode == PrintVarMode::Normal {
                 continue;
             }
-            let Some(name) = state.interner.try_resolve(slot.name) else {
+            let Some(name) = state.core.interner.try_resolve(slot.name) else {
                 continue;
             };
             if let Some(names) = filter_names
@@ -378,7 +385,7 @@ fn visible_tied_peer(state: &ShellState, name: &[u8], slot: &VarSlot) -> Option<
     let (peer_sym, sep) = slot.tied_peer?;
     if super::tied::is_posix_sh_startup_emulation(state)
         && let Some((expected_peer, true)) = super::tied::special_tied_peer(state, name)
-        && state.interner.try_resolve(peer_sym) == Some(expected_peer)
+        && state.core.interner.try_resolve(peer_sym) == Some(expected_peer)
     {
         return None;
     }
@@ -446,7 +453,7 @@ fn format_var_type_words(
         words.push("tagged".to_owned());
     }
     if let Some((peer_sym, _)) = visible_tied_peer(state, name, slot)
-        && let Some(peer_name) = state.interner.try_resolve(peer_sym)
+        && let Some(peer_name) = state.core.interner.try_resolve(peer_sym)
     {
         words.push("tied".to_owned());
         words.push(String::from_utf8_lossy(peer_name).into_owned());
@@ -489,9 +496,9 @@ fn format_typeset_p_line(
         Some(_) => false,
         None => slot.flags.contains(VarFlags::ASSOC),
     };
-    let active_local = state.scopes.active_local_frame_idx();
+    let active_local = state.core.scopes.active_local_frame_idx();
     let in_current_frame = active_local > 0
-        && state.scopes.frames[active_local]
+        && state.core.scopes.frames[active_local]
             .find_slot(slot.name)
             .is_some();
     let is_local = slot.flags.contains(VarFlags::LOCAL) && in_current_frame;
@@ -567,12 +574,16 @@ fn format_typeset_p_line(
         out.push(b' ');
     }
     if let Some((peer_sym, sep)) = tied_peer
-        && let Some(peer_name) = state.interner.try_resolve(peer_sym)
+        && let Some(peer_name) = state.core.interner.try_resolve(peer_sym)
     {
         let (scalar_n, array_n, array_val) = if is_arr {
             (peer_name, name, slot.value.as_ref())
         } else {
-            let peer_val = state.scopes.get(peer_sym).and_then(|s| s.value.as_ref());
+            let peer_val = state
+                .core
+                .scopes
+                .get(peer_sym)
+                .and_then(|s| s.value.as_ref());
             (name, peer_name, peer_val)
         };
         out.extend_from_slice(scalar_n);

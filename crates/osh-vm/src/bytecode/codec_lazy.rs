@@ -405,7 +405,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
     host: &mut dyn EvalHost<W>,
     group: &CachedLazyFuncGroup,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.no_exec() || has_debug_trap(state) {
+    if state.core.options.no_exec() || has_debug_trap(state) {
         let unit = group
             .archive
             .try_get()
@@ -414,28 +414,30 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
         return vm.exec_chunk(state, world, builtins, host, chunk);
     }
 
-    let in_eval_no_lineno = state
+    let core = &state.core;
+    let in_eval_no_lineno = core
         .eval_context
         .last()
         .is_some_and(|tok| tok.as_bytes() == b"eval")
-        && !state.options.get(osh_core::OptId::EvalLineno);
+        && !core.options.get(osh_core::OptId::EvalLineno);
     let preserve_root_lineno = in_eval_no_lineno
-        || state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
-            state
-                .scopes
-                .get(sym)
-                .is_some_and(|slot| slot.value.is_some())
-        });
+        || core
+            .interner
+            .lookup(b"ZSH_DEBUG_CMD")
+            .is_some_and(|sym| core.scopes.get(sym).is_some_and(|s| s.value.is_some()));
     let in_fn = state.in_function();
 
     for item in &group.items {
         if !preserve_root_lineno && item.source_line != u32::MAX {
-            state.current_lineno = item.source_line;
+            state.core.current_lineno = item.source_line;
         }
-        let dialect = item.sticky_emulation.unwrap_or(state.options.dialect);
-        let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
+        let dialect = item.sticky_emulation.unwrap_or(state.core.options.dialect);
+        let has_source = state.core.current_source_file.is_some() || state.core.current_lineno > 0;
         let (src_file, src_line) = if has_source {
-            (state.current_source_file.clone(), state.current_lineno)
+            (
+                state.core.current_source_file.clone(),
+                state.core.current_lineno,
+            )
         } else {
             (None, 0)
         };
@@ -443,9 +445,9 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
             let (traced, trace_local) = if item.traced {
                 (true, true)
             } else if in_fn
-                && let Some(prev) = state.functions.get(sym)
+                && let Some(prev) = state.core.functions.get(sym)
                 && prev.traced
-                && state.scopes.frames.iter().any(
+                && state.core.scopes.frames.iter().any(
                     |f| matches!(f.kind, ScopeKind::Function { name: active, .. } if active == sym),
                 )
             {
@@ -453,7 +455,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 (false, false)
             };
-            let sticky = state.active_sticky.clone();
+            let sticky = state.core.active_sticky.clone();
             let _ = state.functions_mut().define_lazy(
                 sym,
                 dialect,
@@ -470,7 +472,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    state.last_status = ExitStatus::SUCCESS;
+    state.core.last_status = ExitStatus::SUCCESS;
     Ok(ExitStatus::SUCCESS)
 }
 

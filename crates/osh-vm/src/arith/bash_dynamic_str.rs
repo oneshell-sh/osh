@@ -53,8 +53,8 @@ pub(super) fn preprocess_bash_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
         {
             if is_assoc_var(ctx, ident) {
                 if let Some((key, next_i)) = extract_str_assoc_sub(raw, i + 1, assoc_once) {
-                    let key_idx = ctx.state.scopes.bash_arith_keys.len();
-                    ctx.state.scopes.bash_arith_keys.push(key);
+                    let key_idx = ctx.state.session.bash_arith_keys.len();
+                    ctx.state.session.bash_arith_keys.push(key);
                     out.extend_from_slice(format!("[__oshk_{key_idx}]").as_bytes());
                     i = next_i;
                     continue;
@@ -195,8 +195,8 @@ fn expand_simple_dollar_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
                 (&raw[i + 1..end], end)
             };
             if is_valid_ident(name) {
-                if let Some(sym) = ctx.state.interner.lookup(name)
-                    && let Some(slot) = ctx.state.scopes.get(sym)
+                if let Some(sym) = ctx.state.core.interner.lookup(name)
+                    && let Some(slot) = ctx.state.core.scopes.get(sym)
                     && let Some(val) = &slot.value
                 {
                     out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
@@ -348,7 +348,7 @@ pub(super) fn format_sq_part_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
         osh_hir::bash_text::format_bash_command(
             unit,
             osh_hir::bash_text::CommandPart::Whole(body),
-            &ctx.state.interner,
+            &ctx.state.core.interner,
         )
     };
     match part {
@@ -373,7 +373,7 @@ pub(super) fn format_sq_part_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
             let inner = osh_hir::bash_text::format_bash_command(
                 unit,
                 osh_hir::bash_text::CommandPart::Arith(*id),
-                &ctx.state.interner,
+                &ctx.state.core.interner,
             );
             [b"$".as_slice(), inner.as_slice()].concat()
         }
@@ -410,7 +410,7 @@ fn format_param_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     match &p.target {
         ParamTarget::Named(sym) => {
-            if let Some(name) = ctx.state.interner.try_resolve(*sym) {
+            if let Some(name) = ctx.state.core.interner.try_resolve(*sym) {
                 out.extend_from_slice(name);
             }
         }

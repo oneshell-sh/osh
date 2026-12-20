@@ -33,7 +33,7 @@ fn prepare_in_place_append<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) {
     if !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, kind_label);
-        if ctx.state.options.dialect == DialectId::Zsh
+        if ctx.state.core.options.dialect == DialectId::Zsh
             && let Some(name_bytes) = tied_name
         {
             ensure_special_tied_on_assign(ctx.state, name_bytes);
@@ -63,12 +63,13 @@ fn commit_array_append_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     if uid_name.is_some() && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
     }
-    if demoted && ctx.state.options.dialect == DialectId::Zsh {
+    if demoted && ctx.state.core.options.dialect == DialectId::Zsh {
         clear_numeric_flags(ctx, sym);
     }
     ctx.state
+        .core
         .scopes
-        .set_var(sym, val, scope, &ctx.state.options)
+        .set_var(sym, val, scope, &ctx.state.core.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
     Ok(AssignOutcome::Ok)
@@ -118,20 +119,20 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<AssignOutcome, VmError> {
     let is_assoc =
         rhs_scope == AssignScope::Assoc || (rhs_scope != AssignScope::Array && existing_is_assoc);
-    let strip_nuls = ctx.state.options.nul_in_scalar() == NulPolicy::StripSilent;
+    let strip_nuls = ctx.state.core.options.nul_in_scalar() == NulPolicy::StripSilent;
     let attr = StoreAttr::of_elements(
         StoreAttr::flags_of(ctx.state, sym),
-        ctx.state.options.dialect,
+        ctx.state.core.options.dialect,
     );
 
     if is_assoc {
         let mut delta = Some(eval_assoc_array_delta(ctx, unit, items)?.convert(ctx, attr)?);
         if uid_name.is_none() {
             prepare_in_place_append(ctx, sym, scope, env_prefix, "association", tied_name);
-            let outcome = ctx.state.scopes.mutate_var_in_place(
+            let outcome = ctx.state.core.scopes.mutate_var_in_place(
                 sym,
                 scope,
-                ctx.state.options.allexport(),
+                ctx.state.core.options.allexport(),
                 |val| {
                     let Value::AssocArray(map) = val else {
                         return false;
@@ -147,7 +148,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(AssignOutcome::Ok);
             }
         }
-        let slot = ctx.state.scopes.try_get(sym)?;
+        let slot = ctx.state.core.scopes.try_get(sym)?;
         let mut map = slot
             .and_then(|s| s.value.as_ref())
             .map_or_else(FxHashMap::default, Value::to_assoc);
@@ -167,9 +168,10 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let mut delta = Some(eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?);
-    let use_sparse = ctx.state.options.dialect == osh_core::DialectId::Bash
+    let use_sparse = ctx.state.core.options.dialect == osh_core::DialectId::Bash
         || matches!(
             ctx.state
+                .core
                 .scopes
                 .try_get(sym)?
                 .and_then(|s| s.value.as_ref()),
@@ -179,10 +181,10 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         if uid_name.is_none() {
             prepare_in_place_append(ctx, sym, scope, env_prefix, "array", tied_name);
             let mut sparse_err: Option<String> = None;
-            let outcome = ctx.state.scopes.mutate_var_in_place(
+            let outcome = ctx.state.core.scopes.mutate_var_in_place(
                 sym,
                 scope,
-                ctx.state.options.allexport(),
+                ctx.state.core.options.allexport(),
                 |val| {
                     let Value::SparseArray(map) = val else {
                         return false;
@@ -206,6 +208,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         let (mut map, demoted) = {
             let existing = ctx
                 .state
+                .core
                 .scopes
                 .try_get(sym)?
                 .and_then(|s| s.value.as_ref());
@@ -226,13 +229,13 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         );
     }
 
-    let base = ctx.state.options.array_base();
+    let base = ctx.state.core.options.array_base();
     if uid_name.is_none() {
         prepare_in_place_append(ctx, sym, scope, env_prefix, "array", tied_name);
-        let outcome = ctx.state.scopes.mutate_var_in_place(
+        let outcome = ctx.state.core.scopes.mutate_var_in_place(
             sym,
             scope,
-            ctx.state.options.allexport(),
+            ctx.state.core.options.allexport(),
             |val| {
                 let Value::DenseArray(elems) = val else {
                     return false;
@@ -252,6 +255,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (mut elems, demoted) = {
         let existing = ctx
             .state
+            .core
             .scopes
             .try_get(sym)?
             .and_then(|s| s.value.as_ref());
@@ -289,6 +293,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
     let kind_label = {
         let Some(existing) = ctx
             .state
+            .core
             .scopes
             .try_get(sym)?
             .and_then(|s| s.value.as_ref())
@@ -306,75 +311,81 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     prepare_in_place_append(ctx, sym, scope, env_prefix, kind_label, tied_name);
 
-    let ksh_arrays = ctx.state.options.array_base() == osh_core::ArrayBase::ZeroBased;
-    let strip_nuls = ctx.state.options.nul_in_scalar() == NulPolicy::StripSilent;
-    let is_zsh = ctx.state.options.dialect == DialectId::Zsh;
+    let ksh_arrays = ctx.state.core.options.array_base() == osh_core::ArrayBase::ZeroBased;
+    let strip_nuls = ctx.state.core.options.nul_in_scalar() == NulPolicy::StripSilent;
+    let is_zsh = ctx.state.core.options.dialect == DialectId::Zsh;
     let outcome = ctx
         .state
+        .core
         .scopes
-        .mutate_var_in_place(sym, scope, ctx.state.options.allexport(), |val| match val {
-            Value::DenseArray(a) => {
-                match std::mem::take(rhs) {
-                    Value::DenseArray(b) if strip_nuls => {
-                        a.extend(b.into_iter().map(strip_nul_bytes));
-                    }
-                    Value::DenseArray(b) => a.extend(b),
-                    other => {
-                        let s = other.to_scalar_bytes(b' ');
-                        let s = if strip_nuls { strip_nul_bytes(s) } else { s };
-                        append_scalar_to_dense(a, s, ksh_arrays);
-                    }
-                }
-                true
-            }
-            Value::SparseArray(map) => {
-                let s = std::mem::take(rhs).to_scalar_bytes(b' ');
-                let s = if strip_nuls { strip_nul_bytes(s) } else { s };
-                if let Some(existing) = map.get_mut(&0) {
-                    *existing = attr.append(existing, &s);
-                } else {
-                    map.insert(0, s);
-                }
-                true
-            }
-            Value::Scalar(cur) if matches!(rhs, Value::Scalar(_)) => {
-                let Value::Scalar(add) = std::mem::take(rhs) else {
-                    return false;
-                };
-                let add = if strip_nuls {
-                    strip_nul_bytes(add)
-                } else {
-                    add
-                };
-                if !add.is_empty() {
-                    *cur = attr.append(cur, &add);
-                }
-                true
-            }
-            Value::AssocArray(a) => {
-                match std::mem::take(rhs) {
-                    Value::AssocArray(b) if strip_nuls => {
-                        Arc::make_mut(a).extend(
-                            Arc::unwrap_or_clone(b)
-                                .into_iter()
-                                .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v))),
-                        );
-                    }
-                    Value::AssocArray(b) => Arc::make_mut(a).extend(Arc::unwrap_or_clone(b)),
-                    other => {
-                        let s = other.to_scalar_bytes(b' ');
-                        let s = if strip_nuls { strip_nul_bytes(s) } else { s };
-                        if is_zsh {
-                            *val = Value::Scalar(s);
-                        } else {
-                            append_to_key_zero(Arc::make_mut(a), &s, attr);
+        .mutate_var_in_place(
+            sym,
+            scope,
+            ctx.state.core.options.allexport(),
+            |val| match val {
+                Value::DenseArray(a) => {
+                    match std::mem::take(rhs) {
+                        Value::DenseArray(b) if strip_nuls => {
+                            a.extend(b.into_iter().map(strip_nul_bytes));
+                        }
+                        Value::DenseArray(b) => a.extend(b),
+                        other => {
+                            let s = other.to_scalar_bytes(b' ');
+                            let s = if strip_nuls { strip_nul_bytes(s) } else { s };
+                            append_scalar_to_dense(a, s, ksh_arrays);
                         }
                     }
+                    true
                 }
-                true
-            }
-            _ => false,
-        })
+                Value::SparseArray(map) => {
+                    let s = std::mem::take(rhs).to_scalar_bytes(b' ');
+                    let s = if strip_nuls { strip_nul_bytes(s) } else { s };
+                    if let Some(existing) = map.get_mut(&0) {
+                        *existing = attr.append(existing, &s);
+                    } else {
+                        map.insert(0, s);
+                    }
+                    true
+                }
+                Value::Scalar(cur) if matches!(rhs, Value::Scalar(_)) => {
+                    let Value::Scalar(add) = std::mem::take(rhs) else {
+                        return false;
+                    };
+                    let add = if strip_nuls {
+                        strip_nul_bytes(add)
+                    } else {
+                        add
+                    };
+                    if !add.is_empty() {
+                        *cur = attr.append(cur, &add);
+                    }
+                    true
+                }
+                Value::AssocArray(a) => {
+                    match std::mem::take(rhs) {
+                        Value::AssocArray(b) if strip_nuls => {
+                            Arc::make_mut(a).extend(
+                                Arc::unwrap_or_clone(b)
+                                    .into_iter()
+                                    .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v))),
+                            );
+                        }
+                        Value::AssocArray(b) => Arc::make_mut(a).extend(Arc::unwrap_or_clone(b)),
+                        other => {
+                            let s = other.to_scalar_bytes(b' ');
+                            let s = if strip_nuls { strip_nul_bytes(s) } else { s };
+                            if is_zsh {
+                                *val = Value::Scalar(s);
+                            } else {
+                                append_to_key_zero(Arc::make_mut(a), &s, attr);
+                            }
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+        )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if outcome == InPlaceOutcome::Mutated {
         sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
@@ -392,13 +403,14 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(Value, bool), VmError> {
     let existing = ctx
         .state
+        .core
         .scopes
         .try_get(sym)?
         .and_then(|s| s.value.as_ref());
     let Some(old) = existing else {
         return Ok((rhs, false));
     };
-    let ksh_arrays = ctx.state.options.array_base() == osh_core::ArrayBase::ZeroBased;
+    let ksh_arrays = ctx.state.core.options.array_base() == osh_core::ArrayBase::ZeroBased;
     match (old, rhs) {
         (Value::DenseArray(a), Value::DenseArray(b)) => {
             let mut out = a.clone();
@@ -424,7 +436,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
             out.extend(Arc::unwrap_or_clone(b));
             Ok((Value::AssocArray(Arc::new(out)), false))
         }
-        (Value::AssocArray(a), other) if ctx.state.options.dialect != DialectId::Zsh => {
+        (Value::AssocArray(a), other) if ctx.state.core.options.dialect != DialectId::Zsh => {
             let mut out = (**a).clone();
             let mut first = other.to_scalar_bytes(b' ');
             if let Some(old) = out.remove(b"0".as_slice()) {

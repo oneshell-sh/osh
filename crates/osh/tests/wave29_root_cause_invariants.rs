@@ -248,8 +248,11 @@ fn w29_rc3_save_fd_propagates_get_cloexec_error_without_leak_or_flag_loss() {
 
     assert!(frame.is_empty());
     assert_eq!(world.open_fd_count(), before, "backup FD leaked on error");
-    assert!(!state.private_fds.is_reserved(fd3), "reservation leaked");
-    assert!(state.private_fds.is_empty(), "private handle leaked");
+    assert!(
+        !state.core.private_fds.is_reserved(fd3),
+        "reservation leaked"
+    );
+    assert!(state.core.private_fds.is_empty(), "private handle leaked");
     assert_eq!(world.is_fd_cloexec(fd3), Some(true));
 }
 

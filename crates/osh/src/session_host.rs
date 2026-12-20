@@ -19,7 +19,6 @@ use crate::bc_cache::{
 };
 use crate::dialect_dispatch::AnyFrontend;
 use crate::eval_cache::{SmallEvalCache, resume_after_discard};
-use crate::histfile::HistFileTracker;
 use crate::histfile_trace::{HistObserverSlot, ObserverSlot};
 pub(crate) use osh_parse::diag::ParseOrigin;
 use osh_parse::diag::{
@@ -30,17 +29,18 @@ use osh_parse::diag::{
 #[inline]
 pub(crate) fn diag_context(state: &ShellState) -> DiagContext<'_> {
     DiagContext {
-        dialect: state.options.dialect,
-        arg0: state.arg0.as_bytes(),
+        dialect: state.core.options.dialect,
+        arg0: state.core.arg0.as_bytes(),
         sh_diag_label: state.sh_diag_label(),
-        interactive: state.interactive,
-        text_line_base: state.text_line_base,
-        eval_lineno: state.options.get(osh_core::OptId::EvalLineno),
+        interactive: state.core.interactive,
+        text_line_base: state.core.text_line_base,
+        eval_lineno: state.core.options.get(osh_core::OptId::EvalLineno),
         in_eval_frame: state
+            .core
             .eval_context
             .last()
             .is_some_and(|t| t.as_bytes() == b"eval"),
-        script_is_eval: state.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"),
+        script_is_eval: state.core.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"),
     }
 }
 use crate::stdin_loop::confirm_rm_star_if_needed;
@@ -60,7 +60,6 @@ pub(crate) struct SessionHost {
     pub(crate) shared_jit: SharedJitRuntime,
     pub(crate) shared_chunk_cache: SharedChunkCache,
     pub(crate) vm_pool: Vec<ShellVm>,
-    pub(crate) hist_tracker: HistFileTracker,
     pub(crate) hist_observer: HistObserverSlot,
     pub(crate) fg_job_observer: ObserverSlot<osh_vm::FgJobObserver>,
     pub(crate) osr_observer: ObserverSlot<osh_vm::OsrObserver>,
@@ -134,10 +133,10 @@ impl SessionHost {
 
     #[inline]
     pub(crate) fn current_alias_content_fp(&mut self, state: &ShellState) -> u64 {
-        if state.aliases.is_empty() {
+        if state.core.aliases.is_empty() {
             0
         } else {
-            self.aliases.sync(&state.aliases, &state.interner);
+            self.aliases.sync(&state.core.aliases, &state.core.interner);
             self.aliases.content_fingerprint()
         }
     }
@@ -186,11 +185,11 @@ impl SessionHost {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let mut cursor = SourceCursor::new(source_id, source);
-        let mut last_status = state.last_status;
+        let mut last_status = state.core.last_status;
         let allow_tail = vm.tail_exit_eligible;
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
-        if !state.options.no_exec()
+        if !state.core.options.no_exec()
             && let Some(fctx) = file_ctx
             && fctx.meta.is_file
         {
@@ -201,7 +200,7 @@ impl SessionHost {
                 fctx.meta,
                 source,
                 source_id,
-                Arc::make_mut(&mut state.interner),
+                Arc::make_mut(&mut state.core.interner),
             )
             .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
             let cached_entries = if zwc_hit.is_some() {
@@ -212,7 +211,7 @@ impl SessionHost {
                     init_opts.interactive_comments = true;
                 }
                 let init_alias_fp = self.current_alias_content_fp(state);
-                let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+                let init_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
                 let (hit, miss) = self.load_file_bc_cache(
                     CacheMode::FileIncremental,
                     fctx.path,
@@ -238,8 +237,8 @@ impl SessionHost {
                         cur_opts.interactive_comments = true;
                     }
                     let cur_alias_fp = self.current_alias_content_fp(state);
-                    let cur_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
-                    let bash_hist_active = state.options.dialect == DialectId::Bash
+                    let cur_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
+                    let bash_hist_active = state.core.options.dialect == DialectId::Bash
                         && (state.get_bash_option("history") == Some(true)
                             || state.get_bash_option("histexpand") == Some(true));
                     if !bash_hist_active && entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp)
@@ -248,7 +247,7 @@ impl SessionHost {
                             Some((entry.end_byte(), entry.syntax_opts().interactive_comments));
                         let result = exec_cached_entry(vm, state, world, builtins, self, entry);
                         last_status = resume_after_discard(state, result)?;
-                        state.last_status = last_status;
+                        state.core.last_status = last_status;
                     } else {
                         fallback_pos = Some(entry.start_byte() as usize);
                         break;
@@ -279,7 +278,7 @@ impl SessionHost {
         {
             let res = vm.exec_chunk(state, world, builtins, self, Arc::clone(&chunks[0]));
             let st = resume_after_discard(state, res)?;
-            state.last_status = st;
+            state.core.last_status = st;
             vm.tail_exit_eligible = allow_tail;
             return Ok(st);
         }
@@ -296,7 +295,7 @@ impl SessionHost {
             );
             if !self.suppress_bash_hist_loop
                 && self.eval_depth == 0
-                && !state.interactive
+                && !state.core.interactive
                 && origin != ParseOrigin::CommandString
             {
                 let ws_adv = crate::bash_script_hist::skip_bash_ws_and_comments(
@@ -315,7 +314,7 @@ impl SessionHost {
                     .filter(|&&b| b == b'\n')
                     .count() as u32)
                     + 1
-                    + state.text_line_base;
+                    + state.core.text_line_base;
                 match crate::bash_script_hist::maybe_expand_bash_next_line(
                     cursor.remaining(),
                     line_num,
@@ -330,7 +329,7 @@ impl SessionHost {
                     crate::bash_script_hist::BashHistExpStep::Error(adv) => {
                         cursor.set_pos(cursor.pos() + adv);
                         last_status = ExitStatus::FAILURE;
-                        state.last_status = last_status;
+                        state.core.last_status = last_status;
                         continue;
                     }
                     crate::bash_script_hist::BashHistExpStep::Expanded(exp_bytes, adv) => {
@@ -350,7 +349,7 @@ impl SessionHost {
                             )
                         }?;
                         last_status = st;
-                        state.last_status = st;
+                        state.core.last_status = st;
                         continue;
                     }
                 }
@@ -362,17 +361,17 @@ impl SessionHost {
             }
             let frontend = self.frontend;
             let (parsed, cur_alias_fp) =
-                if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
+                if state.core.aliases.is_empty() && state.core.disabled_reswords.is_empty() {
                     let view = SyntaxView::with_options(&syntax_opts);
-                    let interner = Arc::make_mut(&mut state.interner);
+                    let interner = Arc::make_mut(&mut state.core.interner);
                     (frontend.parse_next_unit(&mut cursor, &view, interner), 0)
                 } else {
-                    self.aliases.sync(&state.aliases, &state.interner);
+                    self.aliases.sync(&state.core.aliases, &state.core.interner);
                     let alias_fp = self.aliases.content_fingerprint();
                     self.aliases
-                        .sync_disabled_reswords(&state.disabled_reswords);
+                        .sync_disabled_reswords(&state.core.disabled_reswords);
                     let view = SyntaxView::new(&syntax_opts, &self.aliases);
-                    let interner = Arc::make_mut(&mut state.interner);
+                    let interner = Arc::make_mut(&mut state.core.interner);
                     (
                         frontend.parse_next_unit(&mut cursor, &view, interner),
                         alias_fp,
@@ -380,13 +379,13 @@ impl SessionHost {
                 };
 
             if let Some((pos, count)) = cursor.take_comsub_unterminated_heredoc()
-                && state.options.dialect != DialectId::Zsh
+                && state.core.options.dialect != DialectId::Zsh
             {
                 let msg = format_comsub_heredoc_warning(diag_context(state), source, pos, count);
                 write_stderr_all(world, &msg);
             }
             if let Some(open) = cursor.take_open_heredoc()
-                && state.options.dialect != DialectId::Zsh
+                && state.core.options.dialect != DialectId::Zsh
             {
                 saw_open_heredoc = true;
                 let msg = format_open_heredoc_warning(diag_context(state), source, &open);
@@ -395,17 +394,17 @@ impl SessionHost {
             let unit = match parsed {
                 Ok(Some(mut u)) => {
                     if u.source_line_base > 0 {
-                        u.source_line_base += state.text_line_base;
+                        u.source_line_base += state.core.text_line_base;
                     }
                     u
                 }
                 Ok(None) => break,
-                Err(diag) if state.options.dialect != DialectId::Zsh => {
+                Err(diag) if state.core.options.dialect != DialectId::Zsh => {
                     let msg = format_sh_syntax_error(diag_context(state), source, &diag, origin);
                     write_stderr_all(world, &msg);
                     if diag.discards_line {
                         last_status = ExitStatus::FAILURE;
-                        state.last_status = last_status;
+                        state.core.last_status = last_status;
                         continue;
                     }
                     self.stdin_rejected |= origin == ParseOrigin::Stdin;
@@ -423,18 +422,18 @@ impl SessionHost {
 
             if !confirm_rm_star_if_needed(state, world, &unit) {
                 last_status = ExitStatus::FAILURE;
-                state.last_status = last_status;
+                state.core.last_status = last_status;
                 continue;
             }
             if !self.suppress_bash_hist_loop
                 && self.eval_depth == 0
-                && !state.interactive
+                && !state.core.interactive
                 && origin != ParseOrigin::CommandString
             {
                 let end_pos = cursor.pos().min(source.len());
                 let raw_slice = &source[(start_byte as usize).min(end_pos)..end_pos];
                 if raw_slice.contains(&b'\n')
-                    && state.options.dialect == DialectId::Bash
+                    && state.core.options.dialect == DialectId::Bash
                     && state.get_bash_option("histexpand") == Some(true)
                 {
                     let start_ln = (source[..(start_byte as usize).min(source.len())]
@@ -442,7 +441,7 @@ impl SessionHost {
                         .filter(|&&b| b == b'\n')
                         .count() as u32)
                         + 1
-                        + state.text_line_base;
+                        + state.core.text_line_base;
                     match crate::bash_script_hist::expand_bash_multiline_unit(
                         raw_slice, start_ln, state, world,
                     ) {
@@ -465,23 +464,23 @@ impl SessionHost {
                                     )
                                 }?;
                                 last_status = st;
-                                state.last_status = st;
+                                state.core.last_status = st;
                             }
                             continue;
                         }
                         Ok(None) => {}
                         Err(()) => {
                             last_status = ExitStatus::FAILURE;
-                            state.last_status = last_status;
+                            state.core.last_status = last_status;
                             continue;
                         }
                     }
                 }
                 crate::bash_script_hist::record_bash_unit_source(raw_slice, state, world);
             }
-            if state.options.no_exec() {
+            if state.core.options.no_exec() {
                 osh_vm::report_no_exec_bad_subst(&unit, state, world);
-                last_status = state.last_status;
+                last_status = state.core.last_status;
                 if cache_miss.is_some() {
                     cache_miss = None;
                     recorded.clear();
@@ -500,7 +499,7 @@ impl SessionHost {
                     end_byte,
                     syntax_opts,
                     alias_fingerprint: cur_alias_fp,
-                    disabled_reswords_fp: disabled_reswords_fp(&state.disabled_reswords),
+                    disabled_reswords_fp: disabled_reswords_fp(&state.core.disabled_reswords),
                     chunk: Arc::clone(&chunk),
                 });
             }
@@ -509,7 +508,7 @@ impl SessionHost {
                 allow_tail && cursor.remaining().iter().all(u8::is_ascii_whitespace);
             let result = vm.exec_chunk(state, world, builtins, self, chunk);
             last_status = resume_after_discard(state, result)?;
-            state.last_status = last_status;
+            state.core.last_status = last_status;
         }
         vm.tail_exit_eligible = allow_tail;
         if let Some(key) = small_eval_key
@@ -523,7 +522,7 @@ impl SessionHost {
 
         if let Some((key, stamp)) = cache_miss {
             self.bc_cache
-                .store_recorded(&key, stamp, &recorded, &state.interner);
+                .store_recorded(&key, stamp, &recorded, &state.core.interner);
         }
         Ok(last_status)
     }

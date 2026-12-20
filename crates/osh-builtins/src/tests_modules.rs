@@ -25,8 +25,8 @@ fn run(
 }
 
 fn get_var(state: &ShellState, name: &str) -> Option<Value> {
-    let sym = state.interner.lookup(name.as_bytes())?;
-    state.scopes.get(sym)?.value.clone()
+    let sym = state.core.interner.lookup(name.as_bytes())?;
+    state.core.scopes.get(sym)?.value.clone()
 }
 
 #[test]
@@ -157,8 +157,8 @@ fn fc_history_functions_getopts_disable_and_job_builtins() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
 
-    state.history.push(1_700_000_000, "echo first");
-    state.history.push(1_700_000_010, "echo second");
+    state.session.history.push(1_700_000_000, "echo first");
+    state.session.history.push(1_700_000_010, "echo second");
     assert_eq!(
         run(
             &mut reg,
@@ -213,12 +213,12 @@ fn fc_history_functions_getopts_disable_and_job_builtins() {
         run(&mut reg, b"disable", &["echo"], &mut state, &mut world),
         ExitStatus::SUCCESS
     );
-    assert!(state.disabled_builtins.contains(b"echo".as_slice()));
+    assert!(state.core.disabled_builtins.contains(b"echo".as_slice()));
     assert_eq!(
         run(&mut reg, b"enable", &["echo"], &mut state, &mut world),
         ExitStatus::SUCCESS
     );
-    assert!(!state.disabled_builtins.contains(b"echo".as_slice()));
+    assert!(!state.core.disabled_builtins.contains(b"echo".as_slice()));
 
     let mut parsed = Vec::new();
     while run(
@@ -266,21 +266,26 @@ fn fc_history_functions_getopts_disable_and_job_builtins() {
     );
 
     let jid = state
+        .session
         .jobs
         .insert(Pgid(55), vec![Pid(55)], SmallBytes::from("sleep 1"), true);
     state
+        .session
         .jobs
         .update_state(jid, JobState::Stopped(Signal::TSTP));
     assert_eq!(
         run(&mut reg, b"bg", &["%1"], &mut state, &mut world),
         ExitStatus::SUCCESS
     );
-    assert_eq!(state.jobs.get(jid).unwrap().state, JobState::Running);
+    assert_eq!(
+        state.session.jobs.get(jid).unwrap().state,
+        JobState::Running
+    );
     assert_eq!(
         run(&mut reg, b"disown", &["%1"], &mut state, &mut world),
         ExitStatus::SUCCESS
     );
-    assert!(state.jobs.is_empty());
+    assert!(state.session.jobs.is_empty());
 
     let mut w_misc = MockWorld::new();
     assert_eq!(

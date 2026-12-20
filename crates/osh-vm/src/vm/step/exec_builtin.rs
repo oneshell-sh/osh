@@ -34,8 +34,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if cmd.args.is_empty()
         && cmd.assigns.is_empty()
         && !cmd.redirs.is_empty()
-        && ctx.state.options.dialect == DialectId::Zsh
-        && !ctx.state.options.sh_nullcmd()
+        && ctx.state.core.options.dialect == DialectId::Zsh
+        && !ctx.state.core.options.sh_nullcmd()
     {
         return super::nullcmd::try_exec_nullcmd(ctx, unit, &cmd.redirs);
     }
@@ -54,7 +54,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .args
             .first()
             .is_some_and(|&w| unit.arg_is(w, b"command"))
-        && !ctx.state.disabled_builtins.contains(b"command".as_slice())
+        && !ctx
+            .state
+            .core
+            .disabled_builtins
+            .contains(b"command".as_slice())
         && cmd.args[1..].iter().any(|&w| unit.arg_is(w, b"exec"));
     if !is_exec && !is_builtin_exec && !is_command_exec {
         return Ok(None);
@@ -127,11 +131,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     };
 
-    if ctx.state.options.dialect != DialectId::Zsh {
+    if ctx.state.core.options.dialect != DialectId::Zsh {
         crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
     }
 
-    let is_bash = ctx.state.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
     let (mut clear_env, mut login_dash, mut argv0_override) = (false, false, None);
     let mut idx = exec_pos + 1;
     while let Some(arg) = argv.get(idx).map(SmallBytes::as_bytes) {
@@ -184,7 +188,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 osh_core::Fd::STDERR,
                 b"exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]\n",
             );
-            ctx.state.last_status = ExitStatus::MISUSE;
+            ctx.state.core.last_status = ExitStatus::MISUSE;
             return Ok(Some(ExitStatus::MISUSE));
         }
         if bad_opt.is_some() {
@@ -209,10 +213,10 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 partial,
             )?;
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
-            ctx.state.last_status = ExitStatus::FAILURE;
-            if ctx.state.options.posix_builtins()
-                && !ctx.state.interactive
-                && !ctx.state.options.get(osh_core::OptId::ContinueOnError)
+            ctx.state.core.last_status = ExitStatus::FAILURE;
+            if ctx.state.core.options.posix_builtins()
+                && !ctx.state.core.interactive
+                && !ctx.state.core.options.get(osh_core::OptId::ContinueOnError)
             {
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
@@ -223,14 +227,15 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
-            let assign_res = if ctx.state.options.get(osh_core::OptId::PosixBuiltins) {
+            let assign_res = if ctx.state.core.options.get(osh_core::OptId::PosixBuiltins) {
                 apply_assignments(ctx, unit, &cmd.assigns, false)
             } else {
                 ctx.state
+                    .core
                     .scopes
                     .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
                 let r = apply_assignments(ctx, unit, &cmd.assigns, true);
-                let _ = ctx.state.scopes.pop_frame();
+                let _ = ctx.state.core.scopes.pop_frame();
                 r
             };
             if let Err(err) = assign_res {
@@ -244,12 +249,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm
             .detach_permanent_proc_subs(ctx.state, ctx.world, psubs);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
-        ctx.state.last_status = ExitStatus::SUCCESS;
+        ctx.state.core.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
     saved.extend_proc_subs(psubs);
 
-    if ctx.state.options.get(osh_core::OptId::Restricted) {
+    if ctx.state.core.options.get(osh_core::OptId::Restricted) {
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let msg = if is_bash {
@@ -258,20 +263,21 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             format!("{}: restricted", rest[0].as_str().unwrap_or(""))
         };
         write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
-        ctx.state.last_status = ExitStatus::FAILURE;
+        ctx.state.core.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
 
     let is_zsh_fn = !clear_env
         && !login_dash
         && argv0_override.is_none()
-        && ctx.state.options.dialect == DialectId::Zsh
-        && !ctx.state.options.get(osh_core::OptId::PosixBuiltins)
+        && ctx.state.core.options.dialect == DialectId::Zsh
+        && !ctx.state.core.options.get(osh_core::OptId::PosixBuiltins)
         && ctx
             .state
+            .core
             .interner
             .lookup(rest[0].as_bytes())
-            .is_some_and(|s| ctx.state.functions.contains(s));
+            .is_some_and(|s| ctx.state.core.functions.contains(s));
     if is_zsh_fn {
         crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, rest);
         let eval_res = ctx
@@ -280,7 +286,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let st = eval_res?;
-        ctx.state.last_status = st;
+        ctx.state.core.last_status = st;
         return Err(VmError::Exit(st));
     }
 
@@ -288,11 +294,16 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Vec::new()
     } else if !cmd.assigns.is_empty() {
         ctx.state
+            .core
             .scopes
             .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
         let assign_res = apply_assignments(ctx, unit, &cmd.assigns, true);
-        let pairs = ctx.state.scopes.export_env_pairs(&ctx.state.interner);
-        let _ = ctx.state.scopes.pop_frame();
+        let pairs = ctx
+            .state
+            .core
+            .scopes
+            .export_env_pairs(&ctx.state.core.interner);
+        let _ = ctx.state.core.scopes.pop_frame();
         if let Err(err) = assign_res {
             let _ = saved.restore(ctx.state, ctx.world);
             ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
@@ -300,14 +311,17 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         pairs
     } else {
-        ctx.state.scopes.export_env_pairs(&ctx.state.interner)
+        ctx.state
+            .core
+            .scopes
+            .export_env_pairs(&ctx.state.core.interner)
     };
-    let dec_shlvl = !clear_env && (ctx.state.subshell_depth == 0 || ctx.vm.in_tail_exec);
+    let dec_shlvl = !clear_env && (ctx.state.core.subshell_depth == 0 || ctx.vm.in_tail_exec);
     let argv0_env = crate::vm::unwind::adjust_owned_child_env(ctx.state, &mut envp, dec_shlvl);
 
     let command = rest[0].as_bytes();
-    let execfail =
-        is_bash && (ctx.state.get_bash_shopt("execfail").unwrap_or(false) || ctx.state.interactive);
+    let execfail = is_bash
+        && (ctx.state.get_bash_shopt("execfail").unwrap_or(false) || ctx.state.core.interactive);
     let program = if command.contains(&b'/') {
         NulFreeBytes::new(command).ok()
     } else if use_std_path {
@@ -324,9 +338,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(program) = program else {
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
-        let error = LaunchError::unresolved(ctx.state.options.dialect, command);
+        let error = LaunchError::unresolved(ctx.state.core.options.dialect, command);
         let status = error.report(ctx.state, ctx.world, command, Some("exec"));
-        ctx.state.last_status = status;
+        ctx.state.core.last_status = status;
         return if execfail {
             Ok(Some(status))
         } else {
@@ -374,7 +388,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(pid) => wait_for_exit_status(ctx.world, pid),
         Err(error) => {
             exec_spawn_failed = true;
-            let le = LaunchError::new(ctx.state.options.dialect, ctx.world, &spec.program, error);
+            let le = LaunchError::new(
+                ctx.state.core.options.dialect,
+                ctx.world,
+                &spec.program,
+                error,
+            );
             let builtin = if is_bash && command.contains(&b'/') {
                 None
             } else {
@@ -385,7 +404,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let _ = saved.restore(ctx.state, ctx.world);
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
-    ctx.state.last_status = status;
+    ctx.state.core.last_status = status;
     if exec_spawn_failed && execfail {
         Ok(Some(status))
     } else {

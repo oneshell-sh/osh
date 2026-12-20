@@ -29,6 +29,7 @@ fn mock_tty_world(stdin: &[u8]) -> MockWorld {
 
 fn history_commands<W: OsWorld>(sess: &ShellSession<W>) -> Vec<String> {
     sess.state
+        .session
         .history
         .entries()
         .iter()
@@ -165,7 +166,7 @@ fn startup_loads_plain_and_extended_histfile_and_honors_histsize() {
         ExitStatus::SUCCESS
     );
     assert_eq!(ext_sess.run_interactive_zle(), ExitStatus::SUCCESS);
-    let entries = ext_sess.state.history.entries();
+    let entries = ext_sess.state.session.history.entries();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].timestamp, 1_700_000_100);
     assert_eq!(entries[0].command.as_bytes(), b"git status");
@@ -290,7 +291,7 @@ fn multiline_command_round_trips_with_backslash_continuation() {
         ExitStatus::SUCCESS
     );
     assert_eq!(s2.run_interactive_zle(), ExitStatus::SUCCESS);
-    let entries = s2.state.history.entries();
+    let entries = s2.state.session.history.entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].timestamp, 1_720_000_007);
     assert_eq!(

@@ -27,7 +27,7 @@ const MAX_SH_VALUE_DEPTH: u8 = 62;
 
 /// Words the syntax error `msg` of the parser.
 pub(super) fn syntax_error(state: &ShellState, msg: &str) -> VmError {
-    VmError::Arith(if state.options.dialect == DialectId::Zsh {
+    VmError::Arith(if state.core.options.dialect == DialectId::Zsh {
         format_arith_error(msg)
     } else {
         msg.to_owned()
@@ -90,7 +90,7 @@ pub(crate) fn signed_int_constant(text: &[u8]) -> Option<i64> {
 
 /// Reads the integer a variable holds, if its text is a plain number in the active dialect.
 pub(crate) fn stored_int(state: &ShellState, text: &[u8]) -> Option<i64> {
-    if state.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect == DialectId::Zsh {
         match parse_zsh_number(text)? {
             ArithVal::Int(n) => Some(n),
             _ => None,
@@ -116,7 +116,7 @@ impl ShellVm {
     ) -> Result<ArithVal, VmError> {
         let mut ctx = ExecCtx::new(state, world, builtins, host, self);
         let val = eval_arith_str_strict(&mut ctx, text, 0)?;
-        ctx.state.last_arith_val = val.as_last_result();
+        ctx.state.core.last_arith_val = val.as_last_result();
         Ok(val)
     }
 }
@@ -173,17 +173,17 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     if raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(ArithVal::Int(0));
     }
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     if dialect == DialectId::Bash && raw.contains(&b'[') {
-        let key_base = ctx.state.scopes.bash_arith_keys.len();
+        let key_base = ctx.state.session.bash_arith_keys.len();
         let prep_res = crate::arith::bash_dynamic::preprocess_bash_arith_str(ctx, raw);
         let res = match prep_res {
             Ok(eff) => eval_arith_str_strict_preprocessed(ctx, &eff, depth),
             Err(err) => Err(err),
         };
         let res = match res {
-            Err(VmError::Arith(mut msg)) if ctx.state.scopes.bash_arith_keys.len() > key_base => {
-                for (offset, key) in ctx.state.scopes.bash_arith_keys[key_base..]
+            Err(VmError::Arith(mut msg)) if ctx.state.session.bash_arith_keys.len() > key_base => {
+                for (offset, key) in ctx.state.session.bash_arith_keys[key_base..]
                     .iter()
                     .enumerate()
                 {
@@ -196,7 +196,7 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             other => other,
         };
-        ctx.state.scopes.bash_arith_keys.truncate(key_base);
+        ctx.state.session.bash_arith_keys.truncate(key_base);
         return res;
     }
     eval_arith_str_strict_preprocessed(ctx, raw, depth)
@@ -210,7 +210,7 @@ pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatche
     if eff_raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(ArithVal::Int(0));
     }
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     if dialect == DialectId::Zsh
         && (depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH)
     {
@@ -223,10 +223,11 @@ pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatche
         )));
     };
     let opts = ctx.state.syntax_view();
-    let (unit, aid) = match (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, eff_raw) {
-        Ok(parsed) => parsed,
-        Err(msg) => return Err(syntax_error(ctx.state, &msg)),
-    };
+    let (unit, aid) =
+        match (parser.arith)(Arc::make_mut(&mut ctx.state.core.interner), &opts, eff_raw) {
+            Ok(parsed) => parsed,
+            Err(msg) => return Err(syntax_error(ctx.state, &msg)),
+        };
     ctx.vm.arith_str_depth += 1;
     let res = eval_arith(ctx, &unit, aid);
     ctx.vm.arith_str_depth -= 1;
@@ -243,12 +244,13 @@ pub(super) fn eval_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
     if depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH {
         return Ok(Some(ArithVal::Int(0)));
     }
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Ok(None);
     };
     let opts = ctx.state.syntax_view();
-    let Ok((unit, aid)) = (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, raw) else {
+    let Ok((unit, aid)) = (parser.arith)(Arc::make_mut(&mut ctx.state.core.interner), &opts, raw)
+    else {
         return Ok(None);
     };
     ctx.vm.arith_str_depth += 1;
@@ -259,10 +261,10 @@ pub(super) fn eval_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
 
 /// Returns `true` if `module` is loaded and math function `func` is enabled via module features.
 pub(super) fn is_module_math_func_enabled(state: &ShellState, module: &[u8], func: &[u8]) -> bool {
-    if !state.modules.is_loaded(module) {
+    if !state.session.modules.is_loaded(module) {
         return false;
     }
-    match state.modules.features.enabled_features(module) {
+    match state.session.modules.features.enabled_features(module) {
         Some(list) => list.iter().any(|f| {
             f.kind == ModuleFeatureKind::MathFunc
                 && (f.name.as_bytes() == func
@@ -323,8 +325,8 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ArithVal, VmError> {
     let trimmed = raw_arg.trim_ascii();
     if trimmed.is_empty() {
-        let (next, val) = step_rand48(ctx.state.rand48_seed);
-        ctx.state.rand48_seed = next;
+        let (next, val) = step_rand48(ctx.state.core.rng.rand48_seed);
+        ctx.state.core.rng.rand48_seed = next;
         return Ok(ArithVal::Float(val));
     }
     if !is_valid_ident(trimmed) {
@@ -336,6 +338,7 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sym = ctx.state.intern(trimmed);
     let initial_seed = ctx
         .state
+        .core
         .scopes
         .try_get(sym)?
         .and_then(|slot| slot.value.as_ref())
@@ -346,15 +349,15 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
     let seed = match initial_seed {
         Some(s) => s,
         None => {
-            let (fresh, _) = step_rand48(ctx.state.rand48_seed);
-            ctx.state.rand48_seed = fresh;
+            let (fresh, _) = step_rand48(ctx.state.core.rng.rand48_seed);
+            ctx.state.core.rng.rand48_seed = fresh;
             fresh
         }
     };
     let (next, val) = step_rand48(seed);
     let encoded = encode_rand48_seed(next);
-    let policy = ctx.state.options;
-    ctx.state.scopes.set_var(
+    let policy = ctx.state.core.options;
+    ctx.state.core.scopes.set_var(
         sym,
         Value::Scalar(encoded),
         osh_hir::AssignScope::Default,

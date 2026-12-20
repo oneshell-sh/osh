@@ -500,13 +500,13 @@ fn show_help_list<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<(), V
     );
     let half = TOPICS.len().div_ceil(2);
     for (i, left) in TOPICS.iter().enumerate().take(half) {
-        let lmark = if state.disabled_builtins.contains(left.name.as_bytes()) {
+        let lmark = if state.core.disabled_builtins.contains(left.name.as_bytes()) {
             '*'
         } else {
             ' '
         };
         if let Some(right) = TOPICS.get(i + half) {
-            let rmark = if state.disabled_builtins.contains(right.name.as_bytes()) {
+            let rmark = if state.core.disabled_builtins.contains(right.name.as_bytes()) {
                 '*'
             } else {
                 ' '

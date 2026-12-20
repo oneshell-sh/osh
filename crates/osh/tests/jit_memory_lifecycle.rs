@@ -40,7 +40,7 @@ fn eval_on_vm(vm: &mut ShellVm, state: &mut ShellState, script: &str) -> (ExitSt
         script.as_bytes(),
         SourceId(0),
         &view,
-        Arc::make_mut(&mut state.interner),
+        Arc::make_mut(&mut state.core.interner),
     )
     .expect("valid Zsh script");
     let mut status = ExitStatus::SUCCESS;
@@ -222,8 +222,8 @@ while (( k < 20 )); do (( k += 1 )); $fn; done
     let (st1, _) = eval_on_vm(&mut vm, &mut state, first);
     assert_eq!(st1, ExitStatus::SUCCESS);
     assert_eq!(vm.func_jit_compiled_count(), 1);
-    let sym_first = state.interner.lookup(b"f_first").expect("f_first");
-    let first_id = state.functions.get(sym_first).expect("entry").id;
+    let sym_first = state.core.interner.lookup(b"f_first").expect("f_first");
+    let first_id = state.core.functions.get(sym_first).expect("entry").id;
     assert!(vm.has_compiled_func(first_id));
 
     let second = r#"

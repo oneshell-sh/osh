@@ -47,7 +47,8 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let ParamOp::BadSubst(ref msg) = param.op {
         return Err(bad_subst_error(ctx.state, msg));
     }
-    if ctx.state.options.array_base() == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+    if ctx.state.core.options.array_base() == ArrayBase::ZeroBased && has_unbraced_subscript(param)
+    {
         let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
         let suf = Segment {
             bytes: suffix,
@@ -68,11 +69,11 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let split_eligible = !assign_array_consumed_split
         && param
             .split_override
-            .unwrap_or(!in_double_quotes && ctx.state.options.word_split_default());
+            .unwrap_or(!in_double_quotes && ctx.state.core.options.word_split_default());
     let glob_eligible = !in_double_quotes
         && param
             .glob_override
-            .unwrap_or(ctx.state.options.glob_on_expansion());
+            .unwrap_or(ctx.state.core.options.glob_on_expansion());
 
     let mut eval = eval_param_value_full(
         ctx,
@@ -104,7 +105,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let concat_mode = match param.rc_expand_override {
         Some(true) => ConcatMode::Cartesian,
         Some(false) => ConcatMode::Splice,
-        None => ctx.state.options.concat_mode(),
+        None => ctx.state.core.options.concat_mode(),
     };
 
     match eval.val {
@@ -203,7 +204,7 @@ pub(crate) fn expand_param_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
 ) -> Result<SmallBytes, VmError> {
     let eval = eval_param_value_full(ctx, unit, param, true, false, false, false)?;
-    if ctx.state.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect == DialectId::Bash
         && (eval.preserve_dquote_arr || keeps_elements_in_dquotes(unit, param))
     {
         return Ok(eval.val.to_scalar(b" "));
@@ -314,7 +315,9 @@ impl ParamEval<'_> {
             base_split_eligible,
             keep_word_quoting,
         } = self;
-        if ctx.state.options.array_base() == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+        if ctx.state.core.options.array_base() == ArrayBase::ZeroBased
+            && has_unbraced_subscript(param)
+        {
             let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
             let ev = eval_param_value_full(
                 ctx,
@@ -346,7 +349,7 @@ impl ParamEval<'_> {
                     param.target,
                     ParamTarget::Named(sym)
                         if matches!(
-                            ctx.state.scopes.get(sym).and_then(|s| s.value.as_ref()),
+                            ctx.state.core.scopes.get(sym).and_then(|s| s.value.as_ref()),
                             Some(osh_state::Value::DenseArray(_))
                         )
                 ) {
@@ -370,7 +373,7 @@ impl ParamEval<'_> {
         }
 
         if known.is_none()
-            && !(ctx.state.options.dialect == DialectId::Bash
+            && !(ctx.state.core.options.dialect == DialectId::Bash
                 && matches!(param.op, ParamOp::Length))
             && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
         {
@@ -383,7 +386,7 @@ impl ParamEval<'_> {
         let is_slice = matches!(param.op, ParamOp::Slice { .. } | ParamOp::SliceText(_));
         // A slice and the flags see the elements; they are joined afterwards if the quotes demand it.
         // Bash applies any operator to each element of `${a[*]}` before joining.
-        let is_zsh = ctx.state.options.dialect == DialectId::Zsh;
+        let is_zsh = ctx.state.core.options.dialect == DialectId::Zsh;
         let join_at_subscript = in_double_quotes
             && !is_slice
             && param.zsh_flags.is_none()
@@ -453,11 +456,16 @@ impl ParamEval<'_> {
                 val = describe_type(type_meta);
             }
             if !is_zsh && let ParamVal::Assoc(ref mut pairs) = val {
-                let buckets = match target_sym.and_then(|s| ctx.state.interner.try_resolve(s)) {
+                let buckets = match target_sym.and_then(|s| ctx.state.core.interner.try_resolve(s))
+                {
                     Some(b"BASH_ALIASES") => osh_state::ALIAS_HASH_BUCKETS,
                     Some(b"BASH_CMDS") => osh_state::FILENAME_HASH_BUCKETS,
                     _ if target_sym.is_some_and(|s| {
-                        ctx.state.scopes.bash_assoc_default_buckets.contains(&s)
+                        ctx.state
+                            .core
+                            .scopes
+                            .bash_assoc_default_buckets
+                            .contains(&s)
                     }) =>
                     {
                         osh_state::DEFAULT_HASH_BUCKETS
@@ -480,6 +488,7 @@ impl ParamEval<'_> {
 
             let is_sub_nameref = matches!(param.target, ParamTarget::Named(sym) if ctx
                 .state
+                .core
                 .scopes
                 .resolve_nameref_subscript(sym)
                 .ok()
@@ -505,7 +514,7 @@ impl ParamEval<'_> {
                 && param.subscript.is_none()
                 && !skip_decay_for_meta
                 && matches!(param.target, ParamTarget::Named(_))
-                && ctx.state.options.array_base() == ArrayBase::ZeroBased
+                && ctx.state.core.options.array_base() == ArrayBase::ZeroBased
             {
                 val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, val);
             }
@@ -519,7 +528,7 @@ impl ParamEval<'_> {
                 | ParamOp::Transform(BashTransform::Assignment | BashTransform::Attributes)
         );
         if matches!(val, ParamVal::Unset)
-            && ctx.state.options.dialect == DialectId::Bash
+            && ctx.state.core.options.dialect == DialectId::Bash
             && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
             && reads_elements
         {
@@ -629,6 +638,7 @@ impl ParamEval<'_> {
             && param.subscript.is_none()
             && matches!(param.target, ParamTarget::Named(sym) if ctx
                 .state
+                .core
                 .scopes
                 .resolve_nameref_subscript(sym)
                 .ok()

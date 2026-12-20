@@ -23,11 +23,11 @@ pub(super) fn expand_redir_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     allow_glob: bool,
     allow_empty_move: bool,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.options.dialect != DialectId::Bash {
+    if ctx.state.core.options.dialect != DialectId::Bash {
         return expand_word_scalar(ctx, unit, word_id);
     }
     let disable_glob = !allow_glob
-        || (!ctx.state.interactive && ctx.state.get_bash_option("posix").unwrap_or(false));
+        || (!ctx.state.core.interactive && ctx.state.get_bash_option("posix").unwrap_or(false));
     let mode = if disable_glob {
         GlobMode::Disabled
     } else {
@@ -54,7 +54,7 @@ pub(super) fn bash_redir_label<'a>(
     word_id: WordId,
     expanded: &'a [u8],
 ) -> &'a [u8] {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         let written = unit.written_text(word_id);
         if !written.is_empty() {
             return written;
@@ -66,7 +66,7 @@ pub(super) fn bash_redir_label<'a>(
 /// Formats a bad-FD redirection diagnostic matching Bash (`Bad file descriptor`) or Zsh.
 pub(super) fn bad_fd_error(state: &ShellState, label: &[u8]) -> VmError {
     let text = String::from_utf8_lossy(label);
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         VmError::Runtime(format!("{text}: Bad file descriptor"))
     } else {
         VmError::Runtime(format!("{text}: bad file descriptor"))
@@ -75,21 +75,24 @@ pub(super) fn bad_fd_error(state: &ShellState, label: &[u8]) -> VmError {
 
 /// Updates `COPROC[0]` / `COPROC[1]` to `-1` when a Bash redirection explicitly closes it.
 pub(super) fn on_fd_closed(state: &mut ShellState, fd: Fd) {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return;
     }
-    let Some((sym, idx)) = state.jobs.mark_bash_coproc_fd_closed(fd) else {
+    let Some((sym, idx)) = state.session.jobs.mark_bash_coproc_fd_closed(fd) else {
         return;
     };
-    let Some(mut val) = state.scopes.get(sym).and_then(|s| s.value.clone()) else {
+    let Some(mut val) = state.core.scopes.get(sym).and_then(|s| s.value.clone()) else {
         return;
     };
     if val
         .set_indexed(idx, ArrayBase::ZeroBased, SmallBytes::from("-1"))
         .is_ok()
     {
-        let policy = state.options;
-        let _ = state.scopes.set_var(sym, val, AssignScope::Global, &policy);
+        let policy = state.core.options;
+        let _ = state
+            .core
+            .scopes
+            .set_var(sym, val, AssignScope::Global, &policy);
     }
 }
 
@@ -101,7 +104,7 @@ pub(super) fn map_var_alloc_dup_error<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
     err: VmError,
 ) -> VmError {
-    if ctx.state.options.dialect != DialectId::Bash {
+    if ctx.state.core.options.dialect != DialectId::Bash {
         return err;
     }
     let VmError::Sys(se) = &err else {
@@ -141,7 +144,7 @@ pub(super) fn report_var_alloc_assign_err<W: OsWorld>(
 ) -> VmError {
     let msg = state.describe_error(err);
     write_diag_stderr(state, world, None, msg.as_bytes());
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         VmError::Runtime(format!("{var_name}: cannot assign fd to variable"))
     } else {
         VmError::Runtime(msg)
@@ -150,10 +153,11 @@ pub(super) fn report_var_alloc_assign_err<W: OsWorld>(
 
 fn shell_prog_label(state: &ShellState) -> String {
     state
+        .core
         .current_source_file
         .as_ref()
         .filter(|s| !s.is_empty())
-        .or_else(|| (!state.arg0.is_empty()).then_some(&state.arg0))
+        .or_else(|| (!state.core.arg0.is_empty()).then_some(&state.core.arg0))
         .map_or_else(
             || "bash".to_owned(),
             |s| String::from_utf8_lossy(s.as_bytes()).into_owned(),
@@ -186,19 +190,20 @@ pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<Option<(bool, Option<SmallBytes>)>, VmError> {
     let resolved = ctx
         .state
+        .core
         .interner
         .try_resolve(sym)
         .and_then(split_var_alloc_subscript)
         .map(|(b, s)| (b.to_vec(), s.to_vec()));
     let (base_sym, sub_owned) = match resolved {
         Some((base, sub)) => (ctx.state.intern(&base), sub),
-        None => match ctx.state.scopes.resolve_nameref_subscript(sym) {
+        None => match ctx.state.core.scopes.resolve_nameref_subscript(sym) {
             Ok(Some((base, sub))) => (base, sub.as_bytes().to_vec()),
             Ok(None) => return Ok(None),
             Err(err) => return Err(VmError::State(err)),
         },
     };
-    let (readonly, is_assoc) = match ctx.state.scopes.get(base_sym) {
+    let (readonly, is_assoc) = match ctx.state.core.scopes.get(base_sym) {
         Some(slot) => (
             slot.flags.contains(VarFlags::READONLY),
             matches!(slot.value.as_ref(), Some(Value::AssocArray(_))),
@@ -208,6 +213,7 @@ pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     let value = if is_assoc {
         let key = strip_subscript_quotes(&sub_owned);
         ctx.state
+            .core
             .scopes
             .get(base_sym)
             .and_then(|s| s.value.as_ref())
@@ -215,6 +221,7 @@ pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         let idx = coerce_scalar_to_arith(ctx, &sub_owned, 0)?.to_int();
         ctx.state
+            .core
             .scopes
             .get(base_sym)
             .and_then(|s| s.value.as_ref())
@@ -231,7 +238,12 @@ fn write_var_alloc_subscript_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
     var_name: &str,
 ) -> Result<(), VmError> {
     let fd_text = SmallBytes::from(hi_fd.as_raw().to_string());
-    let existing = ctx.state.scopes.get(base_sym).and_then(|s| s.value.clone());
+    let existing = ctx
+        .state
+        .core
+        .scopes
+        .get(base_sym)
+        .and_then(|s| s.value.clone());
     let mut val = existing.unwrap_or_else(|| Value::SparseArray(Box::default()));
     if let Value::AssocArray(map) = &mut val {
         let key = SmallBytes::from_slice(strip_subscript_quotes(sub_owned));
@@ -244,8 +256,9 @@ fn write_var_alloc_subscript_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
             ));
         }
     }
-    let policy = ctx.state.options;
+    let policy = ctx.state.core.options;
     ctx.state
+        .core
         .scopes
         .set_var(base_sym, val, AssignScope::Default, &policy)
         .map_err(|e| report_var_alloc_assign_err(ctx.state, ctx.world, var_name, &e))
@@ -284,6 +297,7 @@ pub(super) fn assign_bash_var_alloc_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Option<Result<(), VmError>> {
     if let Some((base_owned, sub_owned)) = ctx
         .state
+        .core
         .interner
         .try_resolve(sym)
         .and_then(split_var_alloc_subscript)
@@ -296,6 +310,7 @@ pub(super) fn assign_bash_var_alloc_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let Ok((target_sym, sub_opt, is_empty, _)) = ctx
         .state
+        .core
         .scopes
         .resolve_nameref_for_declare(sym, false, false)
     else {
@@ -333,7 +348,7 @@ pub(crate) fn try_exec_bash_read_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     mut body: osh_hir::StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
-    if ctx.state.options.dialect != DialectId::Bash {
+    if ctx.state.core.options.dialect != DialectId::Bash {
         return Ok(None);
     }
     let simple = loop {
@@ -384,13 +399,13 @@ pub(crate) fn try_exec_bash_read_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             while raw.last() == Some(&b'\n') {
                 raw.pop();
             }
-            ctx.state.last_status = ExitStatus::SUCCESS;
+            ctx.state.core.last_status = ExitStatus::SUCCESS;
             Ok(Some(SmallBytes::from(raw)))
         }
         Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => Err(err),
         Err(err) => {
             write_diag_stderr(ctx.state, ctx.world, None, err.to_string().as_bytes());
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             Ok(Some(SmallBytes::empty()))
         }
     }

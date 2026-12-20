@@ -290,18 +290,18 @@ fn history_store_push_limit_extended_format_and_continuations() {
 #[test]
 fn function_entry_source_metadata_and_shell_state_fields() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    assert!(sh.arg0.is_empty());
-    assert!(sh.zsh_argzero.is_empty());
-    assert_eq!(sh.current_source_file, None);
-    assert_eq!(sh.current_lineno, 0);
-    assert!(sh.autoloads.is_empty());
-    assert!(sh.zstyles.is_empty());
-    assert!(sh.completion.defs.is_empty());
-    assert!(sh.history.is_empty());
-    assert!(sh.named_dirs.is_empty());
-    assert!(sh.disabled_builtins.is_empty());
-    assert!(sh.disabled_reswords.is_empty());
-    assert!(sh.options.explicit.is_empty());
+    assert!(sh.core.arg0.is_empty());
+    assert!(sh.core.zsh_argzero.is_empty());
+    assert_eq!(sh.core.current_source_file, None);
+    assert_eq!(sh.core.current_lineno, 0);
+    assert!(sh.session.autoloads.is_empty());
+    assert!(sh.session.zstyles.is_empty());
+    assert!(sh.session.completion.is_none());
+    assert!(sh.session.history.is_empty());
+    assert!(sh.session.named_dirs.is_empty());
+    assert!(sh.core.disabled_builtins.is_empty());
+    assert!(sh.core.disabled_reswords.is_empty());
+    assert!(sh.core.options.explicit.is_empty());
 
     let sym = sh.intern_str("my_func");
     let hir = Arc::new(HirUnit::new(DialectId::Zsh));
@@ -316,7 +316,7 @@ fn function_entry_source_metadata_and_shell_state_fields() {
         sh.functions_mut()
             .set_source(sym, Some(SmallBytes::from("/home/user/.zshrc")), 42,)
     );
-    let updated = sh.functions.get(sym).unwrap();
+    let updated = sh.core.functions.get(sym).unwrap();
     assert_eq!(
         updated.source_file,
         Some(SmallBytes::from("/home/user/.zshrc"))
@@ -376,7 +376,7 @@ fn extended_zsh_options_polarity_aliases_list_and_localoptions() {
 
     sh.set_zsh_option("prompt_subst", true).unwrap();
     assert_eq!(sh.get_zsh_option("promptvars"), Some(true));
-    assert!(sh.options.prompt_subst());
+    assert!(sh.core.options.prompt_subst());
 
     sh.set_zsh_option("nobraceexpand", true).unwrap();
     assert_eq!(sh.get_zsh_option("brace_expand"), Some(false));
@@ -435,6 +435,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
     let sym_fpath_lower = sh.intern_str("fpath");
 
     let path_arr = sh
+        .core
         .scopes
         .get(sym_path_lower)
         .and_then(|s| s.value.as_ref())
@@ -449,7 +450,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
     );
 
     assert_eq!(
-        sh.fpath,
+        sh.core.fpath,
         vec![
             SmallBytes::from("/custom/funcs"),
             SmallBytes::from("/more/funcs")
@@ -457,8 +458,9 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
     );
 
     // Mutating `path` updates `PATH`; mutating `fpath` updates `FPATH`.
-    let policy = sh.options;
-    sh.scopes
+    let policy = sh.core.options;
+    sh.core
+        .scopes
         .set_var(
             sym_path_lower,
             Value::DenseArray(vec!["/opt/bin".into(), "/bin".into()]),
@@ -467,11 +469,15 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
         )
         .unwrap();
     assert_eq!(
-        sh.scopes.get(sym_path_upper).and_then(|s| s.value.as_ref()),
+        sh.core
+            .scopes
+            .get(sym_path_upper)
+            .and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/opt/bin:/bin".into()))
     );
 
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_fpath_lower,
             Value::DenseArray(vec!["/a".into(), "/b".into()]),
@@ -480,7 +486,8 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
         )
         .unwrap();
     assert_eq!(
-        sh.scopes
+        sh.core
+            .scopes
             .get(sym_fpath_upper)
             .and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/a:/b".into()))
@@ -489,7 +496,8 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
     // Second call is idempotent and preserves existing tied values.
     sh.init_default_fpath();
     assert_eq!(
-        sh.scopes
+        sh.core
+            .scopes
             .get(sym_fpath_upper)
             .and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/a:/b".into()))
@@ -500,13 +508,13 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
 fn default_fpath_starts_with_zsh_site_functions_order() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
     sh.init_default_fpath();
-    assert!(sh.fpath.len() >= 2);
+    assert!(sh.core.fpath.len() >= 2);
     assert_eq!(
-        sh.fpath[0],
+        sh.core.fpath[0],
         SmallBytes::from("/usr/local/share/zsh/site-functions")
     );
     assert_eq!(
-        sh.fpath[1],
+        sh.core.fpath[1],
         SmallBytes::from("/usr/share/zsh/site-functions")
     );
 }
@@ -536,26 +544,27 @@ fn syntax_options_and_noexec_project_through_zsh_options() {
         assert!(!check(&sh), "{opt} should project false");
     }
 
-    assert!(!sh.options.no_exec());
+    assert!(!sh.core.options.no_exec());
     assert_eq!(sh.get_zsh_option("exec"), Some(true));
     assert_eq!(sh.get_zsh_option("noexec"), Some(false));
     sh.set_zsh_option("noexec", true).unwrap();
-    assert!(sh.options.no_exec());
+    assert!(sh.core.options.no_exec());
     assert_eq!(sh.get_zsh_option("exec"), Some(false));
     sh.set_zsh_option("exec", true).unwrap();
-    assert!(!sh.options.no_exec());
+    assert!(!sh.core.options.no_exec());
 }
 
 #[test]
 fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    let policy = sh.options;
+    let policy = sh.core.options;
     let x = sh.intern_str("x");
     let exp = sh.intern_str("exp_priv");
     let outer_fn = sh.intern_str("outer");
     let inner_fn = sh.intern_str("inner");
 
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             x,
             Value::Scalar("global".into()),
@@ -565,10 +574,12 @@ fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
         .unwrap();
 
     sh.push_function_frame(outer_fn, DialectId::Zsh, Vec::new());
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(x, Some(Value::Scalar("in_outer".into())), VarFlags::PRIVATE)
         .unwrap();
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(
             exp,
             Some(Value::Scalar("exported".into())),
@@ -576,23 +587,24 @@ fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
         )
         .unwrap();
     assert_eq!(
-        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("in_outer".into()))
     );
 
     sh.push_function_frame(inner_fn, DialectId::Zsh, Vec::new());
     // Inner function cannot see outer's private `x`; it sees global `x`.
     assert_eq!(
-        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("global".into()))
     );
     // Inner function cannot see outer's private `exp_priv`, but child envp still exports it.
-    assert!(sh.scopes.get(exp).is_none());
-    let envp = sh.scopes.export_env_pairs(&sh.interner);
+    assert!(sh.core.scopes.get(exp).is_none());
+    let envp = sh.core.scopes.export_env_pairs(&sh.core.interner);
     assert!(envp.iter().any(|e| e.as_bytes() == b"exp_priv=exported"));
 
     // Mutating `x` in inner updates global `x`, leaving outer's private `x` untouched.
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             x,
             Value::Scalar("mutated".into()),
@@ -603,12 +615,12 @@ fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
     sh.pop_function_frame();
 
     assert_eq!(
-        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("in_outer".into()))
     );
     sh.pop_function_frame();
     assert_eq!(
-        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("mutated".into()))
     );
 }
@@ -616,38 +628,48 @@ fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
 #[test]
 fn module_registry_feature_gating_and_zsh_defaults() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    assert!(sh.modules.is_builtin_enabled(b"print"));
-    assert!(!sh.modules.is_builtin_enabled(b"strftime"));
-    assert!(!sh.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
-    assert!(sh.modules.is_builtin_enabled(b"zstyle"));
-    assert!(sh.modules.is_param_feature_enabled(b"options"));
+    assert!(sh.session.modules.is_builtin_enabled(b"print"));
+    assert!(!sh.session.modules.is_builtin_enabled(b"strftime"));
+    assert!(!sh.session.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
+    assert!(sh.session.modules.is_builtin_enabled(b"zstyle"));
+    assert!(sh.session.modules.is_param_feature_enabled(b"options"));
 
-    sh.modules.load("zsh/datetime");
-    sh.modules.features.set_enabled_features(
+    sh.session.modules.load("zsh/datetime");
+    sh.session.modules.features.set_enabled_features(
         SmallBytes::from("zsh/datetime"),
         vec![crate::ModuleFeature::new(
             crate::ModuleFeatureKind::Param,
             "EPOCHSECONDS",
         )],
     );
-    assert!(!sh.modules.is_builtin_enabled(b"strftime"));
-    assert!(sh.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
-    assert!(!sh.modules.is_param_feature_enabled(b"EPOCHREALTIME"));
+    assert!(!sh.session.modules.is_builtin_enabled(b"strftime"));
+    assert!(sh.session.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
+    assert!(
+        !sh.session
+            .modules
+            .is_param_feature_enabled(b"EPOCHREALTIME")
+    );
 
     sh.init_defaults();
-    let nullcmd = sh.interner.lookup(b"NULLCMD").unwrap();
-    let readnullcmd = sh.interner.lookup(b"READNULLCMD").unwrap();
-    let run_help = sh.interner.lookup(b"run-help").unwrap();
+    let nullcmd = sh.core.interner.lookup(b"NULLCMD").unwrap();
+    let readnullcmd = sh.core.interner.lookup(b"READNULLCMD").unwrap();
+    let run_help = sh.core.interner.lookup(b"run-help").unwrap();
     assert_eq!(
-        sh.scopes.get(nullcmd).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(nullcmd).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("cat".into()))
     );
     assert_eq!(
-        sh.scopes.get(readnullcmd).and_then(|s| s.value.as_ref()),
+        sh.core
+            .scopes
+            .get(readnullcmd)
+            .and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("more".into()))
     );
     assert_eq!(
-        sh.aliases.get_normal(run_help).map(SmallBytes::as_bytes),
+        sh.core
+            .aliases
+            .get_normal(run_help)
+            .map(SmallBytes::as_bytes),
         Some(b"man".as_slice())
     );
 }
@@ -657,24 +679,26 @@ fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
     let mut sh =
         ShellState::from_env_pairs(&[(SmallBytes::from("SHLVL"), SmallBytes::from("1+RANDOM"))]);
     sh.init_defaults();
-    let sym_shlvl = sh.interner.lookup(b"SHLVL").unwrap();
-    let slot = sh.scopes.get(sym_shlvl).unwrap();
+    let sym_shlvl = sh.core.interner.lookup(b"SHLVL").unwrap();
+    let slot = sh.core.scopes.get(sym_shlvl).unwrap();
     assert_eq!(slot.value, Some(Value::Integer(2)));
     assert!(
         slot.flags
             .contains(VarFlags::EXPORT | VarFlags::INTEGER | VarFlags::SPECIAL)
     );
 
-    assert!(sh.scopes.unset_var(sym_shlvl).unwrap());
+    assert!(sh.core.scopes.unset_var(sym_shlvl).unwrap());
     assert!(
-        sh.scopes
-            .export_env_pairs(&sh.interner)
+        sh.core
+            .scopes
+            .export_env_pairs(&sh.core.interner)
             .iter()
             .all(|p| !p.as_bytes().starts_with(b"SHLVL="))
     );
 
-    let policy = sh.options;
-    sh.scopes
+    let policy = sh.core.options;
+    sh.core
+        .scopes
         .set_var(
             sym_shlvl,
             Value::Scalar("1".into()),
@@ -683,14 +707,16 @@ fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
         )
         .unwrap();
     assert!(
-        sh.scopes
-            .export_env_pairs(&sh.interner)
+        sh.core
+            .scopes
+            .export_env_pairs(&sh.core.interner)
             .iter()
             .any(|p| p.as_bytes() == b"SHLVL=1")
     );
 
     let sym_arr = sh.intern_str("ARR_NO_EXPORT");
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(
             sym_arr,
             Some(Value::DenseArray(vec!["whaat".into()])),
@@ -698,8 +724,9 @@ fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
         )
         .unwrap();
     assert!(
-        sh.scopes
-            .export_env_pairs(&sh.interner)
+        sh.core
+            .scopes
+            .export_env_pairs(&sh.core.interner)
             .iter()
             .all(|p| !p.as_bytes().starts_with(b"ARR_NO_EXPORT="))
     );

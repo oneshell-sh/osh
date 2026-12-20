@@ -30,7 +30,7 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut no_newline = false;
-    let mut interpret_escapes = match state.options.dialect {
+    let mut interpret_escapes = match state.core.options.dialect {
         DialectId::Posix => false,
         DialectId::Bash => state.bash_xpg_echo(),
         _ => !state.get_zsh_option("bsdecho").unwrap_or(false),
@@ -64,8 +64,8 @@ pub(crate) fn builtin_echo<W: OsWorld>(
             out.push(b' ');
         }
         if interpret_escapes {
-            let allow_bare_octal = state.options.dialect != DialectId::Bash;
-            let unescape_quotes = state.options.dialect != DialectId::Bash;
+            let allow_bare_octal = state.core.options.dialect != DialectId::Bash;
+            let unescape_quotes = state.core.options.dialect != DialectId::Bash;
             if unescape_bytes_ex(
                 arg.as_bytes(),
                 &mut out,
@@ -164,6 +164,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             b'a' => across = true,
             b'p' => {
                 let Some(write_fd) = state
+                    .session
                     .coproc_fds
                     .as_ref()
                     .and_then(|(_, w)| w.as_ref())
@@ -187,7 +188,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
         let pat_raw = items.remove(0);
         let pat = compile_pattern_bytes(
             pat_raw.as_bytes(),
-            PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
+            PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase()),
         );
         items.retain(|it| pat.is_match(it.as_bytes()));
         if items.is_empty() {
@@ -199,9 +200,10 @@ pub(crate) fn builtin_print<W: OsWorld>(
             .into_iter()
             .find_map(|k| {
                 state
+                    .core
                     .interner
                     .lookup(k)
-                    .and_then(|s| state.scopes.get(s))
+                    .and_then(|s| state.core.scopes.get(s))
                     .and_then(|slot| slot.value.as_ref())
                     .map(|v| v.to_scalar_bytes(b' '))
                     .filter(|b| !b.is_empty())
@@ -225,9 +227,10 @@ pub(crate) fn builtin_print<W: OsWorld>(
     }
     if dir_replace {
         let home = state
+            .core
             .interner
             .lookup(b"HOME")
-            .and_then(|s| state.scopes.get(s))
+            .and_then(|s| state.core.scopes.get(s))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '));
         for item in &mut items {
@@ -330,13 +333,13 @@ pub(crate) fn builtin_print<W: OsWorld>(
     if to_history {
         if !items.is_empty() {
             let (ts, _) = world.realtime_now();
-            state.history.push(ts, SmallBytes::from(out));
+            state.session.history.push(ts, SmallBytes::from(out));
         }
         return Ok(ExitStatus::SUCCESS);
     }
 
     if to_buffer_stack {
-        state.buffer_stack.push(SmallBytes::from(out));
+        state.session.buffer_stack.push(SmallBytes::from(out));
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -372,8 +375,8 @@ fn write_print_output<W: OsWorld>(
     match write_all_fd(world, fd, data) {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(e) if e.is_bad_fd() => {
-            if state.options.dialect == DialectId::Bash {
-                if !(fd == Fd::STDOUT && state.cmd_closed_stdout) {
+            if state.core.options.dialect == DialectId::Bash {
+                if !(fd == Fd::STDOUT && state.core.cmd_closed_stdout) {
                     write_builtin_stderr(
                         state,
                         world,
@@ -383,7 +386,7 @@ fn write_print_output<W: OsWorld>(
                 }
                 return Ok(ExitStatus::FAILURE);
             }
-            if !(fd == Fd::STDOUT && state.cmd_closed_stdout) {
+            if !(fd == Fd::STDOUT && state.core.cmd_closed_stdout) {
                 write_shell_stderr(state, world, "write error: bad file descriptor");
             }
             Ok(ExitStatus::SUCCESS)
@@ -412,14 +415,14 @@ fn expand_print_prompt<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<SmallBytes, VmError> {
     let mut cur = input.to_vec();
-    if state.options.prompt_subst() {
+    if state.core.options.prompt_subst() {
         let text = SmallBytes::from_slice(&cur);
         if let Ok(expanded) = host.expand_text(state, world, text) {
             cur = expanded.as_bytes().to_vec();
         }
     }
-    if state.options.get(osh_core::OptId::PromptBang) {
-        let hist_num = state.history.len().to_string();
+    if state.core.options.get(osh_core::OptId::PromptBang) {
+        let hist_num = state.session.history.len().to_string();
         let mut out = Vec::with_capacity(cur.len());
         let mut i = 0;
         while i < cur.len() {
@@ -438,7 +441,7 @@ fn expand_print_prompt<W: OsWorld>(
         }
         cur = out;
     }
-    if state.options.get(osh_core::OptId::PromptPercent) {
+    if state.core.options.get(osh_core::OptId::PromptPercent) {
         return Ok(expand_prompt_with_host(&cur, state, world, host));
     }
     Ok(SmallBytes::from(cur))

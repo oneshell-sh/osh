@@ -14,11 +14,11 @@ fn mark_restricted_readonly(state: &mut ShellState) {
     for name in [b"PATH".as_slice(), b"SHELL", b"ENV", b"BASH_ENV"] {
         let sym = state.intern(name);
         if let Some((fi, si)) = super::apply::find_slot_location(state, sym, false)
-            && let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si]
+            && let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si]
         {
             slot.flags |= VarFlags::READONLY;
         } else {
-            state.scopes.frames[super::apply::GLOBAL_FRAME_IDX].put_slot(VarSlot::new(
+            state.core.scopes.frames[super::apply::GLOBAL_FRAME_IDX].put_slot(VarSlot::new(
                 sym,
                 None,
                 VarFlags::READONLY,
@@ -46,17 +46,17 @@ pub(super) fn live_bash_opt_var_value(state: &ShellState, name: &[u8]) -> SmallB
 }
 
 pub(super) fn refresh_exported_bash_opt_var(state: &mut ShellState, name: &[u8]) {
-    let Some(sym) = state.interner.lookup(name) else {
+    let Some(sym) = state.core.interner.lookup(name) else {
         return;
     };
     let Some((fi, si)) = super::apply::find_slot_location(state, sym, false) else {
         return;
     };
     let joined = live_bash_opt_var_value(state, name);
-    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
+    if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
         slot.value = Some(Value::Scalar(joined));
         if slot.flags.contains(VarFlags::EXPORT) {
-            state.scopes.mark_export_change(fi);
+            state.core.scopes.mark_export_change(fi);
         }
     }
 }
@@ -64,15 +64,15 @@ pub(super) fn refresh_exported_bash_opt_var(state: &mut ShellState, name: &[u8])
 fn sync_ignoreeof_var(state: &mut ShellState, on: bool) {
     let sym = state.intern(b"IGNOREEOF");
     if on {
-        let policy = state.options;
-        let _ = state.scopes.set_var(
+        let policy = state.core.options;
+        let _ = state.core.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from("10")),
             AssignScope::Default,
             &policy,
         );
     } else {
-        let _ = state.scopes.unset_var_bash(sym, true);
+        let _ = state.core.scopes.unset_var_bash(sym, true);
     }
 }
 
@@ -127,7 +127,10 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
     };
     refresh_exported_bash_opt_var(state, b"SHELLOPTS");
     if set_positional {
-        state.scopes.set_positional_params(flags.rest().to_vec());
+        state
+            .core
+            .scopes
+            .set_positional_params(flags.rest().to_vec());
     }
     Ok(ExitStatus::SUCCESS)
 }

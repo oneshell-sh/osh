@@ -25,16 +25,17 @@ pub(super) fn expand_bash_dirstack_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
         return None;
     }
     let idx: usize = std::str::from_utf8(digits).ok()?.parse().ok()?;
-    let stack = &ctx.state.dir_stack;
+    let stack = &ctx.state.session.dir_stack;
     let total = 1 + stack.len();
     if idx >= total {
         return None;
     }
     let cur_dir = || {
         ctx.state
+            .core
             .interner
             .lookup(b"PWD")
-            .and_then(|sym| ctx.state.scopes.get(sym))
+            .and_then(|sym| ctx.state.core.scopes.get(sym))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '))
             .unwrap_or_else(|| {
@@ -87,8 +88,8 @@ pub(super) fn finish_nomatch(
 }
 
 pub(super) fn parse_bash_globsort(state: &ShellState) -> Option<(u8, bool)> {
-    let sym = state.interner.lookup(b"GLOBSORT")?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(b"GLOBSORT")?;
+    let slot = state.core.scopes.get(sym)?;
     let val = slot.value.as_ref()?.to_scalar_bytes(b' ');
     let bytes = val.as_bytes();
     if bytes.is_empty() {
@@ -202,7 +203,7 @@ fn compile_ignore_pat(pat: &[u8], pat_opts: PatternOpts, multibyte: bool) -> Pat
 }
 
 pub(super) fn has_glob_meta_field(state: &ShellState, field: &[Segment]) -> bool {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return has_glob_meta(state, &field_pattern(field));
     }
     let mut pat = Vec::new();
@@ -218,7 +219,7 @@ pub(super) fn has_glob_meta_field(state: &ShellState, field: &[Segment]) -> bool
             eligible.resize(pat.len(), false);
         }
     }
-    let ksh_glob = state.options.get(osh_core::OptId::KshGlob);
+    let ksh_glob = state.core.options.get(osh_core::OptId::KshGlob);
     let mut i = 0usize;
     while i < pat.len() {
         if !eligible[i] {

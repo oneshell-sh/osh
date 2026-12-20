@@ -263,14 +263,14 @@ impl ShellState {
     #[inline]
     #[must_use]
     pub const fn bash_nocasematch(&self) -> bool {
-        self.options.bash_nocasematch()
+        self.core.options.bash_nocasematch()
     }
 
     /// Returns `true` when Bash `shopt -s xpg_echo` is enabled.
     #[inline]
     #[must_use]
     pub const fn bash_xpg_echo(&self) -> bool {
-        self.options.bash_xpg_echo()
+        self.core.options.bash_xpg_echo()
     }
 
     /// Every `shopt` option name in sorted order.
@@ -282,7 +282,7 @@ impl ShellState {
     #[must_use]
     pub fn get_bash_shopt(&self, name: &str) -> Option<bool> {
         let spec = lookup_shopt(name)?;
-        let raw = self.options.get(spec.opt);
+        let raw = self.core.options.get(spec.opt);
         Some(if spec.opt == OptId::CaseGlob {
             !raw
         } else {
@@ -290,7 +290,7 @@ impl ShellState {
         })
     }
 
-    /// Sets a Bash `shopt` option directly inside [`ShellState::options`].
+    /// Sets a Bash `shopt` option directly inside [`crate::CoreState::options`].
     ///
     /// # Errors
     ///
@@ -300,17 +300,19 @@ impl ShellState {
             return Err(format!("{name}: invalid shell option name"));
         };
         match spec.opt {
-            OptId::CaseGlob => self.options.set_explicit(OptId::CaseGlob, !value),
+            OptId::CaseGlob => self.core.options.set_explicit(OptId::CaseGlob, !value),
             OptId::ShoptNocasematch => {
-                self.options.set_explicit(OptId::ShoptNocasematch, value);
-                self.options.set_explicit(OptId::CaseMatch, !value);
+                self.core
+                    .options
+                    .set_explicit(OptId::ShoptNocasematch, value);
+                self.core.options.set_explicit(OptId::CaseMatch, !value);
             }
             OptId::ShoptExtdebug => {
-                self.options.set_explicit(OptId::ShoptExtdebug, value);
-                self.options.set_explicit(OptId::BashErrTrace, value);
-                self.options.set_explicit(OptId::BashFuncTrace, value);
+                self.core.options.set_explicit(OptId::ShoptExtdebug, value);
+                self.core.options.set_explicit(OptId::BashErrTrace, value);
+                self.core.options.set_explicit(OptId::BashFuncTrace, value);
             }
-            opt => self.options.set_explicit(opt, value),
+            opt => self.core.options.set_explicit(opt, value),
         }
         Ok(())
     }
@@ -331,7 +333,7 @@ impl ShellState {
     pub fn enable_bash_local_options(&mut self) -> bool {
         let options = self.save_options();
         let mut found = false;
-        for frame in self.scopes.frames.iter_mut().rev() {
+        for frame in self.core.scopes.frames.iter_mut().rev() {
             if let crate::scope::ScopeKind::Function {
                 ref mut saved_options,
                 ..
@@ -343,7 +345,7 @@ impl ShellState {
             }
         }
         if found {
-            self.options.set_explicit(OptId::LocalOptions, true);
+            self.core.options.set_explicit(OptId::LocalOptions, true);
         }
         found
     }
@@ -361,19 +363,19 @@ mod tests {
         let mut st = ShellState::new(DialectId::Bash, false);
         assert_eq!(st.get_bash_shopt("extglob"), Some(false));
         st.set_bash_shopt("extglob", true).unwrap();
-        assert!(st.options.get(OptId::KshGlob));
+        assert!(st.core.options.get(OptId::KshGlob));
         assert_eq!(st.get_bash_shopt("extglob"), Some(true));
 
         st.set_bash_shopt("nullglob", true).unwrap();
-        assert_eq!(st.options.glob_nomatch(), NoMatchPolicy::NullGlob);
+        assert_eq!(st.core.options.glob_nomatch(), NoMatchPolicy::NullGlob);
         st.set_bash_shopt("failglob", true).unwrap();
-        assert_eq!(st.options.glob_nomatch(), NoMatchPolicy::Error);
+        assert_eq!(st.core.options.glob_nomatch(), NoMatchPolicy::Error);
         st.set_bash_shopt("failglob", false).unwrap();
-        assert_eq!(st.options.glob_nomatch(), NoMatchPolicy::NullGlob);
+        assert_eq!(st.core.options.glob_nomatch(), NoMatchPolicy::NullGlob);
 
         st.set_bash_shopt("nocasematch", true).unwrap();
         assert!(st.bash_nocasematch());
-        assert!(!st.options.get(OptId::CaseMatch));
+        assert!(!st.core.options.get(OptId::CaseMatch));
         assert!(st.set_bash_shopt("not_a_real_opt", true).is_err());
     }
 }

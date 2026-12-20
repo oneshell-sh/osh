@@ -176,7 +176,7 @@ fn eval_script(vm: &mut ShellVm, state: &mut ShellState, script: &str) -> (ExitS
         script.as_bytes(),
         SourceId(0),
         &view,
-        Arc::make_mut(&mut state.interner),
+        Arc::make_mut(&mut state.core.interner),
     )
     .expect("valid Zsh script");
     let mut status = ExitStatus::SUCCESS;

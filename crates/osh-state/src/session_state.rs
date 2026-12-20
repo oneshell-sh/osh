@@ -1,0 +1,85 @@
+//! Process/interactive session state (`SessionState`) with zero heap allocation for
+//! line-editor and completion subsystems in non-interactive shells.
+
+use std::collections::BTreeMap;
+
+use osh_core::SmallBytes;
+use rustc_hash::FxHashMap;
+
+use crate::comp_state::CompletionState;
+use crate::histfile::HistFileTracker;
+use crate::private_fd::PrivateFdHandle;
+use crate::tables::{JobTable, ModuleRegistry, ZshHookTable};
+use crate::zle_state::ZleState;
+use crate::zpty::ZptyEntry;
+use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
+
+/// Session-scoped and interactive state owned by [`crate::ShellState`].
+///
+/// `zle` and `completion` remain `None` (zero heap allocation) until lazily initialized
+/// by [`Self::ensure_zle_mut`] / [`Self::ensure_completion_mut`].
+#[derive(Clone, Debug, Default)]
+pub struct SessionState {
+    pub jobs: JobTable,
+    pub dir_stack: Vec<SmallBytes>,
+    pub buffer_stack: Vec<SmallBytes>,
+    pub history: HistoryStore,
+    pub histfile: HistFileTracker,
+    pub modules: ModuleRegistry,
+    pub autoloads: AutoloadTable,
+    pub zstyles: ZStyleTable,
+    pub hooks: ZshHookTable,
+    pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
+    pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
+    pub zpty_table: BTreeMap<SmallBytes, ZptyEntry>,
+    pub coproc_fds: Option<(Option<PrivateFdHandle>, Option<PrivateFdHandle>)>,
+    /// Line-editor state, lazily allocated only when interactive mode or ZLE builtins run.
+    pub zle: Option<Box<ZleState>>,
+    /// Programmable completion state, lazily allocated only when completion builtins run.
+    pub completion: Option<Box<CompletionState>>,
+    /// Ephemeral associative-array keys referenced by `__oshk_<idx>` during Bash dynamic
+    /// arithmetic evaluation.
+    pub bash_arith_keys: Vec<SmallBytes>,
+}
+
+impl SessionState {
+    /// Creates an empty session state with zero heap allocation for `zle`/`completion`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Borrows the line editor state if it has been initialized.
+    #[inline]
+    #[must_use]
+    pub fn zle_ref(&self) -> Option<&ZleState> {
+        self.zle.as_deref()
+    }
+
+    /// Lazily initializes and returns a mutable reference to the line editor state.
+    #[inline]
+    pub fn ensure_zle_mut(&mut self) -> &mut ZleState {
+        self.zle.get_or_insert_with(Default::default)
+    }
+
+    /// Borrows the completion state if it has been initialized.
+    #[inline]
+    #[must_use]
+    pub fn completion_ref(&self) -> Option<&CompletionState> {
+        self.completion.as_deref()
+    }
+
+    /// Lazily initializes and returns a mutable reference to the completion state.
+    #[inline]
+    pub fn ensure_completion_mut(&mut self) -> &mut CompletionState {
+        self.completion.get_or_insert_with(Default::default)
+    }
+
+    /// Clones session state for a logical subshell, omitting ephemeral arithmetic key scratch.
+    #[must_use]
+    pub fn fork_logical(&self) -> Self {
+        let mut child = self.clone();
+        child.bash_arith_keys = Vec::new();
+        child
+    }
+}

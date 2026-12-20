@@ -20,7 +20,7 @@ pub(crate) fn effective_autoloads_for_module(
     state: &ShellState,
     canon: &[u8],
 ) -> Vec<(ModuleFeature, bool)> {
-    let reg = &state.modules.features;
+    let reg = &state.session.modules.features;
     if reg.has_custom_autoloads(canon) {
         return reg
             .autoload_features(canon)
@@ -45,7 +45,7 @@ pub(crate) fn current_enabled_features(
     }
     let entry = lookup_module(canon)?;
     let all = catalog_features(entry)?;
-    if let Some(explicit) = state.modules.features.enabled_features(canon) {
+    if let Some(explicit) = state.session.modules.features.enabled_features(canon) {
         Some(explicit.to_vec())
     } else {
         Some(all)
@@ -101,6 +101,7 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     let catalog = lookup_module(canon.as_bytes()).and_then(catalog_features);
 
     if !state
+        .session
         .modules
         .features
         .has_custom_autoloads(canon.as_bytes())
@@ -110,6 +111,7 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     {
         for f in defaults {
             state
+                .session
                 .modules
                 .features
                 .set_autoload_feature(canon.clone(), f, true);
@@ -131,12 +133,13 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
         };
         let enable = !(opts.unload || enable_opt == Some(false));
         state
+            .session
             .modules
             .features
             .set_autoload_feature(canon.clone(), feat, enable);
     }
     if !loaded {
-        state.modules.autoload(canon);
+        state.session.modules.autoload(canon);
     }
     Ok(status)
 }
@@ -156,7 +159,7 @@ fn list_feature_autoloads<W: OsWorld>(
             .filter(|e| e.default_autoload)
             .map(|e| SmallBytes::from(e.name))
             .collect();
-        for (m, _) in state.modules.features.all_autoload_features() {
+        for (m, _) in state.session.modules.features.all_autoload_features() {
             if !all.contains(m) {
                 all.push(m.clone());
             }
@@ -282,9 +285,9 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
     let mut enabled = if is_module_loaded(state, canon.as_bytes()) {
         current_enabled_features(state, canon.as_bytes()).unwrap_or_default()
     } else {
-        state.modules.load(canon.clone());
+        state.session.modules.load(canon.clone());
         if canon.as_bytes() == b"zsh/complist" {
-            let _ = state.zle_mut().keymaps.new_keymap("menuselect");
+            let _ = state.ensure_zle_mut().keymaps.new_keymap("menuselect");
         }
         for f in &all_feats {
             apply_feature_disable(f, state);
@@ -317,7 +320,11 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
         }
     }
 
-    state.modules.features.set_enabled_features(canon, enabled);
+    state
+        .session
+        .modules
+        .features
+        .set_enabled_features(canon, enabled);
     Ok(status)
 }
 
@@ -367,8 +374,9 @@ fn list_module_features<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.options;
+        let policy = state.core.options;
         state
+            .core
             .scopes
             .set_var(sym, Value::DenseArray(items), AssignScope::Default, &policy)?;
         return Ok(ExitStatus::SUCCESS);
@@ -390,7 +398,7 @@ pub(crate) fn apply_feature_enable<W: OsWorld>(
 ) -> Result<Result<(), ExitStatus>, VmError> {
     match feat.kind {
         ModuleFeatureKind::Builtin => {
-            state.disabled_builtins.remove(feat.name.as_bytes());
+            state.core.disabled_builtins.remove(feat.name.as_bytes());
             Ok(Ok(()))
         }
         ModuleFeatureKind::Param => enable_module_param(module, feat.name.as_bytes(), state, world),
@@ -403,10 +411,10 @@ pub(crate) fn apply_feature_enable<W: OsWorld>(
 pub(crate) fn apply_feature_disable(feat: &ModuleFeature, state: &mut ShellState) {
     match feat.kind {
         ModuleFeatureKind::Builtin => {
-            state.disabled_builtins.insert(feat.name.clone());
+            state.core.disabled_builtins.insert(feat.name.clone());
         }
         ModuleFeatureKind::Param => {
-            if let Some(sym) = state.interner.lookup(feat.name.as_bytes()) {
+            if let Some(sym) = state.core.interner.lookup(feat.name.as_bytes()) {
                 let only_special = is_vm_lazy_param(feat.name.as_bytes());
                 remove_global_slot(state, sym, only_special);
             }
@@ -425,7 +433,7 @@ fn enable_module_param<W: OsWorld>(
 ) -> Result<Result<(), ExitStatus>, VmError> {
     let mod_s = String::from_utf8_lossy(module);
     let name_s = String::from_utf8_lossy(name);
-    if let Some(sym) = state.interner.lookup(name) {
+    if let Some(sym) = state.core.interner.lookup(name) {
         let reason = if has_local_slot(state, sym) {
             Some("local parameter exists")
         } else if has_global_slot(state, sym) {
@@ -487,8 +495,9 @@ fn enable_module_param<W: OsWorld>(
     };
 
     let sym = state.intern(name);
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(sym, val, AssignScope::Global, &policy)?;
     Ok(Ok(()))
@@ -502,6 +511,7 @@ fn frame_has_slot(frame: &osh_state::ScopeFrame, sym: osh_core::Symbol) -> bool 
 
 fn has_local_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
     state
+        .core
         .scopes
         .frames
         .iter()
@@ -511,6 +521,7 @@ fn has_local_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
 
 fn has_global_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
     state
+        .core
         .scopes
         .frames
         .first()
@@ -532,10 +543,11 @@ pub(crate) fn is_catalog_builtin_enabled(state: &ShellState, name: &[u8]) -> boo
     if name != b"example" {
         return true;
     }
-    if !state.modules.is_loaded(b"zsh/example") {
+    if !state.session.modules.is_loaded(b"zsh/example") {
         return false;
     }
     state
+        .session
         .modules
         .features
         .enabled_features(b"zsh/example")
@@ -552,12 +564,12 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<BuiltinAutoloadOutcome, VmError> {
-    if !state.modules.features.has_any_autoloads() {
+    if !state.session.modules.features.has_any_autoloads() {
         return Ok(BuiltinAutoloadOutcome::NotRegistered);
     }
     let target = ModuleFeature::new(ModuleFeatureKind::Builtin, SmallBytes::from_slice(name));
     let mut found: Option<(SmallBytes, SmallBytes)> = None;
-    for (raw_mod, feats) in state.modules.features.all_autoload_features() {
+    for (raw_mod, feats) in state.session.modules.features.all_autoload_features() {
         if feats.iter().any(|(f, en)| *en && f == &target) {
             let canon = resolve_module_name(state, raw_mod.as_bytes());
             if !is_module_loaded(state, canon.as_bytes()) {
@@ -567,7 +579,7 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
         }
     }
     if found.is_none() {
-        for (feat, raw_mod) in state.modules.features.legacy_autoloads() {
+        for (feat, raw_mod) in state.session.modules.features.legacy_autoloads() {
             if feat == &target {
                 let canon = resolve_module_name(state, raw_mod.as_bytes());
                 if !is_module_loaded(state, canon.as_bytes()) {
@@ -582,6 +594,7 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
     };
 
     let mut pending_feats: Vec<ModuleFeature> = state
+        .session
         .modules
         .features
         .autoload_features(raw_mod.as_bytes())
@@ -591,7 +604,7 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
                 .collect()
         })
         .unwrap_or_default();
-    for (f, m) in state.modules.features.legacy_autoloads() {
+    for (f, m) in state.session.modules.features.legacy_autoloads() {
         if (m.as_bytes() == raw_mod.as_bytes() || m.as_bytes() == canon.as_bytes())
             && !pending_feats.contains(f)
         {
@@ -601,10 +614,15 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
 
     let Some(entry) = lookup_module(canon.as_bytes()) else {
         state
+            .session
             .modules
             .features
             .remove_autoload_feature(raw_mod.as_bytes(), &target);
-        state.modules.features.remove_legacy_autoload(&target);
+        state
+            .session
+            .modules
+            .features
+            .remove_legacy_autoload(&target);
         write_builtin_stderr(
             state,
             world,
@@ -619,10 +637,15 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
     let load_status = crate::zmodload::load_single_module(canon.clone(), entry, state, world)?;
     if !load_status.is_success() || !is_module_loaded(state, canon.as_bytes()) {
         state
+            .session
             .modules
             .features
             .remove_autoload_feature(raw_mod.as_bytes(), &target);
-        state.modules.features.remove_legacy_autoload(&target);
+        state
+            .session
+            .modules
+            .features
+            .remove_legacy_autoload(&target);
         return Ok(BuiltinAutoloadOutcome::Failed);
     }
 
@@ -640,10 +663,11 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
                 ),
             );
             state
+                .session
                 .modules
                 .features
                 .remove_autoload_feature(raw_mod.as_bytes(), feat);
-            state.modules.features.remove_legacy_autoload(feat);
+            state.session.modules.features.remove_legacy_autoload(feat);
             if *feat == target {
                 target_valid = false;
             }
@@ -666,7 +690,7 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
 }
 
 fn remove_global_slot(state: &mut ShellState, sym: osh_core::Symbol, only_special: bool) {
-    let Some(frame) = state.scopes.frames.first_mut() else {
+    let Some(frame) = state.core.scopes.frames.first_mut() else {
         return;
     };
     if let Some(idx) = frame.find_slot(sym)

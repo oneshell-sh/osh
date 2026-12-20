@@ -68,9 +68,16 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
 
     if names.is_empty() {
         let mut entries: Vec<(&[u8], AutoloadSpec)> = state
+            .session
             .autoloads
             .iter()
-            .filter_map(|(&sym, sp)| state.interner.try_resolve(sym).map(|n| (n, sp.clone())))
+            .filter_map(|(&sym, sp)| {
+                state
+                    .core
+                    .interner
+                    .try_resolve(sym)
+                    .map(|n| (n, sp.clone()))
+            })
             .collect();
         entries.sort_unstable_by_key(|(n, _)| *n);
         let mut out = Vec::new();
@@ -119,7 +126,7 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
                 status = ExitStatus::FAILURE;
                 continue;
             }
-        } else if let Some(prev) = state.autoloads.get(sym)
+        } else if let Some(prev) = state.session.autoloads.get(sym)
             && prev.explicit_path.is_some()
         {
             entry_spec.explicit_path = prev.explicit_path.clone();
@@ -142,7 +149,7 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
                 status = ExitStatus::FAILURE;
             }
         } else {
-            state.autoloads.register(sym, entry_spec);
+            state.session.autoloads.register(sym, entry_spec);
         }
     }
     Ok(status)
@@ -156,6 +163,7 @@ fn exec_autoload_dash_x<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let fn_info = state
+        .core
         .scopes
         .frames
         .iter()
@@ -164,6 +172,7 @@ fn exec_autoload_dash_x<W: OsWorld>(
             ScopeKind::Function {
                 name, positional, ..
             } => state
+                .core
                 .interner
                 .try_resolve(*name)
                 .map(|n| (*name, n.to_vec(), positional.clone())),
@@ -230,18 +239,21 @@ pub(crate) fn eager_load_autoload<W: OsWorld>(
     }
     def.extend_from_slice(b"}\n");
 
-    let saved_aliases = state.options.get(osh_core::OptId::Aliases);
-    let saved_src = state.current_source_file.clone();
+    let saved_aliases = state.core.options.get(osh_core::OptId::Aliases);
+    let saved_src = state.core.current_source_file.clone();
     if spec.unaliased {
-        state.options.set(osh_core::OptId::Aliases, false);
+        state.core.options.set(osh_core::OptId::Aliases, false);
     }
-    state.current_source_file = Some(abs_path.clone());
+    state.core.current_source_file = Some(abs_path.clone());
     let eval_res = host.eval_bytes(state, world, DialectId::Zsh, &def);
-    state.options.set(osh_core::OptId::Aliases, saved_aliases);
-    state.current_source_file = saved_src;
+    state
+        .core
+        .options
+        .set(osh_core::OptId::Aliases, saved_aliases);
+    state.core.current_source_file = saved_src;
     let _ = eval_res?;
     let _ = state.functions_mut().set_source(sym, Some(abs_path), 1);
-    state.autoloads.remove(sym);
+    state.session.autoloads.remove(sym);
     Ok(true)
 }
 
@@ -255,7 +267,7 @@ pub(crate) fn handle_functions_math<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if remove {
         if rest.is_empty() {
-            let mut keys: Vec<&SmallBytes> = state.math_funcs.keys().collect();
+            let mut keys: Vec<&SmallBytes> = state.session.math_funcs.keys().collect();
             keys.sort();
             let mut out = Vec::new();
             for k in keys {
@@ -265,13 +277,14 @@ pub(crate) fn handle_functions_math<W: OsWorld>(
             write_all_fd(world, Fd::STDOUT, &out)?;
         } else {
             for name in rest {
-                state.math_funcs.remove(name);
+                state.session.math_funcs.remove(name);
             }
         }
         return Ok(ExitStatus::SUCCESS);
     }
     if rest.is_empty() {
-        let mut items: Vec<(&SmallBytes, &MathFuncSpec)> = state.math_funcs.iter().collect();
+        let mut items: Vec<(&SmallBytes, &MathFuncSpec)> =
+            state.session.math_funcs.iter().collect();
         items.sort_by_key(|(k, _)| *k);
         let mut out = Vec::new();
         for (k, sp) in items {
@@ -306,7 +319,7 @@ pub(crate) fn handle_functions_math<W: OsWorld>(
         }
     };
     let shell_func = rest.get(3).cloned().unwrap_or_else(|| name.clone());
-    state.math_funcs.insert(
+    state.session.math_funcs.insert(
         name,
         MathFuncSpec {
             min_args,
@@ -319,8 +332,8 @@ pub(crate) fn handle_functions_math<W: OsWorld>(
 }
 
 fn collect_fpath(state: &ShellState) -> Vec<SmallBytes> {
-    if let Some(sym) = state.interner.lookup(b"fpath")
-        && let Some(slot) = state.scopes.get(sym)
+    if let Some(sym) = state.core.interner.lookup(b"fpath")
+        && let Some(slot) = state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let elems = val.as_slice_elements();
@@ -339,7 +352,7 @@ fn collect_fpath(state: &ShellState) -> Vec<SmallBytes> {
             return elems;
         }
     }
-    state.fpath.clone()
+    state.core.fpath.clone()
 }
 
 fn read_file_exact<W: OsWorld>(world: &mut W, path: &[u8]) -> Option<(SmallBytes, Vec<u8>)> {
@@ -493,8 +506,8 @@ mod tests {
     }
 
     fn registered_path(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
-        let sym = state.interner.lookup(name)?;
-        state.autoloads.get(sym)?.explicit_path.clone()
+        let sym = state.core.interner.lookup(name)?;
+        state.session.autoloads.get(sym)?.explicit_path.clone()
     }
 
     #[test]
@@ -511,7 +524,7 @@ mod tests {
         world.add_file("/fp2/broken_shadow", b"print fallback\n".to_vec());
 
         let mut state = ShellState::new(DialectId::Zsh, false);
-        state.fpath = sb(&["/missing_dir", "/fp1", "/fp2"]);
+        state.core.fpath = sb(&["/missing_dir", "/fp1", "/fp2"]);
         let mut host = NoopEvalHost;
 
         let status = builtin_autoload(
@@ -569,7 +582,7 @@ mod tests {
         world.add_file("/fp1/present", b"print ok\n".to_vec());
 
         let mut state = ShellState::new(DialectId::Zsh, false);
-        state.fpath = sb(&["/fp1"]);
+        state.core.fpath = sb(&["/fp1"]);
         let mut host = NoopEvalHost;
 
         let status = builtin_autoload(
@@ -588,9 +601,10 @@ mod tests {
         );
         assert!(
             state
+                .core
                 .interner
                 .lookup(b"missing_fn")
-                .and_then(|sym| state.autoloads.get(sym))
+                .and_then(|sym| state.session.autoloads.get(sym))
                 .is_none(),
             "missing function must not be registered under -R"
         );

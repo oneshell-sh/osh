@@ -99,7 +99,7 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Some((CondExpr::Unary { .. } | CondExpr::Binary { .. }, _))
             );
             // Bash shows `!` with a term only.
-            if is_term || ctx.state.options.dialect == DialectId::Zsh {
+            if is_term || ctx.state.core.options.dialect == DialectId::Zsh {
                 xtrace::cond_operator(ctx, b"! ");
             }
             Ok(match eval_cond_outcome(ctx, unit, *inner)? {
@@ -232,7 +232,7 @@ pub(crate) fn is_inproc_pure_subshell(
                     }
             });
             let redirs_ok = sc.redirs.is_empty()
-                || ((sc.redirs.len() == 1 || !state.options.multios())
+                || ((sc.redirs.len() == 1 || !state.core.options.multios())
                     && sc.redirs.iter().all(|&rid| {
                         unit.redir(rid).is_some_and(|(r, _)| match &r.kind {
                             RedirKind::Close => true,
@@ -249,8 +249,8 @@ pub(crate) fn is_inproc_pure_subshell(
             }
             if sc.args.is_empty() {
                 return sc.redirs.is_empty()
-                    || state.options.dialect != osh_core::DialectId::Zsh
-                    || state.options.sh_nullcmd();
+                    || state.core.options.dialect != osh_core::DialectId::Zsh
+                    || state.core.options.sh_nullcmd();
             }
             if !sc.args.iter().all(|&w| pure_w(w)) {
                 return false;
@@ -276,7 +276,7 @@ pub(crate) fn is_inproc_pure_subshell(
                     | b"unset"
                     | b"set"
                     | b"shift"
-            ) || (cmd == b"let" && state.math_funcs.is_empty())
+            ) || (cmd == b"let" && state.session.math_funcs.is_empty())
                 || (cmd == b"command"
                     && head
                         .args
@@ -285,7 +285,7 @@ pub(crate) fn is_inproc_pure_subshell(
         }
         Stmt::ArithCmd { expr, redirs } => {
             redirs.is_empty()
-                && state.math_funcs.is_empty()
+                && state.session.math_funcs.is_empty()
                 && crate::arith::arith_is_pure(unit, *expr)
         }
         Stmt::CondCmd { expr, redirs } => redirs.is_empty() && cond_is_pure(unit, *expr),
@@ -329,7 +329,7 @@ fn expand_cond_word_maybe_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    let has_forced_qual = ctx.state.options.get(osh_core::OptId::ExtendedGlob)
+    let has_forced_qual = ctx.state.core.options.get(osh_core::OptId::ExtendedGlob)
         && unit.word(word_id).is_some_and(|(w, _)| {
             w.parts.iter().any(|p| match p {
                 osh_hir::WordPart::Literal { bytes, quoted } => {
@@ -379,7 +379,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
     }
-    if op == b"-t" && ctx.state.options.cond_validates_fd_int() && !is_bash_int(raw) {
+    if op == b"-t" && ctx.state.core.options.cond_validates_fd_int() && !is_bash_int(raw) {
         let msg = format!("[[: {}: integer expected", String::from_utf8_lossy(raw));
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         return Ok(CondOutcome::BadPattern);
@@ -403,7 +403,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 crate::expand::var_ref::is_set(ctx, raw)?
             }
         }
-        b"-R" if ctx.state.options.cond_supports_nameref_test() => is_nameref(ctx.state, raw),
+        b"-R" if ctx.state.core.options.cond_supports_nameref_test() => is_nameref(ctx.state, raw),
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {
                 let _ = crate::vm::mod_autoload::try_autoload_module_feature(
@@ -440,7 +440,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             CondOutcome::False
         }
     };
-    if ctx.state.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect == DialectId::Bash
         && matches!(op, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
     {
         let (lhs_text, lhs_res) = crate::arith::expand_arith_string(ctx, unit, lhs_id)?;
@@ -458,14 +458,14 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
-            let pat_bytes = if ctx.state.options.bash_cond_pattern_escapes() {
+            let pat_bytes = if ctx.state.core.options.bash_cond_pattern_escapes() {
                 expand_bash_cond_pattern(ctx, unit, rhs_id)?
             } else {
                 expand_word_pattern(ctx, unit, rhs_id)?
             };
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, pat_bytes.as_bytes());
             let pb = pat_bytes.as_bytes();
-            let nocase = ctx.state.options.glob_nocase() || ctx.state.bash_nocasematch();
+            let nocase = ctx.state.core.options.glob_nocase() || ctx.state.bash_nocasematch();
             if !nocase
                 && !pb.iter().any(|&c| {
                     matches!(
@@ -477,9 +477,10 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let matched = lhs.as_bytes() == pb;
                 return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
             }
-            if ctx.state.options.get(osh_core::OptId::ExtendedGlob)
+            if ctx.state.core.options.get(osh_core::OptId::ExtendedGlob)
                 && !ctx
                     .state
+                    .core
                     .disabled_patterns
                     .iter()
                     .any(|p| matches!(p.as_bytes(), b"(" | b"(#" | b"#"))
@@ -489,7 +490,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                 return Ok(CondOutcome::BadPattern);
             }
-            if ctx.state.options.get(osh_core::OptId::ExtendedGlob)
+            if ctx.state.core.options.get(osh_core::OptId::ExtendedGlob)
                 && has_backref_or_match_flag(pb).0
                 && let Some(matched) = try_match_glob_backrefs(ctx, lhs.as_bytes(), pb)?
             {
@@ -498,12 +499,16 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut opts = PatternOpts::of(&ctx.state.syntax_view(), nocase);
             // `[[` of Bash has extended globs without `extglob` too.
             opts.ksh_glob |=
-                ctx.state.options.cond_glob_mode() == osh_core::CondGlobMode::AlwaysKshGlob;
-            let disabled_mask = if ctx.state.disabled_patterns.is_empty() {
+                ctx.state.core.options.cond_glob_mode() == osh_core::CondGlobMode::AlwaysKshGlob;
+            let disabled_mask = if ctx.state.core.disabled_patterns.is_empty() {
                 0
             } else {
                 osh_pattern::pattern_disable::mask_from_bytes(
-                    ctx.state.disabled_patterns.iter().map(SmallBytes::as_bytes),
+                    ctx.state
+                        .core
+                        .disabled_patterns
+                        .iter()
+                        .map(SmallBytes::as_bytes),
                 )
             };
             let flags = osh_pattern::PatternCompileFlags {
@@ -511,31 +516,27 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ..osh_pattern::PatternCompileFlags::default()
             };
             let needs_char_class_env = pb.windows(2).any(|w| w == b"[:");
-            let env_ifs = needs_char_class_env
-                .then(|| {
-                    ctx.state
-                        .interner
-                        .lookup(b"IFS")
-                        .and_then(|s| ctx.state.scopes.get(s))
-                        .and_then(|slot| slot.value.as_ref())
-                        .map(|v| v.to_scalar_bytes(b' '))
-                })
-                .flatten();
+            let core = &ctx.state.core;
+            let env_scalar = |name: &[u8]| {
+                core.interner
+                    .lookup(name)
+                    .and_then(|s| core.scopes.get(s))
+                    .and_then(|slot| slot.value.as_ref())
+                    .map(|v| v.to_scalar_bytes(b' '))
+            };
+            let env_ifs = needs_char_class_env.then(|| env_scalar(b"IFS")).flatten();
             let env_wc = needs_char_class_env
-                .then(|| {
-                    ctx.state
-                        .interner
-                        .lookup(b"WORDCHARS")
-                        .and_then(|s| ctx.state.scopes.get(s))
-                        .and_then(|slot| slot.value.as_ref())
-                        .map(|v| v.to_scalar_bytes(b' '))
-                })
+                .then(|| env_scalar(b"WORDCHARS"))
                 .flatten();
             let def = PatternEnv::default();
             let penv = PatternEnv {
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
                 wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
-                posix_identifiers: ctx.state.options.get(osh_core::OptId::PosixIdentifiers),
+                posix_identifiers: ctx
+                    .state
+                    .core
+                    .options
+                    .get(osh_core::OptId::PosixIdentifiers),
             };
             let mb = crate::expand::locale::active_str_indexing(ctx).is_utf8();
             let pat =
@@ -544,7 +545,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(to_outcome(if op == b"!=" { !matched } else { matched }))
         }
         b"=~" => {
-            let regex_word = if ctx.state.options.bash_regex_word_quotes() {
+            let regex_word = if ctx.state.core.options.bash_regex_word_quotes() {
                 crate::cond_regex::expand_bash_regex_word(ctx, unit, rhs_id)?
             } else {
                 expand_word_scalar(ctx, unit, rhs_id)?
@@ -553,7 +554,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             match eval_regex_match(ctx, lhs.as_bytes(), regex_word.as_bytes()) {
                 Ok(matched) => Ok(to_outcome(matched)),
                 Err(VmError::Runtime(msg))
-                    if ctx.state.options.cond_regex_error_is_bad_pattern() =>
+                    if ctx.state.core.options.cond_regex_error_is_bad_pattern() =>
                 {
                     let formatted = format!("[[: {msg}");
                     crate::vm::diag::write_diag_stderr(
@@ -584,7 +585,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|a| Ok((a, coerce_scalar_to_arith(ctx, rhs.as_bytes(), 0)?)));
             let (a, b) = match operands {
                 Ok(operands) => operands,
-                Err(err) if ctx.state.options.cond_arith_error_is_fatal() => {
+                Err(err) if ctx.state.core.options.cond_arith_error_is_fatal() => {
                     return Err(err);
                 }
                 Err(err) => {
@@ -602,7 +603,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 b"-nt" => TestBinaryOp::Newer,
                 _ => TestBinaryOp::Older,
             };
-            let dialect = ctx.state.options.dialect;
+            let dialect = ctx.state.core.options.dialect;
             let matched = eval_file_binary(op, lhs.as_bytes(), rhs.as_bytes(), dialect, ctx.world);
             Ok(to_outcome(matched == Some(true)))
         }
@@ -639,10 +640,16 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
-            let prev = ctx.state.options.get(osh_core::OptId::RematchPcre);
-            ctx.state.options.set(osh_core::OptId::RematchPcre, true);
+            let prev = ctx.state.core.options.get(osh_core::OptId::RematchPcre);
+            ctx.state
+                .core
+                .options
+                .set(osh_core::OptId::RematchPcre, true);
             let res = eval_regex_match(ctx, lhs.as_bytes(), rhs.as_bytes());
-            ctx.state.options.set(osh_core::OptId::RematchPcre, prev);
+            ctx.state
+                .core
+                .options
+                .set(osh_core::OptId::RematchPcre, prev);
             Ok(to_outcome(res?))
         }
         other => {

@@ -40,17 +40,17 @@ pub(crate) fn apply_bash_histsize(state: &mut ShellState) {
     if let Some(raw) = get_var_scalar(state, b"HISTSIZE") {
         if let Some(n) = parse_int_arg(raw.as_bytes()) {
             if n <= 0 {
-                state.history.clear();
-                state.history.set_max_entries(1);
-                state.history.clear();
+                state.session.history.clear();
+                state.session.history.set_max_entries(1);
+                state.session.history.clear();
             } else {
-                state.history.set_max_entries(n as usize);
+                state.session.history.set_max_entries(n as usize);
             }
         } else {
-            state.history.set_max_entries(0);
+            state.session.history.set_max_entries(0);
         }
     } else {
-        state.history.set_max_entries(0);
+        state.session.history.set_max_entries(0);
     }
 }
 
@@ -84,6 +84,7 @@ pub(crate) fn should_record_bash_history(cmd: &[u8], state: &mut ShellState) -> 
     }
     if ignoredups
         && state
+            .session
             .history
             .entries()
             .last()
@@ -92,7 +93,12 @@ pub(crate) fn should_record_bash_history(cmd: &[u8], state: &mut ShellState) -> 
         return false;
     }
     if let Some(hi) = get_var_scalar(state, b"HISTIGNORE") {
-        let prev = state.history.entries().last().map(|e| e.command.as_bytes());
+        let prev = state
+            .session
+            .history
+            .entries()
+            .last()
+            .map(|e| e.command.as_bytes());
         let opts = PatternOpts::of(&state.syntax_view(), false);
         for pat in hi.as_bytes().split(|&b| b == b':') {
             if pat.is_empty() {
@@ -111,21 +117,23 @@ pub(crate) fn should_record_bash_history(cmd: &[u8], state: &mut ShellState) -> 
     }
     if erasedups
         && state
+            .session
             .history
             .entries()
             .iter()
             .any(|e| e.command.as_bytes() == cmd)
     {
         let kept: Vec<HistoryEntry> = state
+            .session
             .history
             .entries()
             .iter()
             .filter(|e| e.command.as_bytes() != cmd)
             .cloned()
             .collect();
-        state.history.reset_local();
+        state.session.history.reset_local();
         for e in kept {
-            state.history.push(e.timestamp, e.command);
+            state.session.history.push(e.timestamp, e.command);
         }
     }
     true
@@ -134,7 +142,7 @@ pub(crate) fn should_record_bash_history(cmd: &[u8], state: &mut ShellState) -> 
 pub fn record_bash_history_entry(cmd: &[u8], ts: i64, state: &mut ShellState) {
     apply_bash_histsize(state);
     if should_record_bash_history(cmd, state) {
-        state.history.push(ts, SmallBytes::from_slice(cmd));
+        state.session.history.push(ts, SmallBytes::from_slice(cmd));
     }
 }
 
@@ -233,7 +241,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
     }
 
     if clear {
-        state.history.reset_local();
+        state.session.history.reset_local();
         state.set_bash_hist_cursor(0);
         return Ok(ExitStatus::SUCCESS);
     }
@@ -251,7 +259,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
         let hc = bash_histchars(state);
         for arg in rest {
             let res = if let Some(expander) = BASH_HIST_EXPANDER.get() {
-                expander(arg.as_bytes(), &mut state.history, &cwd, hc)
+                expander(arg.as_bytes(), &mut state.session.history, &cwd, hc)
             } else {
                 Ok((arg.clone(), false, false))
             };
@@ -289,15 +297,15 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
         let Some(path) = resolve_bash_histfile(rest.first(), state) else {
             return Ok(ExitStatus::SUCCESS);
         };
-        let total = state.history.entries().len();
+        let total = state.session.history.entries().len();
         match m {
             b'r' => {
                 if let Ok(bytes) = load_bash_histfile_bytes(path.as_bytes(), world) {
                     let parsed = parse_bash_histfile_entries(&bytes);
                     for (ts, cmd) in parsed {
-                        state.history.push(ts, SmallBytes::from(cmd));
+                        state.session.history.push(ts, SmallBytes::from(cmd));
                     }
-                    state.set_bash_hist_cursor(state.history.entries().len());
+                    state.set_bash_hist_cursor(state.session.history.entries().len());
                 }
             }
             b'n' => {
@@ -305,14 +313,14 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
                     let cur = state.bash_hist_cursor();
                     let parsed = parse_bash_histfile_entries(&bytes);
                     for (ts, cmd) in parsed.into_iter().skip(cur) {
-                        state.history.push(ts, SmallBytes::from(cmd));
+                        state.session.history.push(ts, SmallBytes::from(cmd));
                     }
-                    state.set_bash_hist_cursor(state.history.entries().len());
+                    state.set_bash_hist_cursor(state.session.history.entries().len());
                 }
             }
             b'a' => {
                 let cur = state.bash_hist_cursor().min(total);
-                let slice = &state.history.entries()[cur..];
+                let slice = &state.session.history.entries()[cur..];
                 let with_ts = get_var_scalar(state, b"HISTTIMEFORMAT").is_some();
                 if let Err(err) =
                     append_bash_histfile_entries(path.as_bytes(), slice, true, with_ts, world)
@@ -323,7 +331,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
                 state.set_bash_hist_cursor(total);
             }
             b'w' => {
-                let slice = state.history.entries();
+                let slice = state.session.history.entries();
                 let with_ts = get_var_scalar(state, b"HISTTIMEFORMAT").is_some();
                 if let Err(err) =
                     append_bash_histfile_entries(path.as_bytes(), slice, false, with_ts, world)
@@ -338,7 +346,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let entries = state.history.entries();
+    let entries = state.session.history.entries();
     let count = if rest.len() > 1 {
         write_builtin_stderr(state, world, "history", "too many arguments");
         return Ok(ExitStatus::MISUSE);
@@ -381,7 +389,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
 }
 
 pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return;
     }
     apply_bash_histsize(state);
@@ -394,20 +402,20 @@ pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: 
     if let Ok(bytes) = load_bash_histfile_bytes(path.as_bytes(), world) {
         let parsed = parse_bash_histfile_entries(&bytes);
         for (ts, cmd) in parsed {
-            state.history.push(ts, SmallBytes::from(cmd));
+            state.session.history.push(ts, SmallBytes::from(cmd));
         }
-        state.set_bash_hist_cursor(state.history.entries().len());
+        state.set_bash_hist_cursor(state.session.history.entries().len());
     }
 }
 
 pub fn save_bash_histfile_on_exit<W: OsWorld>(state: &ShellState, world: &mut W) {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return;
     }
     let Some(path) = get_var_scalar(state, b"HISTFILE").filter(|v| !v.is_empty()) else {
         return;
     };
-    let entries = state.history.entries();
+    let entries = state.session.history.entries();
     let slice = match get_var_scalar(state, b"HISTFILESIZE") {
         Some(raw) => match parse_int_arg(raw.as_bytes()) {
             Some(n) if n <= 0 => &entries[entries.len()..],
@@ -498,21 +506,21 @@ pub(crate) fn rebuild_history_preserving_base(
     kept: Vec<HistoryEntry>,
     state: &mut ShellState,
 ) {
-    state.history.reset_local();
+    state.session.history.reset_local();
     if base_id > 1 && !kept.is_empty() {
         let dummy_count = (base_id - 1) as usize;
         let target_len = kept.len();
-        state.history.set_max_entries(0);
+        state.session.history.set_max_entries(0);
         for _ in 0..dummy_count {
-            state.history.push(0, SmallBytes::empty());
+            state.session.history.push(0, SmallBytes::empty());
         }
         for e in kept {
-            state.history.push(e.timestamp, e.command);
+            state.session.history.push(e.timestamp, e.command);
         }
-        state.history.set_max_entries(target_len);
+        state.session.history.set_max_entries(target_len);
     } else {
         for e in kept {
-            state.history.push(e.timestamp, e.command);
+            state.session.history.push(e.timestamp, e.command);
         }
     }
     apply_bash_histsize(state);
@@ -523,7 +531,7 @@ fn delete_history_entry<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let entries = state.history.entries();
+    let entries = state.session.history.entries();
     if entries.is_empty() {
         let s = String::from_utf8_lossy(spec);
         write_builtin_stderr(

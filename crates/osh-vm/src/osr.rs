@@ -98,7 +98,7 @@ impl ShellVm {
             .loop_stack
             .last_mut()
         {
-            lp.last_body_status = state.last_status;
+            lp.last_body_status = state.core.last_status;
             lp.osr_ineligible
         } else {
             true
@@ -136,7 +136,7 @@ impl ShellVm {
                 let iter_state = iter_depth_opt.and_then(|d| frame.iter_stack.get_mut(d));
                 match self.try_osr_backedge(chunk, loop_id, lp, iter_state, state, world)? {
                     OsrBackedgeOutcome::CompletedLoop { exit_pc, status } => {
-                        state.last_status = status;
+                        state.core.last_status = status;
                         frame.pc = exit_pc as usize;
                         return Ok(());
                     }
@@ -286,7 +286,7 @@ impl ShellVm {
             let status = frame.status(slots);
             lp.last_body_status = status;
             lp.ran_body = true;
-            state.last_status = status;
+            state.core.last_status = status;
             res
         } else if outcome.exit == JitExitCode::Completed {
             frame.store_condition_effects(&entry_slots, slots, state)
@@ -434,21 +434,27 @@ impl ShellVm {
 fn loop_may_run(state: &ShellState, layout: &LoopLayout) -> bool {
     // `functions -W` warns about assignments that the function around the loop makes.
     let warns_nested = || {
-        let name = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => Some(name),
-            _ => None,
-        });
-        name.and_then(|name| state.functions.get(name))
+        let name = state
+            .core
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| match f.kind {
+                ScopeKind::Function { name, .. } => Some(name),
+                _ => None,
+            });
+        name.and_then(|name| state.core.functions.get(name))
             .is_some_and(|entry| entry.warn_nested_var)
     };
     let calls_may_run = || {
-        !state.xtrace_local
-            && state.func_exit_trap.is_none()
+        !state.core.xtrace_local
+            && state.core.func_exit_trap.is_none()
             && osh_jit::osr::inline_call::inlined_funcs_allow_osr(&layout.inlined_funcs, state)
             && funcnest_allows_call(state, usize::from(layout.slots.max_inline_depth.max(1)))
     };
     settings_allow_native(state)
-        && !(state.functions.has_warn_nested() && warns_nested())
+        && !(state.core.functions.has_warn_nested() && warns_nested())
         && (layout.inlined_funcs.is_empty() || calls_may_run())
         && state_allows_layout(state, &layout.slots, 0)
 }
@@ -467,7 +473,7 @@ fn load_iterator(
         (Some(IterState::Repeat { remaining }), None) => (i64::try_from(*remaining), None),
         (Some(IterState::ForIn { items, idx }), Some(len_slot)) => {
             let needs_ascii = layout.slots.footprint.has_bytes_len
-                && state.options.get(osh_core::OptId::Multibyte);
+                && state.core.options.get(osh_core::OptId::Multibyte);
             if needs_ascii && items.iter().any(|e| !e.as_bytes().is_ascii()) {
                 return false;
             }

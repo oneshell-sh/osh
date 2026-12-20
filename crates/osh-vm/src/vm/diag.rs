@@ -11,14 +11,14 @@ use crate::vm::unwind::format_vm_err;
 
 /// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
 pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.options.dialect == DialectId::Zsh
-        && (state.current_source_file.is_some() || !state.arg0.is_empty())
+    if state.core.options.dialect == DialectId::Zsh
+        && (state.core.current_source_file.is_some() || !state.core.arg0.is_empty())
     {
         let mut top_ctx: Option<&[u8]> = None;
-        for frame in state.eval_context.iter().rev() {
+        for frame in state.core.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" | b"file" => return state.diag_prefix(builtin),
-                b"eval" if state.options.get(OptId::EvalLineno) => {
+                b"eval" if state.core.options.get(OptId::EvalLineno) => {
                     return state.diag_prefix(builtin);
                 }
                 b"toplevel" | b"cmdarg" => {
@@ -29,16 +29,17 @@ pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> V
             }
         }
         let label: &[u8] = state
+            .core
             .current_source_file
             .as_ref()
             .filter(|s| !s.is_empty())
             .map(SmallBytes::as_bytes)
             .unwrap_or_else(|| {
-                let b = state.arg0.as_bytes();
+                let b = state.core.arg0.as_bytes();
                 b.rsplit(|&c| c == b'/').next().unwrap_or(b)
             });
-        let include_line = state.current_lineno > 0
-            && (state.current_source_file.is_some()
+        let include_line = state.core.current_lineno > 0
+            && (state.core.current_source_file.is_some()
                 || (top_ctx != Some(b"toplevel") && label != b"osh"));
         let mut buf = Vec::with_capacity(label.len() + builtin.map_or(0, |b| b.len() + 1) + 16);
         buf.extend_from_slice(label);
@@ -48,7 +49,7 @@ pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> V
         }
         if include_line {
             buf.push(b':');
-            buf.extend_from_slice(state.current_lineno.to_string().as_bytes());
+            buf.extend_from_slice(state.core.current_lineno.to_string().as_bytes());
         }
         buf.extend_from_slice(b": ");
         return buf;
@@ -83,7 +84,11 @@ pub fn report_arith_error<W: OsWorld>(
     err: VmError,
 ) -> Result<(), VmError> {
     let msg = match err {
-        VmError::Arith(msg) if state.options.dialect == DialectId::Zsh || command.is_empty() => msg,
+        VmError::Arith(msg)
+            if state.core.options.dialect == DialectId::Zsh || command.is_empty() =>
+        {
+            msg
+        }
         VmError::Arith(msg) => format!("{command}: {msg}"),
         VmError::State(err) => state.describe_error(&err),
         other => return Err(other),
@@ -140,14 +145,14 @@ pub(crate) fn write_funcnest_exceeded<W: OsWorld>(
     name_s: &str,
     limit: usize,
 ) {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         let msg = format!("{name_s}: maximum function nesting level exceeded ({limit})");
         write_diag_stderr(state, world, None, msg.as_bytes());
     } else {
-        let msg = if state.options.dialect == DialectId::Zsh && state.current_lineno > 0 {
+        let msg = if state.core.options.dialect == DialectId::Zsh && state.core.current_lineno > 0 {
             format!(
                 "{name_s}:{}: maximum nested function level reached; increase FUNCNEST?\n",
-                state.current_lineno
+                state.core.current_lineno
             )
         } else {
             format!("{name_s}: maximum nested function level reached; increase FUNCNEST?\n")
@@ -227,19 +232,27 @@ pub(crate) fn precheck_bash_compound_decl<W: OsWorld>(
 }
 
 fn active_bash_fn_name(state: &ShellState) -> Option<String> {
-    state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-        ScopeKind::Function { name, .. } => state
-            .interner
-            .try_resolve(name)
-            .map(|b| String::from_utf8_lossy(b).into_owned()),
-        _ => None,
-    })
+    state
+        .core
+        .scopes
+        .frames
+        .iter()
+        .rev()
+        .find_map(|f| match f.kind {
+            ScopeKind::Function { name, .. } => state
+                .core
+                .interner
+                .try_resolve(name)
+                .map(|b| String::from_utf8_lossy(b).into_owned()),
+            _ => None,
+        })
 }
 
 /// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.
 pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool)> {
-    if state.options.dialect != DialectId::Zsh
+    if state.core.options.dialect != DialectId::Zsh
         || !state
+            .core
             .eval_context
             .last()
             .is_some_and(|t| t.as_bytes() == b"shfunc")
@@ -247,6 +260,7 @@ pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool
         return None;
     }
     let has_fn = state
+        .core
         .scopes
         .frames
         .iter()
@@ -255,7 +269,11 @@ pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool
     if !has_fn {
         return None;
     }
-    let in_eval = state.eval_context.iter().any(|t| t.as_bytes() == b"eval");
+    let in_eval = state
+        .core
+        .eval_context
+        .iter()
+        .any(|t| t.as_bytes() == b"eval");
     Some((state.diag_prefix(None), in_eval))
 }
 
@@ -268,9 +286,9 @@ pub(super) fn report_sh_error<W: OsWorld>(
 ) -> VmError {
     let err = match err {
         VmError::Runtime(msg)
-            if state.options.dialect == DialectId::Bash
-                && !state.interactive
-                && state.options.get(osh_core::OptId::BashPosix)
+            if state.core.options.dialect == DialectId::Bash
+                && !state.core.interactive
+                && state.core.options.get(osh_core::OptId::BashPosix)
                 && (msg.ends_with(": bad substitution") || msg == "bad substitution") =>
         {
             VmError::Fatal(msg)
@@ -279,23 +297,23 @@ pub(super) fn report_sh_error<W: OsWorld>(
     };
     let status = match err {
         VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_) => return err,
-        VmError::Fatal(_) if state.command_source == CommandSource::Argument => {
+        VmError::Fatal(_) if state.core.command_source == CommandSource::Argument => {
             ExitStatus::NOT_FOUND
         }
         _ => ExitStatus::FAILURE,
     };
-    let message = if state.options.dialect != DialectId::Zsh
+    let message = if state.core.options.dialect != DialectId::Zsh
         && let VmError::Runtime(ref msg) = err
         && msg == "unterminated '$(...)' command substitution"
     {
-        let shift = u32::from(state.options.dialect == DialectId::Bash) * 2;
-        format_deferred_comsub_eof(state, state.current_lineno.max(1) + shift)
+        let shift = u32::from(state.core.options.dialect == DialectId::Bash) * 2;
+        format_deferred_comsub_eof(state, state.core.current_lineno.max(1) + shift)
     } else {
         format_vm_err(state, &err)
     };
     let _ = write_all_fd(world, Fd::STDERR, &message);
-    state.last_status = status;
-    if matches!(err, VmError::Fatal(_)) && !state.interactive {
+    state.core.last_status = status;
+    if matches!(err, VmError::Fatal(_)) && !state.core.interactive {
         VmError::Exit(status)
     } else {
         VmError::Aborted(status)
@@ -310,11 +328,11 @@ pub(crate) fn write_redir_error<W: OsWorld>(
     redirs: &[RedirId],
     err: &VmError,
 ) {
-    if state.options.dialect != DialectId::Zsh
+    if state.core.options.dialect != DialectId::Zsh
         && let VmError::Runtime(msg) = err
         && msg == "unterminated '$(...)' command substitution"
     {
-        let mut line = state.current_lineno.max(1);
+        let mut line = state.core.current_lineno.max(1);
         for &rid in redirs {
             if let Some((redir, _)) = unit.redir(rid)
                 && let RedirKind::HereDoc {
@@ -327,7 +345,7 @@ pub(crate) fn write_redir_error<W: OsWorld>(
                 })
             {
                 if let Some(l) = unit.file_line_at_offset(word_span.end) {
-                    line = state.text_line_base + l;
+                    line = state.core.text_line_base + l;
                 }
                 break;
             }
@@ -367,11 +385,11 @@ pub(crate) fn handle_bash_argv_expand_err<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if let VmError::Arith(ref msg) = err
         && msg.ends_with(": not a valid identifier")
-        && state.options.dialect == DialectId::Bash
-        && !state.options.get(osh_core::OptId::BashPosix)
+        && state.core.options.dialect == DialectId::Bash
+        && !state.core.options.get(osh_core::OptId::BashPosix)
     {
         write_diag_stderr(state, world, None, msg.as_bytes());
-        state.last_status = ExitStatus::FAILURE;
+        state.core.last_status = ExitStatus::FAILURE;
         return Ok(ExitStatus::FAILURE);
     }
     Err(err)
@@ -379,11 +397,13 @@ pub(crate) fn handle_bash_argv_expand_err<W: OsWorld>(
 
 fn format_deferred_comsub_eof(state: &ShellState, line: u32) -> Vec<u8> {
     let mut out = state.sh_diag_label().to_vec();
-    if state.command_source == CommandSource::Argument && state.current_source_file.is_none() {
+    if state.core.command_source == CommandSource::Argument
+        && state.core.current_source_file.is_none()
+    {
         out.extend_from_slice(b": -c");
     }
     out.extend_from_slice(b": command substitution");
-    if !state.interactive {
+    if !state.core.interactive {
         out.extend_from_slice(format!(": line {line}").as_bytes());
     }
     out.extend_from_slice(b": unexpected EOF while looking for matching `)'\n");

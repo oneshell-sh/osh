@@ -149,7 +149,7 @@ pub(crate) fn builtin_complete<W: OsWorld>(
         return print_selected_specs(state, world, &targets, names);
     }
     if !names.is_empty() || targets.any() {
-        let table = &mut state.completion_mut().bash;
+        let table = &mut state.ensure_completion_mut().bash;
         if targets.default {
             table.default_spec = Some(spec.clone());
         }
@@ -211,7 +211,7 @@ pub(crate) fn builtin_compopt<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     let mut missing: Vec<String> = Vec::new();
     {
-        let table = &mut state.completion_mut().bash;
+        let table = &mut state.ensure_completion_mut().bash;
         let apply = |spec: &mut BashCompletionSpec| {
             for (opt, enable) in &updates {
                 if *enable {
@@ -277,13 +277,13 @@ fn remove_specs<W: OsWorld>(
     names: &[SmallBytes],
 ) -> ExitStatus {
     if names.is_empty() && !targets.any() {
-        state.completion_mut().bash = BashCompletions::default();
+        state.ensure_completion_mut().bash = BashCompletions::default();
         return ExitStatus::SUCCESS;
     }
     let mut status = ExitStatus::SUCCESS;
     let mut missing: Vec<String> = Vec::new();
     {
-        let table = &mut state.completion_mut().bash;
+        let table = &mut state.ensure_completion_mut().bash;
         if targets.default && table.default_spec.take().is_none() {
             missing.push("-D: no completion specification".to_owned());
         }
@@ -310,7 +310,10 @@ fn remove_specs<W: OsWorld>(
 }
 
 fn print_all_specs<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<ExitStatus, VmError> {
-    let table = &state.completion.bash;
+    let Some(comp) = state.completion_ref() else {
+        return Ok(ExitStatus::SUCCESS);
+    };
+    let table = &comp.bash;
     let mut out = Vec::new();
     let mut ordered: Vec<(&SmallBytes, &BashCompletionSpec)> = table.commands.iter().collect();
     if ordered.len() > 1 {
@@ -350,7 +353,8 @@ fn print_selected_specs<W: OsWorld>(
     }
     let mut out = Vec::new();
     let mut status = ExitStatus::SUCCESS;
-    let table = &state.completion.bash;
+    let empty_table = BashCompletions::default();
+    let table = state.completion_ref().map_or(&empty_table, |c| &c.bash);
     if targets.default {
         match table.default_spec.as_ref() {
             Some(spec) => format_spec(&mut out, spec, None, Some(b"-D")),

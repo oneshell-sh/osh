@@ -38,17 +38,18 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     }
     let rest = fp.rest();
     let has_trailing_entry =
-        !state.history.is_empty() && state.get_bash_option("history") == Some(true);
+        !state.session.history.is_empty() && state.get_bash_option("history") == Some(true);
     let last_is_fc = has_trailing_entry
-        && state.history.entries().last().is_some_and(|e| {
+        && state.session.history.entries().last().is_some_and(|e| {
             let cmd = e.command.as_bytes().trim_ascii_start();
             let first = cmd
                 .split(|&b| b == b' ' || b == b'\t')
                 .next()
                 .unwrap_or(b"");
             first == b"fc"
-                || state.interner.lookup(first).is_some_and(|sym| {
+                || state.core.interner.lookup(first).is_some_and(|sym| {
                     state
+                        .core
                         .aliases
                         .get_normal(sym)
                         .is_some_and(|v| v.as_bytes().trim_ascii_start().starts_with(b"fc"))
@@ -57,6 +58,7 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     let last_is_fc_ctx = last_is_fc
         || (has_trailing_entry
             && state
+                .session
                 .history
                 .entries()
                 .last()
@@ -64,11 +66,12 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
 
     if subst_mode {
         let avail_len = state
+            .session
             .history
             .entries()
             .len()
             .saturating_sub(usize::from(last_is_fc));
-        let entries = &state.history.entries()[..avail_len];
+        let entries = &state.session.history.entries()[..avail_len];
         let mut repls: Vec<(&[u8], &[u8])> = Vec::new();
         let mut pat_arg: Option<&[u8]> = None;
         for a in rest {
@@ -104,8 +107,8 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         };
         if last_is_fc {
-            let base_id = state.history.entries()[0].id;
-            let mut kept = state.history.entries().to_vec();
+            let base_id = state.session.history.entries()[0].id;
+            let mut kept = state.session.history.entries().to_vec();
             kept.pop();
             rebuild_history_preserving_base(base_id, kept, state);
         }
@@ -123,7 +126,7 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     }
 
     if list_mode {
-        let full_entries = state.history.entries();
+        let full_entries = state.session.history.entries();
         let avail_len = full_entries
             .len()
             .saturating_sub(usize::from(last_is_fc_ctx));
@@ -157,12 +160,13 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     }
 
     let avail_len = state
+        .session
         .history
         .entries()
         .len()
         .saturating_sub(usize::from(last_is_fc));
     let (start, end) = {
-        let entries = state.history.entries();
+        let entries = state.session.history.entries();
         match resolve_fc_range(entries, avail_len, rest.first(), rest.get(1), false) {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(ExitStatus::SUCCESS),
@@ -174,7 +178,7 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     };
     let mut cmd_buf = Vec::new();
     {
-        let entries = state.history.entries();
+        let entries = state.session.history.entries();
         let iter: Box<dyn Iterator<Item = &HistoryEntry>> = if reverse {
             Box::new(entries[start..=end].iter().rev())
         } else {
@@ -186,8 +190,8 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
         }
     }
     if last_is_fc {
-        let base_id = state.history.entries()[0].id;
-        let mut kept = state.history.entries().to_vec();
+        let base_id = state.session.history.entries()[0].id;
+        let mut kept = state.session.history.entries().to_vec();
         kept.pop();
         rebuild_history_preserving_base(base_id, kept, state);
     }

@@ -340,7 +340,7 @@ fn declared_name(unit: &HirUnit, state: &ShellState, wid: WordId) -> Option<Symb
     let parts = &unit.word(wid)?.0.parts;
     if let Some(lit) = literal_text(parts) {
         let name = lit.as_bytes().split(|&c| c == b'=').next()?;
-        return state.interner.lookup(name);
+        return state.core.interner.lookup(name);
     }
     let [WordPart::DoubleQuoted(inner)] = parts.as_slice() else {
         return None;
@@ -348,5 +348,5 @@ fn declared_name(unit: &HirUnit, state: &ShellState, wid: WordId) -> Option<Symb
     let WordPart::Literal { bytes, .. } = inner.first()? else {
         return None;
     };
-    state.interner.lookup(bytes.as_bytes())
+    state.core.interner.lookup(bytes.as_bytes())
 }

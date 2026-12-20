@@ -8,9 +8,10 @@ use osh_sys::OsWorld;
 /// otherwise.
 pub fn logical_cwd<W: OsWorld + ?Sized>(state: &ShellState, world: &W) -> SmallBytes {
     let pwd = state
+        .core
         .interner
         .lookup(b"PWD")
-        .and_then(|sym| state.scopes.get(sym))
+        .and_then(|sym| state.core.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|value| value.to_scalar_bytes(b' '))
         .filter(|pwd| pwd.as_bytes().starts_with(b"/"));

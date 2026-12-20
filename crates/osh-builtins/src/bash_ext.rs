@@ -237,9 +237,10 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
 
     if let Some(ref wl) = spec.wordlist {
         let ifs = state
+            .core
             .interner
             .lookup(b"IFS")
-            .and_then(|s| state.scopes.get(s))
+            .and_then(|s| state.core.scopes.get(s))
             .and_then(|slot| slot.value.as_ref())
             .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '));
         let ifs_b = ifs.as_bytes();
@@ -251,14 +252,14 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
     }
     if spec.builtins || spec.commands || spec.enabled_builtins {
         for name in BuiltinRegistry::builtin_names_for_dialect(DialectId::Bash) {
-            if !state.disabled_builtins.contains(name) {
+            if !state.core.disabled_builtins.contains(name) {
                 candidates.push(SmallBytes::from_slice(name));
             }
         }
     }
     if spec.disabled_builtins {
         for name in BuiltinRegistry::builtin_names_for_dialect(DialectId::Bash) {
-            if state.disabled_builtins.contains(name) {
+            if state.core.disabled_builtins.contains(name) {
                 candidates.push(SmallBytes::from_slice(name));
             }
         }
@@ -284,7 +285,7 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
         }
     }
     if spec.jobs || spec.running_jobs || spec.stopped_jobs {
-        for (_, entry) in state.jobs.iter() {
+        for (_, entry) in state.session.jobs.iter() {
             let include = spec.jobs
                 || (spec.running_jobs && matches!(entry.state, JobState::Running))
                 || (spec.stopped_jobs && matches!(entry.state, JobState::Stopped(_)));
@@ -331,27 +332,34 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
     }
     if spec.aliases || spec.commands {
         let mut aliases: Vec<SmallBytes> = state
+            .core
             .aliases
             .normal
             .keys()
-            .filter_map(|&sym| state.interner.try_resolve(sym).map(SmallBytes::from_slice))
+            .filter_map(|&sym| {
+                state
+                    .core
+                    .interner
+                    .try_resolve(sym)
+                    .map(SmallBytes::from_slice)
+            })
             .collect();
         aliases.sort_unstable();
         candidates.extend(aliases);
     }
     if spec.functions || spec.commands {
-        for (&sym, _) in state.functions.iter() {
-            if let Some(n) = state.interner.try_resolve(sym) {
+        for (&sym, _) in state.core.functions.iter() {
+            if let Some(n) = state.core.interner.try_resolve(sym) {
                 candidates.push(SmallBytes::from_slice(n));
             }
         }
     }
     if spec.vars || spec.exports {
-        for frame in &state.scopes.frames {
+        for frame in &state.core.scopes.frames {
             for cell in &frame.slots {
                 if let ScopeCell::Slot(slot) = cell
                     && (!spec.exports || slot.flags.contains(VarFlags::EXPORT))
-                    && let Some(n) = state.interner.try_resolve(slot.name)
+                    && let Some(n) = state.core.interner.try_resolve(slot.name)
                 {
                     candidates.push(SmallBytes::from_slice(n));
                 }
@@ -394,8 +402,8 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
     let matched_any = !matches.is_empty();
     if let Some(ref target) = spec.var_target {
         let sym = state.intern(target.as_bytes());
-        let policy = state.options;
-        state.scopes.set_var(
+        let policy = state.core.options;
+        state.core.scopes.set_var(
             sym,
             Value::indexed(matches, true),
             AssignScope::Default,

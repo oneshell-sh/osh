@@ -85,7 +85,7 @@ pub(crate) fn trace_loop_head<W: OsWorld>(
         _ => return,
     };
     let mut body = keyword.to_vec();
-    body.extend_from_slice(state.interner.try_resolve(*var).unwrap_or_default());
+    body.extend_from_slice(state.core.interner.try_resolve(*var).unwrap_or_default());
     body.extend_from_slice(b" in");
     match items {
         None => body.extend_from_slice(b" \"$@\""),
@@ -110,7 +110,12 @@ pub(crate) fn trace_loop_value<W: OsWorld>(
     if !is_xtrace_active(state) || !is_zsh(state) {
         return;
     }
-    let mut body = state.interner.try_resolve(var).unwrap_or_default().to_vec();
+    let mut body = state
+        .core
+        .interner
+        .try_resolve(var)
+        .unwrap_or_default()
+        .to_vec();
     body.push(b'=');
     body.extend_from_slice(value);
     emit_line(state, world, host, &body);

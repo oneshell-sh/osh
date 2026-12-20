@@ -89,7 +89,7 @@ impl Analyzer<'_> {
             WordPart::Param(p)
                 if p.exists_test && matches!(p.target, ParamTarget::Positional(1..)) =>
             {
-                let allow_bare = self.state.options.array_base() == ArrayBase::OneBased;
+                let allow_bare = self.state.core.options.array_base() == ArrayBase::OneBased;
                 let is_plain = has_no_value_mods_in(p, allow_bare) && matches!(p.op, ParamOp::None);
                 return (is_plain && p.subscript.is_none())
                     .then(|| self.use_arg_count())?
@@ -141,7 +141,7 @@ impl Analyzer<'_> {
     }
 
     fn analyze_int_param(&mut self, p: &ParamExpand) -> Option<IntExpr> {
-        let allow_bare = self.state.options.array_base() == ArrayBase::OneBased;
+        let allow_bare = self.state.core.options.array_base() == ArrayBase::OneBased;
         if !has_no_value_mods_in(p, allow_bare) {
             return None;
         }
@@ -230,7 +230,7 @@ impl Analyzer<'_> {
     }
 
     fn analyze_bytes_param(&mut self, p: &ParamExpand) -> Option<BytesExpr> {
-        let allow_bare = self.state.options.array_base() == ArrayBase::OneBased;
+        let allow_bare = self.state.core.options.array_base() == ArrayBase::OneBased;
         if !has_no_param_mods_in(p, allow_bare) {
             return None;
         }
@@ -357,7 +357,7 @@ impl Analyzer<'_> {
             }
             Subscript::Index(id) => match self.unit.native_arith(*id)?.0 {
                 ArithExpr::Var(name) => {
-                    let bytes = self.state.interner.try_resolve(name)?;
+                    let bytes = self.state.core.interner.try_resolve(name)?;
                     Some(BytesExpr::Literal(SmallBytes::from_slice(bytes)))
                 }
                 ArithExpr::Int(n) => Some(BytesExpr::Literal(SmallBytes::from(n.to_string()))),

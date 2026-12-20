@@ -35,7 +35,7 @@ pub(crate) fn push_to_state(
 ) -> SyncSnapshot {
     let snap = SyncSnapshot {
         outer_line: state
-            .zle_mut()
+            .ensure_zle_mut()
             .line
             .replace(ZleLineVars::new(buf.lbuffer(), buf.rbuffer())),
         predisplay: buf.predisplay().to_owned(),
@@ -72,7 +72,7 @@ pub(crate) fn push_to_state(
 pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &mut ShellState) {
     let (text, cursor) = state.resolve_zle_line();
     buf.set_text_and_cursor_char(text, cursor);
-    state.zle_mut().line = snap.outer_line;
+    state.ensure_zle_mut().line = snap.outer_line;
 
     if let Some(prebuf) = read_string(state, "PREBUFFER") {
         buf.set_prebuffer(prebuf);
@@ -107,8 +107,8 @@ pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &
 
 /// Reads a scalar shell variable as `SmallBytes`, returning `None` if unset.
 pub(crate) fn read_scalar_bytes(state: &ShellState, name: &str) -> Option<SmallBytes> {
-    let sym = state.interner.lookup(name.as_bytes())?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name.as_bytes())?;
+    let slot = state.core.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     Some(val.to_scalar_bytes(b' '))
 }
@@ -122,7 +122,7 @@ pub(crate) fn read_wordchars(state: &ShellState) -> String {
 
 fn set_scalar(state: &mut ShellState, name: &str, bytes: &[u8]) {
     let sym = state.intern_str(name);
-    let _ = state.scopes.declare_local(
+    let _ = state.core.scopes.declare_local(
         sym,
         Some(Value::Scalar(SmallBytes::from_slice(bytes))),
         VarFlags::empty(),
@@ -132,6 +132,7 @@ fn set_scalar(state: &mut ShellState, name: &str, bytes: &[u8]) {
 fn set_int(state: &mut ShellState, name: &str, value: i64) {
     let sym = state.intern_str(name);
     let _ = state
+        .core
         .scopes
         .declare_local(sym, Some(Value::Integer(value)), VarFlags::empty());
 }
@@ -139,15 +140,16 @@ fn set_int(state: &mut ShellState, name: &str, value: i64) {
 fn set_array(state: &mut ShellState, name: &str, elems: Vec<SmallBytes>) {
     let sym = state.intern_str(name);
     let _ = state
+        .core
         .scopes
         .declare_local(sym, Some(Value::DenseArray(elems)), VarFlags::empty());
 }
 
 fn unset_var(state: &mut ShellState, name: &str) {
-    let Some(sym) = state.interner.lookup(name.as_bytes()) else {
+    let Some(sym) = state.core.interner.lookup(name.as_bytes()) else {
         return;
     };
-    let _ = state.scopes.unset_var(sym);
+    let _ = state.core.scopes.unset_var(sym);
 }
 
 fn read_string(state: &ShellState, name: &str) -> Option<String> {
@@ -156,17 +158,17 @@ fn read_string(state: &ShellState, name: &str) -> Option<String> {
 }
 
 fn read_int(state: &ShellState, name: &str) -> Option<i64> {
-    let sym = state.interner.lookup(name.as_bytes())?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name.as_bytes())?;
+    let slot = state.core.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     Some(val.to_int())
 }
 
 fn read_array(state: &ShellState, name: &str) -> Vec<SmallBytes> {
-    let Some(sym) = state.interner.lookup(name.as_bytes()) else {
+    let Some(sym) = state.core.interner.lookup(name.as_bytes()) else {
         return Vec::new();
     };
-    let Some(slot) = state.scopes.get(sym) else {
+    let Some(slot) = state.core.scopes.get(sym) else {
         return Vec::new();
     };
     let Some(val) = slot.value.as_ref() else {
@@ -187,13 +189,13 @@ pub(crate) fn sync_term_dimensions<W: OsWorld>(state: &mut ShellState, world: &W
         return;
     };
     let col_sym = state.intern_str("COLUMNS");
-    let _ = state.scopes.declare_local(
+    let _ = state.core.scopes.declare_local(
         col_sym,
         Some(Value::Integer(i64::from(cols))),
         VarFlags::empty(),
     );
     let row_sym = state.intern_str("LINES");
-    let _ = state.scopes.declare_local(
+    let _ = state.core.scopes.declare_local(
         row_sym,
         Some(Value::Integer(i64::from(rows))),
         VarFlags::empty(),
@@ -220,6 +222,7 @@ pub(crate) fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line
     }
     if state.get_zsh_option("hist_ignore_dups").unwrap_or(false)
         && state
+            .session
             .history
             .entries()
             .last()
@@ -228,5 +231,5 @@ pub(crate) fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line
         return;
     }
     let timestamp = world.realtime_now().0;
-    state.history.push(timestamp, line.clone());
+    state.session.history.push(timestamp, line.clone());
 }

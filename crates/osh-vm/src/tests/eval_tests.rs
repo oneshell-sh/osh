@@ -25,12 +25,14 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
     let sym_bi_ok = state.intern_str("$+builtins[echo]");
     let sym_al_ok = state.intern_str("$+aliases[ll]");
 
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .declare_local(sym_f, Some(Value::Float(1.5)), VarFlags::FLOAT)
         .unwrap();
     state
+        .core
         .scopes
         .set_var(
             sym_arr,
@@ -65,6 +67,7 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
     world.close_fd(tool_fd).unwrap();
     let sym_path = state.intern_str("PATH");
     state
+        .core
         .scopes
         .set_var(
             sym_path,
@@ -154,11 +157,11 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.scopes.get(sym_x).unwrap().value,
+        state.core.scopes.get(sym_x).unwrap().value,
         Some(Value::Integer(57))
     );
     assert_eq!(
-        state.scopes.get(sym_f).unwrap().value,
+        state.core.scopes.get(sym_f).unwrap().value,
         Some(Value::Float(3.5))
     );
 
@@ -197,7 +200,7 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &plus_unit)
         .unwrap();
     assert_eq!(
-        state.scopes.get(sym_total).unwrap().value,
+        state.core.scopes.get(sym_total).unwrap().value,
         Some(Value::Integer(4))
     );
 
@@ -287,18 +290,18 @@ fn cond_regex_glob_file_var_and_option_tests() {
     let sym_match_l = state.intern_str("match");
     let sym_rematch = state.intern_str("BASH_REMATCH");
     assert_eq!(
-        state.scopes.get(sym_match_u).unwrap().value,
+        state.core.scopes.get(sym_match_u).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("ver-42-beta")))
     );
     assert_eq!(
-        state.scopes.get(sym_match_l).unwrap().value,
+        state.core.scopes.get(sym_match_l).unwrap().value,
         Some(Value::DenseArray(vec![
             SmallBytes::from("42"),
             SmallBytes::from("beta")
         ]))
     );
     assert_eq!(
-        state.scopes.get(sym_rematch).unwrap().value,
+        state.core.scopes.get(sym_rematch).unwrap().value,
         Some(Value::DenseArray(vec![
             SmallBytes::from("ver-42-beta"),
             SmallBytes::from("42"),
@@ -313,8 +316,9 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
     let sym_s = state.intern_str("s");
     let sym_lines = state.intern_str("lines");
     let sym_home = state.intern_str("HOME");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym_s,
@@ -324,6 +328,7 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
         )
         .unwrap();
     state
+        .core
         .scopes
         .set_var(
             sym_lines,
@@ -333,6 +338,7 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
         )
         .unwrap();
     state
+        .core
         .scopes
         .set_var(
             sym_home,
@@ -423,6 +429,7 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
     // Also test :t modifier and replace on /dir/file.tar.gz -> file.tar
     let sym_p = state.intern_str("p");
     state
+        .core
         .scopes
         .set_var(
             sym_p,
@@ -625,8 +632,9 @@ fn proc_subst_tempfile_relative_cleanup_without_getcwd_and_across_chdir() {
 
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_tmpprefix = state.intern_str("TMPPREFIX");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym_tmpprefix,

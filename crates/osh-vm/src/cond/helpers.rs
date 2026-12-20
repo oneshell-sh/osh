@@ -19,10 +19,10 @@ pub fn is_nameref(state: &ShellState, raw: &[u8]) -> bool {
     if raw.is_empty() {
         return false;
     }
-    let Some(sym) = state.interner.lookup(raw) else {
+    let Some(sym) = state.core.interner.lookup(raw) else {
         return false;
     };
-    state.scopes.lookup_nameref_direct(sym).is_some()
+    state.core.scopes.lookup_nameref_direct(sym).is_some()
 }
 
 pub(super) fn pcre_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -42,7 +42,7 @@ fn infix_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     module: &[u8],
     cond_name: &[u8],
 ) -> Result<bool, VmError> {
-    if !ctx.state.modules.is_loaded(module) {
+    if !ctx.state.session.modules.is_loaded(module) {
         match crate::vm::mod_autoload::try_autoload_module_feature(
             ctx,
             osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
@@ -59,6 +59,7 @@ fn infix_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     Ok(ctx
         .state
+        .session
         .modules
         .features
         .enabled_features(module)
@@ -209,7 +210,7 @@ pub(super) fn eval_cond_v_with_bracket<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw: &[u8],
 ) -> Result<bool, VmError> {
-    if ctx.state.options.dialect != DialectId::Bash {
+    if ctx.state.core.options.dialect != DialectId::Bash {
         return crate::expand::var_ref::is_set_cond(ctx, raw);
     }
     let Some(open) = raw.iter().position(|&b| b == b'[') else {
@@ -219,8 +220,8 @@ pub(super) fn eval_cond_v_with_bracket<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !raw.ends_with(b"]") || !is_valid_ident(name) {
         return crate::expand::var_ref::is_set_cond(ctx, raw);
     }
-    let is_assoc = if let Some(sym) = ctx.state.interner.lookup(name) {
-        ctx.state.scopes.try_get(sym)?.is_some_and(|slot| {
+    let is_assoc = if let Some(sym) = ctx.state.core.interner.lookup(name) {
+        ctx.state.core.scopes.try_get(sym)?.is_some_and(|slot| {
             matches!(slot.value, Some(Value::AssocArray(_))) || slot.flags.contains(VarFlags::ASSOC)
         })
     } else {

@@ -73,17 +73,19 @@ impl ShellState {
     /// it, or every option that does not describe the session if `reset_all`.
     pub fn emulate(&mut self, mode: EmulationMode, reset_all: bool) {
         let profile = Profile::get(mode, reset_all);
-        self.options.emulation = mode;
-        self.options.bits = self
+        self.core.options.emulation = mode;
+        self.core.options.bits = self
+            .core
             .options
             .bits
             .difference(profile.reset_mask)
             .union(profile.on_bits);
-        self.options.explicit = self.options.explicit.union(profile.reset_mask);
-        self.options
+        self.core.options.explicit = self.core.options.explicit.union(profile.reset_mask);
+        self.core
+            .options
             .bits
             .set(OptId::LastPipe, mode != EmulationMode::Sh);
-        self.disabled_patterns.clear();
+        self.core.disabled_patterns.clear();
     }
 
     /// Takes on the emulation of a function that `emulate MODE -c` defined.
@@ -98,7 +100,7 @@ impl ShellState {
     pub fn options_and_defaults(&self) -> impl Iterator<Item = (&'static str, bool, bool)> + '_ {
         OPTION_SPECS.iter().filter(|spec| !spec.alias).map(|spec| {
             let on = self.read_option(spec.option);
-            (spec.name, on, spec.on.contains(self.options.emulation))
+            (spec.name, on, spec.on.contains(self.core.options.emulation))
         })
     }
 

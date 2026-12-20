@@ -67,7 +67,7 @@ pub(crate) fn builtin_private<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    state.modules.load("zsh/param/private");
+    state.session.modules.load("zsh/param/private");
 
     let mut hide = false;
     let mut print_mode = false;
@@ -121,6 +121,7 @@ pub(crate) fn validate_private_operands<W: OsWorld>(
     world: &mut W,
 ) -> bool {
     let in_function = state
+        .core
         .scopes
         .frames
         .iter()
@@ -198,8 +199,8 @@ fn is_protected_param(state: &ShellState, name: &[u8]) -> bool {
     if PROTECTED_SPECIAL_OR_TIED.binary_search(&name).is_ok() {
         return true;
     }
-    if let Some(sym) = state.interner.lookup(name)
-        && let Some(slot) = state.scopes.get(sym)
+    if let Some(sym) = state.core.interner.lookup(name)
+        && let Some(slot) = state.core.scopes.get(sym)
         && slot.tied_peer.is_some()
     {
         return true;
@@ -208,10 +209,10 @@ fn is_protected_param(state: &ShellState, name: &[u8]) -> bool {
 }
 
 fn exists_in_current_local_frame(state: &ShellState, name: &[u8]) -> bool {
-    let Some(sym) = state.interner.lookup(name) else {
+    let Some(sym) = state.core.interner.lookup(name) else {
         return false;
     };
-    let Some(frame) = state.scopes.frames.last() else {
+    let Some(frame) = state.core.scopes.frames.last() else {
         return false;
     };
     if !matches!(frame.kind, ScopeKind::Function { .. }) {

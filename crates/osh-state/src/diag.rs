@@ -71,25 +71,25 @@ impl ShellState {
     /// The wording of `message` in the current dialect.
     #[must_use]
     pub fn message(&self, message: Message<'_>) -> String {
-        message.text(self.options.dialect)
+        message.text(self.core.options.dialect)
     }
 
     /// Describes `err` with the names of the variables involved.
     #[must_use]
     pub fn describe_error(&self, err: &StateError) -> String {
         if let StateError::ReadonlyVariable { name } = err
-            && let Some(name) = self.interner.try_resolve(*name)
+            && let Some(name) = self.core.interner.try_resolve(*name)
         {
             let name = String::from_utf8_lossy(name);
             return self.message(Message::Readonly { name: &name });
         }
-        err.format_with_interner(&self.interner)
+        err.format_with_interner(&self.core.interner)
     }
 
     /// The text in front of an error message, as the current dialect writes it.
     #[must_use]
     pub fn diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
-        if self.options.dialect != DialectId::Zsh {
+        if self.core.options.dialect != DialectId::Zsh {
             return self.sh_diag_prefix(builtin);
         }
         let ctx = self.zsh_diag_context();
@@ -117,26 +117,34 @@ impl ShellState {
 
     /// The function, `eval` or file that an error message in Zsh names, with the line in it.
     fn zsh_diag_context(&self) -> Option<(&[u8], u32)> {
-        for frame in self.eval_context.iter().rev() {
+        for frame in self.core.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" => {
-                    return self.scopes.frames.iter().rev().find_map(|f| match f.kind {
-                        ScopeKind::Function { name, .. } => self
-                            .interner
-                            .try_resolve(name)
-                            .map(|n| (n, self.current_lineno)),
-                        _ => None,
-                    });
+                    return self
+                        .core
+                        .scopes
+                        .frames
+                        .iter()
+                        .rev()
+                        .find_map(|f| match f.kind {
+                            ScopeKind::Function { name, .. } => self
+                                .core
+                                .interner
+                                .try_resolve(name)
+                                .map(|n| (n, self.core.current_lineno)),
+                            _ => None,
+                        });
                 }
-                b"eval" if self.options.get(OptId::EvalLineno) => {
-                    return Some((b"(eval)".as_slice(), self.current_lineno.max(1)));
+                b"eval" if self.core.options.get(OptId::EvalLineno) => {
+                    return Some((b"(eval)".as_slice(), self.core.current_lineno.max(1)));
                 }
                 b"file" => {
                     return self
+                        .core
                         .current_source_file
                         .as_ref()
                         .filter(|s| !s.is_empty())
-                        .map(|s| (s.as_bytes(), self.current_lineno.max(1)));
+                        .map(|s| (s.as_bytes(), self.core.current_lineno.max(1)));
                 }
                 b"toplevel" | b"cmdarg" => return None,
                 _ => {}
@@ -148,8 +156,8 @@ impl ShellState {
     /// Bash: `script: line 3: builtin: `. An interactive shell leaves out the line.
     fn sh_diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
         let mut buf = self.sh_diag_label().to_vec();
-        if !self.interactive {
-            buf.extend_from_slice(format!(": line {}", self.current_lineno.max(1)).as_bytes());
+        if !self.core.interactive {
+            buf.extend_from_slice(format!(": line {}", self.core.current_lineno.max(1)).as_bytes());
         }
         if let Some(builtin) = builtin {
             buf.extend_from_slice(b": ");
@@ -162,16 +170,22 @@ impl ShellState {
     /// The file that the running function was defined in, the script, or `$0`.
     #[must_use]
     pub fn sh_diag_label(&self) -> &[u8] {
-        let function = self.scopes.frames.iter().rev().find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => Some(name),
-            _ => None,
-        });
+        let function = self
+            .core
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| match f.kind {
+                ScopeKind::Function { name, .. } => Some(name),
+                _ => None,
+            });
         function
-            .and_then(|name| self.functions.get(name))
+            .and_then(|name| self.core.functions.get(name))
             .and_then(|entry| entry.source_file.as_ref())
-            .or(self.current_source_file.as_ref())
+            .or(self.core.current_source_file.as_ref())
             .filter(|label| !label.is_empty())
-            .unwrap_or(&self.arg0)
+            .unwrap_or(&self.core.arg0)
             .as_bytes()
     }
 }

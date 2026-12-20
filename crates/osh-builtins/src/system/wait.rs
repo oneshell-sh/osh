@@ -39,9 +39,9 @@ pub(super) fn wait_any_job<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut candidates: Vec<JobId> = Vec::new();
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     if args.is_empty() {
-        candidates.extend(state.jobs.iter().map(|(&id, _)| id));
+        candidates.extend(state.session.jobs.iter().map(|(&id, _)| id));
     } else {
         for arg in args {
             let raw = arg.as_bytes();
@@ -60,7 +60,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
                 .and_then(|n| i32::try_from(n).ok())
                 .filter(|&n| !is_bash || n >= 0)
             {
-                state.jobs.find_by_pid(Pid(n)).map(|e| e.id)
+                state.session.jobs.find_by_pid(Pid(n)).map(|e| e.id)
             } else {
                 if is_bash {
                     write_builtin_stderr(
@@ -98,7 +98,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
         poll_job_states(state, world);
         let mut any_live = false;
         for &id in &candidates {
-            let Some(entry) = state.jobs.get(id).cloned() else {
+            let Some(entry) = state.session.jobs.get(id).cloned() else {
                 continue;
             };
             match entry.state {
@@ -109,7 +109,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
                     if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
                         assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                     }
-                    state.jobs.remove(id);
+                    state.session.jobs.remove(id);
                     finish_wait_chld(1, *chld_fired, state, world, host)?;
                     return Ok(st);
                 }
@@ -143,7 +143,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
                 }
             }
             if let Some(sig) = job_stopped {
-                state.jobs.update_state(id, JobState::Stopped(sig));
+                state.session.jobs.update_state(id, JobState::Stopped(sig));
                 if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
                     assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                 }
@@ -153,11 +153,11 @@ pub(super) fn wait_any_job<W: OsWorld>(
                 for &pid in &entry.pids {
                     cleanup_bash_coproc_for_pid(state, world, pid);
                 }
-                state.jobs.update_state(id, JobState::Done(last_st));
+                state.session.jobs.update_state(id, JobState::Done(last_st));
                 if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
                     assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                 }
-                state.jobs.remove(id);
+                state.session.jobs.remove(id);
                 finish_wait_chld(1, *chld_fired, state, world, host)?;
                 return Ok(last_st);
             }
@@ -213,10 +213,11 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     world: &mut W,
     pid: Pid,
 ) {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return;
     }
-    let Some((name_sym, pid_sym, rfd, wfd)) = state.jobs.take_bash_coproc_by_pid(pid) else {
+    let Some((name_sym, pid_sym, rfd, wfd)) = state.session.jobs.take_bash_coproc_by_pid(pid)
+    else {
         return;
     };
     if let Some(fd) = rfd {
@@ -225,9 +226,9 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     if let Some(fd) = wfd {
         let _ = world.close_fd(fd);
     }
-    if let Err(err) = state.scopes.unset_var_bash(name_sym, true) {
+    if let Err(err) = state.core.scopes.unset_var_bash(name_sym, true) {
         if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
-            let text = String::from_utf8_lossy(state.interner.resolve(name_sym)).into_owned();
+            let text = String::from_utf8_lossy(state.core.interner.resolve(name_sym)).into_owned();
             write_shell_stderr(
                 state,
                 world,

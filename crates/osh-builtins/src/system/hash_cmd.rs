@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::ShellState;
+use osh_state::{PathEntry, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -16,7 +16,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return builtin_hash_bash(args, state, world);
     }
     let mut dir_mode = false;
@@ -38,9 +38,9 @@ pub(crate) fn builtin_hash<W: OsWorld>(
 
     if clear_table {
         if dir_mode {
-            state.named_dirs.clear();
+            state.session.named_dirs.clear();
         } else {
-            state.path_cache.clear();
+            state.core.path_table.clear();
         }
     }
 
@@ -53,7 +53,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     }
 
     if pattern_mode {
-        let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+        let opts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
         let mut status = ExitStatus::SUCCESS;
         for pat_arg in rest {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), opts);
@@ -72,7 +72,10 @@ pub(crate) fn builtin_hash<W: OsWorld>(
         if let Some(eq) = b.iter().position(|&c| c == b'=') {
             let key = &b[..eq];
             let val = &b[eq + 1..];
-            if !dir_mode && state.options.get(osh_core::OptId::Restricted) && val.contains(&b'/') {
+            if !dir_mode
+                && state.core.options.get(osh_core::OptId::Restricted)
+                && val.contains(&b'/')
+            {
                 write_builtin_stderr(
                     state,
                     world,
@@ -84,19 +87,20 @@ pub(crate) fn builtin_hash<W: OsWorld>(
             }
             if dir_mode {
                 state
+                    .session
                     .named_dirs
                     .insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
             } else {
                 let sym = state.intern(key);
                 if let Ok(nfb) = NulFreeBytes::new(val) {
-                    state.path_cache.insert(sym, nfb);
+                    state.core.path_table.insert(sym, PathEntry::new(nfb));
                 }
             }
             if verbose {
                 format_hash_line(key, val, dir_mode, list_cmd, &mut out);
             }
         } else if dir_mode {
-            if let Some(val) = state.named_dirs.get(b) {
+            if let Some(val) = state.session.named_dirs.get(b) {
                 if verbose || list_cmd {
                     format_hash_line(b, val.as_bytes(), true, list_cmd, &mut out);
                 }
@@ -108,7 +112,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
             if verbose || list_cmd {
                 format_hash_line(b, path.as_bytes(), false, list_cmd, &mut out);
             }
-            state.path_cache.insert(sym, path);
+            state.core.path_table.insert(sym, PathEntry::new(path));
         } else {
             status = ExitStatus::FAILURE;
         }
@@ -149,8 +153,7 @@ fn builtin_hash_bash<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     if clear_table {
-        state.path_cache.clear();
-        state.path_hits.clear();
+        state.core.path_table.clear();
     }
     let rest = fp.rest();
     if rest.is_empty() {
@@ -166,12 +169,12 @@ fn builtin_hash_bash<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let mut items: Vec<(u32, &[u8], &[u8])> = state
-            .path_cache
+            .core
+            .path_table
             .iter()
-            .filter_map(|(&sym, path)| {
-                let n = state.interner.try_resolve(sym)?;
-                let hits = state.path_hits.get(&sym).copied().unwrap_or(0);
-                Some((hits, n, path.as_bytes()))
+            .filter_map(|(&sym, entry)| {
+                let n = state.core.interner.try_resolve(sym)?;
+                Some((entry.hits, n, entry.path.as_bytes()))
             })
             .collect();
         if items.is_empty() {
@@ -221,10 +224,9 @@ fn builtin_hash_bash<W: OsWorld>(
     for arg in rest {
         let name = arg.as_bytes();
         if delete_mode {
-            if let Some(sym) = state.interner.lookup(name)
-                && state.path_cache.remove(&sym).is_some()
+            if let Some(sym) = state.core.interner.lookup(name)
+                && state.core.path_table.remove(&sym).is_some()
             {
-                state.path_hits.remove(&sym);
                 continue;
             }
             write_builtin_stderr(
@@ -235,9 +237,10 @@ fn builtin_hash_bash<W: OsWorld>(
             );
             status = ExitStatus::FAILURE;
         } else if print_targets {
-            if let Some(sym) = state.interner.lookup(name)
-                && let Some(path) = state.path_cache.get(&sym)
+            if let Some(sym) = state.core.interner.lookup(name)
+                && let Some(entry) = state.core.path_table.get(&sym)
             {
+                let path = &entry.path;
                 if list_reusable {
                     out.extend_from_slice(b"builtin hash -p ");
                     out.extend_from_slice(path.as_bytes());
@@ -262,7 +265,7 @@ fn builtin_hash_bash<W: OsWorld>(
                 status = ExitStatus::FAILURE;
             }
         } else if let Some(ref p) = custom_path {
-            if state.options.get(osh_core::OptId::Restricted) {
+            if state.core.options.get(osh_core::OptId::Restricted) {
                 if p.as_bytes().contains(&b'/') {
                     write_builtin_stderr(
                         state,
@@ -275,8 +278,7 @@ fn builtin_hash_bash<W: OsWorld>(
                 }
                 if let Some(resolved) = resolve_path_exec(state, world, p.as_bytes(), None) {
                     let sym = state.intern(name);
-                    state.path_cache.insert(sym, resolved);
-                    state.path_hits.insert(sym, 0);
+                    state.core.path_table.insert(sym, PathEntry::new(resolved));
                 } else {
                     write_builtin_stderr(
                         state,
@@ -300,13 +302,11 @@ fn builtin_hash_bash<W: OsWorld>(
                     continue;
                 }
                 let sym = state.intern(name);
-                state.path_cache.insert(sym, nfb);
-                state.path_hits.insert(sym, 0);
+                state.core.path_table.insert(sym, PathEntry::new(nfb));
             }
         } else if let Some(path) = resolve_path_exec(state, world, name, None) {
             let sym = state.intern(name);
-            state.path_cache.insert(sym, path);
-            state.path_hits.insert(sym, 0);
+            state.core.path_table.insert(sym, PathEntry::new(path));
         } else {
             write_builtin_stderr(
                 state,
@@ -332,17 +332,19 @@ fn print_hash_entries<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut items: Vec<(&[u8], &[u8])> = if dir_mode {
         state
+            .session
             .named_dirs
             .iter()
             .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
             .collect()
     } else {
         state
-            .path_cache
+            .core
+            .path_table
             .iter()
-            .filter_map(|(&sym, path)| {
-                let n = state.interner.try_resolve(sym)?;
-                Some((n, path.as_bytes()))
+            .filter_map(|(&sym, entry)| {
+                let n = state.core.interner.try_resolve(sym)?;
+                Some((n, entry.path.as_bytes()))
             })
             .collect()
     };
@@ -381,7 +383,7 @@ pub(crate) fn builtin_rehash<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    state.path_cache.clear();
+    state.core.path_table.clear();
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -404,35 +406,40 @@ pub(crate) fn builtin_unhash<W: OsWorld>(
         }
     }
 
-    let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+    let opts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
 
     for arg in fp.rest() {
         let raw = arg.as_bytes();
         if dir_mode {
             if pattern_mode {
                 let pat = compile_pattern_bytes(raw, opts);
-                state.named_dirs.retain(|k, _| !pat.is_match(k.as_bytes()));
+                state
+                    .session
+                    .named_dirs
+                    .retain(|k, _| !pat.is_match(k.as_bytes()));
             } else {
-                state.named_dirs.remove(raw);
+                state.session.named_dirs.remove(raw);
             }
         } else if pattern_mode {
             let pat = compile_pattern_bytes(raw, opts);
             let matching: Vec<_> = state
-                .path_cache
+                .core
+                .path_table
                 .keys()
                 .copied()
                 .filter(|&sym| {
                     state
+                        .core
                         .interner
                         .try_resolve(sym)
                         .is_some_and(|n| pat.is_match(n))
                 })
                 .collect();
             for sym in matching {
-                state.path_cache.remove(&sym);
+                state.core.path_table.remove(&sym);
             }
-        } else if let Some(sym) = state.interner.lookup(raw) {
-            state.path_cache.remove(&sym);
+        } else if let Some(sym) = state.core.interner.lookup(raw) {
+            state.core.path_table.remove(&sym);
         }
     }
     Ok(ExitStatus::SUCCESS)

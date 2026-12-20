@@ -17,7 +17,7 @@ pub(crate) fn builtin_history<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == osh_core::DialectId::Bash {
+    if state.core.options.dialect == osh_core::DialectId::Bash {
         return super::bash_history::builtin_history_bash(args, state, world);
     }
     run_fc(args, true, state, world, host)
@@ -30,7 +30,7 @@ pub(crate) fn builtin_fc<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == osh_core::DialectId::Bash {
+    if state.core.options.dialect == osh_core::DialectId::Bash {
         return super::bash_fc::builtin_fc_bash(args, state, world, host);
     }
     run_fc(args, false, state, world, host)
@@ -98,11 +98,11 @@ fn run_fc<W: OsWorld>(
             write_builtin_stderr(state, world, "fc", "SAVEHIST must be an integer");
             return Ok(ExitStatus::FAILURE);
         }
-        state.history.reset_local();
+        state.session.history.reset_local();
         if let Some(n) = histsize
             && n > 0
         {
-            state.history.set_max_entries(n as usize);
+            state.session.history.set_max_entries(n as usize);
         }
         if let Some(file) = rest.first()
             && histsize.is_none_or(|n| n > 0)
@@ -124,7 +124,7 @@ fn run_fc<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let entries = state.history.entries();
+    let entries = state.session.history.entries();
     if entries.is_empty() {
         if let Some(first) = rest.first() {
             let msg = if parse_int_arg(first.as_bytes()).is_some() {
@@ -198,7 +198,7 @@ fn load_history_file<W: OsWorld>(
     path: &[u8],
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Ok(nfb) = NulFreeBytes::new(path) else {
         write_builtin_stderr(state, world, "fc", "invalid history file path");
@@ -227,9 +227,9 @@ fn load_history_file<W: OsWorld>(
         }
     }
     let _ = world.close_fd(fd);
-    let _ = state.history.load_from_bytes(&data);
+    let _ = state.session.history.load_from_bytes(&data);
     if read_ok {
-        host.mark_history_file_loaded(file_id, path);
+        state.session.histfile.clear_unreadable(file_id, path);
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -239,7 +239,7 @@ fn save_history_file<W: OsWorld>(
     append: bool,
     state: &ShellState,
     world: &mut W,
-    host: &dyn EvalHost<W>,
+    _host: &dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Ok(nfb) = NulFreeBytes::new(path) else {
         write_builtin_stderr(state, world, "fc", "invalid history file path");
@@ -266,7 +266,7 @@ fn save_history_file<W: OsWorld>(
                 return Ok(ExitStatus::FAILURE);
             }
         };
-        if host.is_history_file_write_protected(file_id, path) {
+        if state.session.histfile.is_write_protected(file_id, path) {
             let _ = world.close_fd(fd);
             write_builtin_stderr(
                 state,
@@ -283,7 +283,7 @@ fn save_history_file<W: OsWorld>(
         }
     }
     let extended = state.get_zsh_option("extendedhistory") == Some(true);
-    let entries = state.history.entries();
+    let entries = state.session.history.entries();
     let slice = match get_var_scalar(state, b"SAVEHIST").and_then(|v| parse_int_arg(v.as_bytes())) {
         Some(n) if n > 0 => {
             let cap = n as usize;

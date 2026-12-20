@@ -105,7 +105,7 @@ fn main() {
         );
     let mut session = ShellSession::new_fast(world, session_dialect, interactive);
     if interactive {
-        session.state.has_tty = Some(true);
+        session.state.core.has_tty = Some(true);
     }
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
@@ -278,7 +278,7 @@ fn main() {
             && !interactive
             && !config.login
             && !config.restricted
-            && !session.state.options.get(osh_core::OptId::BashPosix)
+            && !session.state.core.options.get(osh_core::OptId::BashPosix)
             && let Some(bash_env) = lookup_non_empty_var(&session.state, b"BASH_ENV")
         {
             session.source_rc_if_exists(&bash_env);
@@ -312,7 +312,7 @@ fn main() {
     if !session.should_exit() {
         let _ = match config.mode {
             RunMode::Command(cmd) => {
-                session.state.command_source = CommandSource::Argument;
+                session.state.core.command_source = CommandSource::Argument;
                 session.eval_command_string(cmd.as_bytes())
             }
             RunMode::Script(path) if is_bash && config.pretty_print => {
@@ -328,14 +328,14 @@ fn main() {
                 session.run_interactive_zle()
             }
             RunMode::Stdin => {
-                session.state.command_source = CommandSource::Stdin;
+                session.state.core.command_source = CommandSource::Stdin;
                 session.run_stdin()
             }
             RunMode::Version | RunMode::Help => ExitStatus::SUCCESS,
         };
     }
 
-    let exit_status = session.state.last_status;
+    let exit_status = session.state.core.last_status;
     if is_bash {
         if config.login
             && !config.no_rcs
@@ -352,7 +352,7 @@ fn main() {
             interactive,
         );
     }
-    session.state.last_status = exit_status;
+    session.state.core.last_status = exit_status;
 
     let final_status = session.run_exit_traps();
     drop(session);
@@ -360,7 +360,7 @@ fn main() {
 }
 
 fn probe_tty_for_cli_monitor(session: &mut ShellSession<UnixWorld>, interactive: bool, name: &str) {
-    if interactive || session.state.has_tty.is_some() {
+    if interactive || session.state.core.has_tty.is_some() {
         return;
     }
     let norm: String = name
@@ -371,7 +371,7 @@ fn probe_tty_for_cli_monitor(session: &mut ShellSession<UnixWorld>, interactive:
     if norm.strip_prefix("no").unwrap_or(&norm) != "monitor" {
         return;
     }
-    session.state.has_tty = Some(
+    session.state.core.has_tty = Some(
         session.world.isatty(Fd::STDIN)
             || session.world.isatty(Fd::STDERR)
             || std::fs::File::open("/dev/tty").is_ok(),
@@ -408,7 +408,10 @@ fn source_rc_stage(
     login: bool,
     interactive: bool,
 ) {
-    if no_rcs || !stage.enabled_for(login, interactive) || !session.state.options.get(OptId::Rcs) {
+    if no_rcs
+        || !stage.enabled_for(login, interactive)
+        || !session.state.core.options.get(OptId::Rcs)
+    {
         return;
     }
     if let Some(dir) = rc_dir(&session.state) {
@@ -417,8 +420,8 @@ fn source_rc_stage(
 }
 
 fn lookup_non_empty_var(state: &ShellState, name: &[u8]) -> Option<Vec<u8>> {
-    let sym = state.interner.lookup(name)?;
-    let val = state.scopes.get(sym)?.value.as_ref()?;
+    let sym = state.core.interner.lookup(name)?;
+    let val = state.core.scopes.get(sym)?.value.as_ref()?;
     let bytes = val.to_scalar_bytes(b' ');
     (!bytes.is_empty()).then(|| bytes.as_bytes().to_vec())
 }

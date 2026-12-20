@@ -32,7 +32,7 @@ pub struct ShellSession<W: OsWorld> {
 
 fn init_params<W: OsWorld>(state: &mut ShellState, world: &W) {
     state.init_defaults();
-    if state.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect != DialectId::Zsh {
         let program = std::env::current_exe().unwrap_or_default();
         state.init_bash_params(&HostFacts {
             shell: SmallBytes::from_slice(program.as_os_str().as_encoded_bytes()),
@@ -53,7 +53,7 @@ impl<W: OsWorld> ShellSession<W> {
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
         vm.set_shared_jit_runtime(&host.shared_jit);
         let mut state = ShellState::new(dialect, interactive);
-        state.shell_pid = Some(world.pid());
+        state.core.shell_pid = Some(world.pid());
         Self {
             state,
             world,
@@ -75,7 +75,7 @@ impl<W: OsWorld> ShellSession<W> {
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
         init_params(&mut state, &world);
-        state.shell_pid = Some(world.pid());
+        state.core.shell_pid = Some(world.pid());
         let host = SessionHost::for_dialect(dialect);
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
@@ -108,7 +108,7 @@ impl<W: OsWorld> ShellSession<W> {
         let raw = if !self.raw_argv0.is_empty() {
             self.raw_argv0.as_bytes()
         } else {
-            self.state.arg0.as_bytes()
+            self.state.core.arg0.as_bytes()
         };
         let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
         let clean = base.strip_prefix(b"-").unwrap_or(base);
@@ -130,7 +130,7 @@ impl<W: OsWorld> ShellSession<W> {
     #[inline]
     pub(crate) fn request_exit(&mut self, status: ExitStatus) {
         self.exit_requested = true;
-        self.state.last_status = status;
+        self.state.core.last_status = status;
     }
 
     /// Enables or disables optional Tier-2 JIT compilation (`--no-jit`).
@@ -207,17 +207,18 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Sets `$0` and positional parameters `$1..$N`.
     pub fn set_invocation_args(&mut self, arg0: SmallBytes, positional: Vec<SmallBytes>) {
-        self.state.arg0 = arg0.clone();
-        self.state.arg0_explicit = true;
-        self.state.zsh_argzero = arg0;
-        self.state.scopes.set_positional_params(positional);
+        self.state.core.arg0 = arg0.clone();
+        self.state.core.arg0_explicit = true;
+        self.state.core.zsh_argzero = arg0;
+        self.state.core.scopes.set_positional_params(positional);
     }
 
     /// Evaluates a `-c` command string by parsing all top-level units up front (matching Zsh `-c`).
     pub fn eval_command_string(&mut self, source: &[u8]) -> ExitStatus {
         let prev_tail = self.vm.tail_exit_eligible;
-        self.vm.tail_exit_eligible = !self.state.interactive && self.state.eval_context.is_empty();
-        let force_comments = self.state.options.dialect == DialectId::Zsh;
+        self.vm.tail_exit_eligible =
+            !self.state.core.interactive && self.state.core.eval_context.is_empty();
+        let force_comments = self.state.core.options.dialect == DialectId::Zsh;
         let res = self.host.eval_batch(
             &mut self.state,
             &mut self.world,
@@ -284,7 +285,7 @@ impl<W: OsWorld> ShellSession<W> {
         let view = osh_parse::SyntaxView::with_options(&syntax);
         let frontend = AnyFrontend::for_dialect(DialectId::Bash);
         let parsed = {
-            let interner = std::sync::Arc::make_mut(&mut self.state.interner);
+            let interner = std::sync::Arc::make_mut(&mut self.state.core.interner);
             <AnyFrontend as osh_parse::DialectFrontend>::parse_next_unit(
                 &frontend,
                 &mut cursor,
@@ -308,7 +309,7 @@ impl<W: OsWorld> ShellSession<W> {
         let body_id = *body;
         let span = *span;
         let sym = self.state.intern(raw_name);
-        std::sync::Arc::make_mut(&mut self.state.functions).define_with_root(
+        std::sync::Arc::make_mut(&mut self.state.core.functions).define_with_root(
             sym,
             DialectId::Bash,
             std::sync::Arc::new(unit),
@@ -333,7 +334,7 @@ impl<W: OsWorld> ShellSession<W> {
             let syntax = self.state.syntax_view();
             let view = osh_parse::SyntaxView::with_options(&syntax);
             let parsed = {
-                let interner = std::sync::Arc::make_mut(&mut self.state.interner);
+                let interner = std::sync::Arc::make_mut(&mut self.state.core.interner);
                 <AnyFrontend as osh_parse::DialectFrontend>::parse_next_unit(
                     &frontend,
                     &mut cursor,
@@ -346,7 +347,7 @@ impl<W: OsWorld> ShellSession<W> {
                     let formatted = osh_hir::bash_text::format_bash_command(
                         &unit,
                         osh_hir::bash_text::CommandPart::Whole(unit.root),
-                        &self.state.interner,
+                        &self.state.core.interner,
                     );
                     if !first {
                         out.extend_from_slice(b"\n\n");
@@ -367,7 +368,7 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Reads and executes a script file via [`OsWorld`], honoring Zsh `PATH_SCRIPT`.
     pub fn run_file(&mut self, path: &[u8]) -> ExitStatus {
-        let is_bash = self.state.options.dialect == DialectId::Bash;
+        let is_bash = self.state.core.options.dialect == DialectId::Bash;
         if is_bash
             && let Ok(nfb) = osh_core::NulFreeBytes::new(path)
             && self.world.stat(&nfb).is_ok_and(|m| m.is_dir)
@@ -375,7 +376,7 @@ impl<W: OsWorld> ShellSession<W> {
             let p = String::from_utf8_lossy(path);
             let msg = format!("{p}: {p}: Is a directory\n");
             write_stderr_all(&mut self.world, msg.as_bytes());
-            self.state.last_status = ExitStatus::NOT_EXECUTABLE;
+            self.state.core.last_status = ExitStatus::NOT_EXECUTABLE;
             return ExitStatus::NOT_EXECUTABLE;
         }
         let loaded = match read_file_with_meta_via_world(&mut self.world, path) {
@@ -398,12 +399,12 @@ impl<W: OsWorld> ShellSession<W> {
                     let name = String::from_utf8_lossy(path);
                     let msg = format!("{name}: {p}: cannot execute binary file\n");
                     write_stderr_all(&mut self.world, msg.as_bytes());
-                    self.state.last_status = ExitStatus::NOT_EXECUTABLE;
+                    self.state.core.last_status = ExitStatus::NOT_EXECUTABLE;
                     return ExitStatus::NOT_EXECUTABLE;
                 }
                 let path_sb = SmallBytes::from_slice(&resolved_path);
-                let prev_source = self.state.current_source_file.replace(path_sb.clone());
-                let prev_script_name = self.state.script_name.replace(path_sb);
+                let prev_source = self.state.core.current_source_file.replace(path_sb.clone());
+                let prev_script_name = self.state.core.script_name.replace(path_sb);
                 let diag_prefix = self.state.diag_prefix(None);
                 let fctx = meta.map(|m| FileCacheCtx {
                     path: &resolved_path,
@@ -411,8 +412,8 @@ impl<W: OsWorld> ShellSession<W> {
                     diag_prefix: &diag_prefix,
                 });
                 let status = self.eval_source_with_comments(&bytes, true, fctx);
-                self.state.current_source_file = prev_source;
-                self.state.script_name = prev_script_name;
+                self.state.core.current_source_file = prev_source;
+                self.state.core.script_name = prev_script_name;
                 status
             }
             Err(err) => {
@@ -432,7 +433,7 @@ impl<W: OsWorld> ShellSession<W> {
                     format!("{prog}: can't open input file: {path_s}\n")
                 };
                 write_stderr_all(&mut self.world, msg.as_bytes());
-                self.state.last_status = ExitStatus::NOT_FOUND;
+                self.state.core.last_status = ExitStatus::NOT_FOUND;
                 ExitStatus::NOT_FOUND
             }
         }
@@ -442,11 +443,11 @@ impl<W: OsWorld> ShellSession<W> {
         &mut self,
         name: &[u8],
     ) -> Option<(Vec<u8>, Vec<u8>, Option<osh_sys::FileMeta>)> {
-        let path_val = self
-            .state
+        let core = &self.state.core;
+        let path_val = core
             .interner
             .lookup(b"PATH")
-            .and_then(|sym| self.state.scopes.get(sym))
+            .and_then(|sym| core.scopes.get(sym))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b':'))?;
         for dir in path_val.as_bytes().split(|&b| b == b':') {
@@ -473,14 +474,14 @@ impl<W: OsWorld> ShellSession<W> {
     pub fn source_rc_if_exists(&mut self, path: &[u8]) {
         if let Ok((bytes, meta)) = read_file_with_meta_via_world(&mut self.world, path) {
             let path_sb = SmallBytes::from_slice(path);
-            let prev_source = self.state.current_source_file.replace(path_sb.clone());
-            let prev_script_name = self.state.script_name.replace(path_sb.clone());
+            let prev_source = self.state.core.current_source_file.replace(path_sb.clone());
+            let prev_script_name = self.state.core.script_name.replace(path_sb.clone());
             let prev_arg0 = if self
                 .state
                 .get_zsh_option("function_argzero")
                 .unwrap_or(true)
             {
-                Some(std::mem::replace(&mut self.state.arg0, path_sb))
+                Some(std::mem::replace(&mut self.state.core.arg0, path_sb))
             } else {
                 None
             };
@@ -491,19 +492,19 @@ impl<W: OsWorld> ShellSession<W> {
                 diag_prefix: &diag_prefix,
             });
             let _ = self.eval_source_with_comments(&bytes, true, fctx);
-            self.state.current_source_file = prev_source;
-            self.state.script_name = prev_script_name;
+            self.state.core.current_source_file = prev_source;
+            self.state.core.script_name = prev_script_name;
             if let Some(prev) = prev_arg0 {
-                self.state.arg0 = prev;
+                self.state.core.arg0 = prev;
             }
         }
     }
 
     /// Runs registered `EXIT` trap and `zshexit` hooks once before process exit.
     pub fn run_exit_traps(&mut self) -> ExitStatus {
-        let exit_status = self.state.last_status;
+        let exit_status = self.state.core.last_status;
         if let Some(TrapAction::Run { source, dialect }) =
-            self.state.traps.remove(TrapTrigger::Exit)
+            self.state.core.traps.remove(TrapTrigger::Exit)
         {
             let (state, world) = (&mut self.state, &mut self.world);
             let res = osh_vm::run_trap_text(
@@ -517,12 +518,13 @@ impl<W: OsWorld> ShellSession<W> {
             if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
                 res
             {
-                self.state.last_status = explicit;
+                self.state.core.last_status = explicit;
                 return explicit;
             }
         }
-        if let Some(sym) = self.state.interner.lookup(b"TRAPEXIT")
-            && (self.state.functions.contains(sym) || self.state.autoloads.contains(sym))
+        if let Some(sym) = self.state.core.interner.lookup(b"TRAPEXIT")
+            && (self.state.core.functions.contains(sym)
+                || self.state.session.autoloads.contains(sym))
         {
             let res = self.host.call_function(
                 &mut self.state,
@@ -533,20 +535,20 @@ impl<W: OsWorld> ShellSession<W> {
             if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
                 res
             {
-                self.state.last_status = explicit;
+                self.state.core.last_status = explicit;
                 return explicit;
             }
         }
-        if let Some(sym) = self.state.interner.lookup(b"zshexit")
-            && self.state.functions.contains(sym)
+        if let Some(sym) = self.state.core.interner.lookup(b"zshexit")
+            && self.state.core.functions.contains(sym)
         {
             let _ = self
                 .host
                 .call_function(&mut self.state, &mut self.world, b"zshexit", &[]);
         }
-        let mut hooks = self.state.hooks.zshexit.clone();
-        if let Some(arr_sym) = self.state.interner.lookup(b"zshexit_functions")
-            && let Some(slot) = self.state.scopes.get(arr_sym)
+        let mut hooks = self.state.session.hooks.zshexit.clone();
+        if let Some(arr_sym) = self.state.core.interner.lookup(b"zshexit_functions")
+            && let Some(slot) = self.state.core.scopes.get(arr_sym)
             && let Some(val) = slot.value.as_ref()
         {
             for elem in val.as_slice_elements() {
@@ -556,79 +558,77 @@ impl<W: OsWorld> ShellSession<W> {
             }
         }
         for hook in hooks {
-            if let Some(sym) = self.state.interner.lookup(hook.as_bytes())
-                && self.state.functions.contains(sym)
+            if let Some(sym) = self.state.core.interner.lookup(hook.as_bytes())
+                && self.state.core.functions.contains(sym)
             {
                 let _ =
                     self.host
                         .call_function(&mut self.state, &mut self.world, hook.as_bytes(), &[]);
             }
         }
-        self.state.last_status = exit_status;
+        self.state.core.last_status = exit_status;
         exit_status
     }
 
     pub(crate) fn handle_eval_result(&mut self, res: Result<ExitStatus, VmError>) -> ExitStatus {
         match res {
             Ok(status) => {
-                self.state.last_status = status;
+                self.state.core.last_status = status;
                 status
             }
             Err(VmError::Exit(status) | VmError::Control(ControlFlow::Exit(status))) => {
                 self.exit_requested = true;
-                self.state.last_status = status;
+                self.state.core.last_status = status;
                 status
             }
             Err(VmError::Aborted(status)) => {
-                if !self.state.interactive
-                    && !self.state.options.get(osh_core::OptId::ContinueOnError)
-                {
+                let core = &mut self.state.core;
+                if !core.interactive && !core.options.get(osh_core::OptId::ContinueOnError) {
                     self.exit_requested = true;
                 }
-                self.state.last_status = status;
+                core.last_status = status;
                 status
             }
             Err(VmError::Control(ControlFlow::Return(status))) => {
-                self.state.last_status = status;
+                self.state.core.last_status = status;
                 status
             }
             Err(VmError::Control(
                 ControlFlow::Break(_) | ControlFlow::Continue(_) | ControlFlow::Normal,
             )) => {
-                self.state.last_status = ExitStatus::SUCCESS;
+                self.state.core.last_status = ExitStatus::SUCCESS;
                 ExitStatus::SUCCESS
             }
             Err(VmError::SyntaxError(msg)) => {
-                if self.state.options.dialect == DialectId::Zsh {
+                if self.state.core.options.dialect == DialectId::Zsh {
                     let mut line = msg.into_bytes();
                     line.push(b'\n');
                     write_stderr_all(&mut self.world, &line);
                 } else {
                     write_session_stderr(&mut self.world, &msg);
                 }
-                let code = if self.state.options.dialect == DialectId::Zsh {
+                let code = if self.state.core.options.dialect == DialectId::Zsh {
                     ExitStatus::FAILURE
                 } else {
                     ExitStatus::MISUSE
                 };
-                self.state.last_status = code;
+                self.state.core.last_status = code;
                 code
             }
             Err(err) => {
                 self.write_runtime_error(&err.to_string());
-                if !self.state.interactive
-                    && !self.state.options.get(osh_core::OptId::ContinueOnError)
-                {
+                let core = &mut self.state.core;
+                if !core.interactive && !core.options.get(osh_core::OptId::ContinueOnError) {
                     self.exit_requested = true;
                 }
-                self.state.last_status = ExitStatus::FAILURE;
+                core.last_status = ExitStatus::FAILURE;
                 ExitStatus::FAILURE
             }
         }
     }
 
     fn write_runtime_error(&mut self, msg: &str) {
-        if self.state.options.dialect != DialectId::Zsh {
+        if self.state.core.options.dialect != DialectId::Zsh {
             write_session_stderr(&mut self.world, msg);
             return;
         }
@@ -640,10 +640,10 @@ impl<W: OsWorld> ShellSession<W> {
 
     fn zsh_session_diag_prefix(&self) -> Vec<u8> {
         let mut top_ctx: Option<&[u8]> = None;
-        for frame in self.state.eval_context.iter().rev() {
+        for frame in self.state.core.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" | b"file" => return self.state.diag_prefix(None),
-                b"eval" if self.state.options.get(osh_core::OptId::EvalLineno) => {
+                b"eval" if self.state.core.options.get(osh_core::OptId::EvalLineno) => {
                     return self.state.diag_prefix(None);
                 }
                 b"toplevel" | b"cmdarg" => {
@@ -656,19 +656,20 @@ impl<W: OsWorld> ShellSession<W> {
         let prog = self.prog_basename();
         let label: &[u8] = self
             .state
+            .core
             .current_source_file
             .as_ref()
             .filter(|s| !s.is_empty())
             .map(SmallBytes::as_bytes)
             .unwrap_or_else(|| prog.as_bytes());
-        let include_line = self.state.current_lineno > 0
-            && (self.state.current_source_file.is_some()
+        let include_line = self.state.core.current_lineno > 0
+            && (self.state.core.current_source_file.is_some()
                 || (top_ctx != Some(b"toplevel") && label != b"osh"));
         let mut buf = Vec::with_capacity(label.len() + 16);
         buf.extend_from_slice(label);
         if include_line {
             buf.push(b':');
-            buf.extend_from_slice(self.state.current_lineno.to_string().as_bytes());
+            buf.extend_from_slice(self.state.core.current_lineno.to_string().as_bytes());
         }
         buf.extend_from_slice(b": ");
         buf

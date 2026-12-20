@@ -41,7 +41,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
 
     let rest = fp.rest();
     if let Some(filename) = load_file {
-        if state.options.get(osh_core::OptId::Restricted) {
+        if state.core.options.get(osh_core::OptId::Restricted) {
             write_builtin_stderr(state, world, "enable", "restricted");
             return Ok(ExitStatus::FAILURE);
         }
@@ -49,7 +49,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
         for name in rest {
             match world.load_dynamic_builtin(filename, name.as_bytes()) {
                 Ok(()) => {
-                    state.disabled_builtins.remove(name.as_bytes());
+                    state.core.disabled_builtins.remove(name.as_bytes());
                 }
                 Err(msg) => {
                     write_builtin_stderr(state, world, "enable", &msg);
@@ -65,7 +65,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
         for name in rest {
             let bytes = name.as_bytes();
             if world.unload_dynamic_builtin(bytes) {
-                state.disabled_builtins.remove(bytes);
+                state.core.disabled_builtins.remove(bytes);
             } else if is_builtin_for_world(bytes, DialectId::Bash, world) {
                 write_builtin_stderr(
                     state,
@@ -102,7 +102,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
         }
         let mut out = Vec::new();
         for name in names {
-            let is_dis = state.disabled_builtins.contains(name.as_slice());
+            let is_dis = state.core.disabled_builtins.contains(name.as_slice());
             if show_all || is_dis == disable {
                 out.extend_from_slice(if is_dis { b"enable -n " } else { b"enable " });
                 out.extend_from_slice(&name);
@@ -127,9 +127,9 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
             continue;
         }
         if disable {
-            state.disabled_builtins.insert(name.clone());
+            state.core.disabled_builtins.insert(name.clone());
         } else {
-            state.disabled_builtins.remove(bytes);
+            state.core.disabled_builtins.remove(bytes);
         }
     }
     Ok(status)
@@ -246,8 +246,9 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
     let rest = fp.rest();
     if rest.is_empty() {
         if patterns {
-            if !state.disabled_patterns.is_empty() {
+            if !state.core.disabled_patterns.is_empty() {
                 let mut pats: Vec<&[u8]> = state
+                    .core
                     .disabled_patterns
                     .iter()
                     .map(SmallBytes::as_bytes)
@@ -267,12 +268,14 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
         }
         let mut names: Vec<&[u8]> = if reswords {
             state
+                .core
                 .disabled_reswords
                 .iter()
                 .map(SmallBytes::as_bytes)
                 .collect()
         } else {
             state
+                .core
                 .disabled_builtins
                 .iter()
                 .map(SmallBytes::as_bytes)
@@ -288,7 +291,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let popts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+    let popts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
     let mut status = ExitStatus::SUCCESS;
     let err_prefix = if patterns {
         "invalid pattern"
@@ -302,24 +305,26 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
             let exists = if match_pats {
                 let pat = compile_pattern_bytes(bytes, popts);
                 let sym_matches =
-                    |sym: &osh_core::Symbol| pat.is_match(state.interner.resolve(*sym));
-                (functions && state.functions.iter().any(|(s, _)| sym_matches(s)))
+                    |sym: &osh_core::Symbol| pat.is_match(state.core.interner.resolve(*sym));
+                (functions && state.core.functions.iter().any(|(s, _)| sym_matches(s)))
                     || (aliases
                         && state
+                            .core
                             .aliases
                             .normal
                             .keys()
-                            .chain(state.aliases.global.keys())
+                            .chain(state.core.aliases.global.keys())
                             .any(sym_matches))
-                    || (suffix_aliases && state.aliases.suffix.keys().any(sym_matches))
+                    || (suffix_aliases && state.core.aliases.suffix.keys().any(sym_matches))
             } else {
-                state.interner.lookup(bytes).is_some_and(|sym| {
+                state.core.interner.lookup(bytes).is_some_and(|sym| {
                     (functions
-                        && (state.functions.contains(sym) || state.autoloads.get(sym).is_some()))
+                        && (state.core.functions.contains(sym)
+                            || state.session.autoloads.get(sym).is_some()))
                         || (aliases
-                            && (state.aliases.normal.contains_key(&sym)
-                                || state.aliases.global.contains_key(&sym)))
-                        || (suffix_aliases && state.aliases.suffix.contains_key(&sym))
+                            && (state.core.aliases.normal.contains_key(&sym)
+                                || state.core.aliases.global.contains_key(&sym)))
+                        || (suffix_aliases && state.core.aliases.suffix.contains_key(&sym))
                 })
             };
             if !exists {
@@ -340,20 +345,20 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
     let apply_name = |state: &mut ShellState, item: &[u8]| {
         if patterns {
             if disable {
-                state.disabled_patterns.insert(SmallBytes::from(item));
+                state.core.disabled_patterns.insert(SmallBytes::from(item));
             } else {
-                state.disabled_patterns.remove(item);
+                state.core.disabled_patterns.remove(item);
             }
         } else if reswords {
             if disable {
-                state.disabled_reswords.insert(SmallBytes::from(item));
+                state.core.disabled_reswords.insert(SmallBytes::from(item));
             } else {
-                state.disabled_reswords.remove(item);
+                state.core.disabled_reswords.remove(item);
             }
         } else if disable {
-            state.disabled_builtins.insert(SmallBytes::from(item));
+            state.core.disabled_builtins.insert(SmallBytes::from(item));
         } else {
-            state.disabled_builtins.remove(item);
+            state.core.disabled_builtins.remove(item);
         }
     };
 
@@ -374,7 +379,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
                     .filter(|rw| pat.is_match(rw))
                     .collect()
             } else {
-                BuiltinRegistry::builtin_names_for_dialect(state.options.dialect)
+                BuiltinRegistry::builtin_names_for_dialect(state.core.options.dialect)
                     .filter(|b| pat.is_match(b))
                     .collect()
             };
@@ -391,7 +396,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
             } else if reswords {
                 ZSH_RESERVED_WORDS.binary_search(&bytes).is_ok()
             } else {
-                is_builtin_for_dialect(bytes, state.options.dialect)
+                is_builtin_for_dialect(bytes, state.core.options.dialect)
             };
             if valid {
                 apply_name(state, bytes);

@@ -172,7 +172,7 @@ pub fn is_unquoted_expansion(parts: &[WordPart]) -> bool {
 
 /// Returns `true` when unquoted expansions undergo field splitting or globbing.
 pub fn args_split(state: &ShellState) -> bool {
-    state.options.word_split_default() || state.options.glob_on_expansion()
+    state.core.options.word_split_default() || state.core.options.glob_on_expansion()
 }
 
 /// Checks on every OSR entry that unquoted call arguments still expand as compiled.
@@ -185,9 +185,10 @@ pub fn unquoted_args_allow_osr(compiled: Option<bool>, state: &ShellState) -> bo
     }
     !splits
         || state
+            .core
             .interner
             .lookup(b"IFS")
-            .and_then(|sym| state.scopes.get(sym))
+            .and_then(|sym| state.core.scopes.get(sym))
             .and_then(|slot| slot.value.as_ref())
             .is_none_or(|ifs| {
                 ifs.to_scalar_bytes(b' ')

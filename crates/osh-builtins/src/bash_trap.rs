@@ -95,7 +95,7 @@ fn list_traps<W: OsWorld>(
     let mut triggers = Vec::new();
     if specs.is_empty() {
         probe_all_startup_signals_ignored(state, world);
-        triggers.extend(state.traps.iter().map(|(&trigger, _)| trigger));
+        triggers.extend(state.core.traps.iter().map(|(&trigger, _)| trigger));
         triggers.sort_unstable_by_key(|trigger| match trigger {
             TrapTrigger::Exit => (0, 0, 0),
             TrapTrigger::Signal(signal) => (
@@ -127,7 +127,7 @@ fn list_traps<W: OsWorld>(
     }
     let mut out = Vec::new();
     for trigger in triggers {
-        let source = match state.traps.get(trigger) {
+        let source = match state.core.traps.get(trigger) {
             None | Some(TrapAction::Default) => continue,
             Some(TrapAction::Ignore) => &b""[..],
             Some(TrapAction::Run { source, .. }) => source.as_bytes(),

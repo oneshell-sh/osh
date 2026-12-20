@@ -91,7 +91,7 @@ fn mock_tty(stdin: &[u8]) -> MockWorld {
 
 fn set_scalar(state: &mut ShellState, name: &str, value: &str) {
     let sym = state.intern_str(name);
-    let _ = state.scopes.declare_local(
+    let _ = state.core.scopes.declare_local(
         sym,
         Some(Value::Scalar(SmallBytes::from(value))),
         VarFlags::empty(),
@@ -106,7 +106,7 @@ fn zle_f_fires_on_pipe_data_syncs_buffer_and_persists_across_prompts() {
     world.write_fd(wfd, b"async_cmd").expect("write pipe");
 
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(rfd.as_raw(), SmallBytes::from("on_async"));
 
@@ -114,13 +114,13 @@ fn zle_f_fires_on_pipe_data_syncs_buffer_and_persists_across_prompts() {
         on_fd: Some(Box::new(|state, world, handler, fd, is_hup| {
             assert_eq!(handler, b"on_async");
             assert!(!is_hup);
-            assert!(state.zle.active);
+            assert!(state.ensure_zle_mut().active);
             let mut buf = [0u8; 64];
             let n = world.read_fd(fd, &mut buf).expect("read watched pipe");
             let text = String::from_utf8_lossy(&buf[..n]).into_owned();
             set_scalar(state, "BUFFER", &text);
             set_scalar(state, "POSTDISPLAY", " ghost");
-            state.zle_mut().status_msg = Some(SmallBytes::from("fd-updated"));
+            state.ensure_zle_mut().status_msg = Some(SmallBytes::from("fd-updated"));
             ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
@@ -136,7 +136,12 @@ fn zle_f_fires_on_pipe_data_syncs_buffer_and_persists_across_prompts() {
     assert!(rendered.contains("fd-updated"), "{rendered:?}");
 
     // Handler persists across prompts while ephemeral status is cleared.
-    assert!(state.zle.fd_handlers.contains_key(&rfd.as_raw()));
+    assert!(
+        state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&rfd.as_raw())
+    );
     world.write_fd(wfd, b"second_line").expect("write pipe 2");
     world.set_stdin(b"\r");
     let res2 = editor.read_line(&mut state, &mut world, &mut host);
@@ -155,11 +160,11 @@ fn zle_f_auto_removes_invalid_fd_and_handles_hup_without_spinning() {
 
     // Register both an invalid closed fd (99) and the closed-writer pipe.
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(99, SmallBytes::from("bad_fd_fn"));
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(rfd.as_raw(), SmallBytes::from("hup_fn"));
 
@@ -181,8 +186,13 @@ fn zle_f_auto_removes_invalid_fd_and_handles_hup_without_spinning() {
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("ok")));
     assert_eq!(hup_seen.get(), 1);
     // Invalid fd 99 and pure-HUP fd were both cleaned up so no spin occurs.
-    assert!(!state.zle.fd_handlers.contains_key(&99));
-    assert!(!state.zle.fd_handlers.contains_key(&rfd.as_raw()));
+    assert!(!state.ensure_zle_mut().fd_handlers.contains_key(&99));
+    assert!(
+        !state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&rfd.as_raw())
+    );
     world.close_fd(rfd).expect("close rfd");
 }
 
@@ -190,11 +200,11 @@ fn zle_f_auto_removes_invalid_fd_and_handles_hup_without_spinning() {
 fn zle_u_injects_keys_ahead_of_stdin_in_order() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("inject-widget", "inject_fn");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .keymaps
         .bind(b"main", b"\x18", "inject-widget");
 
@@ -204,10 +214,10 @@ fn zle_u_injects_keys_ahead_of_stdin_in_order() {
         on_widget: Some(Box::new(|state, _world, fn_name, _args| {
             if fn_name == b"inject_fn" {
                 for &b in b"world".iter().rev() {
-                    state.zle_mut().unread_keys.push_front(b);
+                    state.ensure_zle_mut().unread_keys.push_front(b);
                 }
                 for &b in b"hello ".iter().rev() {
-                    state.zle_mut().unread_keys.push_front(b);
+                    state.ensure_zle_mut().unread_keys.push_front(b);
                 }
             }
             0
@@ -224,16 +234,19 @@ fn zle_u_injects_keys_ahead_of_stdin_in_order() {
 fn zle_m_r_c_and_i_render_status_clear_list_and_invalidate() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("show-msg", "show_msg_fn");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("invalidate-w", "inv_fn");
-    state.zle_mut().keymaps.bind(b"main", b"\x18", "show-msg");
     state
-        .zle_mut()
+        .ensure_zle_mut()
+        .keymaps
+        .bind(b"main", b"\x18", "show-msg");
+    state
+        .ensure_zle_mut()
         .keymaps
         .bind(b"main", b"\x19", "invalidate-w");
 
@@ -244,12 +257,12 @@ fn zle_m_r_c_and_i_render_status_clear_list_and_invalidate() {
         on_widget: Some(Box::new(|state, world, fn_name, _args| {
             match fn_name {
                 b"show_msg_fn" => {
-                    state.zle_mut().display.clear_list = true;
-                    state.zle_mut().display.redraw = true;
-                    state.zle_mut().status_msg = Some(SmallBytes::from("status-banner"));
+                    state.ensure_zle_mut().display.clear_list = true;
+                    state.ensure_zle_mut().display.redraw = true;
+                    state.ensure_zle_mut().status_msg = Some(SmallBytes::from("status-banner"));
                 }
                 b"inv_fn" => {
-                    state.zle_mut().display.invalidate = true;
+                    state.ensure_zle_mut().display.invalidate = true;
                     let _ = world.write_fd(Fd::STDERR, b"EXTERNAL_TUI_LINE\r\n");
                 }
                 _ => {}
@@ -269,17 +282,17 @@ fn zle_m_r_c_and_i_render_status_clear_list_and_invalidate() {
         out.contains("EXTERNAL_TUI_LINE\r\n\r\x1b[J"),
         "expected invalidate clear after external output: {out:?}"
     );
-    assert!(!state.zle.display.invalidate);
-    assert!(!state.zle.display.redraw);
-    assert!(!state.zle.display.clear_list);
-    assert_eq!(state.zle.status_msg, None);
+    assert!(!state.ensure_zle_mut().display.invalidate);
+    assert!(!state.ensure_zle_mut().display.redraw);
+    assert!(!state.ensure_zle_mut().display.clear_list);
+    assert_eq!(state.ensure_zle_mut().status_msg, None);
 }
 
 #[test]
 fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("zle-line-pre-redraw", "pre_redraw_fn");
 
@@ -291,14 +304,14 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
         on_widget: Some(Box::new(move |state, _world, fn_name, _args| {
             if fn_name == b"pre_redraw_fn"
                 && !cleared_cb.get()
-                && let Some(sym) = state.interner.lookup(b"BUFFER")
-                && let Some(slot) = state.scopes.get(sym)
+                && let Some(sym) = state.core.interner.lookup(b"BUFFER")
+                && let Some(slot) = state.core.scopes.get(sym)
                 && let Some(val) = slot.value.as_ref()
                 && val.to_scalar_bytes(b' ').as_bytes() == b"echo"
             {
                 cleared_cb.set(true);
-                state.zle_mut().display.clear_list = true;
-                state.zle_mut().display.redraw = true;
+                state.ensure_zle_mut().display.clear_list = true;
+                state.ensure_zle_mut().display.redraw = true;
             }
             0
         })),
@@ -322,11 +335,11 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
 fn zle_dot_kill_buffer_clears_active_buffer() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     assert!(
-        state.zle.widgets.get(b"kill-buffer").is_some(),
+        state.ensure_zle_mut().widgets.get(b"kill-buffer").is_some(),
         "kill-buffer must be registered as a standard ZLE widget"
     );
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user("zle-line-pre-redraw", "kill_once_fn");
 
@@ -339,7 +352,11 @@ fn zle_dot_kill_buffer_clears_active_buffer() {
                 let (buf, _) = state.resolve_zle_line();
                 if buf == "abc" {
                     killed_cb.set(true);
-                    let engine = state.zle.engine.clone().expect("zle engine lent");
+                    let engine = state
+                        .ensure_zle_mut()
+                        .engine
+                        .clone()
+                        .expect("zle engine lent");
                     let st = engine.lock().unwrap().run_widget(b".kill-buffer", state);
                     assert_eq!(st, Some(osh_core::ExitStatus::SUCCESS));
                 }
@@ -361,26 +378,25 @@ fn zle_consumes_sigwinch_while_preserving_non_zle_pending_signals() {
     let mut world = mock_tty(b"hello\r");
     world.set_term_size(Fd::STDERR, 112, 34);
 
-    let sigusr1 = Signal::USR1;
-    let sigwinch = Signal(28);
+    let (sigusr1, sigwinch) = (Signal::USR1, Signal(28));
     world.inject_signal(sigusr1);
     world.inject_signal(sigwinch);
 
-    let mut host = OpsHost::default();
-    let mut editor = ZleEditor::new();
+    let (mut host, mut editor) = (OpsHost::default(), ZleEditor::new());
     let res = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("hello")));
 
     // ZLE consumed SIGWINCH and updated COLUMNS/LINES, while SIGUSR1 remained pending
     // for the shell VM's `poll_signal_traps`.
-    let col_sym = state.interner.lookup(b"COLUMNS").expect("COLUMNS set");
-    let row_sym = state.interner.lookup(b"LINES").expect("LINES set");
+    let core = &state.core;
+    let col_sym = core.interner.lookup(b"COLUMNS").expect("COLUMNS set");
+    let row_sym = core.interner.lookup(b"LINES").expect("LINES set");
     assert_eq!(
-        state.scopes.get(col_sym).and_then(|s| s.value.as_ref()),
+        core.scopes.get(col_sym).and_then(|s| s.value.as_ref()),
         Some(&Value::Integer(112))
     );
     assert_eq!(
-        state.scopes.get(row_sym).and_then(|s| s.value.as_ref()),
+        core.scopes.get(row_sym).and_then(|s| s.value.as_ref()),
         Some(&Value::Integer(34))
     );
 
@@ -410,7 +426,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let (fail_r, fail_w) = world.pipe_cloexec().expect("fail pipe");
     world.write_fd(fail_w, b"stuck_err").expect("write fail");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(fail_r.as_raw(), SmallBytes::from("fail_fn"));
 
@@ -436,7 +452,12 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let res = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("typed_ok")));
     assert_eq!(fail_calls.get(), cap);
-    assert!(!state.zle.fd_handlers.contains_key(&fail_r.as_raw()));
+    assert!(
+        !state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&fail_r.as_raw())
+    );
 
     // 2. Healthy silent callback draining 12 consecutive lines without modifying UI
     //    must complete all 12 without being falsely unregistered.
@@ -447,7 +468,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
             .expect("write silent line");
     }
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(silent_r.as_raw(), SmallBytes::from("silent_fn"));
 
@@ -477,8 +498,16 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
         ReadLineResult::Line(SmallBytes::from("drained12"))
     );
     assert_eq!(silent_lines.get(), 12);
-    assert!(state.zle.fd_handlers.contains_key(&silent_r.as_raw()));
-    state.zle_mut().fd_handlers.remove(&silent_r.as_raw());
+    assert!(
+        state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&silent_r.as_raw())
+    );
+    state
+        .ensure_zle_mut()
+        .fd_handlers
+        .remove(&silent_r.as_raw());
 
     // 3. Noisy callback injecting `zle -U x` on a permanently readable fd CANNOT starve
     //    real `Fd::STDIN` (`\r` from stdin still accepts the line cleanly).
@@ -488,7 +517,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
         .expect("write noisy");
     world.write_fd(stdin_w, b"\r").expect("write stdin enter");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(noisy_r.as_raw(), SmallBytes::from("noisy_u_fn"));
     let noisy_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -498,7 +527,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
             let n = noisy_cb.get() + 1;
             assert!(n <= 4, "noisy zle -U fd handler starved STDIN ({n} calls)");
             noisy_cb.set(n);
-            state.zle_mut().unread_keys.push_front(b'x');
+            state.ensure_zle_mut().unread_keys.push_front(b'x');
             ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
@@ -506,10 +535,15 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let res_noisy = editor.read_line(&mut state, &mut world, &mut host_noisy);
     assert_eq!(res_noisy, ReadLineResult::Line(SmallBytes::empty()));
     assert!(noisy_calls.get() >= 1);
-    assert!(state.zle.fd_handlers.contains_key(&noisy_r.as_raw()));
+    assert!(
+        state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&noisy_r.as_raw())
+    );
 
     // Also verify multi-char real stdin input completes without starvation behind `zle -U x`.
-    state.zle_mut().unread_keys.clear();
+    state.ensure_zle_mut().unread_keys.clear();
     world
         .write_fd(stdin_w, b"fair\r")
         .expect("write stdin fair");
@@ -517,10 +551,15 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let res_fair = editor.read_line(&mut state, &mut world, &mut host_noisy);
     assert_eq!(res_fair, ReadLineResult::Line(SmallBytes::from("fair")));
     assert!(noisy_calls.get() >= 1);
-    assert!(state.zle.fd_handlers.contains_key(&noisy_r.as_raw()));
+    assert!(
+        state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&noisy_r.as_raw())
+    );
 
     // Verify STDIN arriving mid-stream while `zle -U x` is injecting still accepts cleanly.
-    state.zle_mut().unread_keys.clear();
+    state.ensure_zle_mut().unread_keys.clear();
     let mid_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let mid_cb = std::rc::Rc::clone(&mid_calls);
     let mut host_mid = OpsHost {
@@ -531,7 +570,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
                 "mid-stream zle -U handler starved STDIN ({n} calls)"
             );
             mid_cb.set(n);
-            state.zle_mut().unread_keys.push_front(b'x');
+            state.ensure_zle_mut().unread_keys.push_front(b'x');
             if n == 3 {
                 let _ = world.write_fd(stdin_w, b"\r");
             }
@@ -694,11 +733,11 @@ fn hooks_end_the_line_before_a_key_is_read() {
             (LineEnd::Interrupt, ReadLineResult::Interrupted),
         ] {
             let mut state = ShellState::new(DialectId::Zsh, true);
-            state.zle_mut().widgets.define_user(hook, "hook_fn");
+            state.ensure_zle_mut().widgets.define_user(hook, "hook_fn");
             let mut host = OpsHost {
                 on_widget: Some(Box::new(move |state, _world, _fn_name, _args| {
                     state.publish_zle_line("ready", "");
-                    state.zle_mut().end_line(end);
+                    state.ensure_zle_mut().end_line(end);
                     0
                 })),
                 ..OpsHost::default()

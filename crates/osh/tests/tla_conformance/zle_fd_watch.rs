@@ -188,7 +188,7 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
     let (fail_r, fail_w) = world.pipe_cloexec().expect("fail pipe");
     world.write_fd(fail_w, b"err").expect("write fail");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(fail_r.as_raw(), SmallBytes::from("fail_fn"));
 
@@ -215,7 +215,12 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
         ReadLineResult::Line(SmallBytes::from("ok"))
     );
     assert_eq!(fail_calls.get(), 4);
-    assert!(!state.zle.fd_handlers.contains_key(&fail_r.as_raw()));
+    assert!(
+        !state
+            .ensure_zle_mut()
+            .fd_handlers
+            .contains_key(&fail_r.as_raw())
+    );
     let rem = world.take_pending_signals();
     assert!(rem.contains(sigusr1) && !rem.contains(sigwinch));
 
@@ -256,7 +261,7 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
     world.write_fd(noisy_w, b"ready").expect("write noisy");
     world.write_fd(stdin_w, b"\r").expect("write enter");
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .fd_handlers
         .insert(noisy_r.as_raw(), SmallBytes::from("noisy_fn"));
 
@@ -270,7 +275,7 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
     let mut noisy_host = TestZleHost::<MockWorld> {
         on_fd: Some(Box::new(move |st, _w: &mut MockWorld, _h, _fd, _hup| {
             noisy_cb.set(noisy_cb.get() + 1);
-            st.zle_mut().unread_keys.push_front(b'x');
+            st.ensure_zle_mut().unread_keys.push_front(b'x');
             ExitStatus::SUCCESS
         })),
     };
@@ -278,7 +283,13 @@ fn real_zle_fd_watch_trace_conforms_to_tla_spec() {
         editor.read_line(&mut state, &mut world, &mut noisy_host),
         ReadLineResult::Line(SmallBytes::empty())
     );
-    assert!(noisy_calls.get() >= 1 && state.zle.fd_handlers.contains_key(&noisy_r.as_raw()));
+    assert!(
+        noisy_calls.get() >= 1
+            && state
+                .ensure_zle_mut()
+                .fd_handlers
+                .contains_key(&noisy_r.as_raw())
+    );
 
     let mut hm = ZleModel::new(true, true);
     let mut healthy_lines = vec![format!(r#"{{"state":{}}}"#, hm.state_json())];

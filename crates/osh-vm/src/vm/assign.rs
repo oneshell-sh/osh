@@ -49,7 +49,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
     assigns: &[Assignment],
     env_prefix: bool,
 ) -> Result<AssignOutcome, VmError> {
-    let restricted = ctx.state.options.get(osh_core::OptId::Restricted);
+    let restricted = ctx.state.core.options.get(osh_core::OptId::Restricted);
     let apply = |ctx: &mut ExecCtx<'_, W, B>, assign: &Assignment| {
         let scope = if env_prefix {
             AssignScope::EnvPrefix
@@ -92,9 +92,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     restricted: bool,
 ) -> Result<AssignOutcome, VmError> {
     let plain = StoreAttr::Plain;
-    if let Some(name) = ctx.state.interner.try_resolve(sym) {
+    if let Some(name) = ctx.state.core.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
-            let msg = if ctx.state.options.dialect == osh_core::DialectId::Bash {
+            let msg = if ctx.state.core.options.dialect == osh_core::DialectId::Bash {
                 ctx.state.message(Message::Readonly {
                     name: &String::from_utf8_lossy(name),
                 })
@@ -115,8 +115,8 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if !env_prefix
-        && ctx.state.options.dialect == osh_core::DialectId::Bash
-        && let Some(name) = ctx.state.interner.try_resolve(sym)
+        && ctx.state.core.options.dialect == osh_core::DialectId::Bash
+        && let Some(name) = ctx.state.core.interner.try_resolve(sym)
     {
         if bash_special::is_bash_noassign_var(name) {
             let _ = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
@@ -134,37 +134,38 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             let rhs_bytes = val.to_scalar_bytes(b' ');
             let next = if assign.append {
-                let mut buf = ctx.state.arg0.as_bytes().to_vec();
+                let mut buf = ctx.state.core.arg0.as_bytes().to_vec();
                 buf.extend_from_slice(rhs_bytes.as_bytes());
                 SmallBytes::from(buf)
             } else {
                 rhs_bytes
             };
-            ctx.state.arg0 = next;
-            ctx.state.arg0_explicit = true;
+            ctx.state.core.arg0 = next;
+            ctx.state.core.arg0_explicit = true;
             return Ok(AssignOutcome::Ok);
         }
     }
     if !env_prefix
-        && ctx.state.options.dialect == osh_core::DialectId::Zsh
-        && ctx.state.interner.try_resolve(sym) == Some(b"argv")
-        && ctx.state.scopes.try_get(sym)?.is_none()
+        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.interner.try_resolve(sym) == Some(b"argv")
+        && ctx.state.core.scopes.try_get(sym)?.is_none()
     {
         let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
         let mut next = if assign.append {
-            ctx.state.scopes.positional_params().to_vec()
+            ctx.state.core.scopes.positional_params().to_vec()
         } else {
             Vec::new()
         };
         next.extend(val.as_slice_elements());
-        ctx.state.scopes.set_positional_params(next);
+        ctx.state.core.scopes.set_positional_params(next);
         return Ok(AssignOutcome::Ok);
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.scopes.try_get(sym)?.is_none()
+        && ctx.state.core.scopes.try_get(sym)?.is_none()
         && let Some(alias_kind) = ctx
             .state
+            .core
             .interner
             .try_resolve(sym)
             .and_then(alias_table_kind)
@@ -178,9 +179,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.options.dialect == osh_core::DialectId::Zsh
-        && ctx.state.scopes.try_get(sym)?.is_none()
-        && ctx.state.interner.try_resolve(sym) == Some(b"functions")
+        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.scopes.try_get(sym)?.is_none()
+        && ctx.state.core.interner.try_resolve(sym) == Some(b"functions")
     {
         let (val, _) =
             eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
@@ -191,9 +192,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.options.dialect == osh_core::DialectId::Zsh
-        && ctx.state.scopes.try_get(sym)?.is_none()
-        && ctx.state.interner.try_resolve(sym) == Some(b"options")
+        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.scopes.try_get(sym)?.is_none()
+        && ctx.state.core.interner.try_resolve(sym) == Some(b"options")
     {
         let (val, _) =
             eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
@@ -207,10 +208,10 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(outcome);
     }
 
-    let sub_nr = match ctx.state.scopes.resolve_nameref_subscript(sym) {
+    let sub_nr = match ctx.state.core.scopes.resolve_nameref_subscript(sym) {
         Ok(res) => res,
         Err(osh_state::StateError::NamerefCycle { .. })
-            if ctx.state.options.dialect == osh_core::DialectId::Bash =>
+            if ctx.state.core.options.dialect == osh_core::DialectId::Bash =>
         {
             None
         }
@@ -237,10 +238,10 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         existing_flags,
         existing_slot_name,
     ) = {
-        let existing = match ctx.state.scopes.try_get(sym) {
+        let existing = match ctx.state.core.scopes.try_get(sym) {
             Ok(slot) => slot,
             Err(osh_state::StateError::NamerefCycle { .. })
-                if ctx.state.options.dialect == osh_core::DialectId::Bash =>
+                if ctx.state.core.options.dialect == osh_core::DialectId::Bash =>
             {
                 return crate::vm::assign::sparse::handle_bash_nameref_cycle_assign(
                     ctx, unit, assign, sym, plain,
@@ -261,9 +262,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             ),
             None => {
                 let hidden_priv =
-                    scope == AssignScope::Default && ctx.state.scopes.has_private_vars && {
-                        let active = ctx.state.scopes.active_local_frame_idx();
-                        ctx.state.scopes.frames[..active].iter().any(|frame| {
+                    scope == AssignScope::Default && ctx.state.core.scopes.has_private_vars && {
+                        let active = ctx.state.core.scopes.active_local_frame_idx();
+                        ctx.state.core.scopes.frames[..active].iter().any(|frame| {
                             frame.find_slot(sym).is_some_and(|si| {
                                 matches!(
                                     &frame.slots[si],
@@ -294,7 +295,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let (uid_name, tied_name, path_kind) = classify_special_var_name(ctx, sym);
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     let is_zsh = dialect == osh_core::DialectId::Zsh;
     let attr = if env_prefix && !is_zsh {
         plain
@@ -383,12 +384,12 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && scope == AssignScope::Default
-        && ctx.state.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
         && let Some(name_bytes) = tied_name
     {
         ensure_special_tied_on_assign(ctx.state, name_bytes);
     }
-    if let Some(name) = ctx.state.interner.try_resolve(sym) {
+    if let Some(name) = ctx.state.core.interner.try_resolve(sym) {
         crate::vm::assign::special::normalize_ifs_assign(ctx.state, ctx.world, name, &mut val);
         if !env_prefix {
             bash_special::validate_bash_xtracefd_assign(ctx.state, ctx.world, name, &val);
@@ -397,7 +398,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if existing_is_readonly {
         let var_name = resolve_var_name_lossy(ctx, existing_slot_name.unwrap_or(sym));
         let msg = ctx.state.message(Message::Readonly { name: &var_name });
-        if ctx.state.options.get(osh_core::OptId::ContinueOnError) {
+        if ctx.state.core.options.get(osh_core::OptId::ContinueOnError) {
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }
@@ -410,19 +411,22 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         if let Some(rem) = ctx
             .state
+            .core
             .scopes
-            .try_set_plain_scalar(sym, s, scope, &ctx.state.options)
+            .try_set_plain_scalar(sym, s, scope, &ctx.state.core.options)
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
         {
             ctx.state
+                .core
                 .scopes
-                .set_var(sym, Value::Scalar(rem), scope, &ctx.state.options)
+                .set_var(sym, Value::Scalar(rem), scope, &ctx.state.core.options)
                 .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         }
     } else {
         ctx.state
+            .core
             .scopes
-            .set_var(sym, val, scope, &ctx.state.options)
+            .set_var(sym, val, scope, &ctx.state.core.options)
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     }
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
@@ -434,7 +438,7 @@ fn classify_special_var_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> (Option<&'static [u8]>, Option<&'static [u8]>, PathVarKind) {
-    let Some(name) = ctx.state.interner.try_resolve(sym) else {
+    let Some(name) = ctx.state.core.interner.try_resolve(sym) else {
         return (None, None, PathVarKind::None);
     };
     let uid = match name {
@@ -475,10 +479,11 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     match path_kind {
         PathVarKind::None => {}
         PathVarKind::Upper => {
-            ctx.state.path_cache.clear();
-            if ctx.state.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
+            ctx.state.core.path_table.clear();
+            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
                 let scalar = ctx
                     .state
+                    .core
                     .scopes
                     .get(sym)
                     .and_then(|s| s.value.as_ref())
@@ -494,30 +499,31 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .collect()
                 };
                 let path_sym = ctx.state.intern_str("path");
-                let _ = ctx.state.scopes.set_var(
+                let _ = ctx.state.core.scopes.set_var(
                     path_sym,
                     Value::DenseArray(elems),
                     scope,
-                    &ctx.state.options,
+                    &ctx.state.core.options,
                 );
             }
         }
         PathVarKind::Lower => {
-            if ctx.state.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
-                ctx.state.path_cache.clear();
+            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
+                ctx.state.core.path_table.clear();
                 let joined = ctx
                     .state
+                    .core
                     .scopes
                     .get(sym)
                     .and_then(|s| s.value.as_ref())
                     .map(|v| v.to_scalar_bytes(b':'))
                     .unwrap_or_default();
                 let path_upper = ctx.state.intern_str("PATH");
-                let _ = ctx.state.scopes.set_var(
+                let _ = ctx.state.core.scopes.set_var(
                     path_upper,
                     Value::Scalar(joined),
                     scope,
-                    &ctx.state.options,
+                    &ctx.state.core.options,
                 );
             }
         }
@@ -529,6 +535,7 @@ pub(super) fn resolve_var_name_lossy<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
 ) -> String {
     ctx.state
+        .core
         .interner
         .try_resolve(sym)
         .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -549,16 +556,16 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     if idx == 0 {
         if append {
-            let mut buf = Vec::with_capacity(ctx.state.arg0.len() + scalar.len());
-            buf.extend_from_slice(ctx.state.arg0.as_bytes());
+            let mut buf = Vec::with_capacity(ctx.state.core.arg0.len() + scalar.len());
+            buf.extend_from_slice(ctx.state.core.arg0.as_bytes());
             buf.extend_from_slice(scalar.as_bytes());
-            ctx.state.arg0 = SmallBytes::from(buf);
+            ctx.state.core.arg0 = SmallBytes::from(buf);
         } else {
-            ctx.state.arg0 = scalar;
+            ctx.state.core.arg0 = scalar;
         }
         return Ok(());
     }
-    let mut params = ctx.state.scopes.positional_params().to_vec();
+    let mut params = ctx.state.core.scopes.positional_params().to_vec();
     if params.len() < idx {
         check_dense_subscript(i64::try_from(idx).unwrap_or(i64::MAX))?;
         params.resize(idx, SmallBytes::empty());
@@ -572,7 +579,7 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         *slot = scalar;
     }
-    ctx.state.scopes.set_positional_params(params);
+    ctx.state.core.scopes.set_positional_params(params);
     Ok(())
 }
 
@@ -587,7 +594,7 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(Value, bool), VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => {
-            if ctx.state.options.get(osh_core::OptId::GlobAssign) && !existing_is_assoc {
+            if ctx.state.core.options.get(osh_core::OptId::GlobAssign) && !existing_is_assoc {
                 let raw_word = expand_word_scalar(ctx, unit, *word_id)?;
                 xtrace::record_scalar(ctx, raw_word.as_bytes());
                 if raw_word
@@ -627,7 +634,7 @@ pub(super) fn clear_numeric_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
 ) {
-    for frame in ctx.state.scopes.frames.iter_mut().rev() {
+    for frame in ctx.state.core.scopes.frames.iter_mut().rev() {
         if let Some(si) = frame.find_slot(sym)
             && let ScopeCell::Slot(ref mut slot) = frame.slots[si]
         {
@@ -667,8 +674,8 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     assigns: &[Assignment],
 ) -> Result<bool, VmError> {
     if assigns.len() != 1
-        || ctx.state.options.get(osh_core::OptId::Restricted)
-        || ctx.state.options.get(osh_core::OptId::GlobAssign)
+        || ctx.state.core.options.get(osh_core::OptId::Restricted)
+        || ctx.state.core.options.get(osh_core::OptId::GlobAssign)
         || xtrace::is_xtrace_active(ctx.state)
     {
         return Ok(false);
@@ -678,17 +685,18 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     else {
         return Ok(false);
     };
-    let Some(name) = ctx.state.interner.try_resolve(*sym) else {
+    let Some(name) = ctx.state.core.interner.try_resolve(*sym) else {
         return Ok(false);
     };
     if is_special_assign_name(name)
         || matches!(name, b"IFS" | b"BASH_ARGV0" | b"BASH_XTRACEFD")
-        || (ctx.state.options.dialect == osh_core::DialectId::Bash
+        || (ctx.state.core.options.dialect == osh_core::DialectId::Bash
             && bash_special::is_bash_noassign_var(name))
         || !ctx
             .state
+            .core
             .scopes
-            .is_plain_scalar_slot(*sym, ctx.state.options.allexport())
+            .is_plain_scalar_slot(*sym, ctx.state.core.options.allexport())
     {
         return Ok(false);
     }
@@ -702,21 +710,23 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(false);
     }
     let val = crate::arith::eval_arith(ctx, unit, *arith_id)?;
-    ctx.state.last_arith_val = val.as_last_result();
+    ctx.state.core.last_arith_val = val.as_last_result();
     let s = val.to_small_bytes();
     if let Some(rem) = ctx
         .state
+        .core
         .scopes
-        .try_set_plain_scalar(*sym, s, AssignScope::Default, &ctx.state.options)
+        .try_set_plain_scalar(*sym, s, AssignScope::Default, &ctx.state.core.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
     {
         ctx.state
+            .core
             .scopes
             .set_var(
                 *sym,
                 Value::Scalar(rem),
                 AssignScope::Default,
-                &ctx.state.options,
+                &ctx.state.core.options,
             )
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     }

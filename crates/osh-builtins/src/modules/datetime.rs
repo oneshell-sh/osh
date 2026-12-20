@@ -125,8 +125,8 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
             return fail_strftime(state, world, quiet, "invalid parameter name");
         }
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.options;
-        state.scopes.set_var(
+        let policy = state.core.options;
+        state.core.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from(result_bytes)),
             AssignScope::Default,

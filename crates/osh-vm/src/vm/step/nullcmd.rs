@@ -32,8 +32,8 @@ pub(super) fn initial_loop_body_status(
     break_pc: u32,
     state: &osh_state::ShellState,
 ) -> ExitStatus {
-    if state.options.dialect == osh_core::DialectId::Bash && is_cfor_loop(chunk, break_pc) {
-        state.last_status
+    if state.core.options.dialect == osh_core::DialectId::Bash && is_cfor_loop(chunk, break_pc) {
+        state.core.last_status
     } else {
         ExitStatus::SUCCESS
     }
@@ -48,7 +48,7 @@ pub(super) fn mark_loop_body(
 ) {
     if let Some(lp) = frame.loop_stack.last_mut() {
         if is_cfor_loop(chunk, lp.break_pc) {
-            state.last_status = lp.last_body_status;
+            state.core.last_status = lp.last_body_status;
         }
         lp.ran_body = true;
     }
@@ -58,7 +58,7 @@ pub(super) fn mark_loop_body(
 pub(super) fn leave_loop(frame: &mut crate::vm::CallFrame, state: &mut osh_state::ShellState) {
     if let Some(lp) = frame.loop_stack.pop() {
         frame.iter_stack.truncate(lp.iter_depth);
-        state.last_status = if lp.ran_body {
+        state.core.last_status = if lp.ran_body {
             lp.last_body_status
         } else {
             ExitStatus::SUCCESS
@@ -104,6 +104,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         && !has_out
         && ctx
             .state
+            .core
             .eval_context
             .last()
             .is_some_and(|e| e.as_bytes() == b"cmdsubst")
@@ -125,7 +126,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let _ = partial.restore(ctx.state, ctx.world);
                 ctx.vm
                     .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 return Ok(Some(ExitStatus::FAILURE));
             }
         };
@@ -134,25 +135,26 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let restore_res = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         restore_res?;
-        ctx.state.last_status = status;
+        ctx.state.core.last_status = status;
         return Ok(Some(status));
     }
-    if ctx.state.options.get(osh_core::OptId::CshNullCmd) {
+    if ctx.state.core.options.get(osh_core::OptId::CshNullCmd) {
         crate::vm::diag::write_diag_stderr(
             ctx.state,
             ctx.world,
             None,
             b"redirection with no command",
         );
-        ctx.state.last_status = ExitStatus::FAILURE;
+        ctx.state.core.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
     let lookup_scalar = |ctx: &ExecCtx<'_, W, B>, name: &[u8]| -> (bool, Option<SmallBytes>) {
-        let Some(sym) = ctx.state.interner.lookup(name) else {
+        let Some(sym) = ctx.state.core.interner.lookup(name) else {
             return (false, None);
         };
         let val = ctx
             .state
+            .core
             .scopes
             .get(sym)
             .and_then(|slot| slot.value.as_ref())
@@ -167,7 +169,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             None,
             b"redirection with no command",
         );
-        ctx.state.last_status = ExitStatus::FAILURE;
+        ctx.state.core.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
     let null_cmd = if has_out {
@@ -199,21 +201,22 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = partial.restore(ctx.state, ctx.world);
             ctx.vm
                 .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }
     };
     saved.extend_proc_subs(psubs);
     let is_fn_or_builtin = ctx
         .state
+        .core
         .interner
         .lookup(null_cmd.as_bytes())
-        .is_some_and(|s| ctx.state.functions.contains(s))
+        .is_some_and(|s| ctx.state.core.functions.contains(s))
         || ctx
             .builtins
-            .is_builtin(null_cmd.as_bytes(), ctx.state.options.dialect);
+            .is_builtin(null_cmd.as_bytes(), ctx.state.core.options.dialect);
     let run_res: Result<ExitStatus, VmError> = if is_fn_or_builtin {
-        let dialect = ctx.state.options.dialect;
+        let dialect = ctx.state.core.options.dialect;
         ctx.host
             .eval_bytes(ctx.state, ctx.world, dialect, null_cmd.as_bytes())
     } else if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
@@ -224,7 +227,10 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state,
                     prog,
                     vec![argv0],
-                    ctx.state.scopes.export_env_pairs(&ctx.state.interner),
+                    ctx.state
+                        .core
+                        .scopes
+                        .export_env_pairs(&ctx.state.core.interner),
                     Vec::new(),
                     fg.as_ref().map(FgJobControl::next_spawn_pgid),
                 );
@@ -248,7 +254,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
     let status = run_res?;
     restore_res?;
-    ctx.state.last_status = status;
+    ctx.state.core.last_status = status;
     Ok(Some(status))
 }
 
@@ -309,9 +315,9 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             cmd,
             b":" | b"true" | b"false" | b"type" | b"whence" | b"which"
         ))
-        || !ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
-        || !ctx.state.modules.is_builtin_enabled(cmd)
-        || (!forced && ctx.state.disabled_builtins.contains(cmd))
+        || !ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
+        || !ctx.state.session.modules.is_builtin_enabled(cmd)
+        || (!forced && ctx.state.core.disabled_builtins.contains(cmd))
     {
         return Ok(None);
     }
@@ -375,29 +381,31 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             let in_func_or_source = ctx.state.in_function()
                 || ctx
                     .state
+                    .core
                     .eval_context
                     .iter()
                     .any(|c| c.as_bytes() == b"file");
-            if ctx.state.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+            if ctx.state.core.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
                 crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     Some("return"),
                     b"can only `return' from a function or sourced script",
                 );
-                ctx.state.last_status = ExitStatus(2);
+                ctx.state.core.last_status = ExitStatus(2);
                 return Ok(crate::error::ControlFlow::Normal);
             }
             let code =
-                eval_opt_num(ctx, *w)?.map_or(ctx.state.last_status, |n| ExitStatus(n as i32));
-            ctx.state.zerr_already_fired = false;
-            ctx.state.last_status = code;
+                eval_opt_num(ctx, *w)?.map_or(ctx.state.core.last_status, |n| ExitStatus(n as i32));
+            ctx.state.core.zerr_already_fired = false;
+            ctx.state.core.last_status = code;
             Ok(crate::error::ControlFlow::Return(code))
         }
         osh_hir::FlowControl::Exit(w) => {
-            let code = eval_opt_num(ctx, *w)?
-                .map_or(ctx.state.last_status, |n| ExitStatus((n & 0xff) as i32));
-            ctx.state.last_status = code;
+            let code = eval_opt_num(ctx, *w)?.map_or(ctx.state.core.last_status, |n| {
+                ExitStatus((n & 0xff) as i32)
+            });
+            ctx.state.core.last_status = code;
             Ok(crate::error::ControlFlow::Exit(code))
         }
         osh_hir::FlowControl::Break(w) | osh_hir::FlowControl::Continue(w) => {
@@ -407,7 +415,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(n) = raw_levels
                 && n <= 0
             {
-                if ctx.state.options.dialect == osh_core::DialectId::Bash {
+                if ctx.state.core.options.dialect == osh_core::DialectId::Bash {
                     let msg = format!("{n}: loop count out of range");
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -415,30 +423,30 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                         Some(kw),
                         msg.as_bytes(),
                     );
-                    ctx.state.last_status = ExitStatus::FAILURE;
+                    ctx.state.core.last_status = ExitStatus::FAILURE;
                     return Ok(crate::error::ControlFlow::Break(u32::MAX));
                 }
                 let msg = format!("argument is not positive: {n}");
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, Some(kw), msg.as_bytes());
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
             let at_top_level = frames.first().is_some_and(|f| f.pushed_eval_context)
-                || (ctx.state.eval_context.len() == 1
-                    && ctx.state.eval_context[0].as_bytes() == b"file");
+                || (ctx.state.core.eval_context.len() == 1
+                    && ctx.state.core.eval_context[0].as_bytes() == b"file");
             if !frames.iter().any(|f| !f.loop_stack.is_empty()) && at_top_level {
-                if ctx.state.options.dialect == osh_core::DialectId::Zsh {
+                if ctx.state.core.options.dialect == osh_core::DialectId::Zsh {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
                         ctx.world,
                         Some(kw),
                         b"not in while, until, select, or repeat loop",
                     );
-                    ctx.state.last_status = ExitStatus::FAILURE;
+                    ctx.state.core.last_status = ExitStatus::FAILURE;
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
-                if ctx.state.options.dialect == osh_core::DialectId::Bash
-                    && !ctx.state.options.get(osh_core::OptId::BashPosix)
+                if ctx.state.core.options.dialect == osh_core::DialectId::Bash
+                    && !ctx.state.core.options.get(osh_core::OptId::BashPosix)
                 {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -447,7 +455,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                         b"only meaningful in a `for', `while', or `until' loop",
                     );
                 }
-                ctx.state.last_status = ExitStatus::SUCCESS;
+                ctx.state.core.last_status = ExitStatus::SUCCESS;
                 return Ok(crate::error::ControlFlow::Normal);
             }
             let levels = raw_levels.unwrap_or(1).max(1) as u32;
@@ -468,7 +476,7 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
     world: &mut W,
     flow: crate::error::ControlFlow,
 ) -> Option<crate::error::ControlFlow> {
-    if state.options.dialect != osh_core::DialectId::Bash
+    if state.core.options.dialect != osh_core::DialectId::Bash
         || !matches!(
             flow,
             crate::error::ControlFlow::Break(_) | crate::error::ControlFlow::Continue(_)
@@ -478,7 +486,7 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
         return None;
     }
     let at_top_level = frames.first().is_some_and(|f| f.pushed_eval_context)
-        || (state.eval_context.len() == 1 && state.eval_context[0].as_bytes() == b"file");
+        || (state.core.eval_context.len() == 1 && state.core.eval_context[0].as_bytes() == b"file");
     if !at_top_level {
         return None;
     }
@@ -487,7 +495,7 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
     } else {
         "continue"
     };
-    if !state.options.get(osh_core::OptId::BashPosix) {
+    if !state.core.options.get(osh_core::OptId::BashPosix) {
         crate::vm::diag::write_diag_stderr(
             state,
             world,
@@ -495,6 +503,6 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
             b"only meaningful in a `for', `while', or `until' loop",
         );
     }
-    state.last_status = ExitStatus::SUCCESS;
+    state.core.last_status = ExitStatus::SUCCESS;
     Some(crate::error::ControlFlow::Normal)
 }

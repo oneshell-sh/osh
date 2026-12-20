@@ -32,14 +32,14 @@ pub(super) fn try_analyze_inline_call(
     if analyzer.feedback.no_inlining || analyzer.inline_depth >= MAX_INLINE_DEPTH {
         return None;
     }
-    let func_sym = analyzer.state.interner.lookup(name)?;
-    let entry = analyzer.state.functions.get(func_sym)?.clone();
+    let func_sym = analyzer.state.core.interner.lookup(name)?;
+    let entry = analyzer.state.core.functions.get(func_sym)?.clone();
 
     if entry.traced
         || entry.trace_local
         || entry.sticky_emulation.is_some()
         || entry.warn_nested_var
-        || entry.dialect != analyzer.state.options.dialect
+        || entry.dialect != analyzer.state.core.options.dialect
         || analyzer.active_callees.contains(&entry.id)
     {
         return None;
@@ -77,7 +77,7 @@ pub(super) fn try_analyze_inline_call(
     }
 
     let callee = &callee_plan.footprint;
-    if analyzer.state.options.nounset() && call_args.len() < callee.max_pos_arg {
+    if analyzer.state.core.options.nounset() && call_args.len() < callee.max_pos_arg {
         return None;
     }
 
@@ -398,20 +398,20 @@ fn arith_may_have_effect(unit: &HirUnit, id: ArithId) -> bool {
 pub fn inlined_funcs_ids_match(inlined: &[(Symbol, u64)], state: &osh_state::ShellState) -> bool {
     inlined
         .iter()
-        .all(|&(sym, id)| state.functions.get(sym).is_some_and(|e| e.id == id))
+        .all(|&(sym, id)| state.core.functions.get(sym).is_some_and(|e| e.id == id))
 }
 
 /// Checks on every OSR entry that all inlined callees still satisfy all mutable eligibility flags
 /// (`id`, `!traced`, `!trace_local`, `!warn_nested_var`, `sticky_emulation.is_none()`, dialect).
 pub fn inlined_funcs_allow_osr(inlined: &[(Symbol, u64)], state: &osh_state::ShellState) -> bool {
     inlined.iter().all(|&(sym, id)| {
-        state.functions.get(sym).is_some_and(|e| {
+        state.core.functions.get(sym).is_some_and(|e| {
             e.id == id
                 && !e.traced
                 && !e.trace_local
                 && !e.warn_nested_var
                 && e.sticky_emulation.is_none()
-                && e.dialect == state.options.dialect
+                && e.dialect == state.core.options.dialect
         })
     })
 }

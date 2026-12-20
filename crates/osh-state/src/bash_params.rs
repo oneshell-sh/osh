@@ -81,14 +81,14 @@ impl ShellState {
     /// Returns the calls that run, above a script `main` if one runs.
     #[must_use]
     pub fn bash_calls(&self) -> BashCalls {
-        let is_script = self.command_source == CommandSource::File;
-        let sites = self.call_trace.iter().rev();
+        let is_script = self.core.command_source == CommandSource::File;
+        let sites = self.core.call_trace.iter().rev();
         let mut calls = BashCalls::default();
         let files =
-            std::iter::once(&self.current_source_file).chain(sites.clone().map(|s| &s.file));
+            std::iter::once(&self.core.current_source_file).chain(sites.clone().map(|s| &s.file));
         let count = sites.len() + usize::from(is_script);
-        let unknown = if self.command_source == CommandSource::Argument {
-            &self.arg0
+        let unknown = if self.core.command_source == CommandSource::Argument {
+            &self.core.arg0
         } else {
             &SmallBytes::empty()
         };
@@ -98,7 +98,9 @@ impl ShellState {
             .map(|file| file.unwrap_or(unknown).clone())
             .collect();
         for site in sites {
-            let name = site.callee.and_then(|name| self.interner.try_resolve(name));
+            let name = site
+                .callee
+                .and_then(|name| self.core.interner.try_resolve(name));
             calls
                 .names
                 .push(name.map_or_else(|| SmallBytes::from("source"), SmallBytes::from_slice));
@@ -115,7 +117,7 @@ impl ShellState {
     pub fn init_bash_params(&mut self, host: &HostFacts) {
         let scalar = |text: &str| Value::Scalar(SmallBytes::from(text));
         let int = |number: i64| Value::Integer(number);
-        if self.options.dialect == DialectId::Bash {
+        if self.core.options.dialect == DialectId::Bash {
             self.seed("BASH", Value::Scalar(host.shell.clone()), VarFlags::empty());
             self.seed("BASH_VERSION", scalar("5.3.0(1)-osh"), VarFlags::empty());
             let machine = machine_type();
@@ -168,8 +170,8 @@ impl ShellState {
     fn locale(&self) -> Option<SmallBytes> {
         let names = [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"];
         names.iter().find_map(|name| {
-            let symbol = self.interner.lookup(name)?;
-            let slot = self.scopes.get(symbol)?;
+            let symbol = self.core.interner.lookup(name)?;
+            let slot = self.core.scopes.get(symbol)?;
             let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
             (!text.is_empty()).then_some(text)
         })
@@ -178,18 +180,18 @@ impl ShellState {
     pub(crate) fn seed(&mut self, name: &str, value: Value, flags: VarFlags) {
         let name = self.intern_str(name);
         let slot = ScopeCell::Slot(VarSlot::new(name, Some(value), flags));
-        let frame = &mut self.scopes.frames[GLOBAL_FRAME_IDX];
+        let frame = &mut self.core.scopes.frames[GLOBAL_FRAME_IDX];
         if let Some(index) = frame.find_slot(name) {
             frame.slots[index] = slot;
         } else if let ScopeCell::Slot(slot) = slot {
             frame.push_slot(slot);
         }
-        self.scopes.mark_export_change(GLOBAL_FRAME_IDX);
+        self.core.scopes.mark_export_change(GLOBAL_FRAME_IDX);
     }
 
     fn seed_if_unset(&mut self, name: &str, value: impl FnOnce() -> Value) {
         let symbol = self.intern_str(name);
-        if self.scopes.get(symbol).is_none() {
+        if self.core.scopes.get(symbol).is_none() {
             self.seed(name, value(), VarFlags::empty());
         }
     }

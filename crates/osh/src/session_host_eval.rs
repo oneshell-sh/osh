@@ -55,9 +55,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
         self.enter_eval()?;
-        let prev_dialect = state.options.dialect;
+        let prev_dialect = state.core.options.dialect;
         if prev_dialect != dialect {
-            state.options.dialect = dialect;
+            state.core.options.dialect = dialect;
         }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
@@ -72,8 +72,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             ParseOrigin::Eval,
         );
         self.return_vm(nested_vm);
-        if state.options.dialect != prev_dialect {
-            state.options.dialect = prev_dialect;
+        if state.core.options.dialect != prev_dialect {
+            state.core.options.dialect = prev_dialect;
         }
         self.eval_depth -= 1;
         res
@@ -90,32 +90,32 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
         self.enter_eval()?;
         let zwc_prefix = state.diag_prefix(None);
-        let target_dialect = dialect.unwrap_or(state.options.dialect);
-        let prev_source = state.current_source_file.replace(path.clone());
-        let prev_script_name = state.script_name.replace(path.clone());
-        let prev_lineno = state.current_lineno;
-        state.current_lineno = 1;
-        let prev_line_base = std::mem::take(&mut state.text_line_base);
-        state.eval_context.push(SmallBytes::from("file"));
+        let target_dialect = dialect.unwrap_or(state.core.options.dialect);
+        let prev_source = state.core.current_source_file.replace(path.clone());
+        let prev_script_name = state.core.script_name.replace(path.clone());
+        let prev_lineno = state.core.current_lineno;
+        state.core.current_lineno = 1;
+        let prev_line_base = std::mem::take(&mut state.core.text_line_base);
+        state.core.eval_context.push(SmallBytes::from("file"));
         let prev_arg0 = if state.get_zsh_option("function_argzero").unwrap_or(true) {
-            Some(std::mem::replace(&mut state.arg0, path.clone()))
+            Some(std::mem::replace(&mut state.core.arg0, path.clone()))
         } else {
             None
         };
         let prev_positional = if args.is_empty() {
             None
         } else {
-            let old = state.scopes.positional_params().to_vec();
-            state.scopes.set_positional_params(args.to_vec());
+            let old = state.core.scopes.positional_params().to_vec();
+            state.core.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
-        let saved_options = (state.options.dialect != target_dialect).then(|| {
+        let saved_options = (state.core.options.dialect != target_dialect).then(|| {
             let saved = state.save_options();
             state.switch_dialect_options(target_dialect);
             saved
         });
-        let uninherited_traps = (state.options.dialect == DialectId::Bash
-            && !state.traps.is_empty())
+        let uninherited_traps = (state.core.options.dialect == DialectId::Bash
+            && !state.core.traps.is_empty())
         .then(|| state.take_uninherited_traps(false));
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
@@ -137,29 +137,30 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         if let Some(saved) = saved_options {
             state.restore_options(saved);
         }
-        state.eval_context.pop();
-        state.current_lineno = prev_lineno;
-        state.text_line_base = prev_line_base;
-        state.current_source_file = prev_source;
-        state.script_name = prev_script_name;
+        state.core.eval_context.pop();
+        state.core.current_lineno = prev_lineno;
+        state.core.text_line_base = prev_line_base;
+        state.core.current_source_file = prev_source;
+        state.core.script_name = prev_script_name;
         if let Some(prev) = prev_arg0 {
-            state.arg0 = prev;
+            state.core.arg0 = prev;
         }
         if let Some(old) = prev_positional {
-            let after = state.scopes.positional_params();
+            let after = state.core.scopes.positional_params();
             if after == args || (after.len() < args.len() && args.ends_with(after)) {
-                state.scopes.set_positional_params(old);
+                state.core.scopes.set_positional_params(old);
             }
         }
         self.eval_depth -= 1;
         let out = match res {
             Err(VmError::Control(ControlFlow::Return(status))) => {
-                state.last_status = status;
+                state.core.last_status = status;
                 Ok(status)
             }
             other => other,
         };
         let return_trap = state
+            .core
             .traps
             .get(osh_state::TrapTrigger::Return)
             .or_else(|| {
@@ -169,26 +170,27 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             })
             .cloned();
         if let Ok(st) = out
-            && state.options.dialect == DialectId::Bash
+            && state.core.options.dialect == DialectId::Bash
             && let Some(action) = return_trap
         {
-            state.last_status = st;
+            state.core.last_status = st;
             let source_site = state
+                .core
                 .call_trace
                 .last()
                 .is_some_and(|s| s.callee.is_none())
-                .then(|| state.call_trace.pop())
+                .then(|| state.core.call_trace.pop())
                 .flatten();
             let ret = osh_vm::run_return_trap(action, state, world, self);
             if let Some(site) = source_site {
-                state.call_trace.push(site);
+                state.core.call_trace.push(site);
             }
             if let Ok(Some(ControlFlow::Return(r))) = ret {
-                state.last_status = r;
+                state.core.last_status = r;
             }
         }
         if let Some(taken) = uninherited_traps {
-            state.traps.restore_uninherited(taken);
+            state.core.traps.restore_uninherited(taken);
         }
         out
     }
@@ -271,9 +273,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         source: &[u8],
         wrapped: bool,
     ) -> Result<ExitStatus, VmError> {
-        let prev_dialect = state.options.dialect;
+        let prev_dialect = state.core.options.dialect;
         if prev_dialect != dialect {
-            state.options.dialect = dialect;
+            state.core.options.dialect = dialect;
         }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
@@ -288,8 +290,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             wrapped,
         );
         self.return_vm(nested_vm);
-        if state.options.dialect != prev_dialect {
-            state.options.dialect = prev_dialect;
+        if state.core.options.dialect != prev_dialect {
+            state.core.options.dialect = prev_dialect;
         }
         res
     }
@@ -319,7 +321,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         } else {
             self.current_alias_content_fp(state)
         };
-        let dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+        let dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
         let recorded = self.parse_compile_batch(
             state,
             source_id,
@@ -332,24 +334,18 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             ParseOrigin::Eval,
         )?;
         let stamp = FileStamp::from_meta_and_bytes(meta, &bytes);
-        let encoded = encode_recorded_bundle(stamp, &recorded, &state.interner);
+        let encoded = encode_recorded_bundle(stamp, &recorded, &state.core.interner);
         write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
         Ok(ExitStatus::SUCCESS)
     }
 
     fn ensure_history_loaded(&mut self, state: &mut ShellState, world: &mut W) {
         if self.interactive_hist_enabled {
-            self.hist_tracker.ensure_started_for_scope(state, world);
-        }
-    }
-
-    fn is_history_file_write_protected(&self, file_id: Option<(u64, u64)>, path: &[u8]) -> bool {
-        self.interactive_hist_enabled && self.hist_tracker.is_write_protected(file_id, path)
-    }
-
-    fn mark_history_file_loaded(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
-        if self.interactive_hist_enabled {
-            self.hist_tracker.clear_unreadable(file_id, path);
+            state.session.histfile.ensure_started_for_scope(
+                &state.core,
+                &mut state.session.history,
+                world,
+            );
         }
     }
 }

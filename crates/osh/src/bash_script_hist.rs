@@ -13,15 +13,15 @@ pub(crate) fn sync_bash_history_toggle<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) {
-    if state.options.dialect != DialectId::Bash {
+    if state.core.options.dialect != DialectId::Bash {
         return;
     }
     let now_on = state.get_bash_option("history") == Some(true);
     if now_on
         && !*prev_on
-        && state.history.is_empty()
-        && let Some(sym) = state.interner.lookup(b"HISTFILE")
-        && let Some(slot) = state.scopes.get(sym)
+        && state.session.history.is_empty()
+        && let Some(sym) = state.core.interner.lookup(b"HISTFILE")
+        && let Some(slot) = state.core.scopes.get(sym)
         && let Some(val) = slot.value.as_ref()
     {
         let path = val.to_scalar_bytes(b' ');
@@ -33,7 +33,7 @@ pub(crate) fn sync_bash_history_toggle<W: OsWorld>(
             for line in bytes.split(|&b| b == b'\n') {
                 let clean = line.strip_suffix(b"\r").unwrap_or(line);
                 if !clean.is_empty() && !clean.starts_with(b"#") {
-                    state.history.push(0, SmallBytes::from_slice(clean));
+                    state.session.history.push(0, SmallBytes::from_slice(clean));
                     count += 1;
                 }
             }
@@ -48,7 +48,7 @@ pub(crate) fn skip_bash_ws_and_comments<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) -> usize {
-    if state.options.dialect != DialectId::Bash || remaining.is_empty() {
+    if state.core.options.dialect != DialectId::Bash || remaining.is_empty() {
         return 0;
     }
     let mut offset = 0usize;
@@ -91,7 +91,7 @@ pub(crate) fn maybe_expand_bash_next_line<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> BashHistExpStep {
-    if state.options.dialect != DialectId::Bash
+    if state.core.options.dialect != DialectId::Bash
         || state.get_bash_option("histexpand") != Some(true)
         || remaining.is_empty()
     {
@@ -113,7 +113,7 @@ pub(crate) fn maybe_expand_bash_next_line<W: OsWorld>(
     let posix = state.get_bash_option("posix") == Some(true);
     match osh_zle::history_expand::expand_bash_history_line_with_opts_mut(
         raw_line,
-        &mut state.history,
+        &mut state.session.history,
         &cwd,
         hc,
         posix,
@@ -185,7 +185,7 @@ pub(crate) fn expand_bash_multiline_unit<W: OsWorld>(
         collect_line_heredocs(line, &mut pending_heredocs);
         match osh_zle::history_expand::expand_bash_history_line_with_opts_mut(
             line,
-            &mut state.history,
+            &mut state.session.history,
             &cwd,
             hc,
             posix,
@@ -222,7 +222,9 @@ pub(crate) fn record_bash_unit_source<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) {
-    if state.options.dialect != DialectId::Bash || state.get_bash_option("history") != Some(true) {
+    if state.core.options.dialect != DialectId::Bash
+        || state.get_bash_option("history") != Some(true)
+    {
         return;
     }
     let trimmed = raw_unit.trim_ascii();

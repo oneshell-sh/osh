@@ -18,10 +18,11 @@
 //! let mut sh = ShellState::new(DialectId::Zsh, false);
 //! let sym_path = sh.intern_str("PATH");
 //! let sym_arr = sh.intern_str("path");
-//! sh.scopes.tie_vars(sym_path, sym_arr, b':', false).unwrap();
+//! sh.core.scopes.tie_vars(sym_path, sym_arr, b':', false).unwrap();
 //!
-//! let options = sh.options;
-//! sh.scopes
+//! let options = sh.core.options;
+//! sh.core
+//!     .scopes
 //!     .set_var(
 //!         sym_path,
 //!         Value::Scalar(SmallBytes::from("/usr/bin:/bin")),
@@ -31,6 +32,7 @@
 //!     .unwrap();
 //!
 //! let arr = sh
+//!     .core
 //!     .scopes
 //!     .get(sym_arr)
 //!     .and_then(|s| s.value.as_ref())
@@ -47,19 +49,23 @@ pub mod bash_options;
 pub mod bash_params;
 mod bash_set;
 pub mod comp_state;
+pub mod core_state;
 mod diag;
 mod emulation;
 pub mod epoch_set;
 mod exec_tables;
+pub mod histfile;
 mod jobs;
 pub mod module_features;
 pub mod number_format;
 mod option_table;
 pub mod private_fd;
+pub mod rng;
 pub mod scope;
 mod scope_frame;
 mod scope_nameref;
 mod scope_ops;
+pub mod session_state;
 pub mod shell_state;
 mod special_vars;
 pub mod tables;
@@ -88,16 +94,19 @@ pub use bash_hash::{
 pub use diag::Message;
 pub use emulation::StickyEmulation;
 pub use epoch_set::{EpochSet, JitProtectorKey};
+pub use histfile::{HistDiskKind, HistFileTracker, HistObserver, HistObserverSlot, HistTraceEvent};
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
 pub use osh_core::{EmulationMode, OptId, OptionBits, ShellOptions, strip_nul_bytes};
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
+pub use rng::RngState;
 pub use scope::{
     FuncExitTrap, GLOBAL_FRAME_IDX, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack,
     StateError, VarSlot,
 };
 pub use scope_ops::InPlaceOutcome;
 pub use shell_state::{
-    CallSite, CommandSource, DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, resolve_option,
+    CallSite, CommandSource, CoreState, DEFAULT_MAX_CALL_DEPTH, PathEntry, ResolvedOption,
+    SessionState, ShellState, resolve_option,
 };
 pub use tables::{
     AliasChangeKind, AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable,

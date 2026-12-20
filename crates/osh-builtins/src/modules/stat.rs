@@ -114,8 +114,8 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
             map.insert(SmallBytes::from(field), SmallBytes::from(val));
         }
         let sym = state.intern(hash_name.as_bytes());
-        let policy = state.options;
-        state.scopes.set_var(
+        let policy = state.core.options;
+        state.core.scopes.set_var(
             sym,
             Value::AssocArray(Arc::new(map)),
             AssignScope::Default,
@@ -168,7 +168,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(arr_name.as_bytes());
-        let is_assoc = state.scopes.get(sym).is_some_and(|slot| {
+        let is_assoc = state.core.scopes.get(sym).is_some_and(|slot| {
             slot.flags.contains(osh_state::VarFlags::ASSOC)
                 || matches!(slot.value, Some(Value::AssocArray(_)))
         });
@@ -183,8 +183,9 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         } else {
             Value::DenseArray(arr_out)
         };
-        let policy = state.options;
+        let policy = state.core.options;
         state
+            .core
             .scopes
             .set_var(sym, value, AssignScope::Default, &policy)?;
     } else if !text_out.is_empty() {

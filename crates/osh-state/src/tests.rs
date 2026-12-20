@@ -112,7 +112,8 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
     let sym_fn2 = sh.intern_str("fn2");
 
     let zsh_policy = ShellOptions::zsh();
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_g,
             Value::Scalar("global".into()),
@@ -122,17 +123,22 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
         .unwrap();
 
     sh.push_function_frame(sym_fn1, DialectId::Zsh, vec!["arg1".into()]);
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(
             sym_outer,
             Some(Value::Scalar("from_fn1".into())),
             VarFlags::empty(),
         )
         .unwrap();
-    assert_eq!(sh.scopes.positional_params(), &[SmallBytes::from("arg1")]);
+    assert_eq!(
+        sh.core.scopes.positional_params(),
+        &[SmallBytes::from("arg1")]
+    );
 
     sh.push_function_frame(sym_fn2, DialectId::Zsh, vec!["arg2".into()]);
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(
             sym_inner,
             Some(Value::Scalar("from_fn2".into())),
@@ -141,44 +147,50 @@ fn dynamic_vs_lexical_scoping_and_nameref_cycle_guard() {
         .unwrap();
 
     assert_eq!(
-        sh.scopes.get(sym_outer).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_outer).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("from_fn1".into()))
     );
     assert_eq!(
-        sh.scopes.get(sym_inner).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_inner).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("from_fn2".into()))
     );
     assert_eq!(
-        sh.scopes.get(sym_g).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_g).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("global".into()))
     );
 
     // Exercise lazy index materialization above LINEAR_SCAN_LIMIT (> 8 slots).
     for i in 0..12 {
         let sym = sh.intern_str(&format!("v{i}"));
-        sh.scopes
+        sh.core
+            .scopes
             .declare_local(sym, Some(Value::Integer(i)), VarFlags::empty())
             .unwrap();
     }
     let sym_v11 = sh.intern_str("v11");
     assert_eq!(
-        sh.scopes.get(sym_v11).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_v11).and_then(|s| s.value.as_ref()),
         Some(&Value::Integer(11))
     );
 
     // Nameref chain and cycle protection.
     let sym_r1 = sh.intern_str("r1");
     let sym_r2 = sh.intern_str("r2");
-    sh.scopes
+    sh.core
+        .scopes
         .declare_nameref(sym_r1, sym_inner, VarFlags::empty());
     assert_eq!(
-        sh.scopes.get(sym_r1).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_r1).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("from_fn2".into()))
     );
-    sh.scopes.declare_nameref(sym_r1, sym_r2, VarFlags::empty());
-    sh.scopes.declare_nameref(sym_r2, sym_r1, VarFlags::empty());
+    sh.core
+        .scopes
+        .declare_nameref(sym_r1, sym_r2, VarFlags::empty());
+    sh.core
+        .scopes
+        .declare_nameref(sym_r2, sym_r1, VarFlags::empty());
     assert!(matches!(
-        sh.scopes.try_get(sym_r1),
+        sh.core.scopes.try_get(sym_r1),
         Err(StateError::NamerefCycle {
             hops: MAX_NAMEREF_HOPS,
             ..
@@ -195,7 +207,8 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
     let sym_fn = sh.intern_str("f");
     let policy = ShellOptions::zsh();
 
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_ro,
             Value::Scalar("locked".into()),
@@ -204,7 +217,7 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
         )
         .unwrap();
     assert_eq!(
-        sh.scopes.set_var(
+        sh.core.scopes.set_var(
             sym_ro,
             Value::Scalar("new".into()),
             AssignScope::Default,
@@ -213,16 +226,20 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
         Err(StateError::ReadonlyVariable { name: sym_ro })
     );
     assert_eq!(
-        sh.scopes.unset_var(sym_ro),
+        sh.core.scopes.unset_var(sym_ro),
         Err(StateError::ReadonlyVariable { name: sym_ro })
     );
 
     // Bidirectional `typeset -T PATH path :` and post-hoc `typeset -U path`.
-    sh.scopes.tie_vars(sym_path, sym_arr, b':', false).unwrap();
-    let epoch_after_tie = sh.scopes.scope_epoch();
-    let ptr_before_move = sh.scopes.scope_epoch_ptr();
+    sh.core
+        .scopes
+        .tie_vars(sym_path, sym_arr, b':', false)
+        .unwrap();
+    let epoch_after_tie = sh.core.scopes.scope_epoch();
+    let ptr_before_move = sh.core.scopes.scope_epoch_ptr();
 
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_path,
             Value::Scalar("/usr/bin:/bin:/usr/bin".into()),
@@ -230,9 +247,9 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
             &policy,
         )
         .unwrap();
-    assert_eq!(sh.scopes.scope_epoch(), epoch_after_tie);
+    assert_eq!(sh.core.scopes.scope_epoch(), epoch_after_tie);
     assert_eq!(
-        sh.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![
             "/usr/bin".into(),
             "/bin".into(),
@@ -241,20 +258,22 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
     );
 
     // Enabling `UNIQUE` immediately deduplicates both tied sides.
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(sym_arr, None, VarFlags::UNIQUE)
         .unwrap();
     assert_eq!(
-        sh.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec!["/usr/bin".into(), "/bin".into()]))
     );
     assert_eq!(
-        sh.scopes.get(sym_path).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_path).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/usr/bin:/bin".into()))
     );
 
     // Updating array side syncs back to scalar side without bumping scope_epoch.
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_arr,
             Value::DenseArray(vec!["/opt/bin".into(), "/bin".into(), "/opt/bin".into()]),
@@ -262,43 +281,43 @@ fn readonly_tied_path_sync_local_options_and_scope_epoch() {
             &policy,
         )
         .unwrap();
-    assert_eq!(sh.scopes.scope_epoch(), epoch_after_tie);
+    assert_eq!(sh.core.scopes.scope_epoch(), epoch_after_tie);
     assert_eq!(
-        sh.scopes.get(sym_path).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_path).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/opt/bin:/bin".into()))
     );
 
     // Moving ShellState preserves stable Box<u64> epoch pointer address.
     let mut sh = Box::new(sh);
-    assert_eq!(sh.scopes.scope_epoch_ptr(), ptr_before_move);
+    assert_eq!(sh.core.scopes.scope_epoch_ptr(), ptr_before_move);
 
     // LOCAL_OPTIONS & LOCAL_TRAPS save/restore on function frame pop.
-    let e0 = sh.scopes.scope_epoch();
+    let e0 = sh.core.scopes.scope_epoch();
     sh.push_function_frame(sym_fn, DialectId::Zsh, vec![]);
-    let e1 = sh.scopes.scope_epoch();
+    let e1 = sh.core.scopes.scope_epoch();
     assert!(e1 > e0);
 
     sh.set_zsh_option("localoptions", true).unwrap();
     sh.set_zsh_option("localtraps", true).unwrap();
     sh.set_zsh_option("SH_WORD_SPLIT", true).unwrap();
     sh.set_zsh_option("extendedglob", true).unwrap();
-    sh.traps.set(
+    sh.core.traps.set(
         TrapTrigger::Exit,
         TrapAction::Run {
             source: "echo bye".into(),
             dialect: DialectId::Zsh,
         },
     );
-    assert!(sh.options.word_split_default());
-    assert!(sh.options.get(OptId::ExtendedGlob));
-    assert_eq!(sh.traps.len(), 1);
+    assert!(sh.core.options.word_split_default());
+    assert!(sh.core.options.get(OptId::ExtendedGlob));
+    assert_eq!(sh.core.traps.len(), 1);
 
     sh.pop_function_frame().expect("function frame popped");
-    assert!(sh.scopes.scope_epoch() > e1);
-    assert!(!sh.options.word_split_default());
-    assert!(!sh.options.get(OptId::ExtendedGlob));
-    assert!(!sh.options.local_options());
-    assert!(sh.traps.is_empty());
+    assert!(sh.core.scopes.scope_epoch() > e1);
+    assert!(!sh.core.options.word_split_default());
+    assert!(!sh.core.options.get(OptId::ExtendedGlob));
+    assert!(!sh.core.options.local_options());
+    assert!(sh.core.traps.is_empty());
 }
 
 #[test]
@@ -328,18 +347,18 @@ fn zsh_option_normalization_and_toggling() {
     assert_eq!(sh.get_zsh_option("no_nomatch"), Some(false));
 
     sh.set_zsh_option("no_nomatch", true).unwrap();
-    assert_eq!(sh.options.glob_nomatch(), NoMatchPolicy::KeepLiteral);
+    assert_eq!(sh.core.options.glob_nomatch(), NoMatchPolicy::KeepLiteral);
     assert_eq!(sh.get_zsh_option("nomatch"), Some(false));
     assert_eq!(sh.get_zsh_option("nonomatch"), Some(true));
 
     sh.set_zsh_option("nullglob", true).unwrap();
-    assert_eq!(sh.options.glob_nomatch(), NoMatchPolicy::NullGlob);
+    assert_eq!(sh.core.options.glob_nomatch(), NoMatchPolicy::NullGlob);
 
     sh.set_zsh_option("ksharrays", true).unwrap();
-    assert_eq!(sh.options.array_base(), ArrayBase::ZeroBased);
+    assert_eq!(sh.core.options.array_base(), ArrayBase::ZeroBased);
 
     sh.set_zsh_option("nounset", true).unwrap();
-    assert!(sh.options.nounset());
+    assert!(sh.core.options.nounset());
     assert_eq!(sh.get_zsh_option("nounset"), Some(true));
     assert_eq!(sh.get_zsh_option("unset"), Some(false));
 
@@ -355,14 +374,14 @@ fn zsh_option_normalization_and_toggling() {
     sh.set_zsh_option("rcexpandparam", true).unwrap();
     sh.set_zsh_option("promptsubst", true).unwrap();
 
-    assert!(sh.options.get(OptId::ErrExit));
-    assert!(sh.options.get(OptId::PipeFail));
-    assert!(sh.options.glob_dot());
-    assert!(!sh.options.multios());
-    assert!(sh.options.get(OptId::RcQuotes));
-    assert!(!sh.options.get(OptId::ShortLoops));
-    assert_eq!(sh.options.concat_mode(), ConcatMode::Cartesian);
-    assert!(sh.options.prompt_subst());
+    assert!(sh.core.options.get(OptId::ErrExit));
+    assert!(sh.core.options.get(OptId::PipeFail));
+    assert!(sh.core.options.glob_dot());
+    assert!(!sh.core.options.multios());
+    assert!(sh.core.options.get(OptId::RcQuotes));
+    assert!(!sh.core.options.get(OptId::ShortLoops));
+    assert_eq!(sh.core.options.concat_mode(), ConcatMode::Cartesian);
+    assert!(sh.core.options.prompt_subst());
     assert!(sh.set_zsh_option("not_a_real_option", true).is_err());
 }
 
@@ -380,14 +399,16 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let sym_secret = sh.intern_str("SECRET");
     let policy = ShellOptions::zsh();
 
-    sh.scopes
+    sh.core
+        .scopes
         .declare_local(
             sym_path,
             Some(Value::DenseArray(vec!["/usr/bin".into(), "/bin".into()])),
             VarFlags::EXPORT | VarFlags::PATH_SPLIT,
         )
         .unwrap();
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_bin,
             Value::Scalar(SmallBytes::from(b"hi\0tail".as_slice())),
@@ -395,7 +416,8 @@ fn export_env_pairs_and_fork_logical_isolation() {
             &policy,
         )
         .unwrap();
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_secret,
             Value::Scalar("local_only".into()),
@@ -403,10 +425,13 @@ fn export_env_pairs_and_fork_logical_isolation() {
             &policy,
         )
         .unwrap();
-    assert!(sh.scopes.unset_var(sym_drop).unwrap());
+    assert!(sh.core.scopes.unset_var(sym_drop).unwrap());
 
-    sh.scopes.push_frame(ScopeFrame::new(ScopeKind::TempEnv));
-    sh.scopes
+    sh.core
+        .scopes
+        .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+    sh.core
+        .scopes
         .set_var(
             sym_term,
             Value::Scalar("dumb".into()),
@@ -415,7 +440,7 @@ fn export_env_pairs_and_fork_logical_isolation() {
         )
         .unwrap();
 
-    let envp = sh.scopes.export_env_pairs(&sh.interner);
+    let envp = sh.core.scopes.export_env_pairs(&sh.core.interner);
     let rendered: Vec<&[u8]> = envp.iter().map(|b| b.as_bytes()).collect();
     assert_eq!(
         rendered,
@@ -428,15 +453,19 @@ fn export_env_pairs_and_fork_logical_isolation() {
     );
 
     let mut child = sh.fork_logical();
-    assert_eq!(child.subshell_depth, 1);
-    assert_ne!(child.scopes.scope_epoch_ptr(), sh.scopes.scope_epoch_ptr());
-    assert_eq!(child.options, sh.options);
-    assert!(Arc::ptr_eq(&child.aliases, &sh.aliases));
-    assert!(Arc::ptr_eq(&child.functions, &sh.functions));
+    assert_eq!(child.core.subshell_depth, 1);
+    assert_ne!(
+        child.core.scopes.scope_epoch_ptr(),
+        sh.core.scopes.scope_epoch_ptr()
+    );
+    assert_eq!(child.core.options, sh.core.options);
+    assert!(Arc::ptr_eq(&child.core.aliases, &sh.core.aliases));
+    assert!(Arc::ptr_eq(&child.core.functions, &sh.core.functions));
 
     let sym_x = child.intern_str("CHILD_ONLY");
-    let child_policy = child.options;
+    let child_policy = child.core.options;
     child
+        .core
         .scopes
         .set_var(
             sym_x,
@@ -449,9 +478,9 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let sym_ll = child.intern_str("ll");
     child.aliases_mut().set_normal(sym_ll, "ls -la".into());
 
-    assert!(!sh.options.get(OptId::ErrExit));
-    assert!(sh.aliases.is_empty());
-    assert!(sh.interner.lookup(b"CHILD_ONLY").is_none());
+    assert!(!sh.core.options.get(OptId::ErrExit));
+    assert!(sh.core.aliases.is_empty());
+    assert!(sh.core.interner.lookup(b"CHILD_ONLY").is_none());
 }
 
 #[test]
@@ -491,53 +520,66 @@ fn alias_fingerprint_func_job_hook_and_module_tables() {
     assert_eq!(sh.functions_mut().record_call(a), Some(2));
 
     let j1 = sh
+        .session
         .jobs
         .insert(Pgid(100), vec![Pid(100)], "sleep 10".into(), true);
     let j2 = sh
+        .session
         .jobs
         .insert(Pgid(200), vec![Pid(200)], "sleep 20".into(), true);
-    assert_eq!(sh.jobs.current(), Some(j2));
-    assert_eq!(sh.jobs.previous(), Some(j1));
+    assert_eq!(sh.session.jobs.current(), Some(j2));
+    assert_eq!(sh.session.jobs.previous(), Some(j1));
     assert!(
-        sh.jobs
+        sh.session
+            .jobs
             .update_state(j1, JobState::Done(ExitStatus::SUCCESS))
     );
-    assert!(sh.jobs.update_state(j2, JobState::Stopped(Signal::TSTP)));
-    let reaped = sh.jobs.reap_done();
+    assert!(
+        sh.session
+            .jobs
+            .update_state(j2, JobState::Stopped(Signal::TSTP))
+    );
+    let reaped = sh.session.jobs.reap_done();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].id, j1);
-    assert_eq!(sh.jobs.len(), 1);
+    assert_eq!(sh.session.jobs.len(), 1);
 
-    sh.hooks.add_hook(ZshHookKind::Precmd, "p10k_precmd".into());
-    sh.hooks.add_hook(ZshHookKind::Precmd, "p10k_precmd".into());
-    assert_eq!(sh.hooks.hooks(ZshHookKind::Precmd).len(), 1);
+    sh.session
+        .hooks
+        .add_hook(ZshHookKind::Precmd, "p10k_precmd".into());
+    sh.session
+        .hooks
+        .add_hook(ZshHookKind::Precmd, "p10k_precmd".into());
+    assert_eq!(sh.session.hooks.hooks(ZshHookKind::Precmd).len(), 1);
 
-    sh.modules.autoload("zsh/parameter");
+    sh.session.modules.autoload("zsh/parameter");
     assert_eq!(
-        sh.modules.state(b"zsh/parameter"),
+        sh.session.modules.state(b"zsh/parameter"),
         Some(ModuleState::Autoloaded)
     );
-    sh.modules.load("zsh/parameter");
-    assert!(sh.modules.is_loaded(b"zsh/parameter"));
+    sh.session.modules.load("zsh/parameter");
+    assert!(sh.session.modules.is_loaded(b"zsh/parameter"));
 }
 
 #[test]
 fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes() {
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    let policy = sh.options;
+    let policy = sh.core.options;
     let foo = sh.intern_str("FOO");
     let loc = sh.intern_str("LOC");
 
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(foo, Value::Scalar("1".into()), AssignScope::Export, &policy)
         .unwrap();
-    let e1 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    let e1 = sh.core.scopes.export_env_pairs_cached(&sh.core.interner);
     assert_eq!(e1.len(), 1);
     assert_eq!(e1[0].as_bytes(), b"FOO=1");
 
     // Non-exported global mutation keeps the cached Arc identical (zero rebuild).
-    let epoch_before = sh.scopes.export_epoch();
-    sh.scopes
+    let epoch_before = sh.core.scopes.export_epoch();
+    sh.core
+        .scopes
         .set_var(
             loc,
             Value::Scalar("x".into()),
@@ -545,12 +587,13 @@ fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes(
             &policy,
         )
         .unwrap();
-    assert_eq!(sh.scopes.export_epoch(), epoch_before);
-    let e2 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    assert_eq!(sh.core.scopes.export_epoch(), epoch_before);
+    let e2 = sh.core.scopes.export_env_pairs_cached(&sh.core.interner);
     assert!(Arc::ptr_eq(&e1, &e2));
 
     // Exported mutation invalidates and rebuilds.
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             foo,
             Value::Scalar("2".into()),
@@ -558,13 +601,16 @@ fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes(
             &policy,
         )
         .unwrap();
-    let e3 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    let e3 = sh.core.scopes.export_env_pairs_cached(&sh.core.interner);
     assert!(!Arc::ptr_eq(&e1, &e3));
     assert_eq!(e3[0].as_bytes(), b"FOO=2");
 
     // TempEnv overlay and pop both invalidate cleanly.
-    sh.scopes.push_frame(ScopeFrame::new(ScopeKind::TempEnv));
-    sh.scopes
+    sh.core
+        .scopes
+        .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+    sh.core
+        .scopes
         .set_var(
             foo,
             Value::Scalar("tmp".into()),
@@ -572,10 +618,10 @@ fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes(
             &policy,
         )
         .unwrap();
-    let e4 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    let e4 = sh.core.scopes.export_env_pairs_cached(&sh.core.interner);
     assert_eq!(e4[0].as_bytes(), b"FOO=tmp");
-    let _ = sh.scopes.pop_frame();
-    let e5 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    let _ = sh.core.scopes.pop_frame();
+    let e5 = sh.core.scopes.export_env_pairs_cached(&sh.core.interner);
     assert_eq!(e5[0].as_bytes(), b"FOO=2");
 }
 
@@ -584,12 +630,13 @@ fn value_size_and_mutate_var_in_place_invariants() {
     assert_eq!(std::mem::size_of::<Value>(), 32);
 
     let mut sh = ShellState::new(DialectId::Zsh, false);
-    let policy = sh.options;
+    let policy = sh.core.options;
     let sym_comps = sh.intern_str("_comps");
     let sym_ro = sh.intern_str("RO_ARR");
     let sym_fn = sh.intern_str("f");
 
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_comps,
             Value::AssocArray(Arc::default()),
@@ -597,8 +644,9 @@ fn value_size_and_mutate_var_in_place_invariants() {
             &policy,
         )
         .unwrap();
-    let epoch_before = sh.scopes.scope_epoch();
+    let epoch_before = sh.core.scopes.scope_epoch();
     let outcome = sh
+        .core
         .scopes
         .mutate_var_in_place(sym_comps, AssignScope::Default, false, |val| {
             val.set_assoc(SmallBytes::from("git"), SmallBytes::from("_git"));
@@ -606,9 +654,10 @@ fn value_size_and_mutate_var_in_place_invariants() {
         })
         .unwrap();
     assert_eq!(outcome, InPlaceOutcome::Mutated);
-    assert_eq!(sh.scopes.scope_epoch(), epoch_before);
+    assert_eq!(sh.core.scopes.scope_epoch(), epoch_before);
     assert_eq!(
-        sh.scopes
+        sh.core
+            .scopes
             .get(sym_comps)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"git")),
@@ -616,7 +665,8 @@ fn value_size_and_mutate_var_in_place_invariants() {
     );
 
     // Readonly rejection must never invoke closure or mutate slot.
-    sh.scopes
+    sh.core
+        .scopes
         .set_var(
             sym_ro,
             Value::DenseArray(vec![SmallBytes::from("a")]),
@@ -625,6 +675,7 @@ fn value_size_and_mutate_var_in_place_invariants() {
         )
         .unwrap();
     let err = sh
+        .core
         .scopes
         .mutate_var_in_place(sym_ro, AssignScope::Default, false, |val| {
             if let Value::DenseArray(v) = val {
@@ -634,13 +685,14 @@ fn value_size_and_mutate_var_in_place_invariants() {
         });
     assert_eq!(err, Err(StateError::ReadonlyVariable { name: sym_ro }));
     assert_eq!(
-        sh.scopes.get(sym_ro).and_then(|s| s.value.as_ref()),
+        sh.core.scopes.get(sym_ro).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![SmallBytes::from("a")]))
     );
 
     // `AssignScope::Local` in a function frame must not mutate an outer frame slot.
     sh.push_function_frame(sym_fn, DialectId::Zsh, vec![]);
     let local_outcome = sh
+        .core
         .scopes
         .mutate_var_in_place(sym_comps, AssignScope::Local, false, |val| {
             val.set_assoc(SmallBytes::from("bad"), SmallBytes::from("leaked"));
@@ -649,7 +701,8 @@ fn value_size_and_mutate_var_in_place_invariants() {
         .unwrap();
     assert_eq!(local_outcome, InPlaceOutcome::Fallback);
     assert_eq!(
-        sh.scopes
+        sh.core
+            .scopes
             .get(sym_comps)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"bad")),

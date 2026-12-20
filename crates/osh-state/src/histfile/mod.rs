@@ -1,23 +1,31 @@
 //! Automatic `$HISTFILE` loading, incremental append, cross-session sharing,
 //! and atomic exit persistence for interactive `osh` sessions.
 
+mod io;
+mod lock;
+pub mod trace;
+
 use std::collections::HashSet;
 
-use osh_core::{NulFreeBytes, SmallBytes};
-use osh_state::{HistoryEntry, HistoryStore, ShellState, Value};
+use osh_core::{NulFreeBytes, OptId, SmallBytes};
 use osh_sys::{OpenFlags, OsWorld};
 
-use crate::histfile_io::{
+use crate::core_state::CoreState;
+use crate::value::Value;
+use crate::zsh_ext::{HistoryEntry, HistoryStore};
+
+use self::io::{
     DiskHistState, FileStamp, atomic_rewrite, disk_matches_imported, format_entries,
     inspect_disk_hist, read_fd_from_offset, select_entries_for_save, suffix_prefix_overlap,
     write_file,
 };
-use crate::histfile_lock::{HistFileLock, open_hist_lock};
-use crate::histfile_trace::{HistDiskKind, HistObserver, HistObserverSlot, HistTraceEvent, emit};
+use self::lock::{HistFileLock, open_hist_lock};
+use self::trace::emit;
+pub use self::trace::{HistDiskKind, HistObserver, HistObserverSlot, HistTraceEvent};
 
 /// Tracks `$HISTFILE` synchronization state across one interactive `osh` session.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct HistFileTracker {
+pub struct HistFileTracker {
     /// Highest history entry ID guaranteed to be persisted on disk (or imported from disk).
     last_persisted_id: u64,
     /// Highest history entry ID imported from disk.
@@ -46,14 +54,26 @@ pub(crate) struct HistFileTracker {
 }
 
 impl HistFileTracker {
-    pub(crate) fn set_observer(&mut self, observer: Option<HistObserver>) {
+    /// Installs or clears an optional trace observer on this tracker.
+    pub fn set_observer(&mut self, observer: Option<HistObserver>) {
         self.observer.0 = observer;
     }
 
+    /// Returns the currently installed trace observer, if any.
+    #[must_use]
+    pub fn observer(&self) -> Option<HistObserver> {
+        self.observer.0.clone()
+    }
+
     /// Lazily runs [`Self::on_startup`] once, deferring `$HISTFILE` I/O until after prompt #1.
-    pub(crate) fn ensure_started<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+    pub fn ensure_started<W: OsWorld>(
+        &mut self,
+        core: &CoreState,
+        history: &mut HistoryStore,
+        world: &mut W,
+    ) {
         if !self.started {
-            self.on_startup(state, world);
+            self.on_startup(core, history, world);
         }
     }
 
@@ -62,15 +82,16 @@ impl HistFileTracker {
     /// Inside logical subshells (`MockWorld`, where `SessionHost` is shared with the parent),
     /// loads into a cloned tracker so the parent session still performs its own startup load,
     /// while preserving any discovered unreadable file identities.
-    pub(crate) fn ensure_started_for_scope<W: OsWorld>(
+    pub fn ensure_started_for_scope<W: OsWorld>(
         &mut self,
-        state: &mut ShellState,
+        core: &CoreState,
+        history: &mut HistoryStore,
         world: &mut W,
     ) {
-        if state.subshell_depth > 0 && !world.spawn_validates_program() {
-            if !self.started && state.history.last_id() == 0 {
+        if core.subshell_depth > 0 && !world.spawn_validates_program() {
+            if !self.started && history.last_id() == 0 {
                 let mut sub_tracker = self.clone();
-                sub_tracker.on_startup(state, world);
+                sub_tracker.on_startup(core, history, world);
                 self.protected_unreadable_inodes
                     .extend(sub_tracker.protected_unreadable_inodes);
                 self.protected_unreadable_paths
@@ -78,12 +99,13 @@ impl HistFileTracker {
             }
             return;
         }
-        if !self.started || (self.startup_read_failed && state.history.last_id() == 0) {
-            self.on_startup(state, world);
+        if !self.started || (self.startup_read_failed && history.last_id() == 0) {
+            self.on_startup(core, history, world);
         }
     }
 
-    pub(crate) fn record_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
+    /// Records a file identity/path as unreadable so destructive history writes refuse to run.
+    pub fn record_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
         if let Some(id) = file_id {
             self.protected_unreadable_inodes.insert(id);
         } else {
@@ -92,7 +114,8 @@ impl HistFileTracker {
         }
     }
 
-    pub(crate) fn clear_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
+    /// Clears write protection for a file identity/path once read cleanly.
+    pub fn clear_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
         if let Some(id) = file_id {
             self.protected_unreadable_inodes.remove(&id);
             if self.startup_read_failed && self.startup_failed_inode == Some(id) {
@@ -109,17 +132,23 @@ impl HistFileTracker {
         }
     }
 
+    /// Returns `true` if `file_id`/`path` is protected due to an earlier unreadable failure.
     #[must_use]
-    pub(crate) fn is_write_protected(&self, file_id: Option<(u64, u64)>, path: &[u8]) -> bool {
+    pub fn is_write_protected(&self, file_id: Option<(u64, u64)>, path: &[u8]) -> bool {
         file_id.is_some_and(|id| self.protected_unreadable_inodes.contains(&id))
             || self.protected_unreadable_paths.contains(path)
     }
 
     /// Applies `$HISTSIZE` and loads existing `$HISTFILE` entries once at startup.
-    pub(crate) fn on_startup<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+    pub fn on_startup<W: OsWorld>(
+        &mut self,
+        core: &CoreState,
+        history: &mut HistoryStore,
+        world: &mut W,
+    ) {
         self.started = true;
-        sync_histsize(state);
-        let Some(path) = self.resolve_path(state) else {
+        sync_histsize(core, history);
+        let Some(path) = self.resolve_path(core) else {
             return;
         };
         match inspect_disk_hist(world, &path) {
@@ -131,8 +160,8 @@ impl HistFileTracker {
                 self.startup_read_failed = false;
                 self.startup_failed_inode = None;
                 self.clear_unreadable(Some((stamp.0, stamp.1)), path.as_bytes());
-                self.file_entry_count = state.history.load_from_bytes(&bytes);
-                let last = state.history.last_id();
+                self.file_entry_count = history.load_from_bytes(&bytes);
+                let last = history.last_id();
                 self.last_persisted_id = last;
                 self.last_imported_id = last;
                 self.imported_ids.clear();
@@ -182,28 +211,32 @@ impl HistFileTracker {
     }
 
     /// Imports foreign entries appended to `$HISTFILE` before prompting under `SHARE_HISTORY`.
-    pub(crate) fn on_pre_prompt<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+    pub fn on_pre_prompt<W: OsWorld>(
+        &mut self,
+        core: &CoreState,
+        history: &mut HistoryStore,
+        world: &mut W,
+    ) {
         if !self.started {
             return;
         }
-        sync_histsize(state);
-        if !opt(state, "sharehistory") {
+        sync_histsize(core, history);
+        if !core.options.get(OptId::ShareHistory) {
             return;
         }
-        let Some(path) = self.resolve_path(state) else {
+        let Some(path) = self.resolve_path(core) else {
             return;
         };
-        let cutoff =
-            (state.history.last_id() > self.last_persisted_id).then_some(self.last_persisted_id);
-        let before_id = state.history.last_id();
+        let cutoff = (history.last_id() > self.last_persisted_id).then_some(self.last_persisted_id);
+        let before_id = history.last_id();
         let before_unsynced = self.unsynced_local_cmds.len();
         let ok = if let Ok(fd) = open_hist_lock(world, &path, false) {
             let mut lock = HistFileLock::from_fd(world, fd);
-            self.sync_locked(state, lock.world_mut(), &path, cutoff)
+            self.sync_locked(history, lock.world_mut(), &path, cutoff)
         } else {
-            self.sync_locked(state, world, &path, cutoff)
+            self.sync_locked(history, world, &path, cutoff)
         };
-        let imported_delta = state.history.last_id().saturating_sub(before_id) as usize;
+        let imported_delta = history.last_id().saturating_sub(before_id) as usize;
         let skipped_own = before_unsynced.saturating_sub(self.unsynced_local_cmds.len());
         emit(
             &self.observer,
@@ -220,27 +253,34 @@ impl HistFileTracker {
     }
 
     /// Appends newly recorded commands under `INC_APPEND_HISTORY*` or `SHARE_HISTORY`.
-    pub(crate) fn on_post_command<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
-        self.ensure_started(state, world);
-        sync_histsize(state);
-        if state.history.last_id() <= self.last_persisted_id {
+    pub fn on_post_command<W: OsWorld>(
+        &mut self,
+        core: &CoreState,
+        history: &mut HistoryStore,
+        world: &mut W,
+    ) {
+        self.ensure_started(core, history, world);
+        sync_histsize(core, history);
+        if history.last_id() <= self.last_persisted_id {
             return;
         }
-        let share = opt(state, "sharehistory");
-        let inc = share || opt(state, "incappendhistory") || opt(state, "incappendhistorytime");
-        if !inc || lookup_usize(state, b"SAVEHIST").is_none_or(|n| n == 0) {
+        let share = core.options.get(OptId::ShareHistory);
+        let inc = share
+            || core.options.get(OptId::IncAppendHistory)
+            || core.options.get(OptId::IncAppendHistoryTime);
+        if !inc || lookup_usize(core, b"SAVEHIST").is_none_or(|n| n == 0) {
             return;
         }
-        let Some(path) = self.resolve_path(state) else {
+        let Some(path) = self.resolve_path(core) else {
             return;
         };
-        let unsaved = self.unsaved_entries(&state.history);
+        let unsaved = self.unsaved_entries(history);
         if unsaved.is_empty() {
-            self.last_persisted_id = state.history.last_id();
+            self.last_persisted_id = history.last_id();
             self.imported_ids.clear();
             return;
         }
-        let payload = format_entries(&unsaved, opt(state, "extendedhistory"));
+        let payload = format_entries(&unsaved, core.options.get(OptId::ExtendedHistory));
         let unsaved_cmds: Vec<SmallBytes> = unsaved.iter().map(|e| e.command.clone()).collect();
         let unsaved_count = unsaved.len();
         let prev_persisted_id = self.last_persisted_id;
@@ -250,7 +290,7 @@ impl HistFileTracker {
         };
         let prev_imported_file_size = self.imported_file_size;
         let sync_ok = if share {
-            self.sync_locked(state, lock.world_mut(), &path, Some(prev_persisted_id))
+            self.sync_locked(history, lock.world_mut(), &path, Some(prev_persisted_id))
         } else {
             disk_matches_imported(
                 lock.world(),
@@ -274,7 +314,7 @@ impl HistFileTracker {
             );
             return;
         }
-        self.last_persisted_id = state.history.last_id();
+        self.last_persisted_id = history.last_id();
         self.imported_ids.clear();
         self.file_entry_count += unsaved_count;
         if sync_ok {
@@ -300,23 +340,28 @@ impl HistFileTracker {
     }
 
     /// Persists remaining entries on exit, enforcing `$SAVEHIST` and `HIST_SAVE_NO_DUPS`.
-    pub(crate) fn on_exit<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
-        if !self.started && state.history.last_id() == 0 {
+    pub fn on_exit<W: OsWorld>(
+        &mut self,
+        core: &CoreState,
+        history: &mut HistoryStore,
+        world: &mut W,
+    ) {
+        if !self.started && history.last_id() == 0 {
             return;
         }
-        sync_histsize(state);
-        let Some(savehist) = lookup_usize(state, b"SAVEHIST").filter(|&n| n > 0) else {
+        sync_histsize(core, history);
+        let Some(savehist) = lookup_usize(core, b"SAVEHIST").filter(|&n| n > 0) else {
             return;
         };
-        let Some(path) = self.resolve_path(state) else {
+        let Some(path) = self.resolve_path(core) else {
             return;
         };
-        let ext = opt(state, "extendedhistory");
-        let no_dups = opt(state, "histsavenodups");
-        let append_mode = state.get_zsh_option("appendhistory").unwrap_or(true)
-            || opt(state, "incappendhistory")
-            || opt(state, "incappendhistorytime")
-            || opt(state, "sharehistory");
+        let ext = core.options.get(OptId::ExtendedHistory);
+        let no_dups = core.options.get(OptId::HistSaveNoDups);
+        let append_mode = core.options.get(OptId::AppendHistory)
+            || core.options.get(OptId::IncAppendHistory)
+            || core.options.get(OptId::IncAppendHistoryTime)
+            || core.options.get(OptId::ShareHistory);
         let Ok(mut lock) = HistFileLock::acquire(world, &path) else {
             return;
         };
@@ -377,7 +422,7 @@ impl HistFileTracker {
             );
             return;
         }
-        let unsaved = self.unsaved_entries(&state.history);
+        let unsaved = self.unsaved_entries(history);
         let mut merged = HistoryStore::new();
         let mut disk_n = 0usize;
         if append_mode {
@@ -404,7 +449,7 @@ impl HistFileTracker {
                     && write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &data).is_ok();
                 let appended_count = if wrote_append { unsaved.len() } else { 0 };
                 if wrote_append {
-                    self.finish_sync(state, lock.world(), &path, total);
+                    self.finish_sync(history, lock.world(), &path, total);
                 }
                 emit(
                     &self.observer,
@@ -429,7 +474,7 @@ impl HistFileTracker {
         let source: &[HistoryEntry] = if !append_mode
             || (disk_n == 0 && self.last_persisted_id.max(self.last_imported_id) > 0)
         {
-            state.history.entries()
+            history.entries()
         } else {
             unsaved.iter().for_each(|e| {
                 merged.push(e.timestamp, e.command.clone());
@@ -446,7 +491,7 @@ impl HistFileTracker {
         let rewrote = !skip
             && atomic_rewrite(lock.world_mut(), &path, &format_entries(&selected, ext)).is_ok();
         if rewrote {
-            self.finish_sync(state, lock.world(), &path, selected.len());
+            self.finish_sync(history, lock.world(), &path, selected.len());
         }
         emit(
             &self.observer,
@@ -468,7 +513,7 @@ impl HistFileTracker {
 
     fn sync_locked<W: OsWorld>(
         &mut self,
-        state: &mut ShellState,
+        history: &mut HistoryStore,
         world: &mut W,
         path: &NulFreeBytes,
         saved_id_cutoff: Option<u64>,
@@ -511,7 +556,7 @@ impl HistFileTracker {
                 if !tail.is_empty() {
                     let mut incoming = HistoryStore::new();
                     let loaded = incoming.load_from_bytes(&tail);
-                    self.push_incoming_entries(state, incoming.entries());
+                    self.push_incoming_entries(history, incoming.entries());
                     self.file_entry_count += loaded;
                 }
                 self.imported_file_size = total;
@@ -532,21 +577,21 @@ impl HistFileTracker {
         self.clear_unreadable(fid, path.as_bytes());
         let mut incoming = HistoryStore::new();
         let loaded = incoming.load_from_bytes(&bytes);
-        let existing = state.history.entries();
+        let existing = history.entries();
         let compare_len = match saved_id_cutoff {
             Some(cutoff) => existing.partition_point(|e| e.id <= cutoff),
             None => existing.len(),
         };
         let skip = suffix_prefix_overlap(&existing[..compare_len], incoming.entries());
-        self.push_incoming_entries(state, &incoming.entries()[skip..]);
+        self.push_incoming_entries(history, &incoming.entries()[skip..]);
         self.imported_file_size = total;
         self.imported_file_stamp = Some(cur);
         self.file_entry_count = loaded;
         true
     }
 
-    fn push_incoming_entries(&mut self, state: &mut ShellState, entries: &[HistoryEntry]) {
-        let before_id = state.history.last_id();
+    fn push_incoming_entries(&mut self, history: &mut HistoryStore, entries: &[HistoryEntry]) {
+        let before_id = history.last_id();
         let mut skip_cursor = 0usize;
         for entry in entries {
             if let Some(local_cmd) = self.unsynced_local_cmds.get(skip_cursor)
@@ -555,10 +600,10 @@ impl HistFileTracker {
                 skip_cursor += 1;
                 continue;
             }
-            state.history.push(entry.timestamp, entry.command.clone());
+            history.push(entry.timestamp, entry.command.clone());
         }
         self.unsynced_local_cmds.clear();
-        let after_id = state.history.last_id();
+        let after_id = history.last_id();
         if after_id > before_id {
             self.last_imported_id = after_id;
             if before_id == self.last_persisted_id && self.imported_ids.is_empty() {
@@ -577,9 +622,9 @@ impl HistFileTracker {
             .collect()
     }
 
-    fn resolve_path(&mut self, state: &ShellState) -> Option<NulFreeBytes> {
-        let sym = state.interner.lookup(b"HISTFILE")?;
-        let val = state.scopes.get(sym)?.value.as_ref()?;
+    fn resolve_path(&mut self, core: &CoreState) -> Option<NulFreeBytes> {
+        let sym = core.interner.lookup(b"HISTFILE")?;
+        let val = core.scopes.get(sym)?.value.as_ref()?;
         let sb = val.to_scalar_bytes(b' ');
         let nfb = (!sb.is_empty()).then(|| NulFreeBytes::new(sb.as_bytes()).ok())??;
         if self.tracked_path.as_ref() != Some(&sb) {
@@ -596,12 +641,12 @@ impl HistFileTracker {
 
     fn finish_sync<W: OsWorld>(
         &mut self,
-        state: &ShellState,
+        history: &HistoryStore,
         world: &W,
         path: &NulFreeBytes,
         n: usize,
     ) {
-        self.last_persisted_id = state.history.last_id();
+        self.last_persisted_id = history.last_id();
         self.imported_ids.clear();
         self.unsynced_local_cmds.clear();
         self.file_entry_count = n;
@@ -612,13 +657,9 @@ impl HistFileTracker {
     }
 }
 
-fn opt(state: &ShellState, name: &str) -> bool {
-    state.get_zsh_option(name).unwrap_or(false)
-}
-
-fn lookup_usize(state: &ShellState, name: &[u8]) -> Option<usize> {
-    let sym = state.interner.lookup(name)?;
-    match state.scopes.get(sym)?.value.as_ref()? {
+fn lookup_usize(core: &CoreState, name: &[u8]) -> Option<usize> {
+    let sym = core.interner.lookup(name)?;
+    match core.scopes.get(sym)?.value.as_ref()? {
         Value::Integer(n) => usize::try_from(*n).ok(),
         v => std::str::from_utf8(v.to_scalar_bytes(b' ').as_bytes())
             .ok()?
@@ -628,10 +669,10 @@ fn lookup_usize(state: &ShellState, name: &[u8]) -> Option<usize> {
     }
 }
 
-fn sync_histsize(state: &mut ShellState) {
-    if let Some(n) = lookup_usize(state, b"HISTSIZE")
+fn sync_histsize(core: &CoreState, history: &mut HistoryStore) {
+    if let Some(n) = lookup_usize(core, b"HISTSIZE")
         && n > 0
     {
-        state.history.set_max_entries(n);
+        history.set_max_entries(n);
     }
 }

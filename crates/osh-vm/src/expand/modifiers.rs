@@ -53,7 +53,7 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(val.map_strings(|s| to_upper_bytes(s, indexing)))
         }
         ZshModifier::Quote => {
-            let equals_opt = ctx.state.options.get(osh_core::OptId::Equals);
+            let equals_opt = ctx.state.core.options.get(osh_core::OptId::Equals);
             let indexing = &active_str_indexing(ctx);
             Ok(val.map_strings(|s| {
                 if s.is_empty() {
@@ -98,9 +98,14 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
             global,
         } => {
             let pat_bytes = expand_word_scalar(ctx, unit, *pattern)?;
-            if ctx.state.options.get(osh_core::OptId::HistSubstPattern) {
+            if ctx
+                .state
+                .core
+                .options
+                .get(osh_core::OptId::HistSubstPattern)
+            {
                 let (eff_pat, mode) = parse_hist_subst_anchors(pat_bytes.as_bytes(), *global);
-                let ext_glob = ctx.state.options.get(osh_core::OptId::ExtendedGlob);
+                let ext_glob = ctx.state.core.options.get(osh_core::OptId::ExtendedGlob);
                 if ext_glob {
                     let (has_b, has_m) =
                         crate::expand::param::backref::has_backref_or_match_flag(eff_pat);

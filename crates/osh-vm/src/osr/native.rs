@@ -39,9 +39,9 @@ pub(super) struct CodeSettings {
 impl CodeSettings {
     pub(super) fn of(state: &ShellState) -> Self {
         Self {
-            pattern_opts: PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
-            glob_subst: state.options.glob_on_expansion(),
-            array_base: state.options.array_base(),
+            pattern_opts: PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase()),
+            glob_subst: state.core.options.glob_on_expansion(),
+            array_base: state.core.options.array_base(),
         }
     }
 }
@@ -153,7 +153,7 @@ impl NativeCode {
         };
         let glob_matcher: Option<OsrGlobMatcher<'_>> =
             (!layout.match_pat_raws.is_empty()).then_some(&matcher);
-        let scope_epoch = state.scopes.scope_epoch();
+        let scope_epoch = state.core.scopes.scope_epoch();
         let mut env = OsrRuntimeEnv {
             local_slots: &mut frame.local_slots,
             literals: &self.literals,
@@ -162,7 +162,7 @@ impl NativeCode {
             patterns: &self.patterns,
             glob_matcher,
             nocase: self.settings.pattern_opts.nocase,
-            strip_nuls: state.options.nul_in_scalar() == NulPolicy::StripSilent,
+            strip_nuls: state.core.options.nul_in_scalar() == NulPolicy::StripSilent,
             arrays: &[],
             owned_arrays: &mut [],
             assoc_maps: &mut [],
@@ -183,15 +183,18 @@ impl NativeCode {
         world: &W,
     ) -> OsrOutcome {
         let footprint = &layout.footprint;
-        let mut assoc_maps = take_assoc_maps(&frame.assoc_locs, &mut state.scopes);
-        let mut owned_arrays =
-            take_owned_arrays(&footprint.array_vars, &frame.array_locs, &mut state.scopes);
+        let mut assoc_maps = take_assoc_maps(&frame.assoc_locs, &mut state.core.scopes);
+        let mut owned_arrays = take_owned_arrays(
+            &footprint.array_vars,
+            &frame.array_locs,
+            &mut state.core.scopes,
+        );
 
         let outcome = {
             let mut arrays: SmallVec<[&[SmallBytes]; 4]> =
                 SmallVec::with_capacity(frame.array_locs.len() + 1);
             for &loc in &frame.array_locs {
-                arrays.push(match &slot_at(&state.scopes, loc).value {
+                arrays.push(match &slot_at(&state.core.scopes, loc).value {
                     Some(Value::DenseArray(elems)) => elems.as_slice(),
                     _ => &[],
                 });
@@ -206,7 +209,7 @@ impl NativeCode {
             };
             let glob_matcher: Option<OsrGlobMatcher<'_>> =
                 (!layout.match_pat_raws.is_empty()).then_some(&matcher);
-            let scope_epoch = state.scopes.scope_epoch();
+            let scope_epoch = state.core.scopes.scope_epoch();
             let mut env = OsrRuntimeEnv {
                 local_slots: &mut frame.local_slots,
                 literals: &self.literals,
@@ -215,7 +218,7 @@ impl NativeCode {
                 patterns: &self.patterns,
                 glob_matcher,
                 nocase: self.settings.pattern_opts.nocase,
-                strip_nuls: state.options.nul_in_scalar() == NulPolicy::StripSilent,
+                strip_nuls: state.core.options.nul_in_scalar() == NulPolicy::StripSilent,
                 arrays: &arrays,
                 owned_arrays: &mut owned_arrays,
                 assoc_maps: &mut assoc_maps,
@@ -225,9 +228,9 @@ impl NativeCode {
             invoke_osr_ext_with_scratch(&self.entry, &mut env, &[], scratch)
         };
 
-        restore_owned_arrays(owned_arrays, &frame.array_locs, &mut state.scopes);
+        restore_owned_arrays(owned_arrays, &frame.array_locs, &mut state.core.scopes);
         for (&loc, map) in frame.assoc_locs.iter().zip(assoc_maps) {
-            slot_at_mut(&mut state.scopes, loc).value = Some(Value::AssocArray(map));
+            slot_at_mut(&mut state.core.scopes, loc).value = Some(Value::AssocArray(map));
         }
         outcome
     }

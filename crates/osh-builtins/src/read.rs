@@ -40,8 +40,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
     fn get_locale<'a>(cached: &'a mut Option<CtypeLocale>, st: &ShellState) -> &'a CtypeLocale {
         cached.get_or_insert_with(|| ctype_locale(st))
     }
-    let bash = state.options.dialect == DialectId::Bash;
-    let multibyte = state.options.get(osh_core::OptId::Multibyte);
+    let bash = state.core.options.dialect == DialectId::Bash;
+    let multibyte = state.core.options.get(osh_core::OptId::Multibyte);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
     while let Some((_, c)) = fp.next_flag() {
         match c {
@@ -77,10 +77,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 }
             }
             b'E' => echo_output = true,
-            b'p' if state.options.dialect == DialectId::Bash => {
+            b'p' if state.core.options.dialect == DialectId::Bash => {
                 match fp.take_arg_or_err(state, world, "read", b'p') {
                     Ok(prompt) => {
-                        if state.interactive {
+                        if state.core.interactive {
                             let _ = write_all_fd(world, Fd::STDERR, prompt);
                         }
                     }
@@ -89,6 +89,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
             b'p' => {
                 let Some(read_fd) = state
+                    .session
                     .coproc_fds
                     .as_ref()
                     .and_then(|(r, _)| r.as_ref())
@@ -164,7 +165,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         let name = if pos == 0
             && let Some(qpos) = b.iter().position(|&c| c == b'?')
         {
-            if state.interactive {
+            if state.core.interactive {
                 let _ = write_all_fd(world, Fd::STDERR, &b[qpos + 1..]);
             }
             &b[..qpos]
@@ -186,10 +187,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     let target = single_var.unwrap_or(b"reply");
                     if is_valid_ident(target) {
                         let sym = state.intern(target);
-                        let policy = state.options;
-                        let _ = state.scopes.set_var(
+                        let policy = state.core.options;
+                        let _ = state.core.scopes.set_var(
                             sym,
-                            Value::indexed(Vec::new(), state.options.sparse_arrays()),
+                            Value::indexed(Vec::new(), state.core.options.sparse_arrays()),
                             AssignScope::Default,
                             &policy,
                         );
@@ -260,12 +261,12 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut scratch_owned: Option<Vec<u8>> = None;
     let mut escaped_mask: Vec<bool> = Vec::new();
     let (line_vec, hit_eof) = if from_buffer_stack {
-        match state.buffer_stack.pop() {
+        match state.session.buffer_stack.pop() {
             Some(buf) => (buf.as_bytes().to_vec(), false),
             None => return Ok(ExitStatus::FAILURE),
         }
     } else if read_chars.is_none() && delim.len() == 1 && raw {
-        let mut scratch = std::mem::take(&mut state.read_scratch);
+        let mut scratch = std::mem::take(&mut state.core.read_scratch);
         scratch.clear();
         let res = read_until_byte_into(
             world,
@@ -287,7 +288,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
         }
     } else if read_chars.is_none() && delim.len() == 1 {
-        let mut scratch = std::mem::take(&mut state.read_scratch);
+        let mut scratch = std::mem::take(&mut state.core.read_scratch);
         scratch.clear();
         let res = read_until_byte_into(
             world,
@@ -356,13 +357,15 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign && bash {
             let sym = state.intern(target);
-            if let Ok((tsym, Some(sub), _, _)) =
-                state.scopes.resolve_nameref_for_declare(sym, false, false)
+            if let Ok((tsym, Some(sub), _, _)) = state
+                .core
+                .scopes
+                .resolve_nameref_for_declare(sym, false, false)
             {
                 if let Some(s) = scratch_owned {
                     restore_read_scratch(state, s);
                 }
-                let tname = state.interner.try_resolve(tsym).unwrap_or(target);
+                let tname = state.core.interner.try_resolve(tsym).unwrap_or(target);
                 write_builtin_stderr(
                     state,
                     world,
@@ -375,7 +378,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 );
                 return Ok(ExitStatus::FAILURE);
             }
-            if let Some(slot) = state.scopes.get(sym)
+            if let Some(slot) = state.core.scopes.get(sym)
                 && (slot.flags.contains(VarFlags::ASSOC)
                     || matches!(slot.value, Some(Value::AssocArray(_))))
             {
@@ -412,10 +415,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
             for field in fields {
                 elements.push(element_text(sym, field, state, world, host)?);
             }
-            let policy = state.options;
-            state.scopes.set_var(
+            let policy = state.core.options;
+            state.core.scopes.set_var(
                 sym,
-                Value::indexed(elements, state.options.sparse_arrays()),
+                Value::indexed(elements, state.core.options.sparse_arrays()),
                 AssignScope::Default,
                 &policy,
             )?;
@@ -457,7 +460,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     restore_read_scratch(state, s);
                 }
                 let text = String::from_utf8_lossy(name);
-                if state.options.dialect == DialectId::Zsh {
+                if state.core.options.dialect == DialectId::Zsh {
                     crate::util::write_shell_stderr(
                         state,
                         world,
@@ -556,7 +559,7 @@ fn check_bash_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.options.dialect != DialectId::Bash
+    if state.core.options.dialect != DialectId::Bash
         || !target.contains(&b'[')
         || (state.get_bash_shopt("assoc_expand_once") == Some(true)
             && arg_idx.is_some_and(|idx| state.is_bash_unquoted_array_ref(idx)))
@@ -623,7 +626,7 @@ fn valid_bash_subscript_syntax(target: &[u8], open_idx: usize) -> bool {
 
 /// Reports that the input could not be read. Zsh only returns the status.
 fn read_failed<W: OsWorld>(state: &ShellState, world: &mut W, fd: Fd, err: SysError) -> ExitStatus {
-    if state.options.dialect != DialectId::Zsh && !err.is_bad_fd() {
+    if state.core.options.dialect != DialectId::Zsh && !err.is_bad_fd() {
         let text = format!("{}: read error: {}", fd.as_raw(), err.reason());
         write_builtin_stderr(state, world, "read", &text);
     }
@@ -651,8 +654,8 @@ fn validate_ifs<W: OsWorld>(
         );
         let default_ifs = SmallBytes::from(" \t\n\0");
         let sym = state.intern_str("IFS");
-        let policy = state.options;
-        let _ = state.scopes.set_var(
+        let policy = state.core.options;
+        let _ = state.core.scopes.set_var(
             sym,
             Value::Scalar(default_ifs.clone()),
             AssignScope::Default,
@@ -671,7 +674,7 @@ fn handle_read_assign_err<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if bash && let VmError::State(StateError::ReadonlyVariable { name: sym }) = err {
-        let name = state.interner.try_resolve(sym).map_or_else(
+        let name = state.core.interner.try_resolve(sym).map_or_else(
             || "variable".to_owned(),
             |b| String::from_utf8_lossy(b).into_owned(),
         );

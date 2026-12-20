@@ -196,7 +196,11 @@ fn zpty_test_reaps_child_and_delete_does_not_signal_reaped_pid() {
     let st = builtin_zpty(&sb(&["demo", "true"]), &mut state, &mut world, &mut host)
         .expect("zpty spawn");
     assert_eq!(st, ExitStatus::SUCCESS);
-    let entry = state.zpty_table.get(b"demo".as_slice()).expect("entry");
+    let entry = state
+        .session
+        .zpty_table
+        .get(b"demo".as_slice())
+        .expect("entry");
     let master_fd = entry.master_fd.current().expect("live master_fd");
     let child_pid = entry.pid;
     assert!(!entry.reaped);
@@ -213,7 +217,11 @@ fn zpty_test_reaps_child_and_delete_does_not_signal_reaped_pid() {
     let st =
         builtin_zpty(&sb(&["-t", "demo"]), &mut state, &mut world, &mut host).expect("zpty -t");
     assert_eq!(st, ExitStatus::FAILURE);
-    let entry = state.zpty_table.get(b"demo".as_slice()).expect("entry");
+    let entry = state
+        .session
+        .zpty_table
+        .get(b"demo".as_slice())
+        .expect("entry");
     assert!(entry.reaped);
     assert_eq!(entry.exit_status, Some(7));
     assert_eq!(world.wait_calls, vec![child_pid, child_pid]);
@@ -228,7 +236,7 @@ fn zpty_test_reaps_child_and_delete_does_not_signal_reaped_pid() {
     let st =
         builtin_zpty(&sb(&["-d", "demo"]), &mut state, &mut world, &mut host).expect("zpty -d");
     assert_eq!(st, ExitStatus::SUCCESS);
-    assert!(state.zpty_table.is_empty());
+    assert!(state.session.zpty_table.is_empty());
     assert!(world.sent_signals.is_empty());
     assert_eq!(world.wait_calls.len(), 2);
     assert!(world.closed_fds.contains(&master_fd));
@@ -251,7 +259,7 @@ fn zpty_spawn_handshake_and_fork_failures_clean_up_fds_and_reap_child() {
     let st = builtin_zpty(&sb(&["broken", "cat"]), &mut state, &mut world, &mut host)
         .expect("zpty spawn failure");
     assert_eq!(st, ExitStatus::FAILURE);
-    assert!(state.zpty_table.is_empty());
+    assert!(state.session.zpty_table.is_empty());
     assert_eq!(world.wait_calls, vec![Pid(4200)]);
     assert!(world.sent_signals.is_empty());
     assert_eq!(world.inner.is_fd_cloexec(Fd::new(3).expect("fd 3")), None);
@@ -262,7 +270,7 @@ fn zpty_spawn_handshake_and_fork_failures_clean_up_fds_and_reap_child() {
     let st = builtin_zpty(&sb(&["nofork", "cat"]), &mut state, &mut world, &mut host)
         .expect("zpty fork failure");
     assert_eq!(st, ExitStatus::FAILURE);
-    assert!(state.zpty_table.is_empty());
+    assert!(state.session.zpty_table.is_empty());
     for raw in [3, 4, 5, 6, 10] {
         assert_eq!(world.inner.is_fd_cloexec(Fd::new(raw).expect("fd")), None);
     }
@@ -272,8 +280,9 @@ fn zpty_spawn_handshake_and_fork_failures_clean_up_fds_and_reap_child() {
 fn readonly_shell_variables_cannot_break_zpty() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym = state.intern_str("__osh_zpty_table");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym,
@@ -284,6 +293,7 @@ fn readonly_shell_variables_cannot_break_zpty() {
         .expect("set readonly var");
     assert!(
         state
+            .core
             .scopes
             .set_var(
                 sym,
@@ -314,7 +324,7 @@ fn readonly_shell_variables_cannot_break_zpty() {
         builtin_zpty(&sb(&["-d", "ok"]), &mut state, &mut world, &mut host).expect("delete"),
         ExitStatus::SUCCESS
     );
-    assert!(state.zpty_table.is_empty());
+    assert!(state.session.zpty_table.is_empty());
 }
 
 struct ShChildEvalHost;
@@ -387,6 +397,7 @@ fn zpty_delete_terminates_sighup_ignoring_child_within_one_second() {
         ExitStatus::SUCCESS
     );
     let child_pid = state
+        .session
         .zpty_table
         .get(b"stuck".as_slice())
         .expect("entry")
@@ -415,7 +426,7 @@ fn zpty_delete_terminates_sighup_ignoring_child_within_one_second() {
         elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
         "zpty -d took {elapsed:?}, expected SIGHUP grace (~208ms) + SIGKILL escalation (< 1s)"
     );
-    assert!(state.zpty_table.is_empty());
+    assert!(state.session.zpty_table.is_empty());
     let wait_err = world
         .wait_pid(
             child_pid,
