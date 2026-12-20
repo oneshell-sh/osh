@@ -138,7 +138,14 @@ fn run_unset<W: OsWorld>(
             && is_valid_ident(var_name)
         {
             if let Some(sym) = state.interner.lookup(var_name)
-                && !super::unset::unset_array_element(sym, key, state, world, host)?
+                && !super::unset::unset_array_element(
+                    super::unset::resolve_unset_array_sym(state, sym),
+                    key,
+                    false,
+                    state,
+                    world,
+                    host,
+                )?
             {
                 status = ExitStatus::FAILURE;
             }
@@ -224,6 +231,7 @@ fn run_unset<W: OsWorld>(
                 if !super::unset::unset_array_element(
                     target_sym,
                     sub.as_bytes(),
+                    true,
                     state,
                     world,
                     host,
@@ -641,6 +649,22 @@ pub(super) fn report_unset_err<W: OsWorld>(
     cmd_name: &str,
     err: &osh_state::StateError,
 ) {
+    if state.policy.dialect == DialectId::Bash
+        && let osh_state::StateError::ReadonlyVariable { name } = err
+    {
+        let vname = state
+            .interner
+            .try_resolve(*name)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!("{vname}: cannot unset: readonly variable"),
+        );
+        return;
+    }
     let msg = state.describe_error(err);
     if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
         write_shell_stderr(state, world, &msg);

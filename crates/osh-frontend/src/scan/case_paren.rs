@@ -5,8 +5,13 @@ use super::heredoc::HereDocScan;
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum CaseStage {
     Header,
-    Pattern { pat_parens: usize },
-    Body { body_parens: usize },
+    Pattern {
+        pat_parens: usize,
+        first_pattern_word: bool,
+    },
+    Body {
+        body_parens: usize,
+    },
 }
 
 /// Tracks nested `case ... esac` frames while scanning balanced parentheses in
@@ -89,7 +94,10 @@ impl CaseParenTracker {
         self.flush_word();
         if matches!(next, Some(b';' | b'&' | b'|')) {
             if let Some(CaseStage::Body { body_parens: 0 }) = self.cases.last_mut() {
-                *self.cases.last_mut().expect("checked") = CaseStage::Pattern { pat_parens: 0 };
+                *self.cases.last_mut().expect("checked") = CaseStage::Pattern {
+                    pat_parens: 0,
+                    first_pattern_word: true,
+                };
                 self.cmd_pos = false;
             }
             return true;
@@ -106,10 +114,12 @@ impl CaseParenTracker {
     #[inline]
     pub fn on_amp_or_pipe(&mut self) {
         self.flush_word();
-        if !matches!(
-            self.cases.last(),
-            Some(CaseStage::Header | CaseStage::Pattern { .. })
-        ) {
+        if let Some(CaseStage::Pattern {
+            first_pattern_word, ..
+        }) = self.cases.last_mut()
+        {
+            *first_pattern_word = false;
+        } else if !matches!(self.cases.last(), Some(CaseStage::Header)) {
             self.cmd_pos = true;
         }
     }
@@ -117,8 +127,12 @@ impl CaseParenTracker {
     pub fn on_lparen(&mut self) {
         self.flush_word();
         match self.cases.last_mut() {
-            Some(CaseStage::Pattern { pat_parens }) => {
+            Some(CaseStage::Pattern {
+                pat_parens,
+                first_pattern_word,
+            }) => {
                 *pat_parens += 1;
+                *first_pattern_word = false;
             }
             Some(CaseStage::Body { body_parens }) => {
                 *body_parens += 1;
@@ -136,7 +150,7 @@ impl CaseParenTracker {
     pub fn on_rparen(&mut self, next_byte: Option<u8>) -> bool {
         self.flush_word();
         match self.cases.last_mut() {
-            Some(CaseStage::Pattern { pat_parens }) => {
+            Some(CaseStage::Pattern { pat_parens, .. }) => {
                 if *pat_parens > 0 {
                     *pat_parens -= 1;
                     if *pat_parens == 0 && is_case_pat_rparen_follower(next_byte) {
@@ -187,11 +201,17 @@ impl CaseParenTracker {
         match self.cases.last() {
             Some(CaseStage::Header) => {
                 if kw == Some(b"in") {
-                    *self.cases.last_mut().expect("checked") = CaseStage::Pattern { pat_parens: 0 };
+                    *self.cases.last_mut().expect("checked") = CaseStage::Pattern {
+                        pat_parens: 0,
+                        first_pattern_word: true,
+                    };
                     self.cmd_pos = false;
                 }
             }
-            Some(CaseStage::Pattern { pat_parens: 0 }) => {
+            Some(CaseStage::Pattern {
+                pat_parens: 0,
+                first_pattern_word: true,
+            }) => {
                 if kw == Some(b"esac") {
                     self.cases.pop();
                     self.cmd_pos = false;

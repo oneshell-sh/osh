@@ -1,8 +1,11 @@
 //! Pipeline, subshell, background job, command substitution, and process substitution engine.
 
+#[path = "funsub.rs"]
+mod funsub;
 #[path = "jobs.rs"]
 mod jobs;
 
+use funsub::{exec_function_subst, exec_funsub_reply};
 pub(crate) use jobs::{FgJobControl, exec_async};
 pub use jobs::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
@@ -410,34 +413,7 @@ fn bind_child_pipe_end<W: OsWorld>(world: &mut W, keep: Fd, drop_fd: Fd, dst: Fd
     }
 }
 
-/// Runs the body of `${ …; }`, which Bash treats like that of a function: it can have local
-/// variables and `return`.
-fn exec_function_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    body: StmtId,
-) -> Result<ExitStatus, VmError> {
-    let dialect = ctx.state.policy.dialect;
-    if dialect != DialectId::Bash {
-        return ctx.exec_substatement_in_current_shell(unit, body);
-    }
-    let name = ctx.state.enclosing_function();
-    let name = name.unwrap_or_else(|| ctx.state.intern(b"main"));
-    let positional = ctx.state.scopes.positional_params().to_vec();
-    let script_name = ctx.state.script_name.clone();
-    ctx.state.push_function_frame(name, dialect, positional);
-    ctx.state.script_name = script_name;
-    let result = ctx.exec_substatement_in_current_shell(unit, body);
-    let positional = ctx.state.scopes.positional_params().to_vec();
-    let _ = ctx.state.pop_function_frame();
-    ctx.state.scopes.set_positional_params(positional);
-    match result {
-        Err(VmError::Control(ControlFlow::Return(status))) => Ok(status),
-        result => result,
-    }
-}
-
-/// Captures command substitution `$(...)` / `` `...` `` / `${| ... }` output, stripping trailing `\n`.
+/// Captures command substitution `$(...)` / `` `...` `` / `${ ... }` / `${| ... }` output.
 pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -453,6 +429,11 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let saved_tail = (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec);
     (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
     let res = (|| -> Result<SmallBytes, VmError> {
+        if mode == CmdSubstMode::FunsubReply {
+            let (reply, status) = exec_funsub_reply(ctx, unit, body)?;
+            ctx.state.last_status = status;
+            return Ok(reply);
+        }
         if mode == CmdSubstMode::NoFork {
             let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
             let (raw, run_res) =
@@ -460,8 +441,9 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.last_status = run_res?;
             return Ok(strip_trailing_newlines(raw));
         }
-        let reparse_src = cmd_subst_needs_alias_reparse(unit, body, ctx.state)
-            .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
+        let reparse_src = (ctx.state.policy.dialect == DialectId::Zsh
+            && cmd_subst_needs_alias_reparse(unit, body, ctx.state))
+        .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
         if reparse_src.is_none()
             && let Some(fast) = try_exec_cmd_subst_fast(ctx, unit, body)?
         {

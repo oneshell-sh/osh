@@ -116,8 +116,10 @@ pub enum CmdSubstMode {
     DollarParen,
     /// `` `...` ``
     Backtick,
-    /// No-fork current-shell capture (`${| ... }` in Zsh / `${ ...; }` in Bash).
+    /// No-fork current-shell capture (`${ ...; }`).
     NoFork,
+    /// No-fork value substitution (`${| ...; }`) capturing `$REPLY`.
+    FunsubReply,
 }
 
 /// Direction of a process substitution.

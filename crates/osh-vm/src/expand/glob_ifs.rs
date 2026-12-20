@@ -1,9 +1,11 @@
 //! Tilde expansion, brace expansion, IFS field splitting, and pathname globbing helpers.
 
+mod bash_glob;
 mod brace;
 mod brace_stage;
 mod hist_subst;
 
+use bash_glob::{compile_globignore, finish_nomatch, has_glob_meta_field, parse_bash_globsort};
 pub(crate) use brace::expand_brace;
 pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
 
@@ -211,8 +213,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     let can_glob = field
         .iter()
         .any(|s| s.glob_eligible && s.bytes.as_bytes().iter().any(|b| b"*?[^#@+!(<".contains(b)));
-    let has_meta =
-        !qualifiers.is_empty() || (can_glob && has_glob_meta(ctx.state, &field_pattern(field)));
+    let has_meta = !qualifiers.is_empty() || (can_glob && has_glob_meta_field(ctx.state, field));
 
     let bad_pat_opt = ctx.state.policy.dialect == DialectId::Zsh
         && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN);
@@ -260,8 +261,27 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         effective_quals.push(ZshGlobQualifier::NullGlob);
     }
 
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let globignore_raw = is_bash
+        .then(|| {
+            ctx.state
+                .interner
+                .lookup(b"GLOBIGNORE")
+                .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+                .and_then(|slot| slot.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '))
+        })
+        .flatten()
+        .filter(|b| !b.is_empty());
+    let globskipdots = !is_bash || ctx.state.get_bash_shopt("globskipdots").unwrap_or(true);
+    let bash_sort = if is_bash {
+        parse_bash_globsort(ctx.state)
+    } else {
+        None
+    };
+
     let opts = GlobFsOpts {
-        dotglob: ctx.state.policy.glob_dot,
+        dotglob: ctx.state.policy.glob_dot || globignore_raw.is_some(),
         globstar: ctx.state.policy.glob_star,
         pattern: PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase),
         numeric_glob_sort: ctx.state.hot_opt(osh_state::HotOptions::NUMERIC_GLOB_SORT),
@@ -270,7 +290,14 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         multibyte: crate::expand::locale::active_str_indexing(ctx).is_utf8(),
         bare_glob_qual: bare_qual,
         mark_dirs: ctx.state.extra_option("markdirs", false),
+        bash_mode: is_bash,
+        include_dot_entries: is_bash && globignore_raw.is_none() && !globskipdots,
+        bash_sort,
     };
+    let ignore_pats = globignore_raw
+        .as_ref()
+        .map(|raw| compile_globignore(raw.as_bytes(), opts.pattern, opts.multibyte))
+        .unwrap_or_default();
 
     let state = &mut *ctx.state;
     let host = &mut *ctx.host;
@@ -310,6 +337,19 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match res {
         Ok(mut matches) => {
+            if !ignore_pats.is_empty() {
+                matches.retain(|m| !ignore_pats.iter().any(|p| p.is_match(m.as_bytes())));
+                if matches.is_empty() {
+                    return finish_nomatch(
+                        ctx.state.policy.dialect,
+                        ctx.state.policy.glob_nomatch,
+                        csh_tracker,
+                        field,
+                        &pat_buf,
+                        out,
+                    );
+                }
+            }
             if let Some(ref mods) = hist_subst_mods {
                 matches = hist_subst::apply_hist_subst_glob_mods(ctx, matches, mods)?;
             }
@@ -322,25 +362,14 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             out.extend(matches);
             Ok(())
         }
-        Err(err) if err.context() == "nomatch" => {
-            if let Some(tr) = csh_tracker
-                && tr.active
-            {
-                tr.any_nomatch = true;
-                return Ok(());
-            }
-            match ctx.state.policy.glob_nomatch {
-                NoMatchPolicy::KeepLiteral => {
-                    out.push(concat_segments_literal(field));
-                    Ok(())
-                }
-                NoMatchPolicy::NullGlob => Ok(()),
-                NoMatchPolicy::Error => Err(VmError::Runtime(format!(
-                    "no matches found: {}",
-                    String::from_utf8_lossy(&pat_buf)
-                ))),
-            }
-        }
+        Err(err) if err.context() == "nomatch" => finish_nomatch(
+            ctx.state.policy.dialect,
+            ctx.state.policy.glob_nomatch,
+            csh_tracker,
+            field,
+            &pat_buf,
+            out,
+        ),
         Err(err) if err.context() == "bad_qual_attr" => {
             let ch = u8::try_from(err.errno()).unwrap_or(b'?') as char;
             Err(VmError::Runtime(format!("unknown file attribute: {ch}")))

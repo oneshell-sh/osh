@@ -3,7 +3,7 @@
 use osh_core::{Interner, Span};
 use osh_frontend::scan::{Scanner, is_ident_cont, is_ident_start};
 use osh_frontend::word::{self, WordSyntax};
-use osh_frontend::{Diagnostic, SourceText, SyntaxView};
+use osh_frontend::{Diagnostic, HereDocQueue, SourceText, SyntaxView};
 use osh_hir::{ArithId, HirUnit, ParamExpand, StmtId};
 
 pub(crate) use osh_frontend::word::{parse_arith_dynamic_word, parse_word_no_glob};
@@ -25,7 +25,17 @@ impl WordSyntax for Bash {
         interner: &mut Interner,
         unit: &mut HirUnit,
     ) -> Result<StmtId, Diagnostic> {
-        crate::parser::parse_nested_stmt(source, view, interner, unit)
+        crate::parser::parse_nested_stmt(source, view, interner, unit, None)
+    }
+
+    fn parse_code_with_heredocs(
+        source: SourceText<'_>,
+        view: &SyntaxView<'_>,
+        interner: &mut Interner,
+        unit: &mut HirUnit,
+        heredocs: Option<&mut HereDocQueue>,
+    ) -> Result<StmtId, Diagnostic> {
+        crate::parser::parse_nested_stmt(source, view, interner, unit, heredocs)
     }
 
     fn parse_arith(

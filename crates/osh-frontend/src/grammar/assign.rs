@@ -70,7 +70,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         let target = self.parse_assign_target(&text, span)?;
         self.input().skip(1);
         let outer = std::mem::replace(&mut self.input().in_array_items, true);
-        let items = self.parse_array_items();
+        let items = self.parse_array_items(span);
         self.input().in_array_items = outer;
         Ok(Some(Assignment {
             scope,
@@ -176,7 +176,10 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     /// # Errors
     ///
     /// Returns a [`Diagnostic`] if an item is malformed or the `)` is missing.
-    fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
+    fn parse_array_items(
+        &mut self,
+        open_span: Span,
+    ) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
         let mut items = SmallVec::new();
         loop {
             self.skip_newlines()?;
@@ -193,8 +196,11 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 _ => {
                     let bad = self.peek(false)?;
                     let message = "expected array element or ')' in array literal";
+                    if bad.kind == TokenKind::Eof {
+                        return Err(Diagnostic::unclosed(open_span, b')', message));
+                    }
                     return Err(Diagnostic {
-                        discards_line: bad.kind != TokenKind::Eof,
+                        discards_line: true,
                         ..unexpected::<Self::Syntax>(bad, message)
                     });
                 }

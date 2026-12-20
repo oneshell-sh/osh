@@ -2,6 +2,7 @@
 
 mod file_test;
 mod helpers;
+pub(crate) mod posix_ere;
 
 pub use file_test::{eval_file_binary, eval_file_unary};
 pub use helpers::is_nameref;
@@ -375,6 +376,11 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
     }
+    if op == b"-t" && ctx.state.policy.dialect == DialectId::Bash && !is_bash_int(raw) {
+        let msg = format!("[[: {}: integer expected", String::from_utf8_lossy(raw));
+        crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+        return Ok(CondOutcome::BadPattern);
+    }
     if let [b'-', letter] = *op
         && let Some(matched) = eval_file_unary(letter, raw, ctx.state, ctx.world)
     {
@@ -473,7 +479,10 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.disabled_patterns.iter().map(SmallBytes::as_bytes),
                 )
             };
-            let flags = osh_pattern::PatternCompileFlags { disabled_mask };
+            let flags = osh_pattern::PatternCompileFlags {
+                disabled_mask,
+                ..osh_pattern::PatternCompileFlags::default()
+            };
             let needs_char_class_env = pb.windows(2).any(|w| w == b"[:");
             let env_ifs = needs_char_class_env
                 .then(|| {
@@ -514,11 +523,20 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 expand_word_scalar(ctx, unit, rhs_id)?
             };
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, regex_word.as_bytes());
-            Ok(to_outcome(eval_regex_match(
-                ctx,
-                lhs.as_bytes(),
-                regex_word.as_bytes(),
-            )?))
+            match eval_regex_match(ctx, lhs.as_bytes(), regex_word.as_bytes()) {
+                Ok(matched) => Ok(to_outcome(matched)),
+                Err(VmError::Runtime(msg)) if ctx.state.policy.dialect == DialectId::Bash => {
+                    let formatted = format!("[[: {msg}");
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        None,
+                        formatted.as_bytes(),
+                    );
+                    Ok(CondOutcome::BadPattern)
+                }
+                Err(err) => Err(err),
+            }
         }
         b"<" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
@@ -704,4 +722,18 @@ fn has_misplaced_count_flag(pat: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn is_bash_int(raw: &[u8]) -> bool {
+    let trimmed = raw.trim_ascii();
+    let digits = trimmed
+        .strip_prefix(b"+")
+        .or_else(|| trimmed.strip_prefix(b"-"))
+        .unwrap_or(trimmed);
+    !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(trimmed)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some()
 }

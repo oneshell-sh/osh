@@ -2,6 +2,7 @@
 
 mod approx;
 mod engine;
+mod linear;
 mod repeat;
 mod replace;
 
@@ -197,42 +198,45 @@ impl GlobProgram {
     }
 
     #[inline]
+    const fn match_flags(&self) -> linear::MatchFlags {
+        linear::MatchFlags {
+            nocase: self.nocase,
+            multibyte: self.multibyte,
+            period: self.period,
+            pathname: self.pathname,
+        }
+    }
+
+    #[inline]
     fn is_match_unchecked(&self, text: &[u8]) -> bool {
         if let Some(atoms) = &self.linear {
-            return engine::match_linear(atoms, text, self.nocase, self.multibyte);
+            return linear::match_linear(atoms, text, self.nocase, self.multibyte);
         }
-        engine::match_node_span(&self.root, text, 0, text.len(), self.nocase, self.multibyte)
+        engine::match_node_span(&self.root, text, 0, text.len(), self.match_flags())
     }
 
     #[inline]
     fn is_match_span_unchecked(&self, full_text: &[u8], start: usize, end: usize) -> bool {
         if let Some(atoms) = &self.linear {
-            return engine::match_linear(
+            return linear::match_linear(
                 atoms,
                 &full_text[start..end],
                 self.nocase,
                 self.multibyte,
             );
         }
-        engine::match_node_span(
-            &self.root,
-            full_text,
-            start,
-            end,
-            self.nocase,
-            self.multibyte,
-        )
+        engine::match_node_span(&self.root, full_text, start, end, self.match_flags())
     }
 
     #[inline]
     fn valid_boundary(&self, text: &[u8], pos: usize) -> bool {
-        !self.multibyte || engine::is_utf8_boundary(text, pos)
+        !self.multibyte || linear::is_utf8_boundary(text, pos)
     }
 
     #[inline]
     fn char_step(&self, slice: &[u8]) -> usize {
         if self.multibyte {
-            engine::utf8_char_len(slice)
+            linear::utf8_char_len(slice)
         } else {
             1
         }

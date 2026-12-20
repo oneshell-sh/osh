@@ -1,6 +1,6 @@
 //! The parser for the commands of Bash and POSIX shells.
 
-use osh_core::Interner;
+use osh_core::{Interner, Span};
 use osh_frontend::grammar::{AssignGrammar, ClauseGrammar, Grammar, Lookahead, RedirGrammar};
 use osh_frontend::token::{Token, TokenKind};
 use osh_frontend::{Diagnostic, HereDocQueue, ShellInput, SourceCursor, SourceText, SyntaxView};
@@ -47,7 +47,13 @@ impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for BashParser<'src, 'view, '_, '
 
     fn input_and_ctx(&mut self) -> (&mut ShellInput<'src, 'view, 'c>, WordCtx<'view, '_>) {
         let input = &mut self.lexer.input;
-        let ctx = WordCtx::new(input.source(), &input.view, self.interner, self.unit);
+        let ctx = WordCtx::with_heredocs(
+            input.source(),
+            &input.view,
+            self.interner,
+            self.unit,
+            &mut self.heredocs,
+        );
         (input, ctx)
     }
 
@@ -57,26 +63,29 @@ impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for BashParser<'src, 'view, '_, '
 
     fn parse_pipeline(&mut self) -> Result<StmtId, Diagnostic> {
         let start = self.peek(true)?.span;
-        let (mut timed, mut negated) = (None, false);
+        let (mut timed, mut negated, mut saw_prefix) = (None, false, false);
         loop {
             if self.is_bash() && self.peek(true)?.is_keyword(b"time") {
                 self.next_tok(true)?;
+                saw_prefix = true;
                 timed = Some(TimeFormat::Configured);
-                for option in [&b"-p"[..], b"--"] {
-                    if self.input().is_keyword_ahead(option) {
-                        self.next_tok(false)?;
-                        timed = Some(TimeFormat::Posix);
-                    }
+                if self.input().is_keyword_ahead(b"-p") {
+                    self.next_tok(false)?;
+                    timed = Some(TimeFormat::Posix);
+                }
+                if self.input().is_keyword_ahead(b"--") {
+                    self.next_tok(false)?;
                 }
             } else if self.peek(true)?.is_keyword(b"!") {
                 self.next_tok(true)?;
+                saw_prefix = true;
                 negated = !negated;
             } else {
                 break;
             }
         }
         // `!` and `time` may stand alone.
-        let is_empty = (timed.is_some() || negated)
+        let is_empty = saw_prefix
             && matches!(
                 self.peek(true)?.kind,
                 TokenKind::Newline | TokenKind::Semi | TokenKind::Amp | TokenKind::Eof
@@ -147,6 +156,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         let start = self.peek(true)?.span;
         let mut command = SimpleCmd::default();
         let mut declaration: Option<Declaration> = None;
+        let mut accepts_paren_assign = false;
         loop {
             let cmd_pos = command.args.is_empty();
             if let Some(redir) = self.parse_redir(cmd_pos)? {
@@ -176,6 +186,8 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 declaration = (!token.quoted)
                     .then(|| Declaration::of_builtin(raw))
                     .flatten();
+                accepts_paren_assign =
+                    !token.quoted && self.is_bash() && matches!(raw, b"eval" | b"let");
             } else if let Some(declaration) = &mut declaration
                 && !declaration.is_option(raw)
             {
@@ -190,13 +202,36 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 };
                 declaration.operands.push(operand);
                 continue;
+            } else if accepts_paren_assign
+                && !token.quoted
+                && self.input().peek_raw() == Some(b'(')
+                && crate::lexer::ends_with_assign_op(raw)
+            {
+                let mut full_raw = raw.to_vec();
+                let mark = self.input().mark_start();
+                self.lexer.scan_paren_suffix(&mut full_raw, mark)?;
+                let full_span = Span::new(
+                    span.source,
+                    span.start,
+                    self.input().current_span().end.max(span.end),
+                );
+                let word = match self.parse_assignment_arg(&full_raw, full_span)? {
+                    Some(w) => w,
+                    None => self.alloc_word(&full_raw, full_span)?,
+                };
+                command.args.push(word);
+                continue;
             }
             command.args.push(self.alloc_word(raw, span)?);
         }
 
         if command == SimpleCmd::default() {
             let bad = self.next_tok(true)?;
-            return Err(Diagnostic::new(bad.span, "unexpected token"));
+            return Err(if bad.kind == TokenKind::Eof {
+                Diagnostic::at_end(bad.span, "unexpected end of file")
+            } else {
+                Diagnostic::new(bad.span, "unexpected token")
+            });
         }
         if !command.args.is_empty() {
             for assignment in &mut command.assigns {
@@ -281,10 +316,17 @@ pub(crate) fn parse_nested_stmt(
     view: &SyntaxView<'_>,
     interner: &mut Interner,
     unit: &mut HirUnit,
+    outer_heredocs: Option<&mut HereDocQueue>,
 ) -> Result<StmtId, Diagnostic> {
     let mut cursor = SourceCursor::of(source);
     let mut parser = BashParser::new(&mut cursor, *view, interner, unit);
     let list = parser.parse_commands(|token| token.kind == TokenKind::Eof)?;
-    parser.drain_heredocs()?;
+    if let Some(outer) = outer_heredocs {
+        while let Some(hd) = parser.heredocs.pop_front() {
+            outer.push(hd);
+        }
+    } else {
+        parser.drain_heredocs()?;
+    }
     Ok(list)
 }

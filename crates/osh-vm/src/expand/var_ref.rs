@@ -28,6 +28,17 @@ fn parse<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     text: &[u8],
 ) -> Result<Option<VarRef>, VmError> {
+    if !text.is_empty() && text.iter().all(u8::is_ascii_digit) {
+        let n = std::str::from_utf8(text)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        return Ok(Some(VarRef {
+            unit: HirUnit::new(ctx.state.policy.dialect),
+            param: ParamExpand::of(ParamTarget::Positional(n)),
+            len: text.len(),
+        }));
+    }
     if is_valid_ident(text) {
         return Ok(Some(VarRef {
             unit: HirUnit::new(ctx.state.policy.dialect),
@@ -81,6 +92,19 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
             val => val?,
         };
         if matches!(val, ParamVal::Unset) {
+            if matches!(
+                outer.op,
+                osh_hir::ParamOp::Default { .. }
+                    | osh_hir::ParamOp::Alternate { .. }
+                    | osh_hir::ParamOp::AssignDefault { .. }
+                    | osh_hir::ParamOp::ErrorIfUnset { .. }
+            ) {
+                return Ok(Followed {
+                    unit: HirUnit::new(ctx.state.policy.dialect),
+                    param: outer.clone(),
+                    value: Some(ParamVal::Unset),
+                });
+            }
             let sym = match inner.target {
                 ParamTarget::Named(sym) => Some(sym),
                 _ => None,
@@ -89,6 +113,17 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(VmError::Runtime(format!(
                 "{label}: invalid indirect expansion"
             )));
+        }
+        if matches!(
+            inner.target,
+            ParamTarget::Special(SpecialParam::AllAt | SpecialParam::AllStar)
+        ) && matches!(&val, ParamVal::Array(v) if v.is_empty())
+        {
+            return Ok(Followed {
+                unit: HirUnit::new(ctx.state.policy.dialect),
+                param: outer.clone(),
+                value: Some(ParamVal::Scalar(osh_core::SmallBytes::empty())),
+            });
         }
         val.to_scalar(b" ")
     } else {
@@ -138,6 +173,53 @@ pub(crate) fn is_set<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     text: &[u8],
 ) -> Result<bool, VmError> {
+    if ctx.state.policy.dialect == DialectId::Bash
+        && let Some(open) = text.iter().position(|&b| b == b'[')
+        && text.ends_with(b"]")
+        && is_valid_ident(&text[..open])
+        && let Some(sym) = ctx.state.interner.lookup(&text[..open])
+    {
+        let sub = &text[open + 1..text.len() - 1];
+        let is_assoc = ctx
+            .state
+            .scopes
+            .try_get(sym, ctx.state.policy.scope_mode)?
+            .is_some_and(|slot| {
+                matches!(slot.value, Some(osh_state::Value::AssocArray(_)))
+                    || slot.flags.contains(osh_state::VarFlags::ASSOC)
+            });
+        if is_assoc {
+            let expanded_sub;
+            let eff_sub = if ctx.state.get_bash_shopt("assoc_expand_once") != Some(true)
+                && sub.contains(&b'$')
+                && !sub.windows(2).any(|w| w == b"$(")
+                && !sub.contains(&b'`')
+            {
+                expanded_sub = ctx.host.expand_text(
+                    ctx.state,
+                    ctx.world,
+                    osh_core::SmallBytes::from_slice(sub),
+                )?;
+                expanded_sub.as_bytes()
+            } else {
+                sub
+            };
+            return Ok(ctx
+                .state
+                .scopes
+                .try_get(sym, ctx.state.policy.scope_mode)?
+                .and_then(|slot| slot.value.as_ref())
+                .and_then(|v| v.get_assoc(eff_sub))
+                .is_some());
+        }
+        if let Some(slot) = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?
+            && ctx.state.get_bash_shopt("array_expand_once") == Some(true)
+            && (sub.windows(2).any(|w| w == b"$(") || sub.contains(&b'`'))
+        {
+            let _ = slot;
+            return Ok(false);
+        }
+    }
     let Some(VarRef { unit, param, len }) = parse(ctx, text)? else {
         return Ok(false);
     };

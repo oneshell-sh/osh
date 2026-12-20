@@ -17,10 +17,10 @@ use crate::tables::{FunctionEntry, TrapTable};
 use crate::value::{Value, VarFlags};
 
 /// Maximum nameref redirection depth before rejecting as a cycle.
-pub const MAX_NAMEREF_HOPS: usize = 16;
+pub const MAX_NAMEREF_HOPS: usize = 8;
 
 /// Index of the shell-global scope frame.
-pub(crate) const GLOBAL_FRAME_IDX: usize = 0;
+pub const GLOBAL_FRAME_IDX: usize = 0;
 
 /// Errors produced by variable, scope, and shell-option operations.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -198,6 +198,13 @@ pub struct ScopeStack {
     pub(crate) has_sub_namerefs: bool,
     /// Cached `OPTIND` symbol so writes/unsets clear that frame's `getopts_cursor`.
     pub(crate) optind_sym: Option<Symbol>,
+    /// Cached empty symbol used as placeholder target for uninitialized namerefs (`declare -n r`).
+    pub empty_nameref_sym: Option<Symbol>,
+    /// Bash 5.3 Park-Miller LCRNG state for `$RANDOM`.
+    pub bash_rng: crate::bash_hash::BashRandom,
+    /// Ephemeral associative-array keys referenced by `__oshk_<idx>` during Bash dynamic
+    /// arithmetic evaluation.
+    pub bash_arith_keys: Vec<SmallBytes>,
 }
 
 impl Default for ScopeStack {
@@ -222,6 +229,9 @@ impl ScopeStack {
             has_private_vars: false,
             has_sub_namerefs: false,
             optind_sym: None,
+            empty_nameref_sym: None,
+            bash_rng: crate::bash_hash::BashRandom::new(),
+            bash_arith_keys: Vec::new(),
         }
     }
 
@@ -669,8 +679,9 @@ impl ScopeStack {
                 (name, frame, self.frames[frame].find_slot(name))
             }
             AssignScope::EnvPrefix => {
+                let resolved = self.resolve_nameref_for_tempenv(name, mode);
                 let frame = self.env_prefix_target_frame_idx();
-                (name, frame, self.frames[frame].find_slot(name))
+                (resolved, frame, self.frames[frame].find_slot(resolved))
             }
             _ => {
                 let (resolved, hit) = self.resolve_symbol(name, mode)?;
@@ -708,41 +719,5 @@ impl ScopeStack {
             return Ok((name, LookupHit::Missing));
         }
         self.resolve_symbol_slow(name, mode)
-    }
-
-    fn resolve_symbol_slow(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Result<(Symbol, LookupHit), StateError> {
-        let mut current = name;
-        for hops in 0..=MAX_NAMEREF_HOPS {
-            match self.find_cell_in_visible_frames(current, mode) {
-                Some((frame, slot)) => match &self.frames[frame].slots[slot] {
-                    ScopeCell::Slot(_) => {
-                        return Ok((current, LookupHit::Slot { frame, slot }));
-                    }
-                    ScopeCell::UnsetShadow => {
-                        return Ok((current, LookupHit::UnsetShadow { frame, slot }));
-                    }
-                    ScopeCell::Nameref {
-                        subscript: Some(_), ..
-                    } => {
-                        return Ok((current, LookupHit::Missing));
-                    }
-                    ScopeCell::Nameref { target, .. } => {
-                        if hops == MAX_NAMEREF_HOPS {
-                            return Err(StateError::NamerefCycle { name, hops });
-                        }
-                        current = *target;
-                    }
-                },
-                None => return Ok((current, LookupHit::Missing)),
-            }
-        }
-        Err(StateError::NamerefCycle {
-            name,
-            hops: MAX_NAMEREF_HOPS,
-        })
     }
 }

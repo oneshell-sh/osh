@@ -226,7 +226,8 @@ impl ShellInput<'_, '_, '_> {
         );
         let inner = match within {
             _ if is_command => Within::Plain,
-            Within::Double => Within::DoubleParam,
+            Within::Double if self.is_zsh() => Within::DoubleParam,
+            Within::Double => Within::Plain,
             other => other,
         };
         let nested = is_command || (self.is_zsh() && inner == Within::Plain);
@@ -335,10 +336,30 @@ impl ShellInput<'_, '_, '_> {
 
     fn scan_code(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let mut tracker = CaseParenTracker::new();
-        while let Some(b) = self.peek_raw() {
+        let expand_aliases = !self.is_zsh()
+            && self.view.options.posix_aliases
+            && self.view.options.alias_mode != osh_core::AliasMode::Disabled;
+        let mut allow_alias = expand_aliases;
+        loop {
+            if expand_aliases {
+                self.pop_exhausted_frames();
+                allow_alias |= self.take_ended_with_blank();
+                if allow_alias
+                    && tracker.is_between_words()
+                    && let Some((word, text, origin)) = self.peek_comsub_alias_ahead()
+                {
+                    let len = word.len();
+                    self.skip(len);
+                    self.push_alias(osh_core::SmallBytes::from(word), text, origin);
+                    allow_alias = false;
+                    continue;
+                }
+            }
+            let Some(b) = self.peek_raw() else { break };
             if let Some(added) = self.scan_atom(out, &mut false, mark)? {
                 if added {
                     tracker.on_opaque_part();
+                    allow_alias = false;
                 }
                 continue;
             }
@@ -353,16 +374,34 @@ impl ShellInput<'_, '_, '_> {
                     tracker.on_whitespace();
                     let len = tracker.heredocs.operator_len(|n| self.peek_raw_n(n));
                     self.copy(len, out);
+                    allow_alias = false;
                     continue;
                 }
-                b' ' | b'\t' | b'\r' => tracker.on_whitespace(),
+                b' ' | b'\t' | b'\r' => {
+                    tracker.on_whitespace();
+                    allow_alias = expand_aliases && tracker.is_at_command();
+                }
                 b'\n' => {
                     tracker.on_newline();
                     self.copy(1, out);
-                    let len = tracker
+                    let body_start = self.cursor.pos();
+                    let scan = tracker
                         .heredocs
-                        .bodies_len(self.is_zsh(), |n| self.peek_raw_n(n));
-                    self.copy(len, out);
+                        .bodies_scan(self.is_zsh(), |n| self.peek_raw_n(n));
+                    self.copy(scan.len, out);
+                    if scan.skip_before_rparen > 0 {
+                        self.skip(scan.skip_before_rparen);
+                    }
+                    if let Some(delim) = scan.eof_delimited {
+                        let delim = osh_core::SmallBytes::from(delim);
+                        if scan.closed_by_rparen {
+                            self.cursor
+                                .set_open_heredoc_at(body_start, self.cursor.pos(), delim);
+                        } else {
+                            self.cursor.set_open_heredoc(body_start, delim);
+                        }
+                    }
+                    allow_alias = expand_aliases && tracker.is_at_command();
                     continue;
                 }
                 b';' => {
@@ -372,8 +411,12 @@ impl ShellInput<'_, '_, '_> {
                             self.copy(1, out);
                         }
                     }
+                    allow_alias = expand_aliases && tracker.is_at_command();
                 }
-                b'&' | b'|' => tracker.on_amp_or_pipe(),
+                b'&' | b'|' => {
+                    tracker.on_amp_or_pipe();
+                    allow_alias = expand_aliases && tracker.is_at_command();
+                }
                 b'(' if tracker.is_at_command()
                     && self.peek_raw_n(1) == Some(b'(')
                     && self.is_arith_ahead(2) =>
@@ -382,20 +425,88 @@ impl ShellInput<'_, '_, '_> {
                     self.copy(2, out);
                     self.scan_arith(out, mark)?;
                     out.extend_from_slice(b"))");
+                    allow_alias = false;
                     continue;
                 }
-                b'(' => tracker.on_lparen(),
+                b'(' => {
+                    tracker.on_lparen();
+                    allow_alias = expand_aliases && tracker.is_at_command();
+                }
                 b')' => {
                     if tracker.on_rparen(self.peek_raw_n(1)) {
+                        if !self.is_zsh() && tracker.heredocs.pending_len() > 0 {
+                            self.cursor.set_comsub_unterminated_heredoc(
+                                self.cursor.pos(),
+                                tracker.heredocs.pending_len(),
+                            );
+                        }
                         self.copy(1, out);
                         return Ok(());
                     }
+                    allow_alias = false;
                 }
-                other => tracker.on_word_byte(other),
+                other => {
+                    tracker.on_word_byte(other);
+                    allow_alias = false;
+                }
             }
             self.copy(1, out);
         }
-        Err(self.unclosed(mark, b')', "unterminated parenthesized substitution"))
+        let span = if self.is_zsh() {
+            self.finish_span(mark)
+        } else {
+            self.cursor.span_from(self.cursor.pos())
+        };
+        Err(Diagnostic::unclosed(
+            span,
+            b')',
+            "unterminated parenthesized substitution",
+        ))
+    }
+
+    fn peek_comsub_alias_ahead(&self) -> Option<(Vec<u8>, Vec<u8>, osh_core::Span)> {
+        let mut word = Vec::new();
+        let mut i = 0;
+        while let Some(b) = self.peek_raw_n(i) {
+            if crate::scan::is_meta(b) {
+                break;
+            }
+            if matches!(b, b'\'' | b'"' | b'\\' | b'$' | b'`') {
+                return None;
+            }
+            word.push(b);
+            i += 1;
+        }
+        if word.is_empty()
+            || matches!(
+                word.as_slice(),
+                b"!" | b"{"
+                    | b"}"
+                    | b"case"
+                    | b"do"
+                    | b"done"
+                    | b"elif"
+                    | b"else"
+                    | b"esac"
+                    | b"fi"
+                    | b"for"
+                    | b"if"
+                    | b"in"
+                    | b"then"
+                    | b"until"
+                    | b"while"
+                    | b"[["
+                    | b"]]"
+                    | b"coproc"
+                    | b"function"
+                    | b"select"
+                    | b"time"
+            )
+        {
+            return None;
+        }
+        let text = self.lookup_alias(&word, true)?.to_vec();
+        Some((word, text, self.current_span()))
     }
 
     /// Reads what can follow a `$` in Zsh without braces: operators, a name and its subscripts.

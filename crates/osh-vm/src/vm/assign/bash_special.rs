@@ -42,3 +42,15 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
         crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
     }
 }
+
+/// Seeds Bash's `$RANDOM` generator when `RANDOM=value` is assigned.
+pub(super) fn seed_bash_random(state: &mut ShellState, raw: &[u8]) {
+    let trimmed = raw.trim_ascii();
+    if let Some(n) = crate::arith::signed_int_constant(trimmed) {
+        state.scopes.bash_rng.seed(n as u32);
+    } else if let Ok(s) = std::str::from_utf8(trimmed)
+        && let Ok(n) = s.parse::<i64>()
+    {
+        state.scopes.bash_rng.seed(n as u32);
+    }
+}

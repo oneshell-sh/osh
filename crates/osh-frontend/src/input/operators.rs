@@ -188,6 +188,7 @@ impl<'view> ShellInput<'_, 'view, '_> {
         if !matches!(self.peek_raw_n(op_pos), Some(b'<' | b'>'))
             || self.is_process_subst_at(op_pos)
             || self.is_numeric_range_at(op_pos)
+            || (!self.is_zsh() && self.crosses_alias_end(op_pos))
         {
             return None;
         }
@@ -220,27 +221,42 @@ impl<'view> ShellInput<'_, 'view, '_> {
     pub fn read_heredoc(&mut self, heredoc: &PendingHereDoc) -> (SmallBytes, Span) {
         let start = self.cursor.pos();
         let mut body = Vec::new();
-        'lines: while !self.cursor.is_eof() {
+        loop {
+            self.pop_exhausted_frames();
+            if self.peek_raw().is_none() {
+                break;
+            }
             let line_start = body.len();
             let body_end = self.cursor.pos();
             let mut strips_tabs = heredoc.strip_tabs;
-            while let Some(line) = self.cursor.read_line() {
-                let tabs = line.iter().take_while(|&&b| b == b'\t').count();
-                let has_newline = self.cursor.bytes()[..self.cursor.pos()].ends_with(b"\n");
-                body.extend_from_slice(&line[if strips_tabs { tabs } else { 0 }..]);
-                strips_tabs = false;
-                let escapes = line.iter().rev().take_while(|&&b| b == b'\\').count();
-                if heredoc.quoted || !has_newline || escapes % 2 == 0 {
-                    if body[line_start..] == *heredoc.delimiter.as_bytes() {
-                        body.truncate(line_start);
-                        return (SmallBytes::from(body), self.cursor.span(start, body_end));
+            let mut has_newline = false;
+            while let Some(b) = self.bump_raw() {
+                if b == b'\n' {
+                    let escapes = body[line_start..]
+                        .iter()
+                        .rev()
+                        .take_while(|&&c| c == b'\\')
+                        .count();
+                    if heredoc.quoted || escapes % 2 == 0 {
+                        has_newline = true;
+                        break;
                     }
-                    if has_newline || !self.is_zsh() {
-                        body.push(b'\n');
-                    }
-                    continue 'lines;
+                    body.pop();
+                    strips_tabs = false;
+                    continue;
                 }
-                body.pop();
+                if strips_tabs && b == b'\t' {
+                    continue;
+                }
+                strips_tabs = false;
+                body.push(b);
+            }
+            if body[line_start..] == *heredoc.delimiter.as_bytes() {
+                body.truncate(line_start);
+                return (SmallBytes::from(body), self.cursor.span(start, body_end));
+            }
+            if has_newline || !self.is_zsh() {
+                body.push(b'\n');
             }
         }
         self.cursor

@@ -62,7 +62,8 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     let pat_str = std::str::from_utf8(pattern)
         .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
     let rematch_pcre = ctx.state.hot_opt(osh_state::HotOptions::REMATCH_PCRE);
-    if !rematch_pcre && pat_str.contains("[:ascii:]") {
+    if !rematch_pcre && ctx.state.policy.dialect != DialectId::Bash && pat_str.contains("[:ascii:]")
+    {
         crate::vm::diag::write_diag_stderr(
             ctx.state,
             ctx.world,
@@ -75,7 +76,14 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(false);
     }
     let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-    let translated = translate_regex_pattern(pat_str, rematch_pcre);
+    let translated = if !rematch_pcre && ctx.state.policy.dialect == DialectId::Bash {
+        std::borrow::Cow::Owned(
+            crate::cond::posix_ere::translate_posix_ere(pat_str)
+                .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?,
+        )
+    } else {
+        translate_regex_pattern(pat_str, rematch_pcre)
+    };
     let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
     let regex = RegexBuilder::new(&translated)
         .unicode(unicode_mode)
@@ -267,6 +275,10 @@ pub(crate) fn expand_bash_regex_word<W: OsWorld, B: BuiltinDispatcher<W>>(
         .clone();
     let mut out = Vec::new();
     let mut quals = Vec::new();
+    let mut in_bracket = false;
+    let mut bracket_first = false;
+    let mut sub_bracket: Option<u8> = None;
+
     for part in &word.parts {
         let is_quoted = matches!(
             part,
@@ -284,14 +296,106 @@ pub(crate) fn expand_bash_regex_word<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         if is_quoted {
-            for &b in &raw {
-                if b"\\.[]{}()*+?^$|".contains(&b) {
-                    out.push(b'\\');
+            if in_bracket {
+                for &b in &raw {
+                    if sub_bracket.is_none() && bracket_first && b == b']' {
+                        out.push(b);
+                        bracket_first = false;
+                        continue;
+                    }
+                    bracket_first = false;
+                    if let Some(kind) = sub_bracket {
+                        if b == b']' && out.last() == Some(&kind) {
+                            sub_bracket = None;
+                        } else if kind != b'.' && b == b']' {
+                            sub_bracket = None;
+                            in_bracket = false;
+                        }
+                    } else if b == b']' {
+                        in_bracket = false;
+                    }
+                    out.push(b);
                 }
-                out.push(b);
+            } else {
+                for &b in &raw {
+                    if b"\\.[]{}()*+?^$|".contains(&b) {
+                        out.push(b'\\');
+                    }
+                    out.push(b);
+                }
             }
         } else {
-            out.extend_from_slice(&raw);
+            let mut idx = 0usize;
+            while idx < raw.len() {
+                let b = raw[idx];
+                if !in_bracket {
+                    if b == b'\\' && idx + 1 < raw.len() {
+                        out.push(b'\\');
+                        out.push(raw[idx + 1]);
+                        idx += 2;
+                        continue;
+                    }
+                    if b == b'[' {
+                        in_bracket = true;
+                        bracket_first = true;
+                        out.push(b);
+                        if raw.get(idx + 1) == Some(&b'^') {
+                            out.push(b'^');
+                            idx += 2;
+                            continue;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    out.push(b);
+                    idx += 1;
+                } else {
+                    if let Some(kind) = sub_bracket {
+                        if b == kind && raw.get(idx + 1) == Some(&b']') {
+                            out.push(b);
+                            out.push(b']');
+                            sub_bracket = None;
+                            idx += 2;
+                            continue;
+                        }
+                        if kind != b'.' && b == b']' {
+                            sub_bracket = None;
+                            in_bracket = false;
+                            out.push(b);
+                            idx += 1;
+                            continue;
+                        }
+                        out.push(b);
+                        idx += 1;
+                        continue;
+                    }
+                    if bracket_first && b == b']' {
+                        bracket_first = false;
+                        out.push(b);
+                        idx += 1;
+                        continue;
+                    }
+                    bracket_first = false;
+                    if out.last() == Some(&b'[') && matches!(b, b':' | b'.' | b'=') {
+                        sub_bracket = Some(b);
+                        out.push(b);
+                        idx += 1;
+                        continue;
+                    }
+                    if b == b'[' && matches!(raw.get(idx + 1), Some(b':' | b'.' | b'=')) {
+                        sub_bracket = Some(raw[idx + 1]);
+                        out.push(b);
+                        out.push(raw[idx + 1]);
+                        idx += 2;
+                        continue;
+                    }
+                    if b == b']' {
+                        in_bracket = false;
+                    }
+                    out.push(b);
+                    idx += 1;
+                }
+            }
         }
     }
     Ok(SmallBytes::from(out))

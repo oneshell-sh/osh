@@ -1,14 +1,253 @@
-//! `typeset name[subscript]=value`.
+//! `typeset name[subscript]=value` and Bash quoted compound array helpers.
 
-use osh_core::{ArrayBase, DialectId, SmallBytes};
+use osh_core::{ArrayBase, DialectId, ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
+use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, StoreAttr, VmError};
 
-use super::apply::{TypesetOpts, find_slot_location, report_var_state_err};
-use crate::util::{eval_arith_int_arg, write_builtin_stderr, write_shell_stderr};
+use super::apply::{
+    GLOBAL_FRAME_IDX, TypesetOpts, find_slot_location, report_var_state_err, update_slot_flags,
+};
+use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
 use crate::var_target::report_bad_element;
+
+/// Splits a Bash `declare` argument into `(name_or_name[sub][+], Some(val))` or `(raw, None)`.
+pub(super) fn split_name_val_bash(bytes: &[u8], no_expand: bool) -> (&[u8], Option<&[u8]>) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'=' => return (&bytes[..i], Some(&bytes[i + 1..])),
+            b'+' if bytes.get(i + 1) == Some(&b'=') => {
+                return (&bytes[..i + 1], Some(&bytes[i + 2..]));
+            }
+            b'[' if i > 0 => {
+                let Some(close) = skip_bash_subscript_end(bytes, i, no_expand) else {
+                    return (bytes, None);
+                };
+                i = close + 1;
+                if bytes.get(i) == Some(&b'=') {
+                    return (&bytes[..i], Some(&bytes[i + 1..]));
+                }
+                if bytes.get(i) == Some(&b'+') && bytes.get(i + 1) == Some(&b'=') {
+                    return (&bytes[..i + 1], Some(&bytes[i + 2..]));
+                }
+                return (bytes, None);
+            }
+            b if b.is_ascii_alphanumeric() || b == b'_' => i += 1,
+            _ => return (bytes, None),
+        }
+    }
+    (bytes, None)
+}
+
+/// Finds the closing `]` matching the opening `[` at `open` using Bash `skip_matched_pair`.
+pub(super) fn skip_bash_subscript_end(raw: &[u8], open: usize, no_expand: bool) -> Option<usize> {
+    let mut i = open + 1;
+    if no_expand {
+        while i < raw.len() {
+            if raw[i] == b']' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let mut depth = 1usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'\\' => {
+                if i + 1 >= raw.len() {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            b'\'' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= raw.len() {
+                    return None;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'\\' && i + 1 < raw.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i >= raw.len() {
+                    return None;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'`' {
+                    if raw[i] == b'\\' && i + 1 < raw.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i >= raw.len() {
+                    return None;
+                }
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits `name[subscript]` using Bash `skipsubscript` bracket balancing.
+pub(super) fn split_bash_subscript(raw: &[u8], no_expand: bool) -> Option<(&[u8], &[u8])> {
+    let open = raw.iter().position(|&b| b == b'[')?;
+    let base = &raw[..open];
+    if !is_valid_ident(base) {
+        return None;
+    }
+    let close = skip_bash_subscript_end(raw, open, no_expand)?;
+    (close + 1 == raw.len()).then_some((base, &raw[open + 1..close]))
+}
+
+fn eval_bash_subscript_idx<W: OsWorld>(
+    key: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<i64, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        if state.get_bash_shopt("array_expand_once") == Some(true)
+            && (key.windows(2).any(|w| w == b"$(") || key.contains(&b'`'))
+        {
+            let tok = String::from_utf8_lossy(key);
+            return Err(VmError::Arith(format!(
+                "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
+            )));
+        }
+        let trimmed = key.trim_ascii();
+        if trimmed.len() >= 2
+            && ((trimmed[0] == b'"' && trimmed[trimmed.len() - 1] == b'"')
+                || (trimmed[0] == b'\'' && trimmed[trimmed.len() - 1] == b'\''))
+        {
+            return eval_arith_int_arg(&trimmed[1..trimmed.len() - 1], state, world, host);
+        }
+    }
+    eval_arith_int_arg(key, state, world, host)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "quoted compound array assignment needs target name, rhs, options, scope, and eval host"
+)]
+pub(super) fn exec_quoted_compound_array<W: OsWorld>(
+    cmd_name: &str,
+    name_b: &[u8],
+    rhs: &[u8],
+    append: bool,
+    opts: &TypesetOpts,
+    make_local: bool,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let sym = state.intern(name_b);
+    let mode = state.policy.scope_mode;
+    let existing_readonly = if make_local {
+        find_slot_location(state, sym, true).is_some_and(|(fi, si)| {
+            matches!(&state.scopes.frames[fi].slots[si], ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY))
+        })
+    } else {
+        state
+            .scopes
+            .get(sym, mode)
+            .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
+    };
+    if existing_readonly {
+        let name = String::from_utf8_lossy(name_b);
+        let msg = state.message(Message::Readonly { name: &name });
+        if matches!(cmd_name, "declare" | "local" | "typeset") || opts.array || opts.assoc {
+            write_builtin_stderr(state, world, cmd_name, &msg);
+        } else {
+            write_shell_stderr(state, world, &msg);
+        }
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    let kind_flag = if opts.assoc {
+        VarFlags::ASSOC
+    } else if opts.array {
+        VarFlags::ARRAY
+    } else {
+        VarFlags::empty()
+    };
+    let non_ro_add = (opts.add_flags | kind_flag).difference(VarFlags::READONLY);
+    let ensure_empty = |is_assoc: bool| {
+        if is_assoc {
+            Value::AssocArray(Box::default())
+        } else {
+            Value::SparseArray(Box::default())
+        }
+    };
+    if make_local {
+        let loc = find_slot_location(state, sym, true);
+        if loc.is_none() {
+            let empty_val = if !append {
+                Some(ensure_empty(opts.assoc))
+            } else {
+                None
+            };
+            if let Err(err) = state.scopes.declare_local(sym, empty_val, non_ro_add) {
+                report_var_state_err(state, world, cmd_name, &err);
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
+        let _ = update_slot_flags(state, sym, non_ro_add, opts.remove_flags, None, true);
+    } else {
+        let exists = state.scopes.get(sym, mode).is_some();
+        if !exists {
+            let slot = VarSlot::new(sym, Some(ensure_empty(opts.assoc)), non_ro_add);
+            state.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
+        }
+        let _ = update_slot_flags(state, sym, non_ro_add, opts.remove_flags, None, false);
+    }
+
+    let mut script = Vec::with_capacity(name_b.len() + rhs.len() + 4);
+    script.extend_from_slice(name_b);
+    script.extend_from_slice(if append { b"+=" } else { b"=" });
+    script.extend_from_slice(rhs);
+    let st = host.eval_bytes(state, world, DialectId::Bash, &script)?;
+    if !st.is_success() {
+        return Ok(st);
+    }
+    if opts.add_flags.contains(VarFlags::READONLY)
+        && let Err(err) = update_slot_flags(
+            state,
+            sym,
+            VarFlags::READONLY,
+            VarFlags::empty(),
+            None,
+            make_local,
+        )
+    {
+        write_builtin_stderr(state, world, cmd_name, &err.to_string());
+        return Ok(ExitStatus::FAILURE);
+    }
+    Ok(ExitStatus::SUCCESS)
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -26,7 +265,60 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
+    if state.policy.dialect == DialectId::Bash && key.is_empty() {
+        write_shell_stderr(
+            state,
+            world,
+            &format!("{}[]: bad array subscript", String::from_utf8_lossy(base)),
+        );
+        return Ok(false);
+    }
     let base_idx = state.policy.array_base;
+    if state.policy.dialect == DialectId::Bash
+        && let Some(base_sym) = state.interner.lookup(base)
+    {
+        let nr = if make_local && opts.global_flag != Some(true) && state.in_function() {
+            let lf = super::apply::local_frame_idx(state);
+            state
+                .scopes
+                .lookup_nameref_in_frame(lf, base_sym)
+                .map(|(_, t, _, f)| (lf, t, f))
+        } else {
+            state
+                .scopes
+                .lookup_nameref_cell(base_sym, state.policy.scope_mode)
+                .map(|(fi, _, t, _, f)| (fi, t, f))
+        };
+        if let Some((nr_fi, nr_target, nr_flags)) = nr {
+            if nr_flags.contains(VarFlags::READONLY)
+                && !state.scopes.is_empty_nameref_target(nr_target)
+            {
+                let text = String::from_utf8_lossy(base);
+                write_builtin_stderr(
+                    state,
+                    world,
+                    cmd_name,
+                    &format!("{text}: readonly variable"),
+                );
+                return Ok(false);
+            }
+            write_shell_stderr(
+                state,
+                world,
+                &format!(
+                    "warning: {}: removing nameref attribute",
+                    String::from_utf8_lossy(base)
+                ),
+            );
+            state.scopes.remove_nameref_attr(
+                nr_fi,
+                base_sym,
+                None,
+                VarFlags::empty(),
+                VarFlags::empty(),
+            );
+        }
+    }
     let existing_loc = state
         .interner
         .lookup(base)
@@ -43,7 +335,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         host.eval_arith(state, world, raw)
     })?;
     let Some((fi, si)) = existing_loc else {
-        if make_local {
+        if make_local && state.policy.dialect != DialectId::Bash {
             write_builtin_stderr(
                 state,
                 world,
@@ -62,7 +354,29 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             map.insert(SmallBytes::from_slice(key), val);
             Value::AssocArray(Box::new(map))
         } else {
-            let n = eval_arith_int_arg(key, state, world, host)?;
+            let n = match eval_bash_subscript_idx(key, state, world, host) {
+                Ok(n) => n,
+                Err(err) => {
+                    if state.policy.dialect == DialectId::Bash && !make_local {
+                        let policy = state.policy.clone();
+                        let _ = state.scopes.set_var(
+                            sym,
+                            Value::SparseArray(Box::default()),
+                            AssignScope::Global,
+                            &policy,
+                        );
+                        let _ = super::apply::update_slot_flags(
+                            state,
+                            sym,
+                            opts.add_flags | VarFlags::ARRAY,
+                            opts.remove_flags,
+                            opts.justify_width,
+                            false,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             let mut arr = if state.policy.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
@@ -73,6 +387,19 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             }
             arr
         };
+        if make_local {
+            let flags = opts.add_flags
+                | if opts.assoc {
+                    VarFlags::ASSOC
+                } else {
+                    VarFlags::ARRAY
+                };
+            if let Err(err) = state.scopes.declare_local(sym, Some(new_val), flags) {
+                report_var_state_err(state, world, cmd_name, &err);
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         let policy = state.policy.clone();
         if let Err(err) = state
             .scopes
@@ -110,7 +437,17 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         return Ok(false);
     }
     let parsed_idx = if kind == 1 || kind == 2 {
-        let n = eval_arith_int_arg(key, state, world, host)?;
+        let n = match eval_bash_subscript_idx(key, state, world, host) {
+            Ok(n) => n,
+            Err(err) => {
+                if state.policy.dialect == DialectId::Bash
+                    && let ScopeCell::Slot(slot) = &mut state.scopes.frames[fi].slots[si]
+                {
+                    slot.flags = opts.applied_to(slot.flags);
+                }
+                return Err(err);
+            }
+        };
         Some(n)
     } else {
         None

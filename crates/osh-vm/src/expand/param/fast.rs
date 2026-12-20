@@ -25,8 +25,15 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     };
     let mode = ctx.state.policy.scope_mode;
-    let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
-        return Ok(None);
+    let slot = match ctx.state.scopes.try_get(sym, mode) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(None),
+        Err(osh_state::StateError::NamerefCycle { .. })
+            if ctx.state.policy.dialect == osh_core::DialectId::Bash =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
     };
     let is_array = slot.value.as_ref().is_some_and(Value::is_array);
     if !is_array && slot.flags.intersects(FORMAT_FLAGS) {

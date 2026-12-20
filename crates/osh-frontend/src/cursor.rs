@@ -7,6 +7,8 @@ use osh_core::{SmallBytes, SourceId, Span};
 pub struct OpenHereDoc {
     /// Where the body begins.
     pub start: usize,
+    /// Optional byte offset where the heredoc was terminated (e.g. `EOF)` inside `$(...)`).
+    pub end: Option<usize>,
     pub delimiter: SmallBytes,
 }
 
@@ -110,6 +112,7 @@ pub struct SourceCursor<'a> {
     scanned_line_pos: usize,
     scanned_line_num: u32,
     open_heredoc: Option<OpenHereDoc>,
+    comsub_unterminated_heredoc: Option<(usize, usize)>,
 }
 
 impl<'a> SourceCursor<'a> {
@@ -129,17 +132,41 @@ impl<'a> SourceCursor<'a> {
             scanned_line_pos: 0,
             scanned_line_num: 1,
             open_heredoc: None,
+            comsub_unterminated_heredoc: None,
         }
     }
 
     /// Records that the here-document ended by `delimiter` goes on past the end of the buffer.
     pub fn set_open_heredoc(&mut self, start: usize, delimiter: SmallBytes) {
-        self.open_heredoc = Some(OpenHereDoc { start, delimiter });
+        self.open_heredoc = Some(OpenHereDoc {
+            start,
+            end: None,
+            delimiter,
+        });
+    }
+
+    /// Records a here-document inside `$(...)` terminated on the same line as `)`.
+    pub fn set_open_heredoc_at(&mut self, start: usize, end: usize, delimiter: SmallBytes) {
+        self.open_heredoc = Some(OpenHereDoc {
+            start,
+            end: Some(end),
+            delimiter,
+        });
     }
 
     /// Returns the here-document that the buffer does not end, and forgets it.
     pub fn take_open_heredoc(&mut self) -> Option<OpenHereDoc> {
         self.open_heredoc.take()
+    }
+
+    /// Records unterminated here-documents seen when `)` closed `$(...)`.
+    pub fn set_comsub_unterminated_heredoc(&mut self, pos: usize, count: usize) {
+        self.comsub_unterminated_heredoc = Some((pos, count));
+    }
+
+    /// Returns and clears any unterminated here-document count inside `$(...)`.
+    pub fn take_comsub_unterminated_heredoc(&mut self) -> Option<(usize, usize)> {
+        self.comsub_unterminated_heredoc.take()
     }
 
     /// Returns the 1-based line number at `target_pos` in amortized O(1) time for

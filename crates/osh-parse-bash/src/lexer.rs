@@ -54,7 +54,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             let (word, quoted) = self.scan_word(cmd_pos, mark)?;
             if allow_alias
                 && !quoted
-                && !self.is_reserved_word(&word)
+                && !(self.input.view.options.posix_aliases && self.is_reserved_word(&word))
                 && let Some(text) = self.input.lookup_alias(&word, true)
             {
                 let origin = self.input.finish_span(mark);
@@ -80,7 +80,28 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     }
 
     fn scan_word(&mut self, cmd_pos: bool, mark: Mark) -> Result<(Vec<u8>, bool), Diagnostic> {
-        let (mut out, mut quoted) = (Vec::new(), false);
+        self.scan_word_from(Vec::new(), false, cmd_pos, mark)
+    }
+
+    /// Scans `(`..`)` and any following unquoted non-meta word bytes for `eval`/`let` assignments.
+    pub(crate) fn scan_paren_suffix(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: Mark,
+    ) -> Result<(), Diagnostic> {
+        self.input.scan_shell_parens(out, mark)?;
+        let (finished, _) = self.scan_word_from(std::mem::take(out), false, false, mark)?;
+        *out = finished;
+        Ok(())
+    }
+
+    fn scan_word_from(
+        &mut self,
+        mut out: Vec<u8>,
+        mut quoted: bool,
+        cmd_pos: bool,
+        mark: Mark,
+    ) -> Result<(Vec<u8>, bool), Diagnostic> {
         loop {
             self.input.copy_plain(&mut out);
             let Some(b) = self.input.peek_raw() else {
@@ -130,7 +151,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
 }
 
 /// Returns `true` for `name=`, `name+=` and `name[subscript]=`.
-fn ends_with_assign_op(word: &[u8]) -> bool {
+pub(crate) fn ends_with_assign_op(word: &[u8]) -> bool {
     word.ends_with(b"=")
         && Scanner::split_assignment(SCAN, word)
             .is_some_and(|text| text.value.is_empty() && is_valid_ident(text.name))

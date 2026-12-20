@@ -113,6 +113,7 @@ pub(crate) trait SyntaxText<'a> {
                         CmdSubstMode::DollarParen => (b"$(", b")"),
                         CmdSubstMode::Backtick => (b"`", b"`"),
                         CmdSubstMode::NoFork => (b"${ ", b"; }"),
+                        CmdSubstMode::FunsubReply => (b"${| ", b"; }"),
                     };
                     self.wrapped(open, close, |s| s.nested_stmt(*body));
                 }

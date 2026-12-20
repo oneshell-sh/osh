@@ -125,11 +125,11 @@ impl Scanner {
     /// nothing like that starts there, and `Some(None)` if it does not end.
     #[must_use]
     pub fn try_skip_atom(self, bytes: &[u8], i: usize, in_double: bool) -> Option<Option<usize>> {
-        self.skip_atom(bytes, i, Self::param_context(in_double))
+        self.skip_atom(bytes, i, self.param_context(in_double))
     }
 
-    const fn param_context(in_double: bool) -> Within {
-        if in_double {
+    const fn param_context(self, in_double: bool) -> Within {
+        if in_double && self.zsh {
             Within::DoubleParam
         } else {
             Within::Plain
@@ -165,7 +165,7 @@ impl Scanner {
             bytes.get(open + 1),
             Some(b' ' | b'\t' | b'\n' | b'\r' | b'|')
         );
-        let within = Self::param_context(in_double && !is_command);
+        let within = self.param_context(in_double && !is_command);
         let nested = is_command || (self.zsh && !in_double);
         self.find_close(bytes, open, *b"{}", within, nested)
     }
@@ -416,7 +416,7 @@ impl Scanner {
     /// Splits `pattern/replacement` at the first `/` that is not quoted.
     #[must_use]
     pub fn split_replacement(self, bytes: &[u8], in_double: bool) -> (&[u8], &[u8]) {
-        let within = Self::param_context(in_double);
+        let within = self.param_context(in_double);
         let mut i = 0usize;
         while i < bytes.len() {
             if let Some(end) = self.skip_atom(bytes, i, within) {

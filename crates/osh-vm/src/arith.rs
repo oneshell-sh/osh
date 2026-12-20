@@ -1,5 +1,6 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
+mod bash_dynamic;
 mod element;
 pub(crate) mod mathfunc;
 mod ops;
@@ -196,8 +197,12 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             coerce_scalar_to_arith(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::Dynamic(word_id) => {
-            let expanded = expand_word_scalar(ctx, unit, *word_id)?;
-            str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
+            if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                bash_dynamic::eval_bash_arith_dynamic(ctx, unit, *word_id)
+            } else {
+                let expanded = expand_word_scalar(ctx, unit, *word_id)?;
+                str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
+            }
         }
         ArithExpr::LeadingZeroInt(raw) => {
             let val = str_eval::eval_leading_zero_int(

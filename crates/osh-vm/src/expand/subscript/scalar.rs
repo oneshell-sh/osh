@@ -1,8 +1,8 @@
 //! Scalar pattern subscript matching (`$str[(i)pat]`, `[(I)pat]`, `[(r)pat]`, `[(R)pat]`),
 //! pattern-bounded range slices (`$str[(r)p1,(R)p2]`), and index/slice helpers.
 
-use osh_core::{ArrayBase, SmallBytes};
-use osh_hir::{HirUnit, WordPart, ZshGlobQualifier};
+use osh_core::{ArrayBase, DialectId, SmallBytes};
+use osh_hir::{HirUnit, Subscript, WordId, WordPart, ZshGlobQualifier};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
@@ -534,4 +534,83 @@ pub(super) fn split_scalar_sub_words<W: OsWorld, B: BuiltinDispatcher<W>>(
         .filter(|piece| !piece.is_empty())
         .map(SmallBytes::from_slice)
         .collect()
+}
+
+/// Expands a leading unquoted `~` / `~/...` in a Bash associative-array subscript key.
+pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: Option<WordId>,
+    raw_source: Option<&[u8]>,
+    expanded: SmallBytes,
+) -> SmallBytes {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return expanded;
+    }
+    let unquoted_tilde = if let Some(src) = raw_source {
+        src.starts_with(b"~")
+    } else if let Some(wid) = word_id {
+        let written = unit.written_text(wid);
+        if !written.is_empty() {
+            written.starts_with(b"~")
+        } else {
+            unit.word(wid).is_some_and(|(w, _)| match w.parts.first() {
+                Some(WordPart::Tilde(_)) => true,
+                Some(WordPart::Literal {
+                    bytes,
+                    quoted: false,
+                }) => bytes.as_bytes().starts_with(b"~"),
+                _ => false,
+            })
+        }
+    } else {
+        false
+    };
+    if !unquoted_tilde {
+        return expanded;
+    }
+    let raw = expanded.as_bytes();
+    let prefix_end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
+    if prefix_end == 1
+        && let Some(home) = ctx
+            .state
+            .interner
+            .lookup(b"HOME")
+            .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '))
+    {
+        let mut out = home.as_bytes().to_vec();
+        out.extend_from_slice(&raw[1..]);
+        return SmallBytes::from(out);
+    }
+    expanded
+}
+
+/// Returns `true` when `sub` is an unquoted subscript (e.g. `$unset`) rather than `""`/`''`.
+pub(crate) fn is_unquoted_subscript(unit: &HirUnit, sub: &Subscript) -> bool {
+    let check_word = |wid: WordId| -> bool {
+        let written = unit.written_text(wid);
+        if !written.is_empty() {
+            return !written.contains(&b'"') && !written.contains(&b'\'');
+        }
+        unit.word(wid).is_some_and(|(w, _)| {
+            w.parts.iter().all(|p| match p {
+                WordPart::DoubleQuoted(_) => false,
+                WordPart::Literal { quoted, .. } => !*quoted,
+                _ => true,
+            })
+        })
+    };
+    match sub {
+        Subscript::Key(w)
+        | Subscript::IndexOrKey { key: w, .. }
+        | Subscript::Slice {
+            raw_key: Some(w), ..
+        } => check_word(*w),
+        Subscript::Index(a) => unit.arith_text(*a).is_some_and(|s| {
+            !s.text.as_bytes().contains(&b'"') && !s.text.as_bytes().contains(&b'\'')
+        }),
+        _ => false,
+    }
 }

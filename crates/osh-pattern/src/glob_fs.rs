@@ -2,18 +2,24 @@
 
 mod qual_mode;
 mod qualifiers;
+mod sort;
+mod walk;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::io;
 
-use osh_core::{NulFreeBytes, SmallBytes};
+use osh_core::SmallBytes;
 use osh_hir::ZshGlobQualifier;
-use osh_sys::{CollateLocale, DirEntryKind, OsWorld, SysError};
+use osh_sys::{CollateLocale, OsWorld, SysError};
 
 use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
 use qualifiers::{
-    EffectiveQualifiers, QualParseError, apply_path_modifiers, apply_slice, sort_and_dedup,
-    strip_inline_qualifiers,
+    EffectiveQualifiers, QualParseError, apply_path_modifiers, strip_inline_qualifiers,
+};
+use sort::{apply_slice, natural_cmp_bytes_delegate, sort_and_dedup, sort_bash_glob};
+use walk::{
+    CandidateOrigin, WalkCtx, split_path_segments, trailing_globstar_slash_mode,
+    try_emit_candidate, walk_segments,
 };
 
 pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
@@ -39,6 +45,14 @@ pub struct GlobFsOpts {
     pub bare_glob_qual: bool,
     /// Append a trailing `/` to directory names resulting from filename generation (`MARK_DIRS`).
     pub mark_dirs: bool,
+    /// Use Bash pathname globbing semantics (`**` prefix dir emission, no cross-`**` dedup,
+    /// stripped `\/` in directory components, and `FNM_PERIOD` dotfile matching).
+    pub bash_mode: bool,
+    /// When `bash_mode` is enabled and `globskipdots` is off, synthesize `.` and `..` entries.
+    pub include_dot_entries: bool,
+    /// Optional Bash `GLOBSORT` specification `(key, reverse)` (`b'N'` = nosort, `b'n'` = name,
+    /// `b'L'` = size, `b'm'`/`b'a'`/`b'c'` = timestamps).
+    pub bash_sort: Option<(u8, bool)>,
 }
 
 impl Default for GlobFsOpts {
@@ -53,33 +67,11 @@ impl Default for GlobFsOpts {
             multibyte: false,
             bare_glob_qual: true,
             mark_dirs: false,
+            bash_mode: false,
+            include_dot_entries: false,
+            bash_sort: None,
         }
     }
-}
-
-enum PathSeg {
-    Dot,
-    DotDot,
-    Literal(Vec<u8>),
-    GlobStar {
-        follow_symlinks: bool,
-    },
-    Pattern {
-        compiled: Pattern,
-        explicit_dot: bool,
-    },
-}
-
-struct WalkCtx {
-    trailing_slash: bool,
-    mark_dirs: bool,
-    qual: EffectiveQualifiers,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum CandidateOrigin {
-    FromReadDir,
-    DirectPath,
 }
 
 /// Expands a pathname glob `pattern` against `world`.
@@ -142,10 +134,23 @@ where
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
-    let segments = split_path_segments(include_pat, opts.globstar, pat_opts, opts.multibyte);
+    let (segments, collapsed_globstar) = split_path_segments(
+        include_pat,
+        opts.globstar,
+        pat_opts,
+        opts.multibyte,
+        opts.bash_mode,
+        qual.dotglob,
+    );
+    let bash_trailing_globstar_slash = opts.bash_mode
+        && !trailing_slash
+        && trailing_globstar_slash_mode(&segments, collapsed_globstar);
     let ctx = WalkCtx {
         trailing_slash,
         mark_dirs: opts.mark_dirs,
+        bash_mode: opts.bash_mode,
+        include_dot_entries: opts.include_dot_entries,
+        bash_trailing_globstar_slash,
         qual,
     };
 
@@ -173,8 +178,10 @@ where
         return finish_empty(ctx.qual.nullglob);
     }
 
-    let mut seen = BTreeSet::new();
-    raw_matches.retain(|m| seen.insert(m.clone()));
+    if !opts.bash_mode {
+        let mut seen = BTreeSet::new();
+        raw_matches.retain(|m| seen.insert(m.clone()));
+    }
 
     if !ctx.qual.eval_cmds.is_empty() {
         let mut current = raw_matches;
@@ -194,6 +201,9 @@ where
     }
 
     let collate = CollateLocale::new(opts.collate_locale.as_ref().map(SmallBytes::as_bytes));
+    if opts.bash_mode {
+        return Ok(sort_bash_glob(world, raw_matches, opts.bash_sort, &collate));
+    }
     finish_glob_matches(world, raw_matches, &ctx.qual, &collate)
 }
 
@@ -245,10 +255,23 @@ where
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
-    let segments = split_path_segments(include_pat, opts.globstar, pat_opts, opts.multibyte);
+    let (segments, collapsed_globstar) = split_path_segments(
+        include_pat,
+        opts.globstar,
+        pat_opts,
+        opts.multibyte,
+        opts.bash_mode,
+        qual.dotglob,
+    );
+    let bash_trailing_globstar_slash = opts.bash_mode
+        && !trailing_slash
+        && trailing_globstar_slash_mode(&segments, collapsed_globstar);
     let ctx = WalkCtx {
         trailing_slash,
         mark_dirs: opts.mark_dirs,
+        bash_mode: opts.bash_mode,
+        include_dot_entries: opts.include_dot_entries,
+        bash_trailing_globstar_slash,
         qual,
     };
 
@@ -276,8 +299,10 @@ where
         return finish_empty(ctx.qual.nullglob);
     }
 
-    let mut seen = BTreeSet::new();
-    raw_matches.retain(|m| seen.insert(m.clone()));
+    if !opts.bash_mode {
+        let mut seen = BTreeSet::new();
+        raw_matches.retain(|m| seen.insert(m.clone()));
+    }
 
     if !ctx.qual.eval_cmds.is_empty() {
         let mut current = raw_matches;
@@ -297,6 +322,9 @@ where
     }
 
     let collate = CollateLocale::new(opts.collate_locale.as_ref().map(SmallBytes::as_bytes));
+    if opts.bash_mode {
+        return Ok(sort_bash_glob(world, raw_matches, opts.bash_sort, &collate));
+    }
     finish_glob_matches(world, raw_matches, &ctx.qual, &collate)
 }
 
@@ -317,9 +345,7 @@ fn finish_glob_matches(
             Some((b'N', _)) => {}
             Some((_, reverse)) => {
                 if qual.numeric_sort {
-                    modified.sort_by(|a, b| {
-                        qualifiers::natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes())
-                    });
+                    modified.sort_by(|a, b| natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes()));
                 } else {
                     modified.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 }
@@ -329,9 +355,7 @@ fn finish_glob_matches(
             }
             None => {
                 if qual.numeric_sort {
-                    modified.sort_by(|a, b| {
-                        qualifiers::natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes())
-                    });
+                    modified.sort_by(|a, b| natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes()));
                 } else {
                     modified.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 }
@@ -407,342 +431,6 @@ fn finish_empty(nullglob: bool) -> Result<Vec<SmallBytes>, SysError> {
             "nomatch",
         ))
     }
-}
-
-fn split_path_segments(
-    core: &[u8],
-    globstar: bool,
-    pat_opts: PatternOpts,
-    multibyte: bool,
-) -> Vec<PathSeg> {
-    let mut segs: Vec<PathSeg> = Vec::new();
-    for raw in core.split(|&b| b == b'/') {
-        if raw.is_empty() {
-            continue;
-        }
-        if raw == b"." {
-            segs.push(PathSeg::Dot);
-            continue;
-        }
-        if raw == b".." {
-            segs.push(PathSeg::DotDot);
-            continue;
-        }
-        if globstar && (raw == b"**" || raw == b"***") {
-            let follow = raw == b"***";
-            if let Some(PathSeg::GlobStar { follow_symlinks }) = segs.last_mut() {
-                *follow_symlinks |= follow;
-            } else {
-                segs.push(PathSeg::GlobStar {
-                    follow_symlinks: follow,
-                });
-            }
-            continue;
-        }
-        let compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
-        if !pat_opts.nocase
-            && let Pattern::Literal(lit) = compiled
-        {
-            segs.push(PathSeg::Literal(lit.as_bytes().to_vec()));
-        } else {
-            segs.push(PathSeg::Pattern {
-                compiled,
-                explicit_dot: matches!(raw, [b'.', ..] | [b'\\', b'.', ..]),
-            });
-        }
-    }
-    segs
-}
-
-fn limit_reached(ctx: &WalkCtx, out: &[SmallBytes]) -> bool {
-    ctx.qual.limit.is_some_and(|lim| out.len() >= lim)
-}
-
-fn walk_segments(
-    world: &dyn OsWorld,
-    prefix: &[u8],
-    segments: &[PathSeg],
-    seg_idx: usize,
-    ctx: &WalkCtx,
-    out: &mut Vec<SmallBytes>,
-) {
-    if limit_reached(ctx, out) {
-        return;
-    }
-    let is_last = seg_idx + 1 == segments.len();
-    match &segments[seg_idx] {
-        PathSeg::Dot => {
-            let next = join_path(prefix, b".");
-            if is_last {
-                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, None, ctx, out);
-            } else {
-                walk_segments(world, &next, segments, seg_idx + 1, ctx, out);
-            }
-        }
-        PathSeg::DotDot => {
-            let next = join_path(prefix, b"..");
-            if is_last {
-                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, None, ctx, out);
-            } else {
-                walk_segments(world, &next, segments, seg_idx + 1, ctx, out);
-            }
-        }
-        PathSeg::Literal(_) => {
-            let mut next = prefix.to_vec();
-            let mut idx = seg_idx;
-            while idx < segments.len()
-                && let PathSeg::Literal(name) = &segments[idx]
-            {
-                next = join_path(&next, name);
-                idx += 1;
-            }
-            if idx == segments.len() {
-                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, None, ctx, out);
-            } else if matches!(segments[idx], PathSeg::Pattern { .. })
-                || is_traversable_dir(world, &next)
-            {
-                walk_segments(world, &next, segments, idx, ctx, out);
-            }
-        }
-        PathSeg::GlobStar { follow_symlinks } => {
-            let mut visited = BTreeSet::new();
-            if is_last {
-                walk_globstar_trailing(world, prefix, *follow_symlinks, ctx, &mut visited, out);
-            } else {
-                walk_globstar_mid(
-                    world,
-                    prefix,
-                    segments,
-                    seg_idx,
-                    *follow_symlinks,
-                    ctx,
-                    &mut visited,
-                    out,
-                );
-            }
-        }
-        PathSeg::Pattern {
-            compiled,
-            explicit_dot,
-        } => {
-            let Ok(entries) = read_dir_at(world, prefix) else {
-                return;
-            };
-            for entry in entries {
-                if limit_reached(ctx, out) {
-                    return;
-                }
-                let name = entry.name.as_bytes();
-                if name.starts_with(b".") && !ctx.qual.dotglob && !explicit_dot {
-                    continue;
-                }
-                if !compiled.is_match(name) {
-                    continue;
-                }
-                let child = join_path(prefix, name);
-                if is_last {
-                    try_emit_candidate(
-                        world,
-                        &child,
-                        CandidateOrigin::FromReadDir,
-                        Some(entry.kind),
-                        ctx,
-                        out,
-                    );
-                } else if entry.kind == DirEntryKind::Dir
-                    || (matches!(entry.kind, DirEntryKind::Symlink | DirEntryKind::Unknown)
-                        && is_traversable_dir(world, &child))
-                {
-                    walk_segments(world, &child, segments, seg_idx + 1, ctx, out);
-                }
-            }
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive globstar state keeps explicit borrows without heap-allocating a wrapper"
-)]
-fn walk_globstar_mid(
-    world: &dyn OsWorld,
-    prefix: &[u8],
-    segments: &[PathSeg],
-    seg_idx: usize,
-    follow_symlinks: bool,
-    ctx: &WalkCtx,
-    visited: &mut BTreeSet<Vec<u8>>,
-    out: &mut Vec<SmallBytes>,
-) {
-    let mut queue = VecDeque::new();
-    queue.push_back(prefix.to_vec());
-    while let Some(dir) = queue.pop_front() {
-        if limit_reached(ctx, out) {
-            return;
-        }
-        walk_segments(world, &dir, segments, seg_idx + 1, ctx, out);
-        if limit_reached(ctx, out) {
-            return;
-        }
-        let Ok(entries) = read_dir_at(world, &dir) else {
-            continue;
-        };
-        for entry in entries {
-            let name = entry.name.as_bytes();
-            if name.starts_with(b".") && !ctx.qual.dotglob {
-                continue;
-            }
-            let child = join_path(&dir, name);
-            let descend = match entry.kind {
-                DirEntryKind::Dir => true,
-                DirEntryKind::Symlink | DirEntryKind::Unknown if follow_symlinks => {
-                    is_traversable_dir(world, &child)
-                }
-                _ => false,
-            };
-            if descend && visited.insert(child.clone()) {
-                queue.push_back(child);
-            }
-        }
-    }
-}
-
-fn walk_globstar_trailing(
-    world: &dyn OsWorld,
-    prefix: &[u8],
-    follow_symlinks: bool,
-    ctx: &WalkCtx,
-    visited: &mut BTreeSet<Vec<u8>>,
-    out: &mut Vec<SmallBytes>,
-) {
-    if ctx.trailing_slash && !prefix.is_empty() {
-        try_emit_candidate(world, prefix, CandidateOrigin::DirectPath, None, ctx, out);
-    }
-    let mut queue = VecDeque::new();
-    queue.push_back(prefix.to_vec());
-    while let Some(dir) = queue.pop_front() {
-        if limit_reached(ctx, out) {
-            return;
-        }
-        let Ok(entries) = read_dir_at(world, &dir) else {
-            continue;
-        };
-        for entry in entries {
-            if limit_reached(ctx, out) {
-                return;
-            }
-            let name = entry.name.as_bytes();
-            if name.starts_with(b".") && !ctx.qual.dotglob {
-                continue;
-            }
-            let child = join_path(&dir, name);
-            try_emit_candidate(
-                world,
-                &child,
-                CandidateOrigin::FromReadDir,
-                Some(entry.kind),
-                ctx,
-                out,
-            );
-            let descend = match entry.kind {
-                DirEntryKind::Dir => true,
-                DirEntryKind::Symlink | DirEntryKind::Unknown if follow_symlinks => {
-                    is_traversable_dir(world, &child)
-                }
-                _ => false,
-            };
-            if descend && visited.insert(child.clone()) {
-                queue.push_back(child);
-            }
-        }
-    }
-}
-
-fn read_dir_at(world: &dyn OsWorld, prefix: &[u8]) -> Result<Vec<osh_sys::DirEntry>, SysError> {
-    let query = if prefix.is_empty() { b"." } else { prefix };
-    let nfb = NulFreeBytes::new(query)
-        .map_err(|_| SysError::from_io(io::Error::from(io::ErrorKind::InvalidInput), "opendir"))?;
-    world.read_dir(&nfb)
-}
-
-fn is_traversable_dir(world: &dyn OsWorld, path: &[u8]) -> bool {
-    let Ok(nfb) = NulFreeBytes::new(path) else {
-        return false;
-    };
-    world.stat(&nfb).is_ok_and(|m| m.is_dir)
-}
-
-fn try_emit_candidate(
-    world: &dyn OsWorld,
-    path: &[u8],
-    origin: CandidateOrigin,
-    entry_kind: Option<DirEntryKind>,
-    ctx: &WalkCtx,
-    out: &mut Vec<SmallBytes>,
-) {
-    let mut append_slash = ctx.trailing_slash;
-    let need_slash_stat = if ctx.trailing_slash {
-        match entry_kind {
-            Some(DirEntryKind::Dir) => false,
-            Some(DirEntryKind::File | DirEntryKind::Other) => return,
-            _ => true,
-        }
-    } else {
-        false
-    };
-    let need_mark_stat = if ctx.mark_dirs && !append_slash && !path.ends_with(b"/") {
-        match entry_kind {
-            Some(DirEntryKind::Dir) => {
-                append_slash = true;
-                false
-            }
-            Some(DirEntryKind::File | DirEntryKind::Symlink | DirEntryKind::Other) => false,
-            _ => true,
-        }
-    } else {
-        false
-    };
-    let need_direct_check = origin == CandidateOrigin::DirectPath && !ctx.trailing_slash;
-    if need_slash_stat || need_mark_stat || ctx.qual.needs_stat() || need_direct_check {
-        let Ok(nfb) = NulFreeBytes::new(path) else {
-            return;
-        };
-        if need_slash_stat && !world.stat(&nfb).is_ok_and(|m| m.is_dir) {
-            return;
-        }
-        if ctx.qual.needs_stat() {
-            if !ctx.qual.matches_path(world, &nfb, entry_kind) {
-                return;
-            }
-        } else if need_direct_check && world.lstat(&nfb).is_err() {
-            return;
-        }
-        if need_mark_stat && world.lstat(&nfb).is_ok_and(|m| m.is_dir) {
-            append_slash = true;
-        }
-    }
-
-    if append_slash && !path.ends_with(b"/") {
-        let mut with_slash = Vec::with_capacity(path.len() + 1);
-        with_slash.extend_from_slice(path);
-        with_slash.push(b'/');
-        out.push(SmallBytes::from(with_slash));
-    } else {
-        out.push(SmallBytes::from_slice(path));
-    }
-}
-
-fn join_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
-    if prefix.is_empty() {
-        return name.to_vec();
-    }
-    let mut out = Vec::with_capacity(prefix.len() + 1 + name.len());
-    out.extend_from_slice(prefix);
-    if !prefix.ends_with(b"/") {
-        out.push(b'/');
-    }
-    out.extend_from_slice(name);
-    out
 }
 
 #[cfg(test)]

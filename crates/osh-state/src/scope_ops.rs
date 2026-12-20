@@ -447,54 +447,27 @@ impl ScopeStack {
     /// to match POSIX `execve` C-string semantics.
     #[must_use]
     pub fn export_env_pairs(&self, interner: &Interner) -> Vec<NulFreeBytes> {
-        let mut envp =
-            if self.frames.len() == GLOBAL_FRAME_IDX + 1 && self.frames[0].slots.is_empty() {
-                let global_slots = &self.frames[GLOBAL_FRAME_IDX].slots;
-                let mut out = Vec::with_capacity(global_slots.len());
-                for cell in global_slots {
-                    if let ScopeCell::Slot(slot) = cell
-                        && slot.flags.contains(VarFlags::EXPORT)
-                        && let Some(entry) = format_exported_slot(slot, interner)
-                    {
-                        out.push(entry);
-                    }
+        let has_global_exported_nr = self.frames[GLOBAL_FRAME_IDX].slots.iter().any(
+            |c| matches!(c, ScopeCell::Nameref { flags, .. } if flags.contains(VarFlags::EXPORT)),
+        );
+        let mut envp = if self.frames.len() == GLOBAL_FRAME_IDX + 1
+            && self.frames[0].slots.is_empty()
+            && !has_global_exported_nr
+        {
+            let global_slots = &self.frames[GLOBAL_FRAME_IDX].slots;
+            let mut out = Vec::with_capacity(global_slots.len());
+            for cell in global_slots {
+                if let ScopeCell::Slot(slot) = cell
+                    && slot.flags.contains(VarFlags::EXPORT)
+                    && let Some(entry) = format_exported_slot(slot, interner)
+                {
+                    out.push(entry);
                 }
-                out
-            } else {
-                let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-                for frame in &self.frames {
-                    if let Some(ref index) = frame.index {
-                        for (&sym, &slot_idx) in index {
-                            match &frame.slots[slot_idx as usize] {
-                                ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
-                                    visible.insert(sym, Some(slot));
-                                }
-                                ScopeCell::Slot(_) | ScopeCell::UnsetShadow => {
-                                    visible.insert(sym, None);
-                                }
-                                ScopeCell::Nameref { .. } => {}
-                            }
-                        }
-                    } else {
-                        for cell in &frame.slots {
-                            if let ScopeCell::Slot(slot) = cell {
-                                if slot.flags.contains(VarFlags::EXPORT) {
-                                    visible.insert(slot.name, Some(slot));
-                                } else {
-                                    visible.insert(slot.name, None);
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut out = Vec::with_capacity(visible.len());
-                for slot in visible.into_values().flatten() {
-                    if let Some(entry) = format_exported_slot(slot, interner) {
-                        out.push(entry);
-                    }
-                }
-                out
-            };
+            }
+            out
+        } else {
+            self.export_env_pairs_slow(interner)
+        };
         envp.sort_unstable();
         envp
     }
@@ -556,7 +529,7 @@ impl ScopeStack {
 
     /// Resolves the innermost visible frame and slot index for `name`, enforcing
     /// `VarFlags::PRIVATE` frame-depth visibility and `ScopeLookupMode::Lexical` barriers.
-    pub(crate) fn find_cell_in_visible_frames(
+    pub fn find_cell_in_visible_frames(
         &self,
         name: Symbol,
         mode: ScopeLookupMode,

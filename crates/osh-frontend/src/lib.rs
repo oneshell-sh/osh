@@ -30,8 +30,8 @@ pub mod token;
 pub mod word;
 
 pub use context::{
-    AliasLookup, Diagnostic, DiagnosticKind, DialectFrontend, EmptyAliases, HereDocQueue,
-    PendingHereDoc, SyntaxView,
+    AliasLookup, Diagnostic, DiagnosticDetail, DiagnosticKind, DialectFrontend, EmptyAliases,
+    HereDocQueue, PendingHereDoc, SyntaxView,
 };
 pub use cursor::{OpenHereDoc, SourceCursor, SourceText};
 pub use input::{Mark, ShellInput};

@@ -1,7 +1,9 @@
 //! Variable listings of the Bash dialect: `declare -p`, `export`, `readonly`, `local` and `set`.
 
+use std::collections::BTreeMap;
+
 use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
-use osh_state::{Message, ScopeCell, ScopeFrame, ShellState, VarFlags};
+use osh_state::{Message, ScopeCell, ScopeFrame, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 use rustc_hash::FxHashMap;
@@ -21,10 +23,11 @@ pub(super) struct Selection {
     assoc_only: bool,
     namerefs: bool,
     locals_only: bool,
+    posix_cmd: Option<&'static str>,
 }
 
 impl Selection {
-    pub(super) fn from_options(cmd_name: &str, opts: &TypesetOpts) -> Self {
+    pub(super) fn from_options(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> Self {
         let mut attributes = opts.add_flags
             & (VarFlags::EXPORT
                 | VarFlags::READONLY
@@ -37,6 +40,15 @@ impl Selection {
             "readonly" => attributes |= VarFlags::READONLY,
             _ => {}
         }
+        let posix_cmd = if state.extra_option("posix", false) {
+            match cmd_name {
+                "readonly" => Some("readonly"),
+                "export" => Some("export"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         if cmd_name == "local" {
             // `local` lists every local variable, whatever its options are.
             return Self {
@@ -45,6 +57,7 @@ impl Selection {
                 assoc_only: false,
                 namerefs: false,
                 locals_only: true,
+                posix_cmd,
             };
         }
         Self {
@@ -53,6 +66,7 @@ impl Selection {
             assoc_only: opts.assoc,
             namerefs: opts.nameref,
             locals_only: false,
+            posix_cmd,
         }
     }
 
@@ -93,11 +107,109 @@ pub(super) fn list_declarations<W: OsWorld>(
     } else {
         &frames[..]
     };
-    let mut out = Vec::new();
-    for (name, cell) in sorted_cells(state, frames) {
-        if selection.includes(cell) {
-            format_declaration(state, name, cell, &mut out);
+    let mut owned_dynamic: Vec<(&'static [u8], VarSlot)> = Vec::new();
+    let visible = sorted_cells(state, frames);
+    if !selection.locals_only && selection.attributes.is_empty() {
+        let has_name = |target: &[u8]| visible.binary_search_by_key(&target, |(n, _)| *n).is_ok();
+        if selection.indexed_only {
+            let calls = state.bash_calls();
+            let (argv, argc) = if state.get_bash_shopt("extdebug") == Some(true) {
+                state.scopes.bash_arg_stack()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let to_sparse = |elems: Vec<SmallBytes>| {
+                let map: BTreeMap<usize, SmallBytes> = elems.into_iter().enumerate().collect();
+                Some(Value::SparseArray(Box::new(map)))
+            };
+            let lines: Vec<SmallBytes> = calls
+                .lines
+                .iter()
+                .map(|l| SmallBytes::from(l.to_string()))
+                .collect();
+            let specs: [(&'static [u8], Option<Value>); 6] = [
+                (b"BASH_ARGC", to_sparse(argc)),
+                (b"BASH_ARGV", to_sparse(argv)),
+                (b"BASH_LINENO", to_sparse(lines)),
+                (b"BASH_SOURCE", to_sparse(calls.files)),
+                (b"DIRSTACK", to_sparse(state.dir_stack.clone())),
+                (
+                    b"FUNCNAME",
+                    state.in_function().then(|| {
+                        let map: BTreeMap<usize, SmallBytes> =
+                            calls.names.into_iter().enumerate().collect();
+                        Value::SparseArray(Box::new(map))
+                    }),
+                ),
+            ];
+            for (name, val) in specs {
+                if !has_name(name) {
+                    let sym = state.interner.lookup(name).unwrap_or(Symbol(0));
+                    owned_dynamic.push((name, VarSlot::new(sym, val, VarFlags::ARRAY)));
+                }
+            }
         }
+        if selection.assoc_only {
+            if !has_name(b"BASH_ALIASES") {
+                let mut map = FxHashMap::default();
+                for (&sym, val) in &state.aliases.normal {
+                    if let Some(k) = state.interner.try_resolve(sym) {
+                        map.insert(SmallBytes::from_slice(k), val.clone());
+                    }
+                }
+                let sym = state.interner.lookup(b"BASH_ALIASES").unwrap_or(Symbol(0));
+                owned_dynamic.push((
+                    b"BASH_ALIASES",
+                    VarSlot::new(sym, Some(Value::AssocArray(Box::new(map))), VarFlags::ASSOC),
+                ));
+            }
+            if !has_name(b"BASH_CMDS") {
+                let mut map = FxHashMap::default();
+                for (&sym, path) in &state.path_cache {
+                    if let Some(k) = state.interner.try_resolve(sym) {
+                        map.insert(
+                            SmallBytes::from_slice(k),
+                            SmallBytes::from_slice(path.as_bytes()),
+                        );
+                    }
+                }
+                let sym = state.interner.lookup(b"BASH_CMDS").unwrap_or(Symbol(0));
+                owned_dynamic.push((
+                    b"BASH_CMDS",
+                    VarSlot::new(sym, Some(Value::AssocArray(Box::new(map))), VarFlags::ASSOC),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut dyn_idx = 0usize;
+    owned_dynamic.sort_unstable_by_key(|(n, _)| *n);
+    for (name, cell) in visible {
+        while dyn_idx < owned_dynamic.len() && owned_dynamic[dyn_idx].0 < name {
+            let (dname, ref dslot) = owned_dynamic[dyn_idx];
+            format_bash_declare_p_slot(
+                state.bash_quoter(),
+                dname,
+                dslot,
+                selection.posix_cmd,
+                &mut out,
+            );
+            dyn_idx += 1;
+        }
+        if selection.includes(cell) {
+            format_declaration(state, name, cell, selection.posix_cmd, &mut out);
+        }
+    }
+    while dyn_idx < owned_dynamic.len() {
+        let (dname, ref dslot) = owned_dynamic[dyn_idx];
+        format_bash_declare_p_slot(
+            state.bash_quoter(),
+            dname,
+            dslot,
+            selection.posix_cmd,
+            &mut out,
+        );
+        dyn_idx += 1;
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
@@ -115,11 +227,13 @@ pub(crate) fn list_assignments<W: OsWorld>(
                 format_bash_assignment(state.bash_quoter(), name, slot.value.as_ref(), &mut out)
             }
             ScopeCell::Nameref { target, .. } => {
-                let target = state.interner.try_resolve(*target).unwrap_or_default();
-                out.extend_from_slice(name);
-                out.push(b'=');
-                out.extend_from_slice(target);
-                out.push(b'\n');
+                if !state.scopes.is_empty_nameref_target(*target) {
+                    let target = state.interner.try_resolve(*target).unwrap_or_default();
+                    out.extend_from_slice(name);
+                    out.push(b'=');
+                    out.extend_from_slice(target);
+                    out.push(b'\n');
+                }
             }
             ScopeCell::UnsetShadow => {}
         }
@@ -145,7 +259,7 @@ pub(super) fn print_declarations<W: OsWorld>(
         match cell {
             Some(cell) if !matches!(cell, ScopeCell::UnsetShadow) => {
                 let mut out = Vec::new();
-                format_declaration(state, name.as_bytes(), cell, &mut out);
+                format_declaration(state, name.as_bytes(), cell, None, &mut out);
                 write_all_fd(world, Fd::STDOUT, &out)?;
             }
             _ => {
@@ -159,9 +273,17 @@ pub(super) fn print_declarations<W: OsWorld>(
     Ok(status)
 }
 
-fn format_declaration(state: &ShellState, name: &[u8], cell: &ScopeCell, out: &mut Vec<u8>) {
+fn format_declaration(
+    state: &ShellState,
+    name: &[u8],
+    cell: &ScopeCell,
+    posix_cmd: Option<&str>,
+    out: &mut Vec<u8>,
+) {
     match cell {
-        ScopeCell::Slot(slot) => format_bash_declare_p_slot(state.bash_quoter(), name, slot, out),
+        ScopeCell::Slot(slot) => {
+            format_bash_declare_p_slot(state.bash_quoter(), name, slot, posix_cmd, out)
+        }
         ScopeCell::Nameref {
             target,
             subscript,

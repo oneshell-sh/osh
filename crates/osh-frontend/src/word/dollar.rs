@@ -47,11 +47,16 @@ pub fn parse_dollar_part<S: WordSyntax>(
             let body = &raw[start + 1..end];
             let part = if !S::ZSH
                 && ctx.has_extensions()
-                && matches!(body.first(), Some(b' ' | b'\t' | b'\n' | b'\r'))
+                && matches!(body.first(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'|'))
             {
+                let (code, mode) = if let Some(rest) = body.strip_prefix(b"|") {
+                    (rest, CmdSubstMode::FunsubReply)
+                } else {
+                    (body, CmdSubstMode::NoFork)
+                };
                 WordPart::CmdSubst {
-                    body: ctx.parse_code(body, span)?,
-                    mode: CmdSubstMode::NoFork,
+                    body: ctx.parse_code(code, span)?,
+                    mode,
                 }
             } else {
                 WordPart::Param(Box::new(S::parse_braced_param(body, in_double, span, ctx)?))

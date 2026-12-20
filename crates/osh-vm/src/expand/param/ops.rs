@@ -62,6 +62,31 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     word: WordId,
     param: &ParamExpand,
 ) -> Result<ParamVal, VmError> {
+    if place.sym.is_none() && ctx.state.policy.dialect != DialectId::Zsh {
+        let label = match &param.target {
+            osh_hir::ParamTarget::Positional(n) => format!("${n}"),
+            osh_hir::ParamTarget::Special(sp) => format!(
+                "${}",
+                match sp {
+                    osh_hir::SpecialParam::AllAt => "@",
+                    osh_hir::SpecialParam::AllStar => "*",
+                    osh_hir::SpecialParam::ArgCount => "#",
+                    osh_hir::SpecialParam::Status => "?",
+                    osh_hir::SpecialParam::Pid => "$",
+                    osh_hir::SpecialParam::LastBgPid => "!",
+                    osh_hir::SpecialParam::Flags => "-",
+                    osh_hir::SpecialParam::Arg0 => "0",
+                    osh_hir::SpecialParam::LastArg => "_",
+                }
+            ),
+            _ => String::new(),
+        };
+        if !label.is_empty() {
+            return Err(VmError::Runtime(format!(
+                "{label}: cannot assign in this way"
+            )));
+        }
+    }
     if colon_null.is_some_and(|null| !is_missing(&val, null)) {
         return Ok(val);
     }
@@ -78,12 +103,54 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Ok(ParamVal::Array(elems));
     }
-    let fallback = expand_word_scalar(ctx, unit, word)?;
+    let fallback = crate::expand::bash_ops::expand_bash_word_scalar(ctx, unit, word)?;
     if let Some(sym) = place.sym {
-        if let Some(sub) = &param.subscript
-            && assign_element(ctx, place.unit, sym, sub, fallback.clone())?
-        {
-            return Ok(ParamVal::Scalar(fallback));
+        let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+        if let Some(sub) = &param.subscript {
+            let eff_val = if is_bash {
+                let flags = crate::store_attr::StoreAttr::flags_of(ctx.state, sym);
+                let attr = crate::store_attr::StoreAttr::of_elements(flags, DialectId::Bash);
+                attr.element(fallback, |raw| {
+                    crate::arith::coerce_scalar_to_arith(ctx, raw, 0)
+                })?
+            } else {
+                fallback
+            };
+            let is_assoc_wildcard = is_bash
+                && matches!(sub, Subscript::At | Subscript::Star)
+                && ctx
+                    .state
+                    .scopes
+                    .try_get(sym, ctx.state.policy.scope_mode)?
+                    .is_some_and(|s| {
+                        matches!(s.value, Some(Value::AssocArray(_)))
+                            || s.flags.contains(osh_state::VarFlags::ASSOC)
+                    });
+            if is_assoc_wildcard {
+                let key = osh_core::SmallBytes::from("@");
+                let mut map = match ctx
+                    .state
+                    .scopes
+                    .try_get(sym, ctx.state.policy.scope_mode)?
+                    .and_then(|s| s.value.as_ref())
+                {
+                    Some(Value::AssocArray(old)) => (**old).clone(),
+                    _ => rustc_hash::FxHashMap::default(),
+                };
+                map.insert(key, eff_val.clone());
+                ctx.state.scopes.set_var(
+                    sym,
+                    Value::AssocArray(Box::new(map)),
+                    AssignScope::Default,
+                    &ctx.state.policy,
+                )?;
+                return Ok(ParamVal::Scalar(eff_val));
+            }
+            if assign_element(ctx, place.unit, sym, sub, eff_val.clone())? {
+                return Ok(ParamVal::Scalar(eff_val));
+            }
+            store_text(sym, eff_val.clone(), ctx.state, ctx.world, ctx.host)?;
+            return Ok(resolve_named(ctx, sym)?.val);
         }
         store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
         if ctx.state.policy.dialect != DialectId::Zsh {
@@ -396,7 +463,15 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.policy.dialect != DialectId::Bash {
         return Ok(is_unset);
     }
-    let selects_all = matches!(param.subscript, Some(Subscript::At | Subscript::Star));
+    let is_at_nameref = matches!(param.target, osh_hir::ParamTarget::Named(named) if ctx
+        .state
+        .scopes
+        .resolve_nameref_subscript(named, ctx.state.policy.scope_mode)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, sub)| matches!(sub.as_bytes(), b"@" | b"*")));
+    let selects_all =
+        matches!(param.subscript, Some(Subscript::At | Subscript::Star)) || is_at_nameref;
     if param.op != ParamOp::Length {
         return Ok(is_unset && !selects_all);
     }

@@ -18,7 +18,7 @@ use osh_hir::{
     WordId, WordPart,
 };
 
-use crate::context::{Diagnostic, SyntaxView};
+use crate::context::{Diagnostic, DiagnosticDetail, DiagnosticKind, HereDocQueue, SyntaxView};
 use crate::cursor::SourceText;
 use crate::scan::{Scanner, is_plain};
 use crate::token::{Token, TokenKind};
@@ -27,8 +27,8 @@ pub use ansi_c::unquote_heredoc_delimiter;
 use builder::WordBuilder;
 pub use dollar::{parse_backtick_part, parse_dollar_part, special_param};
 pub use param::{
-    alloc_pattern_subword, alloc_subword, bad_subst_param, is_param_start, parse_param_name,
-    parse_param_op,
+    alloc_pattern_subword, alloc_subword, bad_subst_param, is_param_start,
+    parse_dquoted_param_subword, parse_param_name, parse_param_op,
 };
 
 /// The source context and the unit that receives what a word contains.
@@ -40,6 +40,7 @@ pub struct WordCtx<'view, 'b, S> {
     pub view: SyntaxView<'view>,
     pub interner: &'b mut Interner,
     pub unit: &'b mut HirUnit,
+    heredocs: Option<&'b mut HereDocQueue>,
     syntax: PhantomData<S>,
 }
 
@@ -58,7 +59,22 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
             view: *view,
             interner,
             unit,
+            heredocs: None,
             syntax: PhantomData,
+        }
+    }
+
+    /// Creates a context that forwards undrained nested here-documents to `heredocs`.
+    pub const fn with_heredocs(
+        source: SourceText<'b>,
+        view: &SyntaxView<'view>,
+        interner: &'b mut Interner,
+        unit: &'b mut HirUnit,
+        heredocs: &'b mut HereDocQueue,
+    ) -> Self {
+        Self {
+            heredocs: Some(heredocs),
+            ..Self::new(source, view, interner, unit)
         }
     }
 
@@ -92,7 +108,27 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
     /// Parses the code in the parentheses of a substitution, which Bash prints in its own style.
     fn parse_paren_code(&mut self, code: &[u8], span: Span) -> Result<StmtId, Diagnostic> {
         let code = self.locate_code(code, span);
-        let body = S::parse_code(code, &self.view, self.interner, self.unit)?;
+        let body = S::parse_code_with_heredocs(
+            code,
+            &self.view,
+            self.interner,
+            self.unit,
+            self.heredocs.as_deref_mut(),
+        )
+        .map_err(|mut diag| {
+            if !S::ZSH {
+                if let Some(code_span) = code.span_in_source()
+                    && diag.span.start >= code_span.end
+                    && !matches!(diag.kind, DiagnosticKind::Unclosed(_))
+                {
+                    diag.span = Span::new(code_span.source, code_span.end, code_span.end + 1);
+                    diag.kind = DiagnosticKind::Invalid;
+                } else if matches!(diag.detail, DiagnosticDetail::None) {
+                    diag.detail = DiagnosticDetail::WhileLookingFor(b')');
+                }
+            }
+            diag
+        })?;
         self.reword(Reworded::Code(body), code);
         Ok(body)
     }
@@ -152,6 +188,17 @@ pub trait WordSyntax: Sized {
         interner: &mut Interner,
         unit: &mut HirUnit,
     ) -> Result<StmtId, Diagnostic>;
+
+    /// Parses nested shell code, optionally forwarding undrained here-documents to an outer queue.
+    fn parse_code_with_heredocs(
+        source: SourceText<'_>,
+        view: &SyntaxView<'_>,
+        interner: &mut Interner,
+        unit: &mut HirUnit,
+        _heredocs: Option<&mut HereDocQueue>,
+    ) -> Result<StmtId, Diagnostic> {
+        Self::parse_code(source, view, interner, unit)
+    }
 
     /// Parses the expression of `$((...))` or `$[...]`. A syntax error appears when it is evaluated.
     ///
@@ -485,89 +532,6 @@ fn parse_word<S: WordSyntax>(
     Ok(out.into_word())
 }
 
-/// Parses a word in a `${...}` that is in double quotes, such as that of `"${x:-word}"`.
-///
-/// In a pattern, quotes make glob operators ordinary characters. Elsewhere a `'` is an ordinary
-/// character.
-///
-/// # Errors
-///
-/// Returns a [`Diagnostic`] if a quote or an expansion in the word is malformed.
-pub fn parse_dquoted_param_subword<S: WordSyntax>(
-    raw: &[u8],
-    is_pattern: bool,
-    span: Span,
-    ctx: &mut WordCtx<'_, '_, S>,
-) -> Result<WordExpr, Diagnostic> {
-    parse_dquoted_subword(raw, is_pattern, false, span, ctx)
-}
-
-fn parse_dquoted_subword<S: WordSyntax>(
-    raw: &[u8],
-    is_pattern: bool,
-    is_replacement: bool,
-    span: Span,
-    ctx: &mut WordCtx<'_, '_, S>,
-) -> Result<WordExpr, Diagnostic> {
-    // An unquoted `&` in a replacement stands for the match.
-    let mut out = WordBuilder::new(!is_pattern && !is_replacement);
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let next = raw.get(pos + 1).copied();
-        match raw[pos] {
-            b'"' => {
-                let (parts, end) = if !S::ZSH && !is_pattern && !is_replacement {
-                    parse_dquoted_param_inner_quoted(raw, pos, span, ctx)?
-                } else {
-                    parse_double_quoted(raw, pos, span, ctx)?
-                };
-                out.push(WordPart::DoubleQuoted(parts));
-                pos = end;
-            }
-            b'\''
-                if (is_pattern || is_replacement)
-                    && crate::scan::skip_single_quoted(raw, pos).is_some() =>
-            {
-                let (bytes, end) = parse_single_quoted(raw, pos, ctx.view.options.rc_quotes, span)?;
-                out.push_quoted(bytes);
-                pos = end;
-            }
-            b'\\'
-                if (is_pattern || is_replacement)
-                    && let Some(escaped) = next =>
-            {
-                out.push_quoted(SmallBytes::from_slice(&[escaped]));
-                pos += 2;
-            }
-            b'\\'
-                if !is_pattern
-                    && !is_replacement
-                    && let Some(escaped @ (b'"' | b'\\' | b'$' | b'`' | b'}')) = next =>
-            {
-                out.byte(escaped);
-                pos += 2;
-            }
-            b'$' => {
-                let in_double =
-                    !((is_pattern || (!S::ZSH && !ctx.in_heredoc)) && next == Some(b'\''));
-                let (part, end) = parse_dollar_part(raw, pos, in_double, span, ctx)?;
-                out.push(part);
-                pos = end;
-            }
-            b'`' => {
-                let (part, end) = parse_backtick_part(raw, pos, true, span, ctx)?;
-                out.push(part);
-                pos = end;
-            }
-            other => {
-                out.byte(other);
-                pos += 1;
-            }
-        }
-    }
-    Ok(out.into_word())
-}
-
 /// Parses text that has expansions but no quotes, such as the body of a here-document.
 ///
 /// # Errors
@@ -586,7 +550,7 @@ pub fn parse_heredoc_word<S: WordSyntax>(
     Ok(out.into_word())
 }
 
-fn parse_double_quoted<S: WordSyntax>(
+pub(super) fn parse_double_quoted<S: WordSyntax>(
     raw: &[u8],
     open: usize,
     span: Span,
@@ -595,52 +559,6 @@ fn parse_double_quoted<S: WordSyntax>(
     let mut out = WordBuilder::new(true);
     let end = parse_quoted_text(raw, open + 1, Some(b'"'), &mut out, span, ctx)?;
     Ok((out.into_parts().into_vec(), end))
-}
-
-/// Parses `"..."` inside double-quoted Bash/POSIX parameter expansion (`"${v:+"\p"}"`).
-fn parse_dquoted_param_inner_quoted<S: WordSyntax>(
-    raw: &[u8],
-    open: usize,
-    span: Span,
-    ctx: &mut WordCtx<'_, '_, S>,
-) -> Result<(Vec<WordPart>, usize), Diagnostic> {
-    let mut out = WordBuilder::new(true);
-    let mut pos = open + 1;
-    while pos < raw.len() {
-        match raw[pos] {
-            b'\\' => match raw.get(pos + 1) {
-                Some(b'\n') => pos += 2,
-                Some(&b) => {
-                    out.byte(b);
-                    pos += 2;
-                }
-                None => {
-                    out.byte(b'\\');
-                    pos += 1;
-                }
-            },
-            b'$' => {
-                let (part, end) = parse_dollar_part(raw, pos, true, span, ctx)?;
-                out.push(part);
-                pos = end;
-            }
-            b'`' => {
-                let (part, end) = parse_backtick_part(raw, pos, true, span, ctx)?;
-                out.push(part);
-                pos = end;
-            }
-            b'"' => return Ok((out.into_parts().into_vec(), pos + 1)),
-            b => {
-                out.byte(b);
-                pos += 1;
-            }
-        }
-    }
-    Err(Diagnostic::unclosed(
-        span,
-        b'"',
-        "unterminated double-quoted string",
-    ))
 }
 
 /// Parses text in which only `$`, `` ` `` and `\` are special, up to `close` or the end.
@@ -665,11 +583,22 @@ fn parse_quoted_text<S: WordSyntax>(
                     pos += 1;
                 }
             },
-            b'$' => {
-                let (part, end) = parse_dollar_part(raw, pos, true, span, ctx)?;
-                out.push(part);
-                pos = end;
-            }
+            b'$' => match parse_dollar_part(raw, pos, true, span, ctx) {
+                Ok((part, end)) => {
+                    out.push(part);
+                    pos = end;
+                }
+                Err(diag)
+                    if !S::ZSH
+                        && ctx.in_heredoc
+                        && matches!(diag.kind, DiagnosticKind::Unclosed(_)) =>
+                {
+                    let bad = bad_subst_param(SmallBytes::from(diag.message), ctx.interner);
+                    out.push(WordPart::Param(Box::new(bad)));
+                    pos = raw.len();
+                }
+                Err(diag) => return Err(diag),
+            },
             b'`' => {
                 let (part, end) = parse_backtick_part(raw, pos, close.is_some(), span, ctx)?;
                 out.push(part);
@@ -692,7 +621,7 @@ fn parse_quoted_text<S: WordSyntax>(
     Ok(pos)
 }
 
-fn parse_single_quoted(
+pub(super) fn parse_single_quoted(
     raw: &[u8],
     open: usize,
     rc_quotes: bool,

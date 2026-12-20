@@ -9,7 +9,8 @@
 //!   they are never substituted or deleted.
 
 use crate::compiled::{CaseMode, GlobNode};
-use crate::matcher::engine::{is_utf8_boundary, match_node_span, utf8_char_len};
+use crate::matcher::engine::match_node_span;
+use crate::matcher::linear::{MatchFlags, is_utf8_boundary, utf8_char_len};
 
 const INF: u8 = u8::MAX;
 
@@ -210,9 +211,15 @@ fn approx_costs(
             costs
         }
         GlobNode::NumericRange { .. } | GlobNode::Negate(_) => {
+            let flags = MatchFlags {
+                nocase,
+                multibyte,
+                period: false,
+                pathname: false,
+            };
             for (off, slot) in costs.iter_mut().enumerate() {
                 if (!multibyte || is_utf8_boundary(slice, off))
-                    && match_node_span(node, full_text, start, start + off, nocase, multibyte)
+                    && match_node_span(node, full_text, start, start + off, flags)
                 {
                     *slot = 0;
                 }
@@ -231,12 +238,18 @@ fn approx_costs(
             costs
         }
         GlobNode::Exclude { include, excludes } => {
+            let flags = MatchFlags {
+                nocase,
+                multibyte,
+                period: false,
+                pathname: false,
+            };
             let mut inc = approx_costs(include, full_text, start, end, budget, nocase, multibyte);
             for (off, c) in inc.iter_mut().enumerate() {
                 if *c <= budget
-                    && excludes.iter().any(|ex| {
-                        match_node_span(ex, full_text, start, start + off, nocase, multibyte)
-                    })
+                    && excludes
+                        .iter()
+                        .any(|ex| match_node_span(ex, full_text, start, start + off, flags))
                 {
                     *c = INF;
                 }

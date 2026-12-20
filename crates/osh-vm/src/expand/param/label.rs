@@ -26,7 +26,13 @@ pub(in crate::expand) fn param_label(
             };
             format!("!{}", param_label(state, unit, sym, inner)?)
         }
-        ParamTarget::Positional(n) => n.to_string(),
+        ParamTarget::Positional(n) => {
+            if state.policy.dialect != DialectId::Zsh {
+                format!("${n}")
+            } else {
+                n.to_string()
+            }
+        }
         ParamTarget::Special(SpecialParam::AllAt) if param.subscript.is_none() => "@".to_owned(),
         ParamTarget::Special(SpecialParam::AllStar) if param.subscript.is_none() => "*".to_owned(),
         ParamTarget::Special(SpecialParam::ArgCount) if param.subscript.is_none() => "#".to_owned(),
@@ -40,7 +46,13 @@ pub(in crate::expand) fn param_label(
         ParamTarget::Special(SpecialParam::LastArg) if param.subscript.is_none() => "_".to_owned(),
         target => {
             let sym = match target {
-                ParamTarget::Named(named) => sym.or(Some(*named)),
+                ParamTarget::Named(named) => {
+                    if state.policy.dialect != DialectId::Zsh {
+                        Some(*named)
+                    } else {
+                        sym.or(Some(*named))
+                    }
+                }
                 _ => sym,
             };
             String::from_utf8_lossy(state.interner.try_resolve(sym?)?).into_owned()

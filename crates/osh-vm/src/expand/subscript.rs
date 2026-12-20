@@ -14,7 +14,8 @@ use crate::error::VmError;
 use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
 pub(crate) use crate::expand::subscript::range::{apply_array_filter, param_val_len};
 pub(crate) use crate::expand::subscript::scalar::{
-    index_param_val, normalize_ksh_zero_idx, resolve_pos, slice_param_val,
+    index_param_val, is_unquoted_subscript, maybe_expand_bash_tilde_key, normalize_ksh_zero_idx,
+    resolve_pos, slice_param_val,
 };
 use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{append_fragment_scalar, expand_part, expand_word_pattern, expand_word_scalar};
@@ -127,11 +128,18 @@ pub(crate) fn expand_assoc_key_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
     let (flags, key) = expand_subscript_key_word(ctx, unit, word_id)?;
-    if flags.as_ref().is_none_or(|f| f.mode.is_none()) {
-        Ok(key)
+    let expanded = if flags.as_ref().is_none_or(|f| f.mode.is_none()) {
+        key
     } else {
-        expand_word_scalar(ctx, unit, word_id)
-    }
+        expand_word_scalar(ctx, unit, word_id)?
+    };
+    Ok(maybe_expand_bash_tilde_key(
+        ctx,
+        unit,
+        Some(word_id),
+        None,
+        expanded,
+    ))
 }
 
 /// Attempts to interpret a `Subscript::Key(word_id)` as a Zsh subscript flag expression

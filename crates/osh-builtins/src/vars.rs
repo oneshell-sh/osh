@@ -9,7 +9,9 @@ mod emulate;
 pub(crate) mod format;
 mod func_format;
 mod funcs;
+mod nameref;
 mod opts;
+mod pattern;
 mod subscript;
 mod tied;
 mod unset;
@@ -19,7 +21,7 @@ pub(crate) use opts::{
     builtin_set, builtin_setopt, builtin_shift, builtin_unfunction, builtin_unset, builtin_unsetopt,
 };
 
-use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args, apply_typeset_pattern_decl};
+use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args};
 use bash_list::{Selection, list_assignments, list_declarations, print_declarations};
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
@@ -28,6 +30,7 @@ use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_state::{CaseMap, ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
+use pattern::apply_typeset_pattern_decl;
 use tied::{ensure_special_tied_initialized, handle_tied_typeset};
 
 use crate::flags::FlagParser;
@@ -241,7 +244,10 @@ fn run_typeset<W: OsWorld>(
                     opts.remove_flags |= VarFlags::EXPORT;
                 }
             }
-            b'n' => opts.nameref = adding,
+            b'n' => {
+                opts.nameref = adding;
+                opts.remove_nameref = !adding;
+            }
             b'p' => {
                 opts.print_mode = adding;
                 if adding && let Some(n) = fp.take_opt_num(1, 1) {
@@ -385,7 +391,7 @@ fn run_typeset<W: OsWorld>(
     }
     if state.policy.dialect == DialectId::Bash {
         if rest.is_empty() {
-            let selection = Selection::from_options(cmd_name, &opts);
+            let selection = Selection::from_options(cmd_name, &opts, state);
             return if selection.is_everything() && !opts.print_mode {
                 list_assignments(state, world)
             } else {
@@ -479,8 +485,10 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         Some(g) => g,
         None => {
             !opts.force_local
-                && ((opts.add_flags.contains(VarFlags::EXPORT)
-                    && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
+                && ((state.policy.dialect == DialectId::Bash
+                    && matches!(cmd_name, "export" | "readonly"))
+                    || (opts.add_flags.contains(VarFlags::EXPORT)
+                        && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
                     || (cmd_name == "readonly"
                         && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)))
         }

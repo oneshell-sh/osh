@@ -425,8 +425,17 @@ pub(crate) fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {index}")))?
         .0
         .clone();
+    if let Some(key) = crate::arith::bash_dynamic::resolve_placeholder_key(ctx, &expr) {
+        return Ok(key);
+    }
     if let Some(source) = unit.arith_text(index) {
-        return Ok(source.text.clone());
+        return Ok(crate::expand::subscript::maybe_expand_bash_tilde_key(
+            ctx,
+            unit,
+            None,
+            Some(source.text.as_bytes()),
+            source.text.clone(),
+        ));
     }
     match expr {
         ArithExpr::Var(sym) => Ok(ctx

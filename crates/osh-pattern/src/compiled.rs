@@ -1,7 +1,9 @@
 //! Compiled pattern representation with zero-allocation fast paths and Zsh/Ksh glob compiler.
 
 mod anchors;
+mod bracket;
 pub(crate) mod char_class;
+mod collsyms;
 mod normalize;
 mod parser;
 
@@ -108,11 +110,13 @@ pub mod pattern_disable {
     }
 }
 
-/// Extended compilation flags for the `disable -p` operator suppression.
+/// Extended compilation flags for `disable -p` and POSIX pathname bracket rules.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
 pub struct PatternCompileFlags {
     /// Bitmask of pattern operators disabled via `disable -p` (see [`pattern_disable`]).
     pub disabled_mask: u16,
+    /// Enable `FNM_PATHNAME` rules during bracket parsing (a `/` invalidates `[...]`).
+    pub pathname: bool,
 }
 
 /// Runtime shell environment variables referenced by Zsh named character classes
@@ -345,6 +349,8 @@ pub struct GlobProgram {
     pub(crate) anchors: Box<PatternAnchors>,
     pub(crate) nocase: bool,
     pub(crate) multibyte: bool,
+    pub(crate) period: bool,
+    pub(crate) pathname: bool,
 }
 
 impl GlobProgram {
@@ -357,6 +363,8 @@ impl GlobProgram {
             anchors,
             nocase,
             multibyte: false,
+            period: false,
+            pathname: false,
         }
     }
 
@@ -374,6 +382,24 @@ impl GlobProgram {
                 self.linear = None;
             }
             *self.anchors = PatternAnchors::from_node(&self.root, self.nocase, multibyte);
+        }
+    }
+
+    pub(crate) fn set_period(&mut self, period: bool) {
+        if self.period != period {
+            self.period = period;
+            if period {
+                self.linear = None;
+            }
+        }
+    }
+
+    pub(crate) fn set_pathname(&mut self, pathname: bool) {
+        if self.pathname != pathname {
+            self.pathname = pathname;
+            if pathname {
+                self.linear = None;
+            }
         }
     }
 
@@ -437,6 +463,58 @@ impl Pattern {
             other => other,
         }
     }
+
+    /// Enables or disables `FNM_PERIOD` (leading `.` must be matched by an explicit `.`).
+    #[must_use]
+    pub fn with_period(self, period: bool) -> Self {
+        if !period {
+            return self;
+        }
+        let mut prog = match self {
+            Self::Literal(_) => return self,
+            Self::PrefixWildcard { suffix } => GlobProgram::from_node(
+                GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(suffix)]),
+                false,
+            ),
+            Self::SuffixWildcard { prefix } => GlobProgram::from_node(
+                GlobNode::Seq(vec![GlobNode::Literal(prefix), GlobNode::Star]),
+                false,
+            ),
+            Self::Contains(mid) => GlobProgram::from_node(
+                GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]),
+                false,
+            ),
+            Self::Glob(prog) => prog,
+        };
+        prog.set_period(true);
+        Self::Glob(prog)
+    }
+
+    /// Enables or disables `FNM_PATHNAME` (`*`, `?`, `[...]` cannot match `/`).
+    #[must_use]
+    pub fn with_pathname(self, pathname: bool) -> Self {
+        if !pathname {
+            return self;
+        }
+        let mut prog = match self {
+            Self::Literal(_) => return self,
+            Self::PrefixWildcard { suffix } => GlobProgram::from_node(
+                GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(suffix)]),
+                false,
+            ),
+            Self::SuffixWildcard { prefix } => GlobProgram::from_node(
+                GlobNode::Seq(vec![GlobNode::Literal(prefix), GlobNode::Star]),
+                false,
+            ),
+            Self::Contains(mid) => GlobProgram::from_node(
+                GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]),
+                false,
+            ),
+            Self::Glob(prog) => prog,
+        };
+        prog.set_pathname(true);
+        Self::Glob(prog)
+    }
 }
 
 /// Compiles raw pattern bytes into a [`Pattern`], classifying literal, prefix,
@@ -485,7 +563,11 @@ pub(super) fn wrap_extglob(kind: ExtGlobKind, inner: GlobNode) -> GlobNode {
             min: 1,
             max: None,
         },
-        ExtGlobKind::ExactlyOne => inner,
+        ExtGlobKind::ExactlyOne => GlobNode::Repeat {
+            inner: Box::new(inner),
+            min: 1,
+            max: Some(1),
+        },
         ExtGlobKind::Not => GlobNode::Negate(Box::new(inner)),
     }
 }
