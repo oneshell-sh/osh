@@ -206,55 +206,33 @@ pub(crate) fn builtin_enable<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return crate::bash_enable::builtin_bash_enable(args, state, world, host);
+    }
     toggle_disabled("enable", args, false, state, world)
 }
 
 fn toggle_disabled<W: OsWorld>(
     cmd_name: &str,
     args: &[SmallBytes],
-    mut disable: bool,
+    disable: bool,
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash_enable = cmd_name == "enable" && state.policy.dialect == osh_core::DialectId::Bash;
     let mut reswords = false;
     let mut patterns = false;
-    let mut show_all = false;
-    let mut special_only = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'n' if is_bash_enable => disable = true,
-            b'a' if is_bash_enable => show_all = true,
-            b's' if is_bash_enable => special_only = true,
-            b'r' if !is_bash_enable => reswords = true,
-            b'p' if !is_bash_enable => patterns = true,
-            b'p' if is_bash_enable => {}
+            b'r' => reswords = true,
+            b'p' => patterns = true,
             b'a' | b'f' | b'm' | b's' => {}
             _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
     let rest = fp.rest();
-    if is_bash_enable && rest.is_empty() {
-        let mut out = Vec::new();
-        for name in
-            crate::registry::BuiltinRegistry::builtin_names_for_dialect(osh_core::DialectId::Bash)
-        {
-            if special_only && !crate::registry::BuiltinRegistry::is_special(name) {
-                continue;
-            }
-            let is_dis = state.disabled_builtins.contains(name);
-            if show_all || is_dis == disable {
-                out.extend_from_slice(if is_dis { b"enable -n " } else { b"enable " });
-                out.extend_from_slice(name);
-                out.push(b'\n');
-            }
-        }
-        write_all_fd(world, Fd::STDOUT, &out)?;
-        return Ok(ExitStatus::SUCCESS);
-    }
     if rest.is_empty() {
         if patterns {
             if !state.disabled_patterns.is_empty() {

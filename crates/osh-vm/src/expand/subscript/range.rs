@@ -93,7 +93,7 @@ fn expand_range_endpoint_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
         let mut qualifiers = Vec::new();
         for part in &parts[1..] {
             let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-            append_fragment_scalar(&frag, Some(b' '), &mut scalar_buf);
+            append_fragment_scalar(&frag, b" ", &mut scalar_buf);
         }
         let pat_buf = if flags.exact || flags.mode.is_none() {
             scalar_buf.clone()
@@ -115,7 +115,7 @@ fn expand_range_endpoint_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut qualifiers = Vec::new();
     for part in parts {
         let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-        append_fragment_scalar(&frag, Some(b' '), &mut scalar_buf);
+        append_fragment_scalar(&frag, b" ", &mut scalar_buf);
     }
     Ok(ExpandedRangeEndpoint {
         flags: None,

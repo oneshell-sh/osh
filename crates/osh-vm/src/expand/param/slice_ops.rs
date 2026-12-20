@@ -22,25 +22,35 @@ use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expan
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-/// Returns the first byte of `$IFS` for joining (`"$*"`, `"${arr[@]}"` -> scalar, etc.):
-/// - `IFS` unset -> `Some(b' ')`
-/// - `IFS=""` (set and empty) -> `None` (join with empty separator `b""`)
-/// - `IFS` non-empty -> `Some(first_byte)`
+/// Returns the first character (or byte) of `$IFS` for joining (`"$*"`, `"${arr[@]}"` -> scalar):
+/// - `IFS` unset -> `" "`
+/// - `IFS=""` (set and empty) -> `""`
+/// - `IFS` non-empty -> first UTF-8 character (or byte) of `$IFS`
 pub(crate) fn first_ifs_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
-) -> Option<u8> {
+) -> SmallBytes {
     let Some(slot) = ctx
         .state
         .interner
         .lookup(b"IFS")
         .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
     else {
-        return Some(b' ');
+        return SmallBytes::from(" ");
     };
     let Some(val) = slot.value.as_ref() else {
-        return Some(b' ');
+        return SmallBytes::from(" ");
     };
-    val.to_scalar_bytes(b' ').as_bytes().first().copied()
+    let scalar = val.to_scalar_bytes(b' ');
+    let bytes = scalar.as_bytes();
+    if bytes.is_empty() {
+        return SmallBytes::empty();
+    }
+    let len = if active_str_indexing(ctx).is_utf8() && bytes[0] >= 0x80 {
+        crate::expand::locale::decode_first_utf8_char(bytes).map_or(1, char::len_utf8)
+    } else {
+        1
+    };
+    scalar.slice(0..len)
 }
 
 /// Applies IFS word splitting to a nested parameter expansion result (Zsh Rule 9).
@@ -240,10 +250,8 @@ pub(crate) fn join_with_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     val: &ParamVal,
 ) -> SmallBytes {
-    match first_ifs_sep(ctx) {
-        Some(b) => val.to_scalar(&[b]),
-        None => val.to_scalar(b""),
-    }
+    let sep = first_ifs_sep(ctx);
+    val.to_scalar(sep.as_bytes())
 }
 
 /// Evaluates `${var:offset[:length]}`.

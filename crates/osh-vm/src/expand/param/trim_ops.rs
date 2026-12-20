@@ -61,6 +61,7 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
     let indexing = active_str_indexing(ctx);
+    let utf8_pat = indexing.is_utf8() && std::str::from_utf8(pat_bytes.as_bytes()).is_ok();
     let (set_b, set_m) = if ext_glob {
         has_backref_or_match_flag(pat_bytes.as_bytes())
     } else {
@@ -73,7 +74,7 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
         },
     )
-    .with_multibyte(indexing.is_utf8());
+    .with_multibyte(utf8_pat);
     if special_trim || set_b || set_m {
         return apply_substring_trim_op(
             ctx,
@@ -398,14 +399,14 @@ fn build_bash_replace_template<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let mut buf = Vec::new();
                 for p in inner {
                     let frag = crate::expand::expand_part(ctx, unit, p, true, &mut quals)?;
-                    crate::expand::append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                    crate::expand::append_fragment_scalar(&frag, b" ", &mut buf);
                 }
                 chunks.push(BashRepChunk::Literal(buf));
             }
             other => {
                 let frag = crate::expand::expand_part(ctx, unit, other, false, &mut quals)?;
                 let mut buf = Vec::new();
-                crate::expand::append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                crate::expand::append_fragment_scalar(&frag, b" ", &mut buf);
                 push_bash_rep_unescaped(&buf, &mut chunks);
             }
         }

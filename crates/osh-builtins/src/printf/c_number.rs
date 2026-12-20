@@ -11,7 +11,13 @@ pub(super) struct Read<T> {
 /// Reads an integer constant of C (`10`, `010`, `0x1f`) or a character (`'A`).
 ///
 /// The result holds the 64 bits of the number. It may be signed or, if `unsigned`, not.
-pub(super) fn read_int(raw: &[u8], unsigned: bool) -> Read<i64> {
+pub(super) fn read_int(raw: Option<&[u8]>, unsigned: bool) -> Read<i64> {
+    let Some(raw) = raw else {
+        return Read {
+            value: 0,
+            error: None,
+        };
+    };
     if let Some(code) = character(raw) {
         return Read {
             value: i64::from(code),
@@ -48,8 +54,7 @@ pub(super) fn read_int(raw: &[u8], unsigned: bool) -> Read<i64> {
         bits
     };
     let error = if len == 0 || len < digits.len() {
-        // An absent argument is 0.
-        (!raw.is_empty()).then(|| invalid(raw))
+        Some(invalid(raw))
     } else if !in_range {
         Some(format!("{}: Numerical result out of range", lossy(raw)))
     } else {
@@ -59,7 +64,13 @@ pub(super) fn read_int(raw: &[u8], unsigned: bool) -> Read<i64> {
 }
 
 /// Reads a floating-point number or a character (`'A`).
-pub(super) fn read_float(raw: &[u8]) -> Read<f64> {
+pub(super) fn read_float(raw: Option<&[u8]>) -> Read<f64> {
+    let Some(raw) = raw else {
+        return Read {
+            value: 0.0,
+            error: None,
+        };
+    };
     if let Some(code) = character(raw) {
         return Read {
             value: f64::from(code),
@@ -84,7 +95,7 @@ pub(super) fn read_float(raw: &[u8]) -> Read<f64> {
     };
     Read {
         value: if negative { -magnitude } else { magnitude },
-        error: (!raw.is_empty() && (len == 0 || len < body.len())).then(|| invalid(raw)),
+        error: (len == 0 || len < body.len()).then(|| invalid(raw)),
     }
 }
 
@@ -177,10 +188,10 @@ mod tests {
             ("9223372036854775808", i64::MAX, false),
             ("-9223372036854775809", i64::MIN, false),
         ] {
-            let read = read_int(raw.as_bytes(), false);
+            let read = read_int(Some(raw.as_bytes()), false);
             assert_eq!((read.value, read.error.is_none()), (value, ok), "{raw}");
         }
-        assert_eq!(read_int(b"18446744073709551615", true).value, -1);
+        assert_eq!(read_int(Some(b"18446744073709551615"), true).value, -1);
         for (raw, value, ok) in [
             ("1.5x", 1.5, false),
             ("1e3", 1000.0, true),
@@ -189,7 +200,7 @@ mod tests {
             (".", 0.0, false),
             ("0x10", 16.0, true),
         ] {
-            let read = read_float(raw.as_bytes());
+            let read = read_float(Some(raw.as_bytes()));
             assert_eq!((read.value, read.error.is_none()), (value, ok), "{raw}");
         }
     }

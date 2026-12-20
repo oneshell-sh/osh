@@ -36,6 +36,7 @@ pub struct WordCtx<'view, 'b, S> {
     source: SourceText<'b>,
     /// The index in the source after the last code that was found there.
     searched: usize,
+    in_heredoc: bool,
     pub view: SyntaxView<'view>,
     pub interner: &'b mut Interner,
     pub unit: &'b mut HirUnit,
@@ -53,6 +54,7 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
         Self {
             source,
             searched: 0,
+            in_heredoc: false,
             view: *view,
             interner,
             unit,
@@ -546,7 +548,8 @@ fn parse_dquoted_subword<S: WordSyntax>(
                 pos += 2;
             }
             b'$' => {
-                let in_double = !(is_pattern && next == Some(b'\''));
+                let in_double =
+                    !((is_pattern || (!S::ZSH && !ctx.in_heredoc)) && next == Some(b'\''));
                 let (part, end) = parse_dollar_part(raw, pos, in_double, span, ctx)?;
                 out.push(part);
                 pos = end;
@@ -576,7 +579,10 @@ pub fn parse_heredoc_word<S: WordSyntax>(
     ctx: &mut WordCtx<'_, '_, S>,
 ) -> Result<WordExpr, Diagnostic> {
     let mut out = WordBuilder::new(true);
-    parse_quoted_text(raw, 0, None, &mut out, span, ctx)?;
+    let prev = std::mem::replace(&mut ctx.in_heredoc, true);
+    let res = parse_quoted_text(raw, 0, None, &mut out, span, ctx);
+    ctx.in_heredoc = prev;
+    res?;
     Ok(out.into_word())
 }
 

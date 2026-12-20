@@ -41,6 +41,7 @@ impl RcStage {
 }
 
 fn main() {
+    osh_sys::register_bash_strmatch(osh_builtins::bash_strmatch);
     let config = match parse_args(std::env::args_os()) {
         Ok(cfg) => cfg,
         Err(err) => {

@@ -15,7 +15,10 @@ pub mod unix;
 mod util;
 
 pub use dir_trust::{TrustedDir, TrustedDirEntry};
-pub use locale::{CollateLocale, LocalCivilTime, local_civil_time};
+pub use locale::{
+    CollateLocale, LocalCivilTime, encode_unicode_for_locale, format_strftime_with_tz,
+    local_civil_time, locale_decimal_point, u32_to_utf8_bytes,
+};
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 /// File kind reported directly by `readdir` (`d_type`) without an extra `stat`/`lstat`.
@@ -32,6 +35,11 @@ pub enum DirEntryKind {
 pub use types::{
     CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
     SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
+};
+#[cfg(unix)]
+pub use unix::dl::{
+    BashStrmatchFn, call_loaded_builtin, has_loaded_builtin, load_dynamic_builtin,
+    loaded_builtin_names, register_bash_strmatch, unload_dynamic_builtin,
 };
 pub use unix::{UnixWorld, os_environ_count, visit_os_environ};
 #[cfg(unix)]

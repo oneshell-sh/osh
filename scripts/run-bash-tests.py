@@ -49,11 +49,77 @@ class Result:
         return len(re.findall(r"^[<>]", self.diff, re.MULTILINE))
 
 
+def configure_and_build(source: Path) -> None:
+    """Configures bash-5.3 and generates config.h, version.h, and loadables Makefile."""
+    print(f"==> Configuring {source}")
+    subprocess.run(
+        ["./configure", "--without-bash-malloc"],
+        cwd=source,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["make", "version.h"],
+        cwd=source,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def ensure_locale_archive(cache: Path) -> Path | None:
+    """Builds a cached locale-archive with locales needed by the Bash test suite."""
+    archive = cache / "locale-archive"
+    if archive.is_file():
+        return archive
+    if shutil.which("localedef") is None or not Path("/usr/share/i18n/locales").is_dir():
+        return None
+    cache.mkdir(parents=True, exist_ok=True)
+    locales = (
+        ("de_DE", "UTF-8", "de_DE.UTF-8"),
+        ("zh_TW", "BIG5", "zh_TW.big5"),
+        ("fr_FR", "ISO-8859-1", "fr_FR.ISO8859-1"),
+        ("ja_JP", "SHIFT_JIS", "ja_JP.SJIS"),
+    )
+    print(f"==> Building {archive}")
+    with tempfile.TemporaryDirectory(dir=cache) as stage_name:
+        stage = Path(stage_name)
+        loc_dir = stage / "usr" / "lib" / "locale"
+        loc_dir.mkdir(parents=True)
+        host_archive = Path("/usr/lib/locale/locale-archive")
+        if host_archive.is_file():
+            shutil.copy2(host_archive, loc_dir / "locale-archive")
+        for lang, charmap, name in locales:
+            subprocess.run(
+                [
+                    "localedef",
+                    "--no-warnings=ascii",
+                    f"--prefix={stage}",
+                    "-i",
+                    lang,
+                    "-f",
+                    charmap,
+                    name,
+                ],
+                check=True,
+            )
+        built = loc_dir / "locale-archive"
+        if not built.is_file():
+            return None
+        built.replace(archive)
+    return archive
+
+
 def fetch(cache: Path) -> Path:
-    """Returns the unpacked, checksummed source with the helper programs built."""
+    """Returns the unpacked, checksummed, configured source with the helper programs built."""
     source = cache / VERSION
-    if (source / ".ready").is_file():
+    if (source / ".ready-v2").is_file():
         return source
+    if (source / ".ready").is_file():
+        configure_and_build(source)
+        (source / ".ready-v2").touch()
+        return source
+    if source.exists():
+        sys.exit(f"error: {source} exists but is incomplete; remove it and retry")
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as stage_name:
         stage = Path(stage_name)
@@ -73,10 +139,10 @@ def fetch(cache: Path) -> Path:
                 ["cc", "-std=gnu11", "-w", "-o", tree / "bin" / helper, tree / "support" / f"{helper}.c"],
                 check=True,
             )
-        (tree / ".ready").touch()
-        if source.exists():
-            sys.exit(f"error: {source} exists but is incomplete; remove it and retry")
         tree.rename(source)
+    configure_and_build(source)
+    (source / ".ready").touch()
+    (source / ".ready-v2").touch()
     return source
 
 
@@ -85,7 +151,13 @@ def limits() -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 28, 1 << 28))
 
 
-def run_test(name: str, source: Path, shell: Path, timeout: float) -> Result:
+def run_test(
+    name: str,
+    source: Path,
+    shell: Path,
+    timeout: float,
+    locale_archive: Path | None = None,
+) -> Result:
     with tempfile.TemporaryDirectory(prefix="osh-bash-tests-") as scratch_name:
         scratch = Path(scratch_name)
         shutil.copytree(source / "tests", scratch / "tests", symlinks=True)
@@ -109,8 +181,11 @@ def run_test(name: str, source: Path, shell: Path, timeout: float) -> Result:
             "bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc",
             "--die-with-parent", "--new-session", "--ro-bind", "/", "/", "--dev", "/dev",
             "--bind", str(scratch), str(SANDBOX), "--ro-bind", str(shell), str(shell),
-            "--ro-bind", str(source), str(source), "--chdir", f"{SANDBOX}/tests", "sh", f"./{name}",
-        ]  # fmt: skip
+            "--ro-bind", str(source), str(source),
+        ]
+        if locale_archive is not None:
+            command.extend(["--ro-bind", str(locale_archive), "/usr/lib/locale/locale-archive"])
+        command.extend(["--chdir", f"{SANDBOX}/tests", "sh", f"./{name}"])
         with (scratch / "diff").open("wb") as out:
             process = subprocess.Popen(
                 command, env=env, stdin=subprocess.DEVNULL, stdout=out,
@@ -175,6 +250,7 @@ def main() -> int:
         sys.exit("error: --write-baseline needs a run of all tests")
 
     source = fetch(args.cache.resolve())
+    locale_archive = ensure_locale_archive(args.cache.resolve())
     names = sorted(
         path.name for path in (source / "tests").glob("run-*") if path.name not in NOT_TESTS
     )
@@ -186,7 +262,12 @@ def main() -> int:
     shell = args.shell.resolve()
     print(f"==> Testing {shell} with {VERSION} tests")
     with ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda name: run_test(name, source, shell, args.timeout), names))
+        results = list(
+            pool.map(
+                lambda name: run_test(name, source, shell, args.timeout, locale_archive),
+                names,
+            )
+        )
 
     for result in results:
         status = "TIMEOUT" if result.timed_out else "ok" if result.score == 0 else str(result.score)

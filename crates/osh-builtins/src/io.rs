@@ -16,8 +16,8 @@ use crate::io_columns::format_print_columns;
 use crate::printf::run_printf;
 use crate::printf::spec::expand_tabs_into;
 use crate::util::{
-    is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_builtin_stderr,
-    write_shell_stderr,
+    is_valid_ident, parse_int_arg, unescape_bytes, unescape_bytes_ex, write_all_fd,
+    write_builtin_stderr, write_shell_stderr,
 };
 
 /// `echo [-neE] [args...]`
@@ -64,7 +64,18 @@ pub(crate) fn builtin_echo<W: OsWorld>(
             out.push(b' ');
         }
         if interpret_escapes {
-            if unescape_bytes(arg.as_bytes(), &mut out, true, false) {
+            let allow_bare_octal = state.policy.dialect != DialectId::Bash;
+            let unescape_quotes = state.policy.dialect != DialectId::Bash;
+            if unescape_bytes_ex(
+                arg.as_bytes(),
+                &mut out,
+                allow_bare_octal,
+                unescape_quotes,
+                false,
+                None,
+            )
+            .0
+            {
                 stopped = true;
                 break;
             }

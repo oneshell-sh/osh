@@ -86,12 +86,13 @@ impl LaunchError {
     ) -> ExitStatus {
         let dialect = state.policy.dialect;
         let is_zsh = dialect == DialectId::Zsh;
+        let command_buf;
         let command = if is_zsh {
-            format_zsh_visible_bytes(state, command)
+            command_buf = format_zsh_visible_bytes(state, command);
+            String::from_utf8_lossy(&command_buf)
         } else {
-            command.to_vec()
+            state.bash_quoter().ansi_c_if_unprintable(command)
         };
-        let command = String::from_utf8_lossy(&command);
         let mut prefix = None;
         let text = match &self {
             Self::CommandNotFound if is_zsh => format!("command not found: {command}"),

@@ -13,29 +13,46 @@ pub(super) struct FmtSpec {
     pub(super) space: bool,
     pub(super) alt: bool,
     pub(super) zero: bool,
+    pub(super) long: bool,
     pub(super) val_pos: Option<usize>,
     pub(super) width: Option<usize>,
     pub(super) precision: Option<usize>,
+    pub(super) prec_overflow: bool,
     pub(super) conv: u8,
+    pub(super) time_fmt: Option<Vec<u8>>,
     /// What is wrong with a width or precision that was given as an argument.
     pub(super) error: Option<String>,
 }
 
 impl FmtSpec {
     /// Reads a width or precision given as an argument. Zsh does not complain about it.
-    fn take_int(&mut self, raw: &[u8], state: &ShellState) -> i64 {
+    fn take_int(&mut self, raw: Option<&[u8]>, state: &ShellState) -> i64 {
         let read = eval_int_arg(raw, false, state);
         if state.policy.dialect != DialectId::Zsh {
             self.error = self.error.take().or(read.error);
         }
         read.value
     }
+
+    fn note_range_err(&mut self, state: &ShellState) {
+        if state.policy.dialect != DialectId::Zsh {
+            self.error = self
+                .error
+                .take()
+                .or_else(|| Some("Value too large for defined data type".to_owned()));
+        }
+    }
 }
 
 pub(super) enum SpecErr {
     OutOfRange(usize),
-    InvalidDirective(Vec<u8>),
-    /// A width or precision that does not fit a C `int`.
+    MissingFormatChar(Vec<u8>),
+    InvalidFormatChar(u8, Vec<u8>),
+    InvalidTimeSpec {
+        literal: Vec<u8>,
+        bad_char: u8,
+        next_i: usize,
+    },
     TooLarge,
 }
 
@@ -70,13 +87,13 @@ impl<'a> ArgCursor<'a> {
         }
     }
 
-    pub(super) fn take_seq(&mut self) -> &'a [u8] {
+    pub(super) fn take_seq_opt(&mut self) -> Option<&'a [u8]> {
         let idx = self.seq;
         self.seq += 1;
         if self.seq > self.max_used {
             self.max_used = self.seq;
         }
-        self.args.get(idx).map_or(b"", SmallBytes::as_bytes)
+        self.args.get(idx).map(SmallBytes::as_bytes)
     }
 
     pub(super) fn take_pos(&mut self, pos: usize, advance_seq: bool) -> Result<&'a [u8], SpecErr> {
@@ -92,10 +109,13 @@ impl<'a> ArgCursor<'a> {
         Ok(self.args[pos - 1].as_bytes())
     }
 
-    pub(super) fn take_for_spec(&mut self, pos: Option<usize>) -> Result<&'a [u8], SpecErr> {
+    pub(super) fn take_for_spec(
+        &mut self,
+        pos: Option<usize>,
+    ) -> Result<Option<&'a [u8]>, SpecErr> {
         match pos {
-            Some(n) => self.take_pos(n, false),
-            None => Ok(self.take_seq()),
+            Some(n) => self.take_pos(n, false).map(Some),
+            None => Ok(self.take_seq_opt()),
         }
     }
 }
@@ -109,7 +129,7 @@ pub(super) fn parse_spec(
     let spec_start = i.saturating_sub(1);
     let mut spec = FmtSpec::default();
     if i >= fmt.len() || fmt[i] == 0 {
-        return Err(SpecErr::InvalidDirective(fmt[spec_start..i].to_vec()));
+        return Err(SpecErr::MissingFormatChar(fmt[spec_start..i].to_vec()));
     }
 
     // Optional positional argument index `N$` before flags (may also appear mixed with flags).
@@ -138,23 +158,29 @@ pub(super) fn parse_spec(
         i += 1;
         let raw = if let Some((pos, next_i)) = try_parse_dollar_pos(fmt, i) {
             i = next_i;
-            cursor.take_pos(pos, true)?
+            Some(cursor.take_pos(pos, true)?)
         } else {
-            cursor.take_seq()
+            cursor.take_seq_opt()
         };
         let w = spec.take_int(raw, state);
-        let w = to_c_int(w, state)?;
-        spec.left |= w < 0;
-        spec.width = Some(w.unsigned_abs() as usize);
+        if let Ok(w) = to_c_int(w, state) {
+            spec.left |= w < 0;
+            spec.width = Some(w.unsigned_abs() as usize);
+        } else {
+            spec.note_range_err(state);
+        }
     } else {
         let start = i;
         while i < fmt.len() && fmt[i].is_ascii_digit() {
             i += 1;
         }
         if i > start {
-            let w = to_c_int(parse_digits(&fmt[start..i]), state)?;
-            spec.left |= w < 0;
-            spec.width = Some(w.unsigned_abs() as usize);
+            if let Ok(w) = to_c_int(parse_digits(&fmt[start..i]), state) {
+                spec.left |= w < 0;
+                spec.width = Some(w.unsigned_abs() as usize);
+            } else {
+                spec.prec_overflow = true;
+            }
         }
     }
 
@@ -164,28 +190,77 @@ pub(super) fn parse_spec(
             i += 1;
             let raw = if let Some((pos, next_i)) = try_parse_dollar_pos(fmt, i) {
                 i = next_i;
-                cursor.take_pos(pos, true)?
+                Some(cursor.take_pos(pos, true)?)
             } else {
-                cursor.take_seq()
+                cursor.take_seq_opt()
             };
             let p = spec.take_int(raw, state);
-            spec.precision = usize::try_from(to_c_int(p, state)?).ok();
+            if let Ok(p) = to_c_int(p, state) {
+                spec.precision = usize::try_from(p).ok();
+            } else {
+                spec.note_range_err(state);
+            }
         } else {
             let start = i;
             while i < fmt.len() && fmt[i].is_ascii_digit() {
                 i += 1;
             }
-            let p = to_c_int(parse_digits(&fmt[start..i]), state)?;
-            spec.precision = usize::try_from(p).ok();
+            if let Ok(p) = to_c_int(parse_digits(&fmt[start..i]), state) {
+                spec.precision = usize::try_from(p).ok();
+            } else {
+                spec.prec_overflow = true;
+            }
         }
     }
 
+    if i < fmt.len() && fmt[i] == b'(' && state.policy.dialect != DialectId::Zsh {
+        let mut depth = 1usize;
+        let open = i + 1;
+        let mut j = open;
+        while j < fmt.len() && depth > 0 {
+            match fmt[j] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                j += 1;
+            }
+        }
+        if depth > 0 {
+            return Err(SpecErr::MissingFormatChar(fmt[spec_start..j].to_vec()));
+        }
+        let close = j;
+        if close + 1 >= fmt.len() || fmt[close + 1] == 0 {
+            return Err(SpecErr::MissingFormatChar(
+                fmt[spec_start..close + 1].to_vec(),
+            ));
+        }
+        let after = fmt[close + 1];
+        if after != b'T' {
+            return Err(SpecErr::InvalidTimeSpec {
+                literal: fmt[spec_start..=close + 1].to_vec(),
+                bad_char: after,
+                next_i: close + 2,
+            });
+        }
+        let inner = &fmt[open..close];
+        spec.time_fmt = Some(if inner.is_empty() {
+            b"%X".to_vec()
+        } else {
+            inner.to_vec()
+        });
+        spec.conv = b'T';
+        return Ok((spec, close + 2));
+    }
+
     if i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'L') {
+        spec.long = fmt[i] == b'l';
         i += 1;
     }
 
     if i >= fmt.len() || fmt[i] == 0 {
-        return Err(SpecErr::InvalidDirective(fmt[spec_start..i].to_vec()));
+        return Err(SpecErr::MissingFormatChar(fmt[spec_start..i].to_vec()));
     }
     let conv = fmt[i];
     i += 1;
@@ -193,7 +268,10 @@ pub(super) fn parse_spec(
         conv,
         b's' | b'b'
             | b'q'
+            | b'Q'
             | b'c'
+            | b'S'
+            | b'C'
             | b'd'
             | b'i'
             | b'u'
@@ -208,7 +286,10 @@ pub(super) fn parse_spec(
             | b'G'
             | b'n'
     ) {
-        return Err(SpecErr::InvalidDirective(fmt[spec_start..i].to_vec()));
+        return Err(SpecErr::InvalidFormatChar(
+            conv,
+            fmt[spec_start..i].to_vec(),
+        ));
     }
     spec.conv = conv;
     Ok((spec, i))
@@ -276,10 +357,11 @@ fn format_printf_math_err(raw: &[u8]) -> String {
 }
 
 /// Evaluates the argument of an integer conversion, which is `unsigned` for `%u` and the like.
-pub(super) fn eval_int_arg(raw: &[u8], unsigned: bool, state: &ShellState) -> Read<i64> {
+pub(super) fn eval_int_arg(raw: Option<&[u8]>, unsigned: bool, state: &ShellState) -> Read<i64> {
     if state.policy.dialect != DialectId::Zsh {
         return read_int(raw, unsigned);
     }
+    let raw = raw.unwrap_or(b"");
     let (value, ok) = eval_zsh_int_arg(raw, state);
     Read {
         value,
@@ -288,10 +370,11 @@ pub(super) fn eval_int_arg(raw: &[u8], unsigned: bool, state: &ShellState) -> Re
 }
 
 /// Evaluates the argument of a floating-point conversion.
-pub(super) fn eval_float_arg(raw: &[u8], state: &ShellState) -> Read<f64> {
+pub(super) fn eval_float_arg(raw: Option<&[u8]>, state: &ShellState) -> Read<f64> {
     if state.policy.dialect != DialectId::Zsh {
         return read_float(raw);
     }
+    let raw = raw.unwrap_or(b"");
     let (value, ok) = eval_zsh_float_arg(raw, state);
     Read {
         value,
@@ -476,7 +559,7 @@ pub(crate) fn expand_tabs_into(input: &[u8], tab_stop: usize, all_tabs: bool, ou
 }
 
 /// Terminal column display width for a Unicode scalar value (East Asian Wide/Fullwidth = 2).
-fn char_display_width(ch: char) -> usize {
+pub(super) fn char_display_width(ch: char) -> usize {
     let c = ch as u32;
     if ch.is_control()
         || matches!(

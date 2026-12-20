@@ -279,7 +279,21 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
                 ));
             }
             if matches!(self.peek(true)?.kind, TokenKind::Newline | TokenKind::Eof) {
-                self.next_tok(true)?;
+                let tok = self.next_tok(true)?;
+                if tok.kind == TokenKind::Newline
+                    && !Self::Syntax::ZSH
+                    && self.input().is_in_alias()
+                {
+                    self.drain_heredocs()?;
+                    self.skip_newlines()?;
+                    if self.peek(true)?.kind != TokenKind::Eof {
+                        span = self.peek(true)?.span;
+                        let item;
+                        (item, is_async) = self.parse_list_item()?;
+                        list = self.alloc_list(list, ListOp::Seq, item, span);
+                        continue;
+                    }
+                }
                 break;
             }
             if !is_semi {

@@ -112,3 +112,90 @@ fn lookup_nonempty_locale_var(state: &ShellState, name: &[u8]) -> Option<SmallBy
         Some(scalar)
     }
 }
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Utf8SplitState {
+    Start,
+    InField,
+    AfterSpace,
+    AfterDelimiter,
+}
+
+#[inline]
+fn next_utf8_unit(bytes: &[u8], i: usize) -> usize {
+    if bytes[i] < 0x80 {
+        1
+    } else {
+        decode_first_utf8_char(&bytes[i..]).map_or(1, char::len_utf8)
+    }
+}
+
+pub(crate) fn split_field_by_ifs_utf8(
+    field: Vec<crate::expand::Segment>,
+    ifs_bytes: &[u8],
+    out: &mut Vec<Vec<crate::expand::Segment>>,
+) {
+    let mut ifs_chars: Vec<&[u8]> = Vec::new();
+    let mut j = 0usize;
+    while j < ifs_bytes.len() {
+        let step = next_utf8_unit(ifs_bytes, j);
+        let ch = &ifs_bytes[j..j + step];
+        if !ifs_chars.contains(&ch) {
+            ifs_chars.push(ch);
+        }
+        j += step;
+    }
+
+    let mut cur: Vec<crate::expand::Segment> = Vec::new();
+    let mut state = Utf8SplitState::Start;
+
+    for seg in field {
+        if !seg.split_eligible {
+            state = Utf8SplitState::InField;
+            cur.push(seg);
+            continue;
+        }
+        let bytes = seg.bytes.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let step = next_utf8_unit(bytes, i);
+            let ch = &bytes[i..i + step];
+            let is_ifs = ifs_chars.contains(&ch);
+            let is_ws = is_ifs && step == 1 && matches!(ch[0], b' ' | b'\t' | b'\n');
+            if is_ws {
+                if state == Utf8SplitState::InField {
+                    out.push(std::mem::take(&mut cur));
+                    state = Utf8SplitState::AfterSpace;
+                }
+                i += step;
+            } else if is_ifs {
+                if state != Utf8SplitState::AfterSpace {
+                    out.push(std::mem::take(&mut cur));
+                }
+                state = Utf8SplitState::AfterDelimiter;
+                i += step;
+            } else {
+                let start = i;
+                i += step;
+                while i < bytes.len() {
+                    let s2 = next_utf8_unit(bytes, i);
+                    if ifs_chars.contains(&&bytes[i..i + s2]) {
+                        break;
+                    }
+                    i += s2;
+                }
+                cur.push(crate::expand::Segment {
+                    bytes: seg.bytes.slice(start..i),
+                    quoted: false,
+                    split_eligible: false,
+                    glob_eligible: seg.glob_eligible,
+                });
+                state = Utf8SplitState::InField;
+            }
+        }
+    }
+
+    if state == Utf8SplitState::InField {
+        out.push(cur);
+    }
+}

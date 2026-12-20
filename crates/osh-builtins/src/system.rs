@@ -171,12 +171,17 @@ fn change_directory<W: OsWorld>(
             cdable_ok = true;
         }
         if !cdable_ok {
+            let subject = if state.policy.dialect == DialectId::Bash {
+                state.bash_quoter().ansi_c_if_unprintable(target.as_bytes())
+            } else {
+                String::from_utf8_lossy(target.as_bytes())
+            };
             write_builtin_stderr(
                 state,
                 world,
                 "cd",
                 &state.message(Message::System {
-                    subject: &String::from_utf8_lossy(target.as_bytes()),
+                    subject: &subject,
                     reason: &err.reason(),
                 }),
             );

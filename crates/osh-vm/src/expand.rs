@@ -311,7 +311,7 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut buf = Vec::new();
     for part in &word.parts {
         let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-        append_fragment_scalar(&frag, sep, &mut buf);
+        append_fragment_scalar(&frag, sep.as_bytes(), &mut buf);
     }
     Ok(SmallBytes::from(buf))
 }
@@ -699,7 +699,7 @@ pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Ve
     done
 }
 
-pub(super) fn append_fragment_scalar(frag: &WordFragment, sep: Option<u8>, buf: &mut Vec<u8>) {
+pub(super) fn append_fragment_scalar(frag: &WordFragment, sep: &[u8], buf: &mut Vec<u8>) {
     match frag {
         WordFragment::Single(segs) => {
             for s in segs {
@@ -708,10 +708,8 @@ pub(super) fn append_fragment_scalar(frag: &WordFragment, sep: Option<u8>, buf: 
         }
         WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => {
             for (idx, segs) in items.iter().enumerate() {
-                if idx > 0
-                    && let Some(b) = sep
-                {
-                    buf.push(b);
+                if idx > 0 && !sep.is_empty() {
+                    buf.extend_from_slice(sep);
                 }
                 for s in segs {
                     buf.extend_from_slice(s.bytes.as_bytes());

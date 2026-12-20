@@ -86,13 +86,32 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> SmallBytes {
-    ctx.state
+pub(super) struct IfsSpec {
+    pub(super) bytes: SmallBytes,
+    pub(super) utf8: bool,
+}
+
+impl IfsSpec {
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+}
+
+pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> IfsSpec {
+    let bytes = ctx
+        .state
         .interner
         .lookup(b"IFS")
         .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
-        .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '))
+        .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '));
+    let utf8 =
+        crate::expand::locale::active_str_indexing(ctx).is_utf8() && !bytes.as_bytes().is_ascii();
+    IfsSpec { bytes, utf8 }
 }
 
 /// What the text before the current position of a split was.
@@ -107,16 +126,16 @@ enum SplitState {
     AfterDelimiter,
 }
 
-pub(super) fn split_field_by_ifs(
-    field: Vec<Segment>,
-    ifs: &SmallBytes,
-    out: &mut Vec<Vec<Segment>>,
-) {
-    let ifs_bytes = ifs.as_bytes();
+pub(super) fn split_field_by_ifs(field: Vec<Segment>, ifs: &IfsSpec, out: &mut Vec<Vec<Segment>>) {
+    let ifs_bytes = ifs.bytes.as_bytes();
     if ifs_bytes.is_empty() || !field.iter().any(|s| s.split_eligible) {
         if !field.is_empty() {
             out.push(field);
         }
+        return;
+    }
+    if ifs.utf8 {
+        crate::expand::locale::split_field_by_ifs_utf8(field, ifs_bytes, out);
         return;
     }
 

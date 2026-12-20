@@ -131,7 +131,7 @@ pub(crate) fn parse_int_arg(bytes: &[u8]) -> Option<i64> {
     Some(val)
 }
 
-/// Decodes Zsh/POSIX backslash escapes into `out`.
+/// Decodes Zsh/POSIX/Bash backslash escapes into `out`.
 ///
 /// Returns `true` if `\c` was encountered (meaning all further output must stop).
 pub(crate) fn unescape_bytes(
@@ -140,6 +140,29 @@ pub(crate) fn unescape_bytes(
     allow_bare_octal: bool,
     strip_unknown_bs: bool,
 ) -> bool {
+    unescape_bytes_ex(
+        input,
+        out,
+        allow_bare_octal,
+        allow_bare_octal,
+        strip_unknown_bs,
+        None,
+    )
+    .0
+}
+
+/// Decodes backslash escapes into `out` with explicit quote/locale control.
+///
+/// Returns `(stopped_on_c, missing_hex_digit)`.
+pub(crate) fn unescape_bytes_ex(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    allow_bare_octal: bool,
+    unescape_quotes: bool,
+    strip_unknown_bs: bool,
+    unicode_locale: Option<&[u8]>,
+) -> (bool, bool) {
+    let mut missing_hex = false;
     let mut i = 0;
     while i < input.len() {
         if input[i] != b'\\' || i + 1 >= input.len() {
@@ -149,7 +172,7 @@ pub(crate) fn unescape_bytes(
         }
         i += 1;
         match input[i] {
-            b'c' => return true,
+            b'c' => return (true, missing_hex),
             b'a' | b'b' | b'e' | b'E' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' => {
                 out.push(match input[i] {
                     b'a' => 0x07,
@@ -164,7 +187,7 @@ pub(crate) fn unescape_bytes(
                 });
                 i += 1;
             }
-            b'\'' | b'"' if allow_bare_octal => {
+            b'\'' | b'"' if unescape_quotes => {
                 out.push(input[i]);
                 i += 1;
             }
@@ -191,14 +214,14 @@ pub(crate) fn unescape_bytes(
                 i += 1;
                 let (val, digits) = scan_hex_digits(input, &mut i, max_digits);
                 if digits == 0 {
+                    if esc == b'x' {
+                        missing_hex = true;
+                    }
                     out.extend_from_slice(&[b'\\', esc]);
                 } else if esc == b'x' {
                     out.push((val & 0xff) as u8);
-                } else if let Some(ch) = char::from_u32(val) {
-                    let mut enc = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
                 } else {
-                    out.extend_from_slice(&[b'\\', esc]);
+                    out.extend_from_slice(&osh_sys::encode_unicode_for_locale(val, unicode_locale));
                 }
             }
             other => {
@@ -210,7 +233,7 @@ pub(crate) fn unescape_bytes(
             }
         }
     }
-    false
+    (false, missing_hex)
 }
 
 fn scan_hex_digits(input: &[u8], i: &mut usize, max_digits: usize) -> (u32, usize) {
