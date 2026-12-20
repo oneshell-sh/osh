@@ -99,9 +99,11 @@ mod native {
     }
 
     #[test]
-    fn packs_200_functions_into_single_chunk_and_executes_all() {
+    fn packs_200_functions_page_sealed_and_executes_all() {
         let mut backend = ForgeJitBackend::new_with_runtime().expect("host ISA");
-        let chunk_size = arena_chunk_size(host_page_size());
+        let page_size = host_page_size();
+        let chunk_size = arena_chunk_size(page_size);
+        let funcs_per_chunk = chunk_size / page_size - 1;
         let mut entries = Vec::with_capacity(200);
         for i in 0..200i64 {
             let mir = const_return_mir(i & 1);
@@ -109,10 +111,18 @@ mod native {
                 .compile_function(MirFuncId(i as u32), &mir, JitOptTier::FastOsr)
                 .expect("compile");
             entries.push((i & 1, entry));
+            if i == 31 {
+                let expected_32 = 32usize.div_ceil(funcs_per_chunk) * chunk_size;
+                assert_eq!(backend.mapped_bytes(), expected_32);
+                assert!(expected_32 <= backend.code_budget_bytes());
+            }
         }
-        assert_eq!(backend.mapped_bytes(), chunk_size);
-        if host_page_size() == 4096 {
+        let expected_200 = 200usize.div_ceil(funcs_per_chunk) * chunk_size;
+        assert_eq!(backend.mapped_bytes(), expected_200);
+        if page_size == 4096 {
             assert_eq!(chunk_size, 65_536);
+            assert_eq!(funcs_per_chunk, 15);
+            assert_eq!(expected_200, 14 * 65_536);
         }
         let pending = AtomicU64::new(0);
         let epoch = 0u64;
@@ -126,6 +136,90 @@ mod native {
             // SAFETY: `const_return_mir` accesses no local slots or external state.
             assert_eq!(unsafe { entry.invoke(&mut ctx) }, JitExitCode::Completed);
             assert_eq!(ctx.last_status, i32::from(*expected_nonzero == 0));
+        }
+    }
+
+    #[test]
+    fn concurrent_execute_while_appending_same_chunk_is_sound() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        // SAFETY: `helper_v1` matches the 5-arg `RT_TRIM_FAST_SYMBOL` ABI.
+        let helpers =
+            unsafe { RuntimeHelpers::new().register(RT_TRIM_FAST_SYMBOL, helper_v1 as *const ()) };
+        let mut backend = ForgeJitBackend::with_helpers(helpers).expect("host ISA");
+        let chunk_size = arena_chunk_size(host_page_size());
+        let trim_mir = trim_call_mir();
+        let h0_const = backend
+            .compile_function(MirFuncId(0), &const_return_mir(0), JitOptTier::FastOsr)
+            .expect("compile h0_const");
+        let h0_trim = backend
+            .compile_function(MirFuncId(1), &trim_mir, JitOptTier::FastOsr)
+            .expect("compile h0_trim");
+        assert_eq!(backend.mapped_bytes(), chunk_size);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let b_reader = Arc::clone(&barrier);
+        let d_reader = Arc::clone(&done);
+        let exec_handle = thread::spawn(move || {
+            let pending = AtomicU64::new(0);
+            let epoch = 0u64;
+            let mut slot = [0u64; 1];
+            let mut iters = 0usize;
+            b_reader.wait();
+            while !d_reader.load(Ordering::Acquire) || iters < 20_000 {
+                let mut c_const = JitExecCtx {
+                    pending_signals_ptr: pending.as_ptr(),
+                    scope_epoch_ptr: &raw const epoch,
+                    last_status: -1,
+                    ..JitExecCtx::default()
+                };
+                assert_eq!(
+                    // SAFETY: `const_return_mir` accesses no local slots or external state.
+                    unsafe { h0_const.invoke(&mut c_const) },
+                    JitExitCode::Completed
+                );
+                assert_eq!(c_const.last_status, 1);
+
+                slot[0] = 0;
+                let mut c_trim = JitExecCtx {
+                    local_slots_ptr: slot.as_mut_ptr(),
+                    ..JitExecCtx::default()
+                };
+                assert_eq!(
+                    // SAFETY: `slot` covers the single local slot in `trim_mir`.
+                    unsafe { h0_trim.invoke(&mut c_trim) },
+                    JitExitCode::Completed
+                );
+                assert_eq!(slot[0], 11);
+                iters += 1;
+            }
+            iters
+        });
+
+        let mut compiled = Vec::with_capacity(48);
+        barrier.wait();
+        for i in 2..50i64 {
+            let h = backend
+                .compile_function(MirFuncId(i as u32), &trim_mir, JitOptTier::FastOsr)
+                .expect("concurrent append compile");
+            compiled.push(h);
+        }
+        done.store(true, Ordering::Release);
+        let iters = exec_handle.join().expect("reader thread clean exit");
+        assert!(iters >= 20_000);
+        let mut slot = [0u64; 1];
+        for h in compiled {
+            slot[0] = 0;
+            let mut ctx = JitExecCtx {
+                local_slots_ptr: slot.as_mut_ptr(),
+                ..JitExecCtx::default()
+            };
+            // SAFETY: `slot` covers the single local slot in `trim_mir`.
+            assert_eq!(unsafe { h.invoke(&mut ctx) }, JitExitCode::Completed);
+            assert_eq!(slot[0], 11);
         }
     }
 

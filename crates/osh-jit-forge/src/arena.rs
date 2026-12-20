@@ -114,9 +114,11 @@ struct CodeChunk {
 // published handles, and page 0 is permanently RX.
 unsafe impl Send for CodeChunk {}
 
-// SAFETY: Published slices are immutable RX machine code operating strictly on each caller's
-// `&mut JitExecCtx`. Callers must not execute a handle concurrently on another thread while
-// `CodeArena::load` (`&mut self`) patches the same active page.
+// SAFETY: Published slices occupy permanently RX pages (`0..page_size` for page 0, and disjoint
+// `patch_start..patch_end` pages for each appended function). `CodeArena` (`&mut self`) only
+// transitions fresh untouched pages (`>= code_cursor`) from `PROT_NONE -> RW -> RX` on Linux,
+// never remapping any page containing published RX code back to writable. On macOS `MAP_JIT`,
+// `pthread_jit_write_protect_np` is per-thread and writes still target only untouched pages.
 unsafe impl Sync for CodeChunk {}
 
 impl fmt::Debug for CodeChunk {
@@ -173,18 +175,29 @@ impl CodeChunk {
             let _jit_write_guard = JitWriteGuard::enter();
 
             let (shared_got, shared_stub, p0_end) = populate_page0(base, page_size, helpers)?;
-            // SAFETY: `base` is writable for `chunk_size` bytes and `p0_end <= chunk_size`.
-            unsafe { fill_trap_padding(base, align_up(p0_end, 4)?, chunk_size) };
+            // SAFETY: `base` is writable for `page_size` bytes and `p0_end <= page_size`.
+            unsafe { fill_trap_padding(base, align_up(p0_end, 4)?, page_size) };
             (shared_got, shared_stub)
         };
         #[cfg(not(target_os = "macos"))]
-        if set_region_prot(base, chunk_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-            return Err(JitCompileError::MprotectFailed {
-                errno: last_os_errno(),
-            });
+        {
+            if set_region_prot(base, page_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                return Err(JitCompileError::MprotectFailed {
+                    errno: last_os_errno(),
+                });
+            }
+            if chunk_size > page_size {
+                // SAFETY: `page_size..chunk_size` is page-aligned inside the new mapping.
+                let tail_ptr = unsafe { base.add(page_size) };
+                if set_region_prot(tail_ptr, chunk_size - page_size, libc::PROT_NONE) != 0 {
+                    return Err(JitCompileError::MprotectFailed {
+                        errno: last_os_errno(),
+                    });
+                }
+            }
         }
 
-        flush_icache(base, chunk_size);
+        flush_icache(base, page_size);
         emit(&observer, ArenaTraceEvent::SealStubPage { chunk_id });
         mmap_guard.disarm();
         budget_guard.disarm();
@@ -209,7 +222,9 @@ impl CodeChunk {
         inline_tail_bytes: usize,
     ) -> Result<(usize, usize), JitCompileError> {
         let code_len = compiled.code.len();
-        let entry_off = align_up(cursor, 16)?;
+        // Always start on a fresh untouched page boundary so previously sealed RX pages are
+        // never remapped writable during `append`.
+        let entry_off = align_up(cursor, self.page_size)?;
         let aligned_code_end = entry_off
             .checked_add(align_up(code_len, 16)?)
             .ok_or(JitCompileError::LayoutOverflow("arena code end"))?;
@@ -220,17 +235,19 @@ impl CodeChunk {
             return Err(JitCompileError::LayoutOverflow("active chunk full"));
         }
 
-        let patch_start = entry_off & !(self.page_size - 1);
+        let patch_start = entry_off;
         let patch_end = align_up(alloc_end, self.page_size)?;
         assert!(
             patch_start >= self.page_size,
             "page 0 shared helper table is permanently sealed"
         );
+        assert!(patch_end <= self.len, "patch window must stay within chunk");
         let patch_len = patch_end - patch_start;
-        // SAFETY: `patch_start..patch_end` is page-aligned within `self.base..+self.len`.
+        // SAFETY: `patch_start..patch_end` is page-aligned within `self.base..+self.len`
+        // and covers only untouched pages past all previously sealed RX handles.
         let patch_ptr = unsafe { self.base.add(patch_start) };
 
-        let write_result = {
+        let write_result: Result<(), JitCompileError> = {
             #[cfg(target_os = "macos")]
             let _jit_write_guard = JitWriteGuard::enter();
             #[cfg(not(target_os = "macos"))]
@@ -247,7 +264,7 @@ impl CodeChunk {
             );
 
             (|| {
-                // SAFETY: `entry_off..aligned_code_end` lies inside the writable patch window and
+                // SAFETY: `entry_off..patch_end` lies inside the writable patch window and
                 // is disjoint from `compiled.code`.
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -268,12 +285,22 @@ impl CodeChunk {
                 for rel in &compiled.relocs {
                     patcher.apply_reloc(rel, decls, helpers)?;
                 }
-                align_up(patcher.cursor(), 16)
+                // SAFETY: `patcher.cursor()..patch_end` lies inside the writable patch window.
+                unsafe {
+                    fill_trap_padding(self.base, patcher.cursor(), patch_end);
+                }
+                Ok(())
             })()
         };
 
         #[cfg(not(target_os = "macos"))]
-        let rx_rc = set_region_prot(patch_ptr, patch_len, libc::PROT_READ | libc::PROT_EXEC);
+        let final_prot = if write_result.is_ok() {
+            libc::PROT_READ | libc::PROT_EXEC
+        } else {
+            libc::PROT_NONE
+        };
+        #[cfg(not(target_os = "macos"))]
+        let rx_rc = set_region_prot(patch_ptr, patch_len, final_prot);
         #[cfg(target_os = "macos")]
         let rx_rc = 0;
         if rx_rc != 0 {
@@ -281,7 +308,7 @@ impl CodeChunk {
                 errno: last_os_errno(),
             });
         }
-        let next_cursor = write_result?;
+        write_result?;
         flush_icache(patch_ptr, patch_len);
         emit(
             &self.observer,
@@ -289,7 +316,7 @@ impl CodeChunk {
                 chunk_id: self.chunk_id,
             },
         );
-        Ok((entry_off, next_cursor))
+        Ok((entry_off, patch_end))
     }
 }
 
@@ -441,7 +468,6 @@ impl CodeArena {
     ///
     /// # Safety
     /// Same entry-signature, metadata-bounds, and helper-ABI contract as [`JitSlab::load`].
-    /// Callers must not execute handles sharing the active page concurrently while this runs.
     pub(crate) unsafe fn load(
         &mut self,
         compiled: &CompiledFunction,
@@ -475,7 +501,7 @@ impl CodeArena {
             let need = aligned_code
                 .checked_add(tail)
                 .ok_or(JitCompileError::LayoutOverflow("arena function size"))?;
-            let entry_off = align_up(active.code_cursor, 16)?;
+            let entry_off = align_up(active.code_cursor, self.page_size)?;
             if entry_off
                 .checked_add(need)
                 .is_some_and(|end| end <= active.chunk.len)
