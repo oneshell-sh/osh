@@ -91,6 +91,8 @@ jobs:
       - name: Use control Zsh 5.9.2 as /usr/bin/zsh
         run: |
           sudo ln -sf "$RUNNER_TEMP/zsh-5.9.2-prefix/bin/zsh" /usr/bin/zsh
+          sudo mkdir -p /usr/share/zsh
+          sudo ln -sfn "$RUNNER_TEMP/zsh-5.9.2-prefix/share/zsh/5.9.2" /usr/share/zsh/5.9.2
           /usr/bin/zsh -fc '[[ $ZSH_VERSION == 5.9.2 && ${options[rcs]} == off ]]'
           /usr/bin/bash --version | head -1
       - name: Structural gates
