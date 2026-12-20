@@ -508,6 +508,9 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     }
     let scalar = val.to_scalar_bytes(b' ');
     let bytes = scalar.as_bytes();
+    if bytes.is_ascii() {
+        return;
+    }
     let valid = if state.is_utf8_locale() {
         std::str::from_utf8(bytes).is_ok()
     } else {

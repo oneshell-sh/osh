@@ -337,11 +337,17 @@ impl ShellState {
 
     /// Interns a raw byte slice in this shell's [`Interner`].
     pub fn intern(&mut self, bytes: &[u8]) -> Symbol {
+        if let Some(sym) = self.interner.lookup(bytes) {
+            return sym;
+        }
         Arc::make_mut(&mut self.interner).intern(bytes)
     }
 
     /// Interns a UTF-8 identifier in this shell's [`Interner`].
     pub fn intern_str(&mut self, s: &str) -> Symbol {
+        if let Some(sym) = self.interner.lookup(s.as_bytes()) {
+            return sym;
+        }
         Arc::make_mut(&mut self.interner).intern_str(s)
     }
 

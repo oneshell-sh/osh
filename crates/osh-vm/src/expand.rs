@@ -90,11 +90,12 @@ pub fn expand_word_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
 /// Expands a simple command's argument list left-to-right, honoring Zsh `noglob`/`nocorrect`
 /// precommand modifiers, declaration-builtin `GLOB_ASSIGN` suppression, and cross-word
 /// `CSH_NULL_GLOB` aggregation.
-pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     args: &[WordId],
-) -> Result<Vec<SmallBytes>, VmError> {
+    argv: &mut Vec<SmallBytes>,
+) -> Result<(), VmError> {
     ctx.vm.cmd_subst_ran = false;
     let dialect = ctx.state.policy.dialect;
     let mut suppress_all_glob = false;
@@ -106,7 +107,8 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
         any_nomatch: false,
         any_match: false,
     };
-    let mut argv: Vec<SmallBytes> = Vec::with_capacity(args.len());
+    argv.clear();
+    argv.reserve(args.len());
     for &word_id in args {
         if argv.is_empty() && dialect == DialectId::Zsh {
             if is_unquoted_literal(unit, word_id, b"noglob") {
@@ -131,16 +133,16 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
             word_id,
             glob_mode,
             Some(&mut csh_tracker),
-            &mut argv,
+            argv,
         )?;
-        if was_empty_check(&argv, was_empty, dialect, ctx.state) {
+        if was_empty_check(argv, was_empty, dialect, ctx.state) {
             decl_suppress_assign_glob = true;
         }
     }
     if csh_tracker.active && csh_tracker.any_nomatch && !csh_tracker.any_match {
         return Err(VmError::Runtime("no match".to_owned()));
     }
-    Ok(argv)
+    Ok(())
 }
 
 fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool {
@@ -375,27 +377,28 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match &word.parts[0] {
         WordPart::Literal { bytes, quoted } => {
+            let raw = bytes.as_bytes();
             if !*quoted {
-                let raw = bytes.as_bytes();
-                if raw.starts_with(b"~[") {
-                    return Ok(false);
+                let plain = !raw.is_empty()
+                    && raw.iter().all(|&b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':')
+                    });
+                if plain {
+                    out.push(bytes.clone());
+                    return Ok(true);
                 }
-                if raw.starts_with(b"=")
-                    && raw.len() > 1
-                    && ctx.state.policy.dialect == DialectId::Zsh
-                    && ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
-                {
-                    return Ok(false);
-                }
-                if ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST)
-                    && raw.contains(&b'=')
-                {
-                    return Ok(false);
-                }
-                if glob_mode != GlobMode::Disabled
-                    && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN)
-                    && raw.len() > 1
-                    && raw.contains(&b'[')
+                let opts = ctx.state.hot_opts;
+                if raw.starts_with(b"~[")
+                    || (raw.starts_with(b"=")
+                        && raw.len() > 1
+                        && ctx.state.policy.dialect == DialectId::Zsh
+                        && opts.contains(osh_state::HotOptions::EQUALS))
+                    || (opts.contains(osh_state::HotOptions::MAGIC_EQUAL_SUBST)
+                        && raw.contains(&b'='))
+                    || (glob_mode != GlobMode::Disabled
+                        && opts.contains(osh_state::HotOptions::BAD_PATTERN)
+                        && raw.len() > 1
+                        && raw.contains(&b'['))
                 {
                     return Ok(false);
                 }
@@ -403,12 +406,8 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
             let skip_glob = *quoted
                 || glob_mode == GlobMode::Disabled
                 || (glob_mode == GlobMode::SuppressOnAssign
-                    && bytes
-                        .as_bytes()
-                        .iter()
-                        .position(|&b| b == b'=')
-                        .is_some_and(|p| p > 0))
-                || !has_glob_meta(ctx.state, bytes.as_bytes());
+                    && raw.iter().position(|&b| b == b'=').is_some_and(|p| p > 0))
+                || !has_glob_meta(ctx.state, raw);
             if skip_glob {
                 out.push(truncate_posix_nul(ctx.state, bytes));
                 return Ok(true);

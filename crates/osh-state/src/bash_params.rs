@@ -46,8 +46,13 @@ pub const fn os_type() -> &'static str {
 
 /// Returns `true` if `locale` is one with UTF-8.
 fn names_utf8(locale: &SmallBytes) -> bool {
-    let name = locale.as_bytes().to_ascii_lowercase();
-    name.windows(4).any(|part| part == b"utf8") || name.windows(5).any(|part| part == b"utf-8")
+    let bytes = locale.as_bytes();
+    bytes
+        .windows(4)
+        .any(|part| part.eq_ignore_ascii_case(b"utf8"))
+        || bytes
+            .windows(5)
+            .any(|part| part.eq_ignore_ascii_case(b"utf-8"))
 }
 
 /// Returns the shell that the user `uid` logs in with.

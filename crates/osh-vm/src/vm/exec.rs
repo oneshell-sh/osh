@@ -10,7 +10,7 @@ use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 
 use crate::arith::builtin_may_mutate_export_flags;
 use crate::error::VmError;
-use crate::expand::expand_command_argv;
+use crate::expand::expand_command_argv_into;
 use crate::redir::{SavedFdFrame, apply_redirs};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -139,8 +139,10 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         other => {
-            ctx.vm
-                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            if !psubs.is_empty() || !temps.is_empty() {
+                ctx.vm
+                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            }
             other
         }
     }
@@ -190,7 +192,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         cmd.args.as_slice()
     };
-    let mut argv = expand_command_argv(ctx, unit, expand_slice)?;
+    let mut argv = std::mem::take(&mut ctx.vm.argv_scratch);
+    if let Err(err) = expand_command_argv_into(ctx, unit, expand_slice, &mut argv) {
+        recycle_argv(ctx.vm, argv);
+        return Err(err);
+    }
     if !login_dash && dash_active && argv.first().map(SmallBytes::as_bytes) == Some(b"-") {
         login_dash = true;
         argv.remove(0);
@@ -198,6 +204,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 2. Assignment-only or redirection-only command (no argv).
     if argv.is_empty() {
+        recycle_argv(ctx.vm, argv);
         ctx.vm.pipe_multio_in = stage_pipe_in;
         ctx.vm.pipe_multio_out = stage_pipe_out;
         let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
@@ -359,12 +366,21 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         has_env,
         direct_exec,
     };
-    let outcome = dispatch_command(ctx, unit, cmd, argv, target, saved_redirs);
+    let outcome = dispatch_command(ctx, unit, cmd, &mut argv, target, saved_redirs);
+    recycle_argv(ctx.vm, argv);
     pop_temp_env(
         ctx,
         has_env && !matches!(outcome, Ok(SimpleOutcome::PushFunctionCall { .. })),
     );
     outcome
+}
+
+#[inline]
+fn recycle_argv(vm: &mut crate::vm::ShellVm, mut argv: Vec<SmallBytes>) {
+    argv.clear();
+    if argv.capacity() <= 32 {
+        vm.argv_scratch = argv;
+    }
 }
 
 /// Outcome of evaluating prefix assignments before a command.
@@ -454,7 +470,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     cmd: &osh_hir::SimpleCmd,
-    mut argv: Vec<SmallBytes>,
+    argv: &mut Vec<SmallBytes>,
     target: CommandTarget,
     saved_redirs: SavedFdFrame,
 ) -> Result<SimpleOutcome, VmError> {
@@ -467,10 +483,11 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         if let Some(st) = crate::osr::try_fast_func_dispatch(ctx, &entry, &argv[1..], clean)? {
             return Ok(SimpleOutcome::Done(st));
         }
-        argv.remove(0);
+        let mut call_args = std::mem::take(argv);
+        call_args.remove(0);
         return Ok(SimpleOutcome::PushFunctionCall {
             entry,
-            args: argv,
+            args: call_args,
             saved_redirs: Box::new(saved_redirs),
             temp_files: Vec::new(),
             has_temp_env: target.has_env,
@@ -555,7 +572,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             res
         };
-        if builtin_may_mutate_export_flags(&argv) {
+        if builtin_may_mutate_export_flags(argv) {
             ctx.state.scopes.invalidate_env_cache();
         }
         let restore_res = saved_redirs.restore(ctx.state, ctx.world);
@@ -569,7 +586,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     let no_pending_sub_cleanup = ctx.vm.proc_sub_scopes.last().is_none_or(Vec::is_empty)
         && ctx.vm.temp_file_scopes.last().is_none_or(Vec::is_empty);
     ctx.vm.direct_exec_in_child = target.direct_exec && no_pending_sub_cleanup;
-    let spawn_res = spawn_external_command(ctx, &argv, target.login_dash);
+    let spawn_res = spawn_external_command(ctx, argv, target.login_dash);
     ctx.vm.direct_exec_in_child = false;
     let restore_res = saved_redirs.restore(ctx.state, ctx.world);
     let status = spawn_res?;

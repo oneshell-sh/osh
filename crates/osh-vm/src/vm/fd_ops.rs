@@ -355,10 +355,15 @@ impl crate::vm::ShellVm {
         unit: &HirUnit,
         redirs: &[RedirId],
     ) {
-        let targets = collect_static_redir_targets(unit, redirs);
-        for &fd in &targets {
-            state.private_fds.reserve_pending_target(fd);
-        }
+        let targets = if redirs.is_empty() {
+            SmallVec::new()
+        } else {
+            let t = collect_static_redir_targets(unit, redirs);
+            for &fd in &t {
+                state.private_fds.reserve_pending_target(fd);
+            }
+            t
+        };
         self.proc_sub_scopes.push(Vec::new());
         self.temp_file_scopes.push(Vec::new());
         self.redir_target_scopes.push(targets);
