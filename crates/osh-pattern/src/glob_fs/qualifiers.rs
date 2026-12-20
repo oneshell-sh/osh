@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use osh_core::{NulFreeBytes, SmallBytes};
 use osh_hir::ZshGlobQualifier;
-use osh_sys::{CollateLocale, FileMeta, OsWorld};
+use osh_sys::{CollateLocale, DirEntryKind, FileMeta, OsWorld};
 
 use super::GlobFsOpts;
 pub(super) use super::qual_mode::{GlobPathMod, apply_path_modifiers};
@@ -119,13 +119,23 @@ impl EffectiveQualifiers {
         !self.branches.is_empty()
     }
 
-    pub(super) fn matches_path(&self, world: &dyn OsWorld, nfb: &NulFreeBytes) -> bool {
+    pub(super) fn matches_path(
+        &self,
+        world: &dyn OsWorld,
+        nfb: &NulFreeBytes,
+        entry_kind: Option<DirEntryKind>,
+    ) -> bool {
         if self.branches.is_empty() {
             return true;
         }
         let (mut lstat_cache, mut stat_cache) = (None, None);
         self.branches.iter().any(|branch| {
             branch.iter().all(|pred| {
+                if let Some(kind) = entry_kind
+                    && let Some(hit) = fast_eval_from_kind(kind, pred)
+                {
+                    return hit ^ pred.negate;
+                }
                 let meta = if pred.follow_symlinks {
                     *stat_cache.get_or_insert_with(|| world.stat(nfb).ok())
                 } else {
@@ -134,6 +144,31 @@ impl EffectiveQualifiers {
                 meta.is_some_and(|m| eval_qual_test(world, nfb, &m, &pred.test) ^ pred.negate)
             })
         })
+    }
+}
+
+fn fast_eval_from_kind(kind: DirEntryKind, pred: &QualPred) -> Option<bool> {
+    match pred.test {
+        QualTest::PlainFile => match kind {
+            DirEntryKind::File => Some(true),
+            DirEntryKind::Dir | DirEntryKind::Other => Some(false),
+            DirEntryKind::Symlink if !pred.follow_symlinks => Some(false),
+            _ => None,
+        },
+        QualTest::Directory => match kind {
+            DirEntryKind::Dir => Some(true),
+            DirEntryKind::File | DirEntryKind::Other => Some(false),
+            DirEntryKind::Symlink if !pred.follow_symlinks => Some(false),
+            _ => None,
+        },
+        QualTest::Symlink if !pred.follow_symlinks => match kind {
+            DirEntryKind::Symlink => Some(true),
+            DirEntryKind::File | DirEntryKind::Dir | DirEntryKind::Other => Some(false),
+            DirEntryKind::Unknown => None,
+        },
+        QualTest::AlwaysTrue => Some(true),
+        QualTest::AlwaysFalse => Some(false),
+        _ => None,
     }
 }
 

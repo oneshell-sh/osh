@@ -8,7 +8,7 @@ use std::io;
 
 use osh_core::{NulFreeBytes, SmallBytes};
 use osh_hir::ZshGlobQualifier;
-use osh_sys::{CollateLocale, OsWorld, SysError};
+use osh_sys::{CollateLocale, DirEntryKind, OsWorld, SysError};
 
 use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
 use qualifiers::{
@@ -157,6 +157,7 @@ where
             world,
             b"/",
             CandidateOrigin::DirectPath,
+            None,
             &ctx,
             &mut raw_matches,
         );
@@ -259,6 +260,7 @@ where
             world,
             b"/",
             CandidateOrigin::DirectPath,
+            None,
             &ctx,
             &mut raw_matches,
         );
@@ -472,7 +474,7 @@ fn walk_segments(
         PathSeg::Dot => {
             let next = join_path(prefix, b".");
             if is_last {
-                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, ctx, out);
+                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, None, ctx, out);
             } else {
                 walk_segments(world, &next, segments, seg_idx + 1, ctx, out);
             }
@@ -480,17 +482,26 @@ fn walk_segments(
         PathSeg::DotDot => {
             let next = join_path(prefix, b"..");
             if is_last {
-                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, ctx, out);
+                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, None, ctx, out);
             } else {
                 walk_segments(world, &next, segments, seg_idx + 1, ctx, out);
             }
         }
-        PathSeg::Literal(name) => {
-            let next = join_path(prefix, name);
-            if is_last {
-                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, ctx, out);
-            } else if is_traversable_dir(world, &next) {
-                walk_segments(world, &next, segments, seg_idx + 1, ctx, out);
+        PathSeg::Literal(_) => {
+            let mut next = prefix.to_vec();
+            let mut idx = seg_idx;
+            while idx < segments.len()
+                && let PathSeg::Literal(name) = &segments[idx]
+            {
+                next = join_path(&next, name);
+                idx += 1;
+            }
+            if idx == segments.len() {
+                try_emit_candidate(world, &next, CandidateOrigin::DirectPath, None, ctx, out);
+            } else if matches!(segments[idx], PathSeg::Pattern { .. })
+                || is_traversable_dir(world, &next)
+            {
+                walk_segments(world, &next, segments, idx, ctx, out);
             }
         }
         PathSeg::GlobStar { follow_symlinks } => {
@@ -530,8 +541,18 @@ fn walk_segments(
                 }
                 let child = join_path(prefix, name);
                 if is_last {
-                    try_emit_candidate(world, &child, CandidateOrigin::FromReadDir, ctx, out);
-                } else if entry.is_dir || is_traversable_dir(world, &child) {
+                    try_emit_candidate(
+                        world,
+                        &child,
+                        CandidateOrigin::FromReadDir,
+                        Some(entry.kind),
+                        ctx,
+                        out,
+                    );
+                } else if entry.kind == DirEntryKind::Dir
+                    || (matches!(entry.kind, DirEntryKind::Symlink | DirEntryKind::Unknown)
+                        && is_traversable_dir(world, &child))
+                {
                     walk_segments(world, &child, segments, seg_idx + 1, ctx, out);
                 }
             }
@@ -572,10 +593,12 @@ fn walk_globstar_mid(
                 continue;
             }
             let child = join_path(&dir, name);
-            let descend = if follow_symlinks {
-                entry.is_dir || is_traversable_dir(world, &child)
-            } else {
-                entry.is_dir
+            let descend = match entry.kind {
+                DirEntryKind::Dir => true,
+                DirEntryKind::Symlink | DirEntryKind::Unknown if follow_symlinks => {
+                    is_traversable_dir(world, &child)
+                }
+                _ => false,
             };
             if descend && visited.insert(child.clone()) {
                 queue.push_back(child);
@@ -593,7 +616,7 @@ fn walk_globstar_trailing(
     out: &mut Vec<SmallBytes>,
 ) {
     if ctx.trailing_slash && !prefix.is_empty() {
-        try_emit_candidate(world, prefix, CandidateOrigin::DirectPath, ctx, out);
+        try_emit_candidate(world, prefix, CandidateOrigin::DirectPath, None, ctx, out);
     }
     let mut queue = VecDeque::new();
     queue.push_back(prefix.to_vec());
@@ -613,11 +636,20 @@ fn walk_globstar_trailing(
                 continue;
             }
             let child = join_path(&dir, name);
-            try_emit_candidate(world, &child, CandidateOrigin::FromReadDir, ctx, out);
-            let descend = if follow_symlinks {
-                entry.is_dir || is_traversable_dir(world, &child)
-            } else {
-                entry.is_dir
+            try_emit_candidate(
+                world,
+                &child,
+                CandidateOrigin::FromReadDir,
+                Some(entry.kind),
+                ctx,
+                out,
+            );
+            let descend = match entry.kind {
+                DirEntryKind::Dir => true,
+                DirEntryKind::Symlink | DirEntryKind::Unknown if follow_symlinks => {
+                    is_traversable_dir(world, &child)
+                }
+                _ => false,
             };
             if descend && visited.insert(child.clone()) {
                 queue.push_back(child);
@@ -644,41 +676,48 @@ fn try_emit_candidate(
     world: &dyn OsWorld,
     path: &[u8],
     origin: CandidateOrigin,
+    entry_kind: Option<DirEntryKind>,
     ctx: &WalkCtx,
     out: &mut Vec<SmallBytes>,
 ) {
     let mut append_slash = ctx.trailing_slash;
-    let needs_stat = ctx.trailing_slash
-        || ctx.mark_dirs
-        || ctx.qual.needs_stat()
-        || origin == CandidateOrigin::DirectPath;
-    if needs_stat {
+    let need_slash_stat = if ctx.trailing_slash {
+        match entry_kind {
+            Some(DirEntryKind::Dir) => false,
+            Some(DirEntryKind::File | DirEntryKind::Other) => return,
+            _ => true,
+        }
+    } else {
+        false
+    };
+    let need_mark_stat = if ctx.mark_dirs && !append_slash && !path.ends_with(b"/") {
+        match entry_kind {
+            Some(DirEntryKind::Dir) => {
+                append_slash = true;
+                false
+            }
+            Some(DirEntryKind::File | DirEntryKind::Symlink | DirEntryKind::Other) => false,
+            _ => true,
+        }
+    } else {
+        false
+    };
+    let need_direct_check = origin == CandidateOrigin::DirectPath && !ctx.trailing_slash;
+    if need_slash_stat || need_mark_stat || ctx.qual.needs_stat() || need_direct_check {
         let Ok(nfb) = NulFreeBytes::new(path) else {
             return;
         };
-        if ctx.trailing_slash {
-            let Ok(meta) = world.stat(&nfb) else {
-                return;
-            };
-            if !meta.is_dir {
-                return;
-            }
-        }
-        if ctx.qual.needs_stat() {
-            if !ctx.qual.matches_path(world, &nfb) {
-                return;
-            }
-        } else if origin == CandidateOrigin::DirectPath
-            && !ctx.trailing_slash
-            && world.lstat(&nfb).is_err()
-        {
+        if need_slash_stat && !world.stat(&nfb).is_ok_and(|m| m.is_dir) {
             return;
         }
-        if ctx.mark_dirs
-            && !append_slash
-            && !path.ends_with(b"/")
-            && world.lstat(&nfb).is_ok_and(|m| m.is_dir)
-        {
+        if ctx.qual.needs_stat() {
+            if !ctx.qual.matches_path(world, &nfb, entry_kind) {
+                return;
+            }
+        } else if need_direct_check && world.lstat(&nfb).is_err() {
+            return;
+        }
+        if need_mark_stat && world.lstat(&nfb).is_ok_and(|m| m.is_dir) {
             append_slash = true;
         }
     }
@@ -705,3 +744,6 @@ fn join_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     out.extend_from_slice(name);
     out
 }
+
+#[cfg(test)]
+mod tests;

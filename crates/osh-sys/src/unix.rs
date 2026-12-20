@@ -491,25 +491,19 @@ impl OsWorld for UnixWorld {
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            let is_dir = match d_type {
-                libc::DT_DIR => true,
-                libc::DT_UNKNOWN => {
-                    let mut child_path = Vec::with_capacity(path.len() + 1 + name_bytes.len());
-                    child_path.extend_from_slice(path.as_bytes());
-                    if !child_path.ends_with(b"/") {
-                        child_path.push(b'/');
-                    }
-                    child_path.extend_from_slice(name_bytes);
-                    NulFreeBytes::new(child_path)
-                        .ok()
-                        .and_then(|p| dirfd::stat_impl(&p, false).ok())
-                        .is_some_and(|m| m.is_dir)
+            let (kind, is_dir) = match d_type {
+                libc::DT_DIR => (crate::DirEntryKind::Dir, true),
+                libc::DT_REG => (crate::DirEntryKind::File, false),
+                libc::DT_LNK => (crate::DirEntryKind::Symlink, false),
+                libc::DT_FIFO | libc::DT_CHR | libc::DT_BLK | libc::DT_SOCK => {
+                    (crate::DirEntryKind::Other, false)
                 }
-                _ => false,
+                _ => dirfd::stat_unknown_entry(path, name_bytes),
             };
             entries.push(DirEntry {
                 name: SmallBytes::from_slice(name_bytes),
                 is_dir,
+                kind,
             });
         }
         Ok(entries)

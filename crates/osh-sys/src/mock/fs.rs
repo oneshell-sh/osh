@@ -333,9 +333,15 @@ impl MockFs {
             if rest.is_empty() || rest.contains(&b'/') {
                 continue;
             }
+            let (kind, is_dir) = match entry.node {
+                MockNode::Dir { .. } => (crate::DirEntryKind::Dir, true),
+                MockNode::File { .. } => (crate::DirEntryKind::File, false),
+                MockNode::Symlink { .. } => (crate::DirEntryKind::Symlink, false),
+            };
             entries.push(DirEntry {
                 name: SmallBytes::from_slice(rest),
-                is_dir: matches!(entry.node, MockNode::Dir { .. }),
+                is_dir,
+                kind,
             });
         }
         Ok(entries)
