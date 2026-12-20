@@ -1,6 +1,10 @@
 use std::process::Command;
 
-pub const ZSH_BIN: &str = "/usr/bin/zsh";
+pub const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 pub const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 pub fn run_cmd(bin: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {

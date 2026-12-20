@@ -16,7 +16,11 @@ use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::{ForkOutcome, OsWorld, UnixWorld, WaitOpts, WaitStatus};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 
 fn read_all(world: &mut UnixWorld, fd: Fd) -> Vec<u8> {
     let mut out = Vec::new();

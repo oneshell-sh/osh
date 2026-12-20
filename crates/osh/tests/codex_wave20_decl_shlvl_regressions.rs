@@ -6,8 +6,16 @@
 use std::process::{Command, Stdio};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
-const BASH_BIN: &str = "/usr/bin/bash";
-const ZSH_BIN: &str = "/usr/bin/zsh";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
+const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 
 fn run_shell_full(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, i32) {
     let mut cmd = Command::new(bin);

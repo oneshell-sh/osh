@@ -13,7 +13,11 @@ use osh_hir::{
 use osh_sys::{MockWorld, UnixWorld};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 
 fn run_bash(script: &str) -> (Vec<u8>, i32) {
     let out = Command::new(BASH_BIN)

@@ -7,8 +7,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const ZSH_BIN: &str = "/usr/bin/zsh";
-const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
+#[allow(dead_code, reason = "shared test harness helpers")]
+mod common;
+use common::{OSH_BIN, ZSH_BIN};
 
 fn run_shell_args(bin: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
     let out = Command::new(bin)

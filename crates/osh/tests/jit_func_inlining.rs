@@ -105,10 +105,14 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
 }
 
 fn run_zsh(script: &str) -> (Vec<u8>, i32) {
-    let out = Command::new("/usr/bin/zsh")
-        .args(["-fc", script])
-        .output()
-        .expect("run /usr/bin/zsh");
+    let out = Command::new(if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/usr/bin/zsh"
+    })
+    .args(["-fc", script])
+    .output()
+    .expect("run /usr/bin/zsh");
     (out.stdout, out.status.code().unwrap_or(-1))
 }
 

@@ -21,7 +21,11 @@ use osh_vm::{
 };
 use proptest::prelude::*;
 
-const ZSH_BIN: &str = "/usr/bin/zsh";
+const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
