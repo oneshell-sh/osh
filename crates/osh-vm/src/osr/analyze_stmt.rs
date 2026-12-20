@@ -103,7 +103,7 @@ impl Analyzer<'_> {
                 scrutinee,
                 arms,
                 redirs,
-            } if redirs.is_empty() && self.is_function() => self.analyze_case(*scrutinee, arms),
+            } if redirs.is_empty() => self.analyze_case(*scrutinee, arms),
             Stmt::Loop(lp) if self.is_function() => self.analyze_inner_loop(lp),
             Stmt::Flow(flow) => match flow {
                 FlowControl::Return(code) => self.analyze_return(*code),

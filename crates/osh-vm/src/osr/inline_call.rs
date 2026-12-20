@@ -5,7 +5,9 @@ use std::sync::Arc;
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithBinOp, ArithExpr, ArithId, HirUnit, WordId};
 
-use crate::osr::analyze::{Analyzer, analyze_function};
+use rustc_hash::FxHashSet;
+
+use crate::osr::analyze::{Analyzer, analyze_function_with_int_hints};
 use crate::osr::inline_args::{analyze_call_args, lower_arg_guard};
 use crate::osr::layout::{VarIndex, VarTable};
 use crate::osr::lower_ctx::{LiveState, LowerCtx};
@@ -33,7 +35,16 @@ pub(super) fn try_analyze_inline_call(
     }
 
     let callee_hir = entry.try_hir().ok()?;
-    let callee_plan = analyze_function(callee_hir, entry.root, analyzer.state)?;
+    let outer_ints: FxHashSet<Symbol> = analyzer
+        .hints
+        .ints
+        .iter()
+        .copied()
+        .chain(analyzer.int_index.keys().copied())
+        .filter(|sym| !analyzer.local_syms.contains(sym))
+        .collect();
+    let callee_plan =
+        analyze_function_with_int_hints(callee_hir, entry.root, analyzer.state, &outer_ints)?;
     // Keep inlined loop callees leaf-like (no nested loops inside an inlined loop call).
     if callee_plan.has_loops {
         return None;

@@ -22,6 +22,8 @@ pub(super) struct VarHints {
     pub(super) bytes: FxHashSet<Symbol>,
     /// Assigned a number as text (`x=$((e))`, `x=${#y}`), which suits both representations.
     computed: FxHashSet<Symbol>,
+    /// Declared with `local`/`typeset`/`declare` inside this unit, so outer global hints do not apply.
+    pub(super) locals: FxHashSet<Symbol>,
 }
 
 impl VarHints {
@@ -114,12 +116,15 @@ fn prescan_stmt(unit: &HirUnit, state: &ShellState, stmt_id: StmtId, hints: &mut
             match cmd.form(unit) {
                 SimpleForm::Test { expr, .. } => prescan_test(unit, &expr, hints),
                 SimpleForm::Declare {
-                    integer: true,
-                    operands,
-                    ..
+                    integer, operands, ..
                 } => {
                     for &word in operands {
-                        hints.ints.extend(declared_name(unit, state, word));
+                        if let Some(sym) = declared_name(unit, state, word) {
+                            hints.locals.insert(sym);
+                            if integer {
+                                hints.ints.insert(sym);
+                            }
+                        }
                     }
                 }
                 _ => {}

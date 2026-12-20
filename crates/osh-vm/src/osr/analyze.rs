@@ -424,8 +424,26 @@ pub(super) fn analyze_function(
     root: StmtId,
     state: &ShellState,
 ) -> Option<FuncPlan> {
+    let empty = FxHashSet::default();
+    analyze_function_with_int_hints(unit, root, state, &empty)
+}
+
+/// Analyzes the body `root` of a shell function, inheriting non-conflicting global integer hints
+/// from an enclosing native loop or caller.
+pub(super) fn analyze_function_with_int_hints(
+    unit: &HirUnit,
+    root: StmtId,
+    state: &ShellState,
+    outer_ints: &FxHashSet<Symbol>,
+) -> Option<FuncPlan> {
     let (_, span) = unit.stmt(root)?;
     let mut hints = VarHints::of(unit, state, root);
+    hints.ints.extend(
+        outer_ints
+            .iter()
+            .copied()
+            .filter(|s| !hints.bytes.contains(s) && !hints.locals.contains(s)),
+    );
     // Variables used both ways stay integers; their text is derived with `IntToStr`.
     let ints = &hints.ints;
     hints.bytes.retain(|s| !ints.contains(s));
