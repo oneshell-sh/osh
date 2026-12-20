@@ -661,7 +661,8 @@ impl SessionHost {
     ) -> Result<ExitStatus, VmError> {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
-        let syntax_opts = state.syntax;
+        let mut syntax_opts = state.syntax;
+        syntax_opts.interactive_comments = true;
         let init_alias_fp = self.current_alias_content_fp(state);
         let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
         let mode = if wrapped {

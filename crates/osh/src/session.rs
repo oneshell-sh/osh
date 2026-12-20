@@ -217,13 +217,14 @@ impl<W: OsWorld> ShellSession<W> {
     pub fn eval_command_string(&mut self, source: &[u8]) -> ExitStatus {
         let prev_tail = self.vm.tail_exit_eligible;
         self.vm.tail_exit_eligible = !self.state.interactive && self.state.eval_context.is_empty();
+        let force_comments = self.state.policy.dialect == DialectId::Zsh;
         let res = self.host.eval_batch(
             &mut self.state,
             &mut self.world,
             &mut self.vm,
             &mut self.builtins,
             source,
-            false,
+            force_comments,
             ParseOrigin::CommandString,
         );
         self.vm.tail_exit_eligible = prev_tail;
@@ -271,10 +272,8 @@ impl<W: OsWorld> ShellSession<W> {
         match loaded {
             Ok((resolved_path, bytes, meta)) => {
                 let path_sb = SmallBytes::from_slice(&resolved_path);
-                let prev_comments = self.state.syntax.interactive_comments;
                 let prev_source = self.state.current_source_file.replace(path_sb.clone());
                 let prev_script_name = self.state.script_name.replace(path_sb);
-                self.state.syntax.interactive_comments = true;
                 let diag_prefix = self.state.diag_prefix(None);
                 let fctx = meta.map(|m| FileCacheCtx {
                     path: &resolved_path,
@@ -282,7 +281,6 @@ impl<W: OsWorld> ShellSession<W> {
                     diag_prefix: &diag_prefix,
                 });
                 let status = self.eval_source_with_comments(&bytes, true, fctx);
-                self.state.syntax.interactive_comments = prev_comments;
                 self.state.current_source_file = prev_source;
                 self.state.script_name = prev_script_name;
                 status
@@ -339,7 +337,6 @@ impl<W: OsWorld> ShellSession<W> {
     pub fn source_rc_if_exists(&mut self, path: &[u8]) {
         if let Ok((bytes, meta)) = read_file_with_meta_via_world(&mut self.world, path) {
             let path_sb = SmallBytes::from_slice(path);
-            let prev_comments = self.state.syntax.interactive_comments;
             let prev_source = self.state.current_source_file.replace(path_sb.clone());
             let prev_script_name = self.state.script_name.replace(path_sb.clone());
             let prev_arg0 = if self
@@ -351,7 +348,6 @@ impl<W: OsWorld> ShellSession<W> {
             } else {
                 None
             };
-            self.state.syntax.interactive_comments = true;
             let diag_prefix = self.state.diag_prefix(None);
             let fctx = meta.map(|m| FileCacheCtx {
                 path,
@@ -359,7 +355,6 @@ impl<W: OsWorld> ShellSession<W> {
                 diag_prefix: &diag_prefix,
             });
             let _ = self.eval_source_with_comments(&bytes, true, fctx);
-            self.state.syntax.interactive_comments = prev_comments;
             self.state.current_source_file = prev_source;
             self.state.script_name = prev_script_name;
             if let Some(prev) = prev_arg0 {
@@ -595,5 +590,19 @@ setopt eval_lineno
 eval '\''print $LINENO'\'''"#;
         assert_eq!(s.eval_command_string(script), ExitStatus::SUCCESS);
         assert_eq!(s.world.stdout_bytes(), b"2\n1\n");
+    }
+
+    #[test]
+    fn only_typed_lines_depend_on_interactivecomments() {
+        let mut world = MockWorld::new();
+        world.add_file(
+            "/on",
+            b"print file # c\nsetopt interactivecomments\n".to_vec(),
+        );
+        let mut s = ShellSession::new_fast(world, DialectId::Zsh, true);
+        s.eval_source(b"print typed # c\neval 'print eval # c'\n");
+        s.source_rc_if_exists(b"/on");
+        s.eval_source(b"print typed # c\n");
+        assert_eq!(s.world.stdout_bytes(), b"typed # c\neval\nfile\ntyped\n");
     }
 }

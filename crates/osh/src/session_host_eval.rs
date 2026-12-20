@@ -41,7 +41,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             &mut nested_vm,
             &mut builtins,
             source,
-            false,
+            // Only the lines that a user types depend on the option.
+            dialect == DialectId::Zsh,
             ParseOrigin::Eval,
         );
         self.return_vm(nested_vm);
@@ -67,7 +68,6 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         self.eval_depth += 1;
         let zwc_prefix = state.diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
-        let prev_comments = state.syntax.interactive_comments;
         let prev_source = state.current_source_file.replace(path.clone());
         let prev_script_name = state.script_name.replace(path.clone());
         let prev_lineno = state.current_lineno;
@@ -94,7 +94,6 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let uninherited_traps = (state.policy.dialect == DialectId::Bash
             && !state.traps.is_empty())
         .then(|| state.take_uninherited_traps(false));
-        state.syntax.interactive_comments = true;
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
         let fctx = meta.map(|m| FileCacheCtx {
@@ -115,7 +114,6 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         if let Some(saved) = saved_options {
             state.restore_options(saved);
         }
-        state.syntax.interactive_comments = prev_comments;
         state.eval_context.pop();
         state.current_lineno = prev_lineno;
         state.text_line_base = prev_line_base;
