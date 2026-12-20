@@ -69,12 +69,11 @@ impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for BashParser<'src, 'view, '_, '
                 self.next_tok(true)?;
                 saw_prefix = true;
                 timed = Some(TimeFormat::Configured);
-                if self.input().is_keyword_ahead(b"-p") {
-                    self.next_tok(false)?;
-                    timed = Some(TimeFormat::Posix);
-                }
-                if self.input().is_keyword_ahead(b"--") {
-                    self.next_tok(false)?;
+                for option in [&b"-p"[..], b"--"] {
+                    if self.input().is_keyword_ahead(option) {
+                        self.next_tok(false)?;
+                        timed = Some(TimeFormat::Posix);
+                    }
                 }
             } else if self.peek(true)?.is_keyword(b"!") {
                 self.next_tok(true)?;
