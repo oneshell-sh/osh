@@ -1,0 +1,42 @@
+[package]
+name = "osh-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+osh-core = { path = "../crates/osh-core" }
+osh-hir = { path = "../crates/osh-hir" }
+osh-frontend = { path = "../crates/osh-frontend" }
+osh-parse-zsh = { path = "../crates/osh-parse-zsh" }
+osh-parse-bash = { path = "../crates/osh-parse-bash" }
+osh-vm = { path = "../crates/osh-vm" }
+osh-sys = { path = "../crates/osh-sys" }
+osh = { path = "../crates/osh" }
+
+[[bin]]
+name = "fuzz_parse_frontends"
+path = "fuzz_targets/fuzz_parse_frontends.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_oshbc_decode"
+path = "fuzz_targets/fuzz_oshbc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jit_parity"
+path = "fuzz_targets/fuzz_jit_parity.rs"
+test = false
+doc = false
+bench = false

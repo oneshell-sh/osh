@@ -3,3 +3,6 @@
 .DS_Store
 .audit/
 todo.md
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
