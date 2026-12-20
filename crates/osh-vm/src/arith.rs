@@ -41,7 +41,7 @@ pub(crate) fn expand_arith_string<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<(SmallBytes, Result<ArithVal, VmError>), VmError> {
-    if ctx.state.options.dialect == osh_core::DialectId::Bash {
+    if ctx.state.core.options.dialect == osh_core::DialectId::Bash {
         bash_dynamic::expand_and_eval_bash_arith_word(ctx, unit, word_id)
     } else {
         let text = expand_word_scalar(ctx, unit, word_id)?;
@@ -175,16 +175,17 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: ArithId,
 ) -> Result<ArithVal, VmError> {
-    let id =
-        if !unit.arith_c_prec.is_empty() && ctx.state.options.get(osh_core::OptId::CPrecedences) {
-            unit.c_prec_arith_for(id).unwrap_or(id)
-        } else {
-            id
-        };
+    let id = if !unit.arith_c_prec.is_empty()
+        && ctx.state.core.options.get(osh_core::OptId::CPrecedences)
+    {
+        unit.c_prec_arith_for(id).unwrap_or(id)
+    } else {
+        id
+    };
     let (expr, _) = unit
         .arith(id)
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?;
-    let force_float = ctx.state.options.get(osh_core::OptId::ForceFloat);
+    let force_float = ctx.state.core.options.get(osh_core::OptId::ForceFloat);
 
     match expr {
         ArithExpr::Int(n) => Ok(if force_float {
@@ -214,7 +215,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             coerce_scalar_to_arith(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::Dynamic(word_id) => {
-            if ctx.state.options.dialect == osh_core::DialectId::Bash {
+            if ctx.state.core.options.dialect == osh_core::DialectId::Bash {
                 bash_dynamic::eval_bash_arith_dynamic(ctx, unit, *word_id)
             } else {
                 let expanded = expand_word_scalar(ctx, unit, *word_id)?;
@@ -224,7 +225,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         ArithExpr::LeadingZeroInt(raw) => {
             let val = str_eval::eval_leading_zero_int(
                 raw.as_bytes(),
-                ctx.state.options.get(osh_core::OptId::OctalZeroes),
+                ctx.state.core.options.get(osh_core::OptId::OctalZeroes),
             )?;
             Ok(if force_float {
                 ArithVal::Float(val as f64)
@@ -339,11 +340,10 @@ pub(crate) fn pure_builtin_head<'a>(
     let head = unit.command_head(args)?;
     let name = head.name.as_bytes();
     let shadowed = || {
-        state.disabled_builtins.contains(name)
-            || state
-                .interner
-                .lookup(name)
-                .is_some_and(|s| state.functions.contains(s) || state.autoloads.contains(s))
+        state.core.disabled_builtins.contains(name)
+            || state.core.interner.lookup(name).is_some_and(|s| {
+                state.core.functions.contains(s) || state.session.autoloads.contains(s)
+            })
     };
     (head.forced_builtin || !shadowed()).then_some(head)
 }
@@ -355,8 +355,20 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
     arg_ids: &[ArithId],
     raw_args: Option<&SmallBytes>,
 ) -> Result<ArithVal, VmError> {
-    let fn_name = ctx.state.interner.try_resolve(name).unwrap_or(b"").to_vec();
-    if let Some(spec) = ctx.state.math_funcs.get(fn_name.as_slice()).cloned() {
+    let fn_name = ctx
+        .state
+        .core
+        .interner
+        .try_resolve(name)
+        .unwrap_or(b"")
+        .to_vec();
+    if let Some(spec) = ctx
+        .state
+        .session
+        .math_funcs
+        .get(fn_name.as_slice())
+        .cloned()
+    {
         return eval_user_math_func(ctx, unit, &fn_name, &spec, arg_ids, raw_args);
     }
     let raw_bytes = raw_args.map(SmallBytes::as_bytes);
@@ -402,9 +414,13 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Some(raw) => raw.as_bytes().to_vec(),
                     None if arg_ids.is_empty() => Vec::new(),
                     None if arg_ids.len() == 1 => match unit.arith(arg_ids[0]) {
-                        Some((ArithExpr::Var(sym), _)) => {
-                            ctx.state.interner.try_resolve(*sym).unwrap_or(b"").to_vec()
-                        }
+                        Some((ArithExpr::Var(sym), _)) => ctx
+                            .state
+                            .core
+                            .interner
+                            .try_resolve(*sym)
+                            .unwrap_or(b"")
+                            .to_vec(),
                         _ => {
                             return Err(VmError::Arith("not an identifier: rand48".to_owned()));
                         }
@@ -469,9 +485,12 @@ fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let is_function = |state: &ShellState| {
         state
+            .core
             .interner
             .lookup(spec.shell_func.as_bytes())
-            .is_some_and(|sym| state.functions.contains(sym) || state.autoloads.contains(sym))
+            .is_some_and(|sym| {
+                state.core.functions.contains(sym) || state.session.autoloads.contains(sym)
+            })
     };
     if !is_function(ctx.state) {
         return Err(VmError::Arith(format!(
@@ -479,15 +498,15 @@ fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             String::from_utf8_lossy(spec.shell_func.as_bytes())
         )));
     }
-    let prev_arith = ctx.state.last_arith_val;
-    ctx.state.next_arg0 = Some(SmallBytes::from_slice(fn_name));
-    ctx.state.last_arith_val = (0, false, 0.0);
+    let prev_arith = ctx.state.core.last_arith_val;
+    ctx.state.core.next_arg0 = Some(SmallBytes::from_slice(fn_name));
+    ctx.state.core.last_arith_val = (0, false, 0.0);
     let res = ctx
         .host
         .call_function(ctx.state, ctx.world, spec.shell_func.as_bytes(), &str_args);
-    let result_tuple = ctx.state.last_arith_val;
-    ctx.state.next_arg0 = None;
-    ctx.state.last_arith_val = prev_arith;
+    let result_tuple = ctx.state.core.last_arith_val;
+    ctx.state.core.next_arg0 = None;
+    ctx.state.core.last_arith_val = prev_arith;
     res?;
     Ok(if result_tuple.1 {
         ArithVal::Float(result_tuple.2)

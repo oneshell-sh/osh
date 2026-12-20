@@ -26,7 +26,7 @@ fn sp() -> Span {
 #[test]
 fn non_actionable_loop_bailout_blacklists_without_recompile() {
     let mut state = ShellState::new(DialectId::Zsh, false);
-    let i_sym = Arc::make_mut(&mut state.interner).intern(b"i");
+    let i_sym = Arc::make_mut(&mut state.core.interner).intern(b"i");
     let mut u = HirUnit::new(DialectId::Zsh);
     let iv = u.alloc_arith(ArithExpr::Var(i_sym), sp());
     let lim = u.alloc_arith(ArithExpr::Int(100), sp());
@@ -113,9 +113,9 @@ fn non_actionable_loop_bailout_blacklists_without_recompile() {
 #[test]
 fn func_bailout_recompiles_once_with_no_inlining_then_blacklists() {
     let mut state = ShellState::new(DialectId::Zsh, false);
-    let helper_sym = Arc::make_mut(&mut state.interner).intern(b"helper");
-    let outer_sym = Arc::make_mut(&mut state.interner).intern(b"outer");
-    let x_sym = Arc::make_mut(&mut state.interner).intern(b"x");
+    let helper_sym = Arc::make_mut(&mut state.core.interner).intern(b"helper");
+    let outer_sym = Arc::make_mut(&mut state.core.interner).intern(b"outer");
+    let x_sym = Arc::make_mut(&mut state.core.interner).intern(b"x");
 
     let mut hu = HirUnit::new(DialectId::Zsh);
     let one = hu.alloc_arith(ArithExpr::Int(1), sp());
@@ -146,7 +146,7 @@ fn func_bailout_recompiles_once_with_no_inlining_then_blacklists() {
         sp(),
         None,
     );
-    Arc::make_mut(&mut state.functions).insert_entry(helper_sym, Arc::new(h_entry));
+    Arc::make_mut(&mut state.core.functions).insert_entry(helper_sym, Arc::new(h_entry));
 
     let mut ou = HirUnit::new(DialectId::Zsh);
     let xv = ou.alloc_arith(ArithExpr::Var(x_sym), sp());

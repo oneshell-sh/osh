@@ -168,7 +168,7 @@ impl Analyzer<'_> {
                     let negated = op.as_bytes() == b"!=";
                     let l = self.analyze_bytes_word(*lhs)?;
                     if self.rhs_is_literal_equality(*rhs)
-                        && !self.state.options.glob_nocase()
+                        && !self.state.core.options.glob_nocase()
                         && let Some(r) = self.analyze_bytes_word(*rhs)
                     {
                         return Some(Cond::BytesEq {
@@ -197,7 +197,7 @@ impl Analyzer<'_> {
             return None;
         };
         let raw = raw.clone();
-        if self.state.options.get(osh_core::OptId::ExtendedGlob)
+        if self.state.core.options.get(osh_core::OptId::ExtendedGlob)
             && has_backref_or_match_flag(raw.as_bytes()) != (false, false)
         {
             return None;
@@ -223,7 +223,7 @@ impl Analyzer<'_> {
         if word.parts.len() == 1
             && matches!(word.parts[0], WordPart::Param(_))
             && self.unit.dialect == DialectId::Zsh
-            && !self.state.options.glob_on_expansion()
+            && !self.state.core.options.glob_on_expansion()
         {
             return true;
         }

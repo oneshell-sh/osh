@@ -42,7 +42,7 @@ pub(super) fn split_unbraced_ksh_subscripts<W: OsWorld, B: BuiltinDispatcher<W>>
             Subscript::Index(aid) => match unit.arith(*aid).map(|(e, _)| e) {
                 Some(ArithExpr::Int(n)) => out.extend_from_slice(n.to_string().as_bytes()),
                 Some(ArithExpr::Var(sym)) => {
-                    out.extend_from_slice(ctx.state.interner.try_resolve(*sym).unwrap_or(b""));
+                    out.extend_from_slice(ctx.state.core.interner.try_resolve(*sym).unwrap_or(b""));
                 }
                 Some(ArithExpr::LeadingZeroInt(r)) => out.extend_from_slice(r.as_bytes()),
                 _ => {}

@@ -43,12 +43,12 @@ impl ShellState {
     #[inline]
     #[must_use]
     pub fn elapsed_seconds_f64(&self) -> f64 {
-        self.seconds_start.elapsed().as_secs_f64()
+        self.core.seconds_start.elapsed().as_secs_f64()
     }
 
     /// Resets the `$SECONDS` origin instant to `now`.
     #[inline]
     pub fn reset_seconds_clock(&mut self) {
-        self.seconds_start = Instant::now();
+        self.core.seconds_start = Instant::now();
     }
 }

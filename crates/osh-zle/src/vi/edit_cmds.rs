@@ -67,11 +67,13 @@ impl ZleEditor {
             // Fall back to history navigation for up/down at top/bottom line of buffer.
             match motion {
                 RecordedMotion::UpLines { .. } => {
-                    self.history_nav.up(&mut self.buffer, &state.history);
+                    self.history_nav
+                        .up(&mut self.buffer, &state.session.history);
                     self.vi.lastcol = None;
                 }
                 RecordedMotion::DownLines { .. } => {
-                    self.history_nav.down(&mut self.buffer, &state.history);
+                    self.history_nav
+                        .down(&mut self.buffer, &state.session.history);
                     self.vi.lastcol = None;
                 }
                 _ => {}

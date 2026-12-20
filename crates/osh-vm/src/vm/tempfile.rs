@@ -50,9 +50,10 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let prefix = ctx
         .state
+        .core
         .interner
         .lookup(b"TMPPREFIX")
-        .and_then(|s| ctx.state.scopes.get(s))
+        .and_then(|s| ctx.state.core.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' '))
         .filter(|s| !s.is_empty());
@@ -79,7 +80,7 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     for attempt in 0..MAX_ATTEMPTS {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!("{pid}-{seq}-{:04x}", ctx.vm.next_random());
+        let suffix = format!("{pid}-{seq}-{:04x}", ctx.state.core.rng.next_zsh_random());
         let mut leaf_bytes = Vec::with_capacity(file_prefix.len() + suffix.len());
         leaf_bytes.extend_from_slice(file_prefix);
         leaf_bytes.extend_from_slice(suffix.as_bytes());
@@ -133,7 +134,7 @@ impl crate::vm::ShellVm {
         temps: Vec<OwnedTempFile>,
     ) {
         for entry in temps {
-            state.private_fds.unregister(&entry.dirfd);
+            state.core.private_fds.unregister(&entry.dirfd);
             if let Some(fd) = entry.dirfd.take() {
                 let _ = world.unlink_at(fd, &entry.leaf);
                 let _ = world.close_fd(fd);

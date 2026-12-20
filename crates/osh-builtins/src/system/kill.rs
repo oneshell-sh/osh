@@ -28,7 +28,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_zsh = state.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect == DialectId::Zsh;
     match args.first().map(SmallBytes::as_bytes) {
         Some(b"-l") => return list_signals(&args[1..], state, world),
         Some(b"-L") if is_zsh => {
@@ -130,7 +130,7 @@ fn parse_options(args: &[SmallBytes], is_zsh: bool) -> Result<(Signal, &[SmallBy
 }
 
 fn report_bad_option<W: OsWorld>(problem: &BadOption, state: &ShellState, world: &mut W) {
-    let is_zsh = state.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect == DialectId::Zsh;
     let message = match problem {
         BadOption::MissingName => "-: signal name expected".to_owned(),
         BadOption::MissingArgument(option) if is_zsh => format!("{option}: argument expected"),
@@ -155,12 +155,12 @@ fn send_to<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> bool {
-    let is_zsh = state.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect == DialectId::Zsh;
     let text = String::from_utf8_lossy(operand.as_bytes());
     let target = if let Some(name) = text.strip_prefix('%') {
         let job_id = resolve_jobs_spec(state, operand.as_bytes());
         if let Some(id) = job_id
-            && let Some(job) = state.jobs.get(id).cloned()
+            && let Some(job) = state.session.jobs.get(id).cloned()
         {
             // Without job control, the processes of a job stay in the group of the shell.
             let mut sent = world
@@ -173,7 +173,7 @@ fn send_to<W: OsWorld>(
             }
             if sent {
                 if signal == Signal::CONT {
-                    state.jobs.update_state(id, JobState::Running);
+                    state.session.jobs.update_state(id, JobState::Running);
                 }
                 return true;
             }
@@ -213,9 +213,9 @@ fn send_to<W: OsWorld>(
         write_builtin_stderr(state, world, "kill", message);
     } else if signal == Signal::CONT
         && let Some(pid) = target_pid
-        && let Some(id) = state.jobs.find_by_pid(pid).map(|e| e.id)
+        && let Some(id) = state.session.jobs.find_by_pid(pid).map(|e| e.id)
     {
-        state.jobs.update_state(id, JobState::Running);
+        state.session.jobs.update_state(id, JobState::Running);
     }
     sent.is_ok()
 }
@@ -226,7 +226,7 @@ fn list_signals<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let dialect = state.options.dialect;
+    let dialect = state.core.options.dialect;
     let is_zsh = dialect == DialectId::Zsh;
     if specs.is_empty() {
         let list = if is_zsh {

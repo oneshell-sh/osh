@@ -22,22 +22,24 @@ pub(super) fn list_functions<W: OsWorld>(
     let mut any_missing = false;
     if names.is_empty() || pattern_mode {
         let mut all_names: Vec<&[u8]> = Vec::new();
-        for (&sym, _) in state.functions.iter() {
-            if let Some(n) = state.interner.try_resolve(sym) {
+        for (&sym, _) in state.core.functions.iter() {
+            if let Some(n) = state.core.interner.try_resolve(sym) {
                 all_names.push(n);
             }
         }
-        for (&sym, _) in state.autoloads.iter() {
-            if !state.functions.contains(sym)
-                && let Some(n) = state.interner.try_resolve(sym)
+        for (&sym, _) in state.session.autoloads.iter() {
+            if !state.core.functions.contains(sym)
+                && let Some(n) = state.core.interner.try_resolve(sym)
             {
                 all_names.push(n);
             }
         }
         all_names.sort_unstable();
         if pattern_mode && !names.is_empty() {
-            let pat_opts =
-                osh_pattern::PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+            let pat_opts = osh_pattern::PatternOpts::of(
+                &state.syntax_view(),
+                state.core.options.glob_nocase(),
+            );
             for pat_arg in names {
                 let pat = osh_pattern::compile_pattern_bytes(pat_arg.as_bytes(), pat_opts);
                 for &n in &all_names {
@@ -51,8 +53,8 @@ pub(super) fn list_functions<W: OsWorld>(
         }
     } else {
         for n in names {
-            if let Some(sym) = state.interner.lookup(n.as_bytes())
-                && (state.functions.contains(sym) || state.autoloads.contains(sym))
+            if let Some(sym) = state.core.interner.lookup(n.as_bytes())
+                && (state.core.functions.contains(sym) || state.session.autoloads.contains(sym))
             {
                 list.push(n.as_bytes());
             } else {
@@ -65,12 +67,12 @@ pub(super) fn list_functions<W: OsWorld>(
         if names_only {
             out.extend_from_slice(n);
             out.push(b'\n');
-        } else if let Some(sym) = state.interner.lookup(n)
-            && let Some(entry) = state.functions.get(sym)
+        } else if let Some(sym) = state.core.interner.lookup(n)
+            && let Some(entry) = state.core.functions.get(sym)
         {
             format_function_entry(n, entry, tab_spaces, state, &mut out);
-        } else if let Some(sym) = state.interner.lookup(n)
-            && let Some(spec) = state.autoloads.get(sym)
+        } else if let Some(sym) = state.core.interner.lookup(n)
+            && let Some(spec) = state.session.autoloads.get(sym)
         {
             format_autoload_entry(n, spec, tab_spaces, state, &mut out);
         } else {
@@ -101,10 +103,11 @@ pub(super) fn export_bash_functions<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if names.is_empty() {
         let mut exported: Vec<&[u8]> = state
+            .core
             .scopes
             .bash_exported_funcs
             .iter()
-            .filter_map(|(sym, _)| state.interner.try_resolve(*sym))
+            .filter_map(|(sym, _)| state.core.interner.try_resolve(*sym))
             .collect();
         exported.sort_unstable();
         let mut out = Vec::new();
@@ -135,10 +138,10 @@ pub(super) fn export_bash_functions<W: OsWorld>(
         }
         let sym = state.intern(name);
         if unexport {
-            state.scopes.remove_exported_bash_func(sym);
+            state.core.scopes.remove_exported_bash_func(sym);
             continue;
         }
-        let Some(entry) = state.functions.get(sym) else {
+        let Some(entry) = state.core.functions.get(sym) else {
             write_builtin_stderr(
                 state,
                 world,
@@ -149,10 +152,15 @@ pub(super) fn export_bash_functions<W: OsWorld>(
             continue;
         };
         if let Ok(hir) = entry.try_hir() {
-            let formatted =
-                osh_hir::bash_text::format_bash_function(b"", hir, entry.root, &state.interner);
+            let formatted = osh_hir::bash_text::format_bash_function(
+                b"",
+                hir,
+                entry.root,
+                &state.core.interner,
+            );
             let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
             state
+                .core
                 .scopes
                 .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
         }
@@ -185,16 +193,17 @@ pub(super) fn list_bash_functions<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     if names.is_empty() {
         let mut functions: Vec<_> = state
+            .core
             .functions
             .iter()
             .filter_map(|(&symbol, entry)| {
-                Some((symbol, state.interner.try_resolve(symbol)?, entry))
+                Some((symbol, state.core.interner.try_resolve(symbol)?, entry))
             })
             .collect();
         functions.sort_unstable_by_key(|(_, name, _)| *name);
         for (sym, name, entry) in functions {
-            let is_ro = state.scopes.is_readonly_bash_func(sym);
-            let is_ex = state.scopes.is_exported_bash_func(sym);
+            let is_ro = state.core.scopes.is_readonly_bash_func(sym);
+            let is_ex = state.core.scopes.is_exported_bash_func(sym);
             let is_tr = entry.traced;
             if want_ro && !is_ro {
                 continue;
@@ -231,8 +240,8 @@ pub(super) fn list_bash_functions<W: OsWorld>(
     if !names_only && !print_mode && (want_ro || rem_ro || want_ex || unexport) {
         for name in names {
             let nb = name.as_bytes();
-            let sym = state.interner.lookup(nb);
-            let entry = sym.and_then(|s| state.functions.get(s));
+            let sym = state.core.interner.lookup(nb);
+            let entry = sym.and_then(|s| state.core.functions.get(s));
             let Some((sym, entry)) = sym.zip(entry) else {
                 let text = String::from_utf8_lossy(nb);
                 let msg = if matches!(cmd_name, "readonly" | "export") {
@@ -244,7 +253,7 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 status = ExitStatus::FAILURE;
                 continue;
             };
-            if rem_ro && state.scopes.is_readonly_bash_func(sym) {
+            if rem_ro && state.core.scopes.is_readonly_bash_func(sym) {
                 let text = String::from_utf8_lossy(nb);
                 write_builtin_stderr(
                     state,
@@ -256,15 +265,20 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 continue;
             }
             if want_ro {
-                state.scopes.set_readonly_bash_func(sym);
+                state.core.scopes.set_readonly_bash_func(sym);
             }
             if unexport {
-                state.scopes.remove_exported_bash_func(sym);
+                state.core.scopes.remove_exported_bash_func(sym);
             } else if want_ex && let Ok(hir) = entry.try_hir() {
-                let formatted =
-                    osh_hir::bash_text::format_bash_function(b"", hir, entry.root, &state.interner);
+                let formatted = osh_hir::bash_text::format_bash_function(
+                    b"",
+                    hir,
+                    entry.root,
+                    &state.core.interner,
+                );
                 let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
                 state
+                    .core
                     .scopes
                     .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
             }
@@ -273,8 +287,8 @@ pub(super) fn list_bash_functions<W: OsWorld>(
     }
 
     for name in names {
-        let symbol = state.interner.lookup(name.as_bytes());
-        match symbol.and_then(|symbol| state.functions.get(symbol)) {
+        let symbol = state.core.interner.lookup(name.as_bytes());
+        match symbol.and_then(|symbol| state.core.functions.get(symbol)) {
             Some(_) if names_only => {
                 out.extend_from_slice(name.as_bytes());
                 out.push(b'\n');
@@ -303,11 +317,11 @@ pub(crate) fn apply_function_trace_flags(
 ) -> Result<ExitStatus, VmError> {
     let mut status = ExitStatus::SUCCESS;
     for name in names {
-        let Some(sym) = state.interner.lookup(name.as_bytes()) else {
+        let Some(sym) = state.core.interner.lookup(name.as_bytes()) else {
             status = ExitStatus::FAILURE;
             continue;
         };
-        if let Some(entry) = state.functions.get(sym).cloned() {
+        if let Some(entry) = state.core.functions.get(sym).cloned() {
             if trace_t.is_some() || trace_cap_t.is_some() {
                 let mut traced = entry.traced;
                 let mut trace_local = entry.trace_local;
@@ -351,12 +365,12 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
         write_builtin_stderr(state, world, "functions", "-c requires two arguments");
         return Ok(ExitStatus::FAILURE);
     }
-    let Some(src_sym) = state.interner.lookup(rest[0].as_bytes()) else {
+    let Some(src_sym) = state.core.interner.lookup(rest[0].as_bytes()) else {
         write_builtin_stderr(state, world, "functions", "no such function");
         return Ok(ExitStatus::FAILURE);
     };
-    if !state.functions.contains(src_sym)
-        && let Some(aspec) = state.autoloads.get(src_sym).cloned()
+    if !state.core.functions.contains(src_sym)
+        && let Some(aspec) = state.session.autoloads.get(src_sym).cloned()
         && !crate::system::autoload_cmd::eager_load_autoload(
             rest[0].as_bytes(),
             src_sym,
@@ -376,7 +390,7 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
         );
         return Ok(ExitStatus::FAILURE);
     }
-    if let Some(entry) = state.functions.get(src_sym).cloned() {
+    if let Some(entry) = state.core.functions.get(src_sym).cloned() {
         let hir = entry
             .try_hir()
             .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?

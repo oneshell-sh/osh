@@ -24,16 +24,16 @@ pub fn run_trap_text<W: OsWorld>(
     dialect: DialectId,
     source: &SmallBytes,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Zsh {
-        let line_base = std::mem::take(&mut state.text_line_base);
+    if state.core.options.dialect == DialectId::Zsh {
+        let line_base = std::mem::take(&mut state.core.text_line_base);
         let result = host.eval_bytes(state, world, dialect, source.as_bytes());
-        state.text_line_base = line_base;
+        state.core.text_line_base = line_base;
         return result;
     }
-    if !matches!(trigger, TrapTrigger::Signal(_)) && state.trap_run.is_running(trigger) {
-        return Ok(state.last_status);
+    if !matches!(trigger, TrapTrigger::Signal(_)) && state.core.trap_run.is_running(trigger) {
+        return Ok(state.core.last_status);
     }
-    let line = state.current_lineno;
+    let line = state.core.current_lineno;
     let belongs_to_command = matches!(
         trigger,
         TrapTrigger::Debug | TrapTrigger::Err | TrapTrigger::Zerr | TrapTrigger::Return
@@ -43,20 +43,20 @@ pub fn run_trap_text<W: OsWorld>(
     } else {
         0
     };
-    let line_base = std::mem::replace(&mut state.text_line_base, line_base);
-    let pipestatus = state.pipestatus.clone();
-    state.trap_run.enter(RunningTrap {
+    let line_base = std::mem::replace(&mut state.core.text_line_base, line_base);
+    let pipestatus = state.core.pipestatus.clone();
+    state.core.trap_run.enter(RunningTrap {
         trigger,
-        status: state.last_status,
-        call_depth: state.call_trace.len(),
+        status: state.core.last_status,
+        call_depth: state.core.call_trace.len(),
     });
-    state.eval_context.push(SmallBytes::from("trap"));
+    state.core.eval_context.push(SmallBytes::from("trap"));
     let result = host.eval_bytes(state, world, dialect, source.as_bytes());
-    state.eval_context.pop();
-    state.trap_run.leave();
-    state.pipestatus = pipestatus;
-    state.text_line_base = line_base;
-    state.current_lineno = line;
+    state.core.eval_context.pop();
+    state.core.trap_run.leave();
+    state.core.pipestatus = pipestatus;
+    state.core.text_line_base = line_base;
+    state.core.current_lineno = line;
     result
 }
 
@@ -67,28 +67,28 @@ pub(super) fn check_err_action<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ControlFlow, VmError> {
-    let st = state.last_status;
+    let st = state.core.last_status;
     if st.is_success() {
-        state.zerr_already_fired = false;
+        state.core.zerr_already_fired = false;
         return Ok(ControlFlow::Normal);
     }
 
     // 1. Dispatch `ZERR` trap once per failing command when not suppressed.
-    if state.noerrexit == 0
-        && !state.zerr_already_fired
-        && !state.trap_run.is_running(TrapTrigger::Err)
+    if state.core.noerrexit == 0
+        && !state.core.zerr_already_fired
+        && !state.core.trap_run.is_running(TrapTrigger::Err)
         && let Some(flow) = try_run_zerr_trap(vm, state, world, host, st)?
     {
         return Ok(flow);
     }
 
     // 2. Check `ERR_EXIT` (`noerrexit == 0`).
-    if state.options.get(osh_core::OptId::ErrExit) && state.noerrexit == 0 {
+    if state.core.options.get(osh_core::OptId::ErrExit) && state.core.noerrexit == 0 {
         return Ok(ControlFlow::Exit(st));
     }
 
     // 3. Check `ERR_RETURN` (`noerrreturn == 0`, reset on function entry).
-    if state.options.get(osh_core::OptId::ErrReturn) && state.noerrreturn == 0 {
+    if state.core.options.get(osh_core::OptId::ErrReturn) && state.core.noerrreturn == 0 {
         return if state.in_function() {
             Ok(ControlFlow::Return(st))
         } else {
@@ -100,12 +100,13 @@ pub(super) fn check_err_action<W: OsWorld>(
 }
 
 pub(super) fn has_zerr_trap(state: &ShellState) -> bool {
-    state.traps.get(TrapTrigger::Zerr).is_some()
-        || state.traps.get(TrapTrigger::Err).is_some()
+    state.core.traps.get(TrapTrigger::Zerr).is_some()
+        || state.core.traps.get(TrapTrigger::Err).is_some()
         || state
+            .core
             .interner
             .lookup(b"TRAPZERR")
-            .is_some_and(|sym| state.functions.contains(sym))
+            .is_some_and(|sym| state.core.functions.contains(sym))
 }
 
 pub(super) fn try_run_zerr_trap<W: OsWorld>(
@@ -116,24 +117,26 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
     saved_status: ExitStatus,
 ) -> Result<Option<ControlFlow>, VmError> {
     let trap_cmd = state
+        .core
         .traps
         .get(TrapTrigger::Zerr)
-        .or_else(|| state.traps.get(TrapTrigger::Err))
+        .or_else(|| state.core.traps.get(TrapTrigger::Err))
         .cloned();
     let has_fn = state
+        .core
         .interner
         .lookup(b"TRAPZERR")
-        .is_some_and(|sym| state.functions.contains(sym));
+        .is_some_and(|sym| state.core.functions.contains(sym));
 
     if trap_cmd.is_none() && !has_fn {
         return Ok(None);
     }
 
-    state.zerr_already_fired = true;
-    let prev_noerr = state.noerrexit;
-    let prev_noerrret = state.noerrreturn;
-    state.noerrexit += 1;
-    state.noerrreturn += 1;
+    state.core.zerr_already_fired = true;
+    let prev_noerr = state.core.noerrexit;
+    let prev_noerrret = state.core.noerrreturn;
+    state.core.noerrexit += 1;
+    state.core.noerrreturn += 1;
     let _ = std::mem::take(&mut vm.last_err_aborted);
 
     let res = if let Some(TrapAction::Run { source, dialect }) = trap_cmd {
@@ -188,24 +191,24 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
         Ok(None)
     };
 
-    state.noerrexit = prev_noerr;
-    state.noerrreturn = prev_noerrret;
-    state.zerr_already_fired = true;
+    state.core.noerrexit = prev_noerr;
+    state.core.noerrreturn = prev_noerrret;
+    state.core.zerr_already_fired = true;
     match res {
         Ok(Some(ControlFlow::Return(r))) => {
-            state.last_status = r;
+            state.core.last_status = r;
             Ok(Some(ControlFlow::Return(r)))
         }
         Ok(Some(ControlFlow::Exit(e))) => {
-            state.last_status = e;
+            state.core.last_status = e;
             Ok(Some(ControlFlow::Exit(e)))
         }
         Ok(other) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Ok(other)
         }
         Err(e) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Err(e)
         }
     }
@@ -222,11 +225,11 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<Option<ControlFlow>, VmError> {
-    let saved_status = state.last_status;
-    let prev_noerr = state.noerrexit;
-    let prev_noerrret = state.noerrreturn;
-    state.noerrexit += 1;
-    state.noerrreturn += 1;
+    let saved_status = state.core.last_status;
+    let prev_noerr = state.core.noerrexit;
+    let prev_noerrret = state.core.noerrreturn;
+    state.core.noerrexit += 1;
+    state.core.noerrreturn += 1;
 
     let res = match trap {
         FuncExitTrap::Cmd { source, dialect } => {
@@ -247,7 +250,7 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
         }
         FuncExitTrap::Fn(entry) => {
             let sym = state.intern_str("TRAPEXIT");
-            let prev = state.functions.get(sym).cloned();
+            let prev = state.core.functions.get(sym).cloned();
             state.functions_mut().insert_entry(sym, entry);
             let eval_res = host.call_function(state, world, b"TRAPEXIT", &[signal_arg(SIG_EXIT)]);
             match prev {
@@ -267,23 +270,23 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
         }
     };
 
-    state.noerrexit = prev_noerr;
-    state.noerrreturn = prev_noerrret;
+    state.core.noerrexit = prev_noerr;
+    state.core.noerrreturn = prev_noerrret;
     match res {
         Ok(Some(ControlFlow::Return(r))) => {
-            state.last_status = r;
+            state.core.last_status = r;
             Ok(Some(ControlFlow::Return(r)))
         }
         Ok(Some(ControlFlow::Exit(e))) => {
-            state.last_status = e;
+            state.core.last_status = e;
             Ok(Some(ControlFlow::Exit(e)))
         }
         Ok(other) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Ok(other)
         }
         Err(e) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Err(e)
         }
     }
@@ -301,13 +304,13 @@ pub fn run_return_trap<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<Option<ControlFlow>, VmError> {
-    if state.trap_run.is_running(TrapTrigger::Debug) {
+    if state.core.trap_run.is_running(TrapTrigger::Debug) {
         return Ok(None);
     }
     let TrapAction::Run { source, dialect } = action else {
         return Ok(None);
     };
-    let saved_status = state.last_status;
+    let saved_status = state.core.last_status;
     let res = match run_trap_text(state, world, host, TrapTrigger::Return, dialect, &source) {
         Ok(_) => Ok(None),
         Err(VmError::Control(cf)) => Ok(Some(cf)),
@@ -316,19 +319,19 @@ pub fn run_return_trap<W: OsWorld>(
     };
     match res {
         Ok(Some(ControlFlow::Return(r))) => {
-            state.last_status = r;
+            state.core.last_status = r;
             Ok(Some(ControlFlow::Return(r)))
         }
         Ok(Some(ControlFlow::Exit(e))) => {
-            state.last_status = e;
+            state.core.last_status = e;
             Ok(Some(ControlFlow::Exit(e)))
         }
         Ok(other) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Ok(other)
         }
         Err(e) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Err(e)
         }
     }
@@ -341,20 +344,20 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     status: ExitStatus,
 ) -> ExitStatus {
-    state.last_status = status;
-    if let Some(func_trap) = state.func_exit_trap.take()
+    state.core.last_status = status;
+    if let Some(func_trap) = state.core.func_exit_trap.take()
         && let Ok(Some(ControlFlow::Exit(e))) = run_func_exit_trap(func_trap, state, world, host)
     {
         return e;
     }
-    if let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit) {
+    if let Some(TrapAction::Run { source, dialect }) = state.core.traps.remove(TrapTrigger::Exit) {
         let res = run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
         if let Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) = res {
             return e;
         }
     }
-    if let Some(sym) = state.interner.lookup(b"TRAPEXIT")
-        && (state.functions.contains(sym) || state.autoloads.contains(sym))
+    if let Some(sym) = state.core.interner.lookup(b"TRAPEXIT")
+        && (state.core.functions.contains(sym) || state.session.autoloads.contains(sym))
     {
         let res = host.call_function(state, world, b"TRAPEXIT", &[signal_arg(SIG_EXIT)]);
         if let Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) = res {
@@ -390,10 +393,11 @@ pub fn signal_arg(signal: Signal) -> SmallBytes {
 
 /// Reaps any finished `Running` background jobs with `WNOHANG`, returning how many jobs completed.
 pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
-    if state.jobs.is_inherited_snapshot() {
+    if state.session.jobs.is_inherited_snapshot() {
         return 0;
     }
     let running: Vec<(osh_core::JobId, Vec<osh_core::Pid>)> = state
+        .session
         .jobs
         .iter()
         .filter(|(_, entry)| matches!(entry.state, osh_state::JobState::Running))
@@ -425,7 +429,7 @@ pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W)
             }
         }
         if all_done {
-            state.jobs.update_done(id, last_st, last_sig);
+            state.session.jobs.update_done(id, last_st, last_sig);
             completed += 1;
         }
     }
@@ -457,13 +461,13 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
     if pending.is_empty() {
         return Ok(());
     }
-    let saved_status = ctx.state.last_status;
+    let saved_status = ctx.state.core.last_status;
     let mut interrupt_unhandled = false;
     for sig in pending {
         let runs = if sig == Signal::CHLD {
             let jobs = reap_completed_bg_jobs(ctx.state, ctx.world);
             // Bash runs the trap for foreground children as well as completed background jobs.
-            if ctx.state.options.dialect != DialectId::Zsh {
+            if ctx.state.core.options.dialect != DialectId::Zsh {
                 if fg_child_exited {
                     jobs + 1
                 } else {
@@ -476,12 +480,12 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
             1
         };
         for _ in 0..runs {
-            let action = ctx.state.traps.get(TrapTrigger::Signal(sig)).cloned();
+            let action = ctx.state.core.traps.get(TrapTrigger::Signal(sig)).cloned();
             if let Some(TrapAction::Run { source, dialect }) = action {
                 let trigger = TrapTrigger::Signal(sig);
                 run_trap_text(ctx.state, ctx.world, ctx.host, trigger, dialect, &source)?;
             } else if let Some(sym) = ctx.state.trap_fn(sig) {
-                let fn_name = ctx.state.interner.resolve_small(sym).clone();
+                let fn_name = ctx.state.core.interner.resolve_small(sym).clone();
                 let _ = ctx.host.call_function(
                     ctx.state,
                     ctx.world,
@@ -489,7 +493,7 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
                     &[signal_arg(sig)],
                 )?;
             } else if sig == Signal::INT
-                && ctx.state.interactive
+                && ctx.state.core.interactive
                 && !matches!(action, Some(TrapAction::Ignore))
             {
                 interrupt_unhandled = true;
@@ -498,9 +502,9 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
     }
     if interrupt_unhandled {
         let status = ExitStatus(130);
-        ctx.state.last_status = status;
+        ctx.state.core.last_status = status;
         return Err(VmError::Aborted(status));
     }
-    ctx.state.last_status = saved_status;
+    ctx.state.core.last_status = saved_status;
     Ok(())
 }

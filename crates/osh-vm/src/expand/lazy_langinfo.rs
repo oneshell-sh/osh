@@ -173,11 +173,11 @@ pub(super) fn build_commands_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-    for (&k, p) in &ctx.state.path_cache {
-        if let Some(name) = ctx.state.interner.try_resolve(k) {
+    for (&k, p) in &ctx.state.core.path_table {
+        if let Some(name) = ctx.state.core.interner.try_resolve(k) {
             map.insert(
                 SmallBytes::from_slice(name),
-                SmallBytes::from_slice(p.as_bytes()),
+                SmallBytes::from_slice(p.path.as_bytes()),
             );
         }
     }

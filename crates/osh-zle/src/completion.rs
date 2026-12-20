@@ -415,11 +415,11 @@ fn complete_variable(state: &ShellState, word: &str) -> Option<Vec<CompletionIte
     };
 
     let mut names = BTreeSet::new();
-    for frame in &state.scopes.frames {
+    for frame in &state.core.scopes.frames {
         for cell in &frame.slots {
             if let ScopeCell::Slot(slot) = cell
                 && slot.value.is_some()
-                && let Some(raw) = state.interner.try_resolve(slot.name)
+                && let Some(raw) = state.core.interner.try_resolve(slot.name)
                 && let Ok(name) = std::str::from_utf8(raw)
                 && name.starts_with(var_prefix)
             {
@@ -452,8 +452,8 @@ fn complete_command<W: OsWorld>(
 ) -> Vec<CompletionItem> {
     let mut names = BTreeSet::new();
 
-    for alias_sym in state.aliases.normal.keys() {
-        if let Some(raw) = state.interner.try_resolve(*alias_sym)
+    for alias_sym in state.core.aliases.normal.keys() {
+        if let Some(raw) = state.core.interner.try_resolve(*alias_sym)
             && let Ok(s) = std::str::from_utf8(raw)
             && s.starts_with(prefix)
         {
@@ -461,8 +461,8 @@ fn complete_command<W: OsWorld>(
         }
     }
 
-    for (fn_sym, _) in state.functions.iter() {
-        if let Some(raw) = state.interner.try_resolve(*fn_sym)
+    for (fn_sym, _) in state.core.functions.iter() {
+        if let Some(raw) = state.core.interner.try_resolve(*fn_sym)
             && let Ok(s) = std::str::from_utf8(raw)
             && s.starts_with(prefix)
         {
@@ -470,8 +470,8 @@ fn complete_command<W: OsWorld>(
         }
     }
 
-    for &autoload_sym in state.autoloads.iter().map(|(sym, _)| sym) {
-        if let Some(raw) = state.interner.try_resolve(autoload_sym)
+    for &autoload_sym in state.session.autoloads.iter().map(|(sym, _)| sym) {
+        if let Some(raw) = state.core.interner.try_resolve(autoload_sym)
             && let Ok(s) = std::str::from_utf8(raw)
             && s.starts_with(prefix)
         {
@@ -479,7 +479,11 @@ fn complete_command<W: OsWorld>(
         }
     }
 
-    for (cmd, _) in state.completion.defs.iter() {
+    for (cmd, _) in state
+        .completion_ref()
+        .into_iter()
+        .flat_map(|c| c.defs.iter())
+    {
         if !cmd.as_bytes().starts_with(b"-")
             && let Ok(s) = cmd.as_str()
             && s.starts_with(prefix)

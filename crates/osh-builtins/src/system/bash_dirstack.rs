@@ -17,22 +17,22 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.get(osh_core::OptId::Restricted)
-        || state.options.get(osh_core::OptId::Restricted)
+    if state.core.options.get(osh_core::OptId::Restricted)
+        || state.core.options.get(osh_core::OptId::Restricted)
     {
         write_builtin_stderr(state, world, "pushd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return bash_pushd(args, state, world, host);
     }
     let cur = logical_cwd(state, world);
     let cd_opts = CdOpts {
-        physical: state.options.get(osh_core::OptId::ChaseLinks),
+        physical: state.core.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
     if args.is_empty() {
-        if state.options.get(osh_core::OptId::PushdToHome) {
+        if state.core.options.get(osh_core::OptId::PushdToHome) {
             let Some(home) = get_var_scalar(state, b"HOME").filter(|h| !h.is_empty()) else {
                 write_builtin_stderr(state, world, "pushd", "HOME not set");
                 return Ok(ExitStatus::FAILURE);
@@ -43,7 +43,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             }
             return Ok(status);
         }
-        let Some(top) = state.dir_stack.pop() else {
+        let Some(top) = state.session.dir_stack.pop() else {
             write_builtin_stderr(state, world, "pushd", "no other directory");
             return Ok(ExitStatus::FAILURE);
         };
@@ -51,7 +51,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
         if status.is_success() {
             push_dir_stack(state, cur);
         } else {
-            state.dir_stack.push(top);
+            state.session.dir_stack.push(top);
         }
         return Ok(status);
     }
@@ -63,15 +63,15 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             write_builtin_stderr(state, world, "pushd", "no such entry in dir stack");
             return Ok(ExitStatus::FAILURE);
         }
-        let from_left = is_plus ^ state.options.get(osh_core::OptId::PushdMinus);
+        let from_left = is_plus ^ state.core.options.get(osh_core::OptId::PushdMinus);
         let pos = if from_left { n } else { stack.len() - 1 - n };
         stack.rotate_left(pos);
         let target = stack[0].clone();
         let status = change_directory_as("pushd", &target, cd_opts, state, world, host)?;
         if status.is_success() {
-            state.dir_stack.clear();
+            state.session.dir_stack.clear();
             for d in stack.into_iter().skip(1).rev() {
-                state.dir_stack.push(d);
+                state.session.dir_stack.push(d);
             }
         }
         return Ok(status);
@@ -120,26 +120,26 @@ fn bash_pushd<W: OsWorld>(
 
     let cur = logical_cwd(state, world);
     let cd_opts = CdOpts {
-        physical: state.options.get(osh_core::OptId::ChaseLinks),
+        physical: state.core.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
 
     match target_arg {
         None => {
-            let Some(top) = state.dir_stack.pop() else {
+            let Some(top) = state.session.dir_stack.pop() else {
                 write_builtin_stderr(state, world, "pushd", "no other directory");
                 return Ok(ExitStatus::FAILURE);
             };
             if no_chdir {
-                state.dir_stack.push(top);
+                state.session.dir_stack.push(top);
                 return Ok(ExitStatus::SUCCESS);
             } else {
                 let status = change_directory_as("pushd", &top, cd_opts, state, world, host)?;
                 if !status.is_success() {
-                    state.dir_stack.push(top);
+                    state.session.dir_stack.push(top);
                     return Ok(status);
                 }
-                state.dir_stack.push(cur);
+                state.session.dir_stack.push(cur);
             }
         }
         Some(arg) if parse_stack_offset(arg.as_bytes()).is_some() => {
@@ -164,9 +164,9 @@ fn bash_pushd<W: OsWorld>(
                     return Ok(status);
                 }
             }
-            state.dir_stack.clear();
+            state.session.dir_stack.clear();
             for d in stack.into_iter().skip(1).rev() {
-                state.dir_stack.push(d);
+                state.session.dir_stack.push(d);
             }
             if no_chdir {
                 return Ok(ExitStatus::SUCCESS);
@@ -174,13 +174,13 @@ fn bash_pushd<W: OsWorld>(
         }
         Some(dir) => {
             if no_chdir {
-                state.dir_stack.push(dir.clone());
+                state.session.dir_stack.push(dir.clone());
             } else {
                 let status = change_directory_as("pushd", dir, cd_opts, state, world, host)?;
                 if !status.is_success() {
                     return Ok(status);
                 }
-                state.dir_stack.push(cur);
+                state.session.dir_stack.push(cur);
             }
         }
     }
@@ -196,15 +196,15 @@ pub(crate) fn builtin_popd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return bash_popd(args, state, world, host);
     }
-    let Some(prev) = state.dir_stack.pop() else {
+    let Some(prev) = state.session.dir_stack.pop() else {
         write_builtin_stderr(state, world, "popd", "directory stack empty");
         return Ok(ExitStatus::FAILURE);
     };
     let cd_opts = CdOpts {
-        physical: state.options.get(osh_core::OptId::ChaseLinks),
+        physical: state.core.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
     change_directory_as("popd", &prev, cd_opts, state, world, host)
@@ -245,7 +245,7 @@ fn bash_popd<W: OsWorld>(
         return Ok(report_usage("popd", state, world));
     }
 
-    let total = 1 + state.dir_stack.len();
+    let total = 1 + state.session.dir_stack.len();
     let idx = match offset {
         None => 0,
         Some((is_plus, n, raw)) => {
@@ -264,24 +264,24 @@ fn bash_popd<W: OsWorld>(
     };
 
     if idx == 0 {
-        let Some(prev) = state.dir_stack.pop() else {
+        let Some(prev) = state.session.dir_stack.pop() else {
             write_builtin_stderr(state, world, "popd", "directory stack empty");
             return Ok(ExitStatus::FAILURE);
         };
         if !no_chdir {
             let cd_opts = CdOpts {
-                physical: state.options.get(osh_core::OptId::ChaseLinks),
+                physical: state.core.options.get(osh_core::OptId::ChaseLinks),
                 ..CdOpts::default()
             };
             let status = change_directory_as("popd", &prev, cd_opts, state, world, host)?;
             if !status.is_success() {
-                state.dir_stack.push(prev);
+                state.session.dir_stack.push(prev);
                 return Ok(status);
             }
         }
     } else {
-        let vec_idx = state.dir_stack.len() - idx;
-        state.dir_stack.remove(vec_idx);
+        let vec_idx = state.session.dir_stack.len() - idx;
+        state.session.dir_stack.remove(vec_idx);
     }
 
     print_dirs_output(state, world, false, false, false, None)?;
@@ -295,7 +295,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let mut numbered = false;
     let mut per_line = false;
     let mut long_paths = false;
@@ -346,12 +346,12 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
     }
 
     if clear {
-        state.dir_stack.clear();
+        state.session.dir_stack.clear();
         return Ok(ExitStatus::SUCCESS);
     }
 
     if is_bash && let Some((is_plus, n)) = offset {
-        let total = 1 + state.dir_stack.len();
+        let total = 1 + state.session.dir_stack.len();
         if n >= total {
             write_builtin_stderr(
                 state,
@@ -380,9 +380,9 @@ fn parse_stack_offset(b: &[u8]) -> Option<(bool, usize)> {
 }
 
 fn build_stack(cur: &SmallBytes, state: &ShellState) -> Vec<SmallBytes> {
-    let mut stack = Vec::with_capacity(1 + state.dir_stack.len());
+    let mut stack = Vec::with_capacity(1 + state.session.dir_stack.len());
     stack.push(cur.clone());
-    for d in state.dir_stack.iter().rev() {
+    for d in state.session.dir_stack.iter().rev() {
         stack.push(d.clone());
     }
     stack
@@ -396,14 +396,14 @@ fn print_dirs_output<W: OsWorld>(
     long_paths: bool,
     single_idx: Option<usize>,
 ) -> Result<(), VmError> {
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let cur = logical_cwd(state, world);
     let home = (!long_paths)
         .then(|| get_var_scalar(state, b"HOME"))
         .flatten()
         .filter(|h| !h.is_empty() && h.as_bytes() != b"/");
     let mut all: Vec<&[u8]> = vec![cur.as_bytes()];
-    for d in state.dir_stack.iter().rev() {
+    for d in state.session.dir_stack.iter().rev() {
         all.push(d.as_bytes());
     }
     let mut out = Vec::new();
@@ -449,7 +449,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let mut symbolic = false;
     let mut print_reusable = false;
     let mut fp = FlagParser::new(args);
@@ -473,7 +473,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
         }
         if symbolic {
             line.push_str(&format_umask_symbolic(mask));
-        } else if state.options.dialect == DialectId::Zsh {
+        } else if state.core.options.dialect == DialectId::Zsh {
             line.push_str(&format!("{mask:03o}\n"));
         } else {
             line.push_str(&format!("{mask:04o}\n"));

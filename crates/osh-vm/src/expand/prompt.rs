@@ -83,11 +83,11 @@ fn expand_prompt_into(
                 let x = resolve_prompt_x(state);
                 append_path_components(x.as_bytes(), num, out);
             }
-            b'i' | b'I' => out.extend_from_slice(state.current_lineno.to_string().as_bytes()),
+            b'i' | b'I' => out.extend_from_slice(state.core.current_lineno.to_string().as_bytes()),
             b'v' => {
                 let idx = num.unwrap_or(1).max(1) as i64;
-                if let Some(sym) = state.interner.lookup(b"psvar")
-                    && let Some(slot) = state.scopes.get(sym)
+                if let Some(sym) = state.core.interner.lookup(b"psvar")
+                    && let Some(slot) = state.core.scopes.get(sym)
                     && let Some(ref val) = slot.value
                     && let Some(elem) = val.get_indexed(idx, osh_core::ArrayBase::OneBased)
                 {
@@ -131,16 +131,18 @@ fn expand_prompt_into(
                 let cwd = logical_cwd(state, world);
                 append_path_components(cwd.as_bytes(), Some(num.unwrap_or(1)), out);
             }
-            b'?' => out.extend_from_slice(state.last_status.code().to_string().as_bytes()),
+            b'?' => out.extend_from_slice(state.core.last_status.code().to_string().as_bytes()),
             b'#' => out.push(if world.euid() == 0 { b'#' } else { b'%' }),
-            b'h' | b'!' => out.extend_from_slice(state.history.len().to_string().as_bytes()),
+            b'h' | b'!' => {
+                out.extend_from_slice(state.session.history.len().to_string().as_bytes())
+            }
             b'_' => {
                 let slice = match num {
                     Some(n) if n > 0 => {
-                        let keep = (n as usize).min(state.prompt_cmdstack.len());
-                        &state.prompt_cmdstack[state.prompt_cmdstack.len() - keep..]
+                        let keep = (n as usize).min(state.core.prompt_cmdstack.len());
+                        &state.core.prompt_cmdstack[state.core.prompt_cmdstack.len() - keep..]
                     }
-                    _ => state.prompt_cmdstack.as_slice(),
+                    _ => state.core.prompt_cmdstack.as_slice(),
                 };
                 for (idx, word) in slice.iter().enumerate() {
                     if idx > 0 {
@@ -239,10 +241,10 @@ fn parse_braced_arg<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
 }
 
 fn term_supports_sgr(state: &ShellState) -> bool {
-    let Some(sym) = state.interner.lookup(b"TERM") else {
+    let Some(sym) = state.core.interner.lookup(b"TERM") else {
         return false;
     };
-    let Some(slot) = state.scopes.get(sym) else {
+    let Some(slot) = state.core.scopes.get(sym) else {
         return false;
     };
     let Some(ref val) = slot.value else {
@@ -458,14 +460,15 @@ fn eval_ternary_cond(
 ) -> bool {
     let n = num.unwrap_or(0);
     match test_char {
-        b'?' => state.last_status.code() == n,
+        b'?' => state.core.last_status.code() == n,
         b'!' => world.euid() == 0,
         b'#' => u32::try_from(n).is_ok_and(|target| world.euid() == target),
         b'g' => u32::try_from(n).is_ok_and(|target| world.egid() == target),
-        b'j' => usize::try_from(n).is_ok_and(|min| state.jobs.len() >= min),
+        b'j' => usize::try_from(n).is_ok_and(|min| state.session.jobs.len() >= min),
         b'L' => resolve_shlvl(state) >= n,
         b'e' => {
             let depth = state
+                .core
                 .scopes
                 .frames
                 .iter()
@@ -473,7 +476,7 @@ fn eval_ternary_cond(
                 .count();
             usize::try_from(n).is_ok_and(|min| depth >= min)
         }
-        b'_' => usize::try_from(n).is_ok_and(|min| state.prompt_cmdstack.len() >= min),
+        b'_' => usize::try_from(n).is_ok_and(|min| state.core.prompt_cmdstack.len() >= min),
         b'/' | b'd' => {
             let cwd = logical_cwd(state, world);
             let comps = cwd
@@ -497,18 +500,18 @@ fn eval_ternary_cond(
 }
 
 fn resolve_prompt_n(state: &ShellState) -> SmallBytes {
-    if let Some(ref name) = state.script_name
+    if let Some(ref name) = state.core.script_name
         && !name.is_empty()
     {
         return name.clone();
     }
-    if let Some(ref src) = state.current_source_file
+    if let Some(ref src) = state.core.current_source_file
         && !src.is_empty()
     {
         return src.clone();
     }
-    if !state.arg0.is_empty() {
-        let bytes = state.arg0.as_bytes();
+    if !state.core.arg0.is_empty() {
+        let bytes = state.core.arg0.as_bytes();
         let base = bytes
             .iter()
             .rposition(|&b| b == b'/')
@@ -516,18 +519,18 @@ fn resolve_prompt_n(state: &ShellState) -> SmallBytes {
         if !base.is_empty() {
             return SmallBytes::from_slice(base);
         }
-        return state.arg0.clone();
+        return state.core.arg0.clone();
     }
     SmallBytes::from("osh")
 }
 
 fn resolve_prompt_x(state: &ShellState) -> SmallBytes {
-    if let Some(ref src) = state.current_source_file {
+    if let Some(ref src) = state.core.current_source_file {
         return src.clone();
     }
-    for frame in state.scopes.frames.iter().rev() {
+    for frame in state.core.scopes.frames.iter().rev() {
         if let ScopeKind::Function { name, .. } = frame.kind
-            && let Some(entry) = state.functions.get(name)
+            && let Some(entry) = state.core.functions.get(name)
             && let Some(ref src) = entry.source_file
         {
             return src.clone();
@@ -559,8 +562,8 @@ fn find_passwd_entry(pred: impl Fn(&[&[u8]]) -> bool) -> Option<[SmallBytes; 2]>
 
 fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
     for key in [b"USERNAME".as_slice(), b"USER".as_slice()] {
-        if let Some(sym) = state.interner.lookup(key)
-            && let Some(slot) = state.scopes.get(sym)
+        if let Some(sym) = state.core.interner.lookup(key)
+            && let Some(slot) = state.core.scopes.get(sym)
             && let Some(ref val) = slot.value
         {
             let s = val.to_scalar_bytes(b' ');
@@ -573,8 +576,8 @@ fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
 }
 
 fn resolve_prompt_host(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
-    if let Some(sym) = state.interner.lookup(b"HOST")
-        && let Some(slot) = state.scopes.get(sym)
+    if let Some(sym) = state.core.interner.lookup(b"HOST")
+        && let Some(slot) = state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let s = val.to_scalar_bytes(b' ');
@@ -587,9 +590,10 @@ fn resolve_prompt_host(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
 
 fn resolve_shlvl(state: &ShellState) -> i32 {
     state
+        .core
         .interner
         .lookup(b"SHLVL")
-        .and_then(|sym| state.scopes.get(sym))
+        .and_then(|sym| state.core.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .and_then(|val| val.to_scalar_bytes(b' ').as_str().ok()?.parse::<i32>().ok())
         .unwrap_or(1)
@@ -614,7 +618,7 @@ pub(crate) fn abbreviate_dir<'a>(
 ) -> Option<(SmallBytes, &'a [u8])> {
     // Check `hash -d` named directories (longest matching prefix wins).
     let mut best_named: Option<(&[u8], usize)> = None;
-    for (name, dir) in &state.named_dirs {
+    for (name, dir) in &state.session.named_dirs {
         let db = dir.as_bytes();
         if db.is_empty() || db == b"/" {
             continue;
@@ -633,8 +637,8 @@ pub(crate) fn abbreviate_dir<'a>(
         out.extend_from_slice(name);
         return Some((SmallBytes::from(out), &path[prefix_len..]));
     }
-    if let Some(sym) = state.interner.lookup(b"HOME")
-        && let Some(slot) = state.scopes.get(sym)
+    if let Some(sym) = state.core.interner.lookup(b"HOME")
+        && let Some(slot) = state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let home = val.to_scalar_bytes(b' ');

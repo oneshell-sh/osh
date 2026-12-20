@@ -177,7 +177,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
         .unwrap();
 
     assert_eq!(
-        state.scopes.get(sym_cnt).unwrap().value,
+        state.core.scopes.get(sym_cnt).unwrap().value,
         Some(Value::Integer(3))
     );
     assert_eq!(
@@ -191,7 +191,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
 #[test]
 fn try_always_unwind_and_local_options_and_subshell_isolation() {
     let mut state = ShellState::new(DialectId::Zsh, false);
-    assert!(!state.options.word_split_default());
+    assert!(!state.core.options.word_split_default());
 
     let mut unit = HirUnit::new(DialectId::Zsh);
     // fn f() { setopt localoptions shwordsplit; { return 7 } always { echo cleanup } }
@@ -308,13 +308,13 @@ fn try_always_unwind_and_local_options_and_subshell_isolation() {
 
     assert_eq!(world.stdout_bytes(), b"cleanup\n");
     assert_eq!(
-        state.scopes.get(sym_rc).unwrap().value,
+        state.core.scopes.get(sym_rc).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("7")))
     );
     // LOCAL_OPTIONS restored SH_WORD_SPLIT back to false on function exit.
-    assert!(!state.options.word_split_default());
+    assert!(!state.core.options.word_split_default());
     // Subshell variable did not leak to parent.
-    assert!(state.scopes.get(sym_secret).is_none());
+    assert!(state.core.scopes.get(sym_secret).is_none());
 }
 
 #[test]
@@ -346,11 +346,11 @@ fn mock_pipeline_lastpipe_and_signal_traps_and_jit_hook() {
         .unwrap();
     let sym_cap = state.intern_str("captured");
     assert_eq!(
-        state.scopes.get(sym_cap).unwrap().value,
+        state.core.scopes.get(sym_cap).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("piped-ok")))
     );
     assert_eq!(
-        state.pipestatus,
+        state.core.pipestatus,
         vec![ExitStatus::SUCCESS, ExitStatus::SUCCESS]
     );
 
@@ -404,7 +404,7 @@ fn mock_pipeline_lastpipe_and_signal_traps_and_jit_hook() {
 
     let sig = Signal::USR1;
     world.set_signal_disposition(sig, SigDisp::Catch).unwrap();
-    state.traps.set(
+    state.core.traps.set(
         TrapTrigger::Signal(sig),
         TrapAction::Run {
             source: SmallBytes::from("on_usr1"),
@@ -444,15 +444,17 @@ fn recursive_shell_function_2000_deep_on_default_stack() {
     //   rec() { (( n > 0 )) && { (( n -= 1 )); (( sum += 1 )); rec } }
     //   n=2000; sum=0; rec
     let mut state = ShellState::new(DialectId::Zsh, false);
-    state.max_call_depth = 2500;
+    state.core.max_call_depth = 2500;
     let sym_n = state.intern_str("n");
     let sym_sum = state.intern_str("sum");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(sym_n, Value::Integer(2000), AssignScope::Default, &policy)
         .unwrap();
     state
+        .core
         .scopes
         .set_var(sym_sum, Value::Integer(0), AssignScope::Default, &policy)
         .unwrap();
@@ -558,11 +560,11 @@ fn recursive_shell_function_2000_deep_on_default_stack() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.scopes.get(sym_n).unwrap().value,
+        state.core.scopes.get(sym_n).unwrap().value,
         Some(Value::Integer(0))
     );
     assert_eq!(
-        state.scopes.get(sym_sum).unwrap().value,
+        state.core.scopes.get(sym_sum).unwrap().value,
         Some(Value::Integer(2000))
     );
 }
@@ -583,6 +585,7 @@ fn last_err_aborted_is_isolated_per_shell_vm() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let ro = state.intern_str("RO");
     state
+        .core
         .scopes
         .declare_local(
             ro,

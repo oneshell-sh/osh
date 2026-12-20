@@ -32,8 +32,9 @@ fn unix_external_spawn_path_cache_and_redir_restore() {
 
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_path = state.intern_str("PATH");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym_path,
@@ -89,7 +90,7 @@ fn unix_external_spawn_path_cache_and_redir_restore() {
 
     assert_eq!(std::fs::read(&out_file).unwrap(), b"hello-unix\n");
     let sym_echo = state.intern_str("echo");
-    assert!(state.path_cache.contains_key(&sym_echo));
+    assert!(state.core.path_table.contains_key(&sym_echo));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -105,8 +106,9 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     let sym_path = state.intern_str("PATH");
     let sym_res = state.intern_str("res");
     let sym_sub = state.intern_str("sub_only");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym_path,
@@ -248,12 +250,12 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
 
     assert_eq!(final_st, ExitStatus(9));
     assert_eq!(
-        state.scopes.get(sym_res).unwrap().value,
+        state.core.scopes.get(sym_res).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("HELLO-PIPE")))
     );
     assert_eq!(std::fs::read(&f1).unwrap(), b"fanout\n");
     assert_eq!(std::fs::read(&f2).unwrap(), b"fanout\n");
-    assert!(state.scopes.get(sym_sub).is_none());
+    assert!(state.core.scopes.get(sym_sub).is_none());
 
     // 4. Real Unix heredoc into external `/bin/cat` captured via `read_into`.
     let mut hd_unit = HirUnit::new(DialectId::Zsh);
@@ -295,7 +297,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     );
     let sym_hd = state.intern_str("hd_out");
     assert_eq!(
-        state.scopes.get(sym_hd).unwrap().value,
+        state.core.scopes.get(sym_hd).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("unix-heredoc-ok")))
     );
     let _ = world.getcwd().unwrap();
@@ -305,8 +307,9 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
 fn new_unix_state() -> ShellState {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_path = state.intern_str("PATH");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym_path,
@@ -357,6 +360,7 @@ fn run_cmd_subst_pipeline(
         .exec_hir(state, &mut world, &mut builtins, &mut host, unit)
         .unwrap();
     let val = match state
+        .core
         .scopes
         .get(sym_out)
         .and_then(|slot| slot.value.as_ref())
@@ -401,8 +405,9 @@ fn mk_pipe(unit: &mut HirUnit, stages: &[StmtId], pipe_stderr: &[bool], negated:
 fn unix_cmd_subst_pipeline_capture_external_inproc_and_array_subscript() {
     let mut state = new_unix_state();
     let sym_arr = state.intern_str("arr");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(
             sym_arr,
@@ -645,7 +650,7 @@ fn unix_cmd_subst_pipeline_fallback_parity_and_zero_fd_leak() {
     let p5 = mk_pipe(&mut u5, &[f0, f1], &[false, false], false);
     let fast_res = run_cmd_subst_pipeline(&mut state, &mut u5, p5);
     state.set_zsh_option("xtrace", true).unwrap();
-    assert!(state.options.get(OptId::Xtrace));
+    assert!(state.core.options.get(OptId::Xtrace));
     let fork_res = run_cmd_subst_pipeline(&mut state, &mut u5, p5);
     state.set_zsh_option("xtrace", false).unwrap();
     assert_eq!(fast_res, (SmallBytes::from("PARITY"), ExitStatus::SUCCESS));
@@ -664,9 +669,10 @@ fn unix_cmd_subst_pipeline_fallback_parity_and_zero_fd_leak() {
 fn capture_fast_path_executes_without_fork_and_falls_back_on_builtin_stage1() {
     let mut state = osh_state::ShellState::new(osh_core::DialectId::Zsh, false);
     let sym = state.intern_str("PATH");
-    let pol = state.options;
+    let pol = state.core.options;
     let val = osh_state::Value::Scalar("/usr/bin:/bin".into());
     state
+        .core
         .scopes
         .set_var(sym, val, osh_hir::AssignScope::Export, &pol)
         .unwrap();

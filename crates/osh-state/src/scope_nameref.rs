@@ -10,23 +10,19 @@ use crate::scope::{
 };
 use crate::value::VarFlags;
 
+/// Lookup metadata returned by [`ScopeStack::lookup_nameref_cell`].
+pub type NamerefCellInfo<'a> = (usize, usize, Option<Symbol>, Option<&'a SmallBytes>, VarFlags);
+
 impl ScopeStack {
     /// Declares an uninitialized nameref (`declare -n name`) in the active local frame (or
     /// global frame when `global` is `true`).
-    pub fn declare_nameref_empty(
-        &mut self,
-        name: Symbol,
-        empty_sym: Symbol,
-        flags: VarFlags,
-        global: bool,
-    ) {
-        self.empty_nameref_sym = Some(empty_sym);
+    pub fn declare_nameref_empty(&mut self, name: Symbol, flags: VarFlags, global: bool) {
         let frame_idx = if global {
             GLOBAL_FRAME_IDX
         } else {
             self.local_target_frame_idx()
         };
-        self.declare_nameref_in_frame(frame_idx, name, empty_sym, None, flags);
+        self.declare_nameref_opt_in_frame(frame_idx, name, None, None, flags);
     }
 
     /// Declares a nameref (`declare -n name=target` or `declare -n name='arr[idx]'`) in the
@@ -39,7 +35,7 @@ impl ScopeStack {
         flags: VarFlags,
     ) {
         let frame_idx = self.local_target_frame_idx();
-        self.declare_nameref_in_frame(frame_idx, name, target, subscript, flags);
+        self.declare_nameref_opt_in_frame(frame_idx, name, Some(target), subscript, flags);
     }
 
     /// Declares or updates a nameref in the specified scope frame.
@@ -51,12 +47,25 @@ impl ScopeStack {
         subscript: Option<SmallBytes>,
         flags: VarFlags,
     ) {
+        self.declare_nameref_opt_in_frame(frame_idx, name, Some(target), subscript, flags);
+    }
+
+    /// Declares or updates a nameref (with optional target) in the specified scope frame.
+    pub fn declare_nameref_opt_in_frame(
+        &mut self,
+        frame_idx: usize,
+        name: Symbol,
+        target: Option<Symbol>,
+        subscript: Option<SmallBytes>,
+        flags: VarFlags,
+    ) {
         if subscript.is_some() {
             self.has_sub_namerefs = true;
         }
         self.frames[frame_idx].set_non_slot_cell(
             name,
             ScopeCell::Nameref {
+                name,
                 target,
                 subscript,
                 flags,
@@ -69,16 +78,14 @@ impl ScopeStack {
     /// Returns `(frame, slot, target, subscript, flags)` if `name` resolves directly to a
     /// [`ScopeCell::Nameref`] in visible frames.
     #[must_use]
-    pub fn lookup_nameref_cell(
-        &self,
-        name: Symbol,
-    ) -> Option<(usize, usize, Symbol, Option<&SmallBytes>, VarFlags)> {
+    pub fn lookup_nameref_cell(&self, name: Symbol) -> Option<NamerefCellInfo<'_>> {
         let (frame, slot) = self.find_cell_in_visible_frames(name)?;
         match &self.frames[frame].slots[slot] {
             ScopeCell::Nameref {
                 target,
                 subscript,
                 flags,
+                ..
             } => Some((frame, slot, *target, subscript.as_ref(), *flags)),
             _ => None,
         }
@@ -90,23 +97,17 @@ impl ScopeStack {
         &self,
         frame_idx: usize,
         name: Symbol,
-    ) -> Option<(usize, Symbol, Option<&SmallBytes>, VarFlags)> {
+    ) -> Option<(usize, Option<Symbol>, Option<&SmallBytes>, VarFlags)> {
         let slot = self.frames[frame_idx].find_slot(name)?;
         match &self.frames[frame_idx].slots[slot] {
             ScopeCell::Nameref {
                 target,
                 subscript,
                 flags,
+                ..
             } => Some((slot, *target, subscript.as_ref(), *flags)),
             _ => None,
         }
-    }
-
-    /// Returns `true` when `target` represents an uninitialized nameref (`declare -n r`).
-    #[inline]
-    #[must_use]
-    pub fn is_empty_nameref_target(&self, target: Symbol) -> bool {
-        self.empty_nameref_sym == Some(target)
     }
 
     /// Updates the `flags` (and/or `target`/`subscript`) of an existing nameref cell in place.
@@ -125,13 +126,14 @@ impl ScopeStack {
             ref mut target,
             ref mut subscript,
             ref mut flags,
+            ..
         } = self.frames[frame_idx].slots[slot_idx]
         {
             if let Some((nt, nsub)) = new_target {
                 if nsub.is_some() {
                     self.has_sub_namerefs = true;
                 }
-                *target = nt;
+                *target = Some(nt);
                 *subscript = nsub;
             }
             *flags = (*flags | add_flags).difference(rem_flags);
@@ -193,19 +195,19 @@ impl ScopeStack {
                 ScopeCell::Nameref {
                     target, subscript, ..
                 } => {
-                    if self.is_empty_nameref_target(*target) {
+                    let Some(target) = *target else {
                         return Ok((current, None, true, Some(frame)));
-                    }
+                    };
                     if let Some(sub) = subscript {
-                        return Ok((*target, Some(sub.clone()), false, Some(frame)));
+                        return Ok((target, Some(sub.clone()), false, Some(frame)));
                     }
                     if hops == MAX_NAMEREF_HOPS {
                         return Err(StateError::NamerefCycle { name, hops });
                     }
-                    current = *target;
+                    current = target;
                     last_frame = Some(frame);
                 }
-                ScopeCell::Slot(_) | ScopeCell::UnsetShadow => {
+                ScopeCell::Slot(_) | ScopeCell::UnsetShadow { .. } | ScopeCell::Tombstone => {
                     return Ok((current, None, false, Some(frame)));
                 }
             }
@@ -223,13 +225,14 @@ impl ScopeStack {
     pub fn lookup_nameref_direct(
         &self,
         name: Symbol,
-    ) -> Option<(Symbol, Option<&SmallBytes>, VarFlags)> {
+    ) -> Option<(Option<Symbol>, Option<&SmallBytes>, VarFlags)> {
         let (frame, slot) = self.find_cell_in_visible_frames(name)?;
         match &self.frames[frame].slots[slot] {
             ScopeCell::Nameref {
                 target,
                 subscript,
                 flags,
+                ..
             } => Some((*target, subscript.as_ref(), *flags)),
             _ => None,
         }
@@ -251,7 +254,7 @@ impl ScopeStack {
             };
             match &self.frames[frame].slots[slot] {
                 ScopeCell::Nameref {
-                    target,
+                    target: Some(target),
                     subscript: Some(sub),
                     ..
                 } => return Ok(Some((*target, sub.clone()))),
@@ -260,15 +263,18 @@ impl ScopeStack {
                     subscript: None,
                     ..
                 } => {
-                    if self.is_empty_nameref_target(*target) {
+                    let Some(target) = *target else {
                         return Ok(None);
-                    }
+                    };
                     if hops == MAX_NAMEREF_HOPS {
                         return Err(StateError::NamerefCycle { name, hops });
                     }
-                    current = *target;
+                    current = target;
                 }
-                ScopeCell::Slot(_) | ScopeCell::UnsetShadow => return Ok(None),
+                ScopeCell::Nameref { target: None, .. }
+                | ScopeCell::Slot(_)
+                | ScopeCell::UnsetShadow { .. }
+                | ScopeCell::Tombstone => return Ok(None),
             }
         }
         Err(StateError::NamerefCycle {
@@ -287,7 +293,9 @@ impl ScopeStack {
         };
         let is_readonly = match &self.frames[frame].slots[slot] {
             ScopeCell::Nameref { flags, .. } => flags.contains(VarFlags::READONLY),
-            ScopeCell::Slot(_) | ScopeCell::UnsetShadow => return Ok(false),
+            ScopeCell::Slot(_) | ScopeCell::UnsetShadow { .. } | ScopeCell::Tombstone => {
+                return Ok(false);
+            }
         };
         if is_readonly {
             return Err(StateError::ReadonlyVariable { name });
@@ -299,9 +307,9 @@ impl ScopeStack {
             if let Some(ref mut map) = self.frames[frame].index {
                 map.remove(&name);
             }
-            self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+            self.frames[frame].slots[slot] = ScopeCell::Tombstone;
         } else {
-            self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+            self.frames[frame].slots[slot] = ScopeCell::UnsetShadow { name };
         }
         self.bump_epoch_pub();
         self.mark_export_change(frame);
@@ -340,7 +348,7 @@ impl ScopeStack {
             if let Some(ref mut map) = self.frames[frame].index {
                 map.remove(&resolved);
             }
-            self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+            self.frames[frame].slots[slot] = ScopeCell::Tombstone;
         } else if reveal_outer
             && frame == active_local
             && frame > GLOBAL_FRAME_IDX
@@ -378,7 +386,7 @@ impl ScopeStack {
         if let Some((peer_sym, _)) = tied_peer
             && let Some(peer_slot) = self.frames[frame].find_slot(peer_sym)
         {
-            self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow;
+            self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow { name: peer_sym };
         }
         self.bump_epoch_pub();
         self.mark_export_change(frame);
@@ -394,10 +402,10 @@ impl ScopeStack {
             };
             match &self.frames[frame].slots[slot] {
                 ScopeCell::Nameref {
-                    target,
+                    target: Some(target),
                     subscript: None,
                     ..
-                } if !self.is_empty_nameref_target(*target) => {
+                } => {
                     current = *target;
                 }
                 _ => return current,
@@ -417,8 +425,11 @@ impl ScopeStack {
                     ScopeCell::Slot(_) => {
                         return Ok((current, LookupHit::Slot { frame, slot }));
                     }
-                    ScopeCell::UnsetShadow => {
+                    ScopeCell::UnsetShadow { .. } => {
                         return Ok((current, LookupHit::UnsetShadow { frame, slot }));
+                    }
+                    ScopeCell::Tombstone => {
+                        return Ok((current, LookupHit::Missing));
                     }
                     ScopeCell::Nameref {
                         subscript: Some(_), ..
@@ -426,13 +437,13 @@ impl ScopeStack {
                         return Ok((current, LookupHit::Missing));
                     }
                     ScopeCell::Nameref { target, .. } => {
-                        if self.is_empty_nameref_target(*target) {
+                        let Some(target) = *target else {
                             return Ok((current, LookupHit::Missing));
-                        }
+                        };
                         if hops == MAX_NAMEREF_HOPS {
                             return Err(StateError::NamerefCycle { name, hops });
                         }
-                        current = *target;
+                        current = target;
                     }
                 },
                 None => return Ok((current, LookupHit::Missing)),
@@ -459,7 +470,7 @@ impl ScopeStack {
                 orig_frame = Some(frame);
             }
             let ScopeCell::Nameref {
-                target,
+                target: Some(target),
                 subscript: None,
                 ..
             } = &self.frames[frame].slots[slot]
@@ -512,20 +523,22 @@ impl ScopeStack {
                         }
                         ScopeCell::Slot(slot) if is_bash_fn && slot.value.is_none() => {}
                         ScopeCell::Nameref {
-                            target,
+                            target: Some(target),
                             subscript,
                             flags,
-                        } if flags.contains(VarFlags::EXPORT)
-                            && !self.is_empty_nameref_target(*target) =>
-                        {
+                            ..
+                        } if flags.contains(VarFlags::EXPORT) => {
                             visible.insert(
                                 sym,
                                 Some(ExportItem::Nameref(*target, sym, subscript.as_ref())),
                             );
                         }
-                        ScopeCell::Slot(_) | ScopeCell::UnsetShadow | ScopeCell::Nameref { .. } => {
+                        ScopeCell::Slot(_)
+                        | ScopeCell::UnsetShadow { .. }
+                        | ScopeCell::Nameref { .. } => {
                             visible.insert(sym, None);
                         }
+                        ScopeCell::Tombstone => {}
                     }
                 }
             } else {
@@ -641,7 +654,7 @@ impl ScopeStack {
         let mut hidden = Vec::new();
         for (fi, frame) in self.frames.iter_mut().enumerate().skip(1) {
             if let Some(si) = frame.find_slot(sym) {
-                let cell = std::mem::replace(&mut frame.slots[si], ScopeCell::UnsetShadow);
+                let cell = std::mem::replace(&mut frame.slots[si], ScopeCell::Tombstone);
                 if let Some(ref mut map) = frame.index {
                     map.remove(&sym);
                 }

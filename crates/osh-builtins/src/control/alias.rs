@@ -33,7 +33,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect != DialectId::Zsh {
         return builtin_bash_alias(args, state, world);
     }
     let mut scope = AliasScope::Default;
@@ -77,7 +77,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     }
 
     if pattern_mode {
-        let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+        let opts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
         let mut out = Vec::new();
         for arg in rest {
             let pat = compile_pattern_bytes(arg.as_bytes(), opts);
@@ -117,26 +117,31 @@ pub(crate) fn builtin_alias<W: OsWorld>(
                 }
             }
         } else {
-            let found = state.interner.lookup(b).and_then(|sym| match scope {
+            let found = state.core.interner.lookup(b).and_then(|sym| match scope {
                 AliasScope::Default => state
+                    .core
                     .aliases
                     .get_normal(sym)
                     .map(|v| (AliasKind::Normal, v))
                     .or_else(|| {
                         state
+                            .core
                             .aliases
                             .get_global(sym)
                             .map(|v| (AliasKind::Global, v))
                     }),
                 AliasScope::Normal => state
+                    .core
                     .aliases
                     .get_normal(sym)
                     .map(|v| (AliasKind::Normal, v)),
                 AliasScope::Global => state
+                    .core
                     .aliases
                     .get_global(sym)
                     .map(|v| (AliasKind::Global, v)),
                 AliasScope::Suffix => state
+                    .core
                     .aliases
                     .get_suffix(sym)
                     .map(|v| (AliasKind::Suffix, v)),
@@ -195,7 +200,7 @@ fn collect_aliases_formatted<W: OsWorld>(
     if include_normal {
         push_alias_map(
             state,
-            &state.aliases.normal,
+            &state.core.aliases.normal,
             AliasKind::Normal,
             pat,
             &mut items,
@@ -204,7 +209,7 @@ fn collect_aliases_formatted<W: OsWorld>(
     if include_global {
         push_alias_map(
             state,
-            &state.aliases.global,
+            &state.core.aliases.global,
             AliasKind::Global,
             pat,
             &mut items,
@@ -213,7 +218,7 @@ fn collect_aliases_formatted<W: OsWorld>(
     if include_suffix {
         push_alias_map(
             state,
-            &state.aliases.suffix,
+            &state.core.aliases.suffix,
             AliasKind::Suffix,
             pat,
             &mut items,
@@ -245,7 +250,7 @@ fn push_alias_map<'a>(
     items: &mut Vec<(&'a [u8], &'a [u8], AliasKind)>,
 ) {
     for (&sym, val) in map {
-        let Some(name) = state.interner.try_resolve(sym) else {
+        let Some(name) = state.core.interner.try_resolve(sym) else {
             continue;
         };
         if pat.is_none_or(|p| p.is_match(name)) {
@@ -310,7 +315,7 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect != DialectId::Zsh {
         return builtin_bash_unalias(args, state, world);
     }
     let mut all = false;
@@ -332,13 +337,14 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let syms: Vec<Symbol> = if suffix_only {
-            state.aliases.suffix.keys().copied().collect()
+            state.core.aliases.suffix.keys().copied().collect()
         } else {
             state
+                .core
                 .aliases
                 .normal
                 .keys()
-                .chain(state.aliases.global.keys())
+                .chain(state.core.aliases.global.keys())
                 .copied()
                 .collect()
         };
@@ -354,7 +360,7 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+    let opts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
 
     let mut status = ExitStatus::SUCCESS;
     for arg in rest {
@@ -365,7 +371,7 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
             if !matched {
                 status = ExitStatus::FAILURE;
             }
-        } else if let Some(sym) = state.interner.lookup(raw) {
+        } else if let Some(sym) = state.core.interner.lookup(raw) {
             let tbl = state.aliases_mut();
             let removed = if suffix_only {
                 tbl.remove_suffix(sym).is_some()
@@ -403,12 +409,14 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
 fn remove_matching_aliases(state: &mut ShellState, pat: &Pattern, suffix_only: bool) -> bool {
     if suffix_only {
         let syms: Vec<Symbol> = state
+            .core
             .aliases
             .suffix
             .keys()
             .copied()
             .filter(|&sym| {
                 state
+                    .core
                     .interner
                     .try_resolve(sym)
                     .is_some_and(|n| pat.is_match(n))
@@ -423,24 +431,28 @@ fn remove_matching_aliases(state: &mut ShellState, pat: &Pattern, suffix_only: b
     }
 
     let normal_syms: Vec<Symbol> = state
+        .core
         .aliases
         .normal
         .keys()
         .copied()
         .filter(|&sym| {
             state
+                .core
                 .interner
                 .try_resolve(sym)
                 .is_some_and(|n| pat.is_match(n))
         })
         .collect();
     let global_syms: Vec<Symbol> = state
+        .core
         .aliases
         .global
         .keys()
         .copied()
         .filter(|&sym| {
             state
+                .core
                 .interner
                 .try_resolve(sym)
                 .is_some_and(|n| pat.is_match(n))
@@ -576,8 +588,8 @@ mod tests {
             ),
             ExitStatus::SUCCESS
         );
-        assert_eq!(state.aliases.normal.len(), 1);
-        assert!(state.aliases.global.is_empty());
-        assert_eq!(state.aliases.suffix.len(), 1);
+        assert_eq!(state.core.aliases.normal.len(), 1);
+        assert!(state.core.aliases.global.is_empty());
+        assert_eq!(state.core.aliases.suffix.len(), 1);
     }
 }

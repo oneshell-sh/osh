@@ -20,16 +20,16 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let popts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+    let popts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
     let mut matched: Vec<(Symbol, Option<Value>, VarFlags)> = Vec::new();
     let mut lazy_special_matches: Vec<(&'static [u8], VarFlags)> = Vec::new();
     {
-        let visible = state.scopes.visible_slots();
+        let visible = state.core.scopes.visible_slots();
         for pat_arg in pats {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
             for (&sym, slot_opt) in &visible {
                 let Some(slot) = slot_opt else { continue };
-                let Some(name) = state.interner.try_resolve(sym) else {
+                let Some(name) = state.core.interner.try_resolve(sym) else {
                     continue;
                 };
                 if pat.is_match(name) && !matched.iter().any(|(s, _, _)| *s == sym) {
@@ -47,6 +47,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                 ),
             ] {
                 let already_visible = state
+                    .core
                     .interner
                     .lookup(name)
                     .is_some_and(|sym| visible.contains_key(&sym));
@@ -69,11 +70,11 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
     for (sym, existing_val, existing_flags) in matched {
         if make_local {
             let target_frame = local_frame_idx(state);
-            let exists_in_local = state.scopes.frames[target_frame]
+            let exists_in_local = state.core.scopes.frames[target_frame]
                 .find_slot(sym)
                 .is_some_and(|si| {
                     matches!(
-                        state.scopes.frames[target_frame].slots[si],
+                        state.core.scopes.frames[target_frame].slots[si],
                         ScopeCell::Slot(_)
                     )
                 });
@@ -104,7 +105,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                 } else {
                     existing_val
                 };
-                if let Err(err) = state.scopes.declare_local(sym, val_to_set, new_flags) {
+                if let Err(err) = state.core.scopes.declare_local(sym, val_to_set, new_flags) {
                     report_var_state_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                 }

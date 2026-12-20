@@ -66,7 +66,7 @@ impl ShellVm {
             keys,
             ..ZshFlags::default()
         }));
-        let mut unit = HirUnit::new(state.options.dialect);
+        let mut unit = HirUnit::new(state.core.options.dialect);
         let word = unit.alloc_word(
             WordExpr {
                 parts: smallvec![WordPart::DoubleQuoted(vec![WordPart::Param(Box::new(

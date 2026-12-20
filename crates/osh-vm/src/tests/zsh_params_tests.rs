@@ -64,13 +64,14 @@ fn lazy_scalars_and_virtual_tables() {
     world.set_realtime(1_700_000_123, 456_789_000);
     world.set_tty(Fd::STDIN, "/dev/pts/1");
 
-    state.zsh_argzero = SmallBytes::from("/bin/zsh");
-    state.current_lineno = 99;
+    state.core.zsh_argzero = SmallBytes::from("/bin/zsh");
+    state.core.current_lineno = 99;
     state
+        .session
         .named_dirs
         .insert(SmallBytes::from("proj"), SmallBytes::from("/srv/proj"));
-    state.dir_stack.push(SmallBytes::from("/tmp"));
-    state.fpath.push(SmallBytes::from("/mock/fpath"));
+    state.session.dir_stack.push(SmallBytes::from("/tmp"));
+    state.core.fpath.push(SmallBytes::from("/mock/fpath"));
 
     let sym_g = state.intern_str("L");
     state
@@ -81,10 +82,11 @@ fn lazy_scalars_and_virtual_tables() {
         .aliases_mut()
         .set_suffix(sym_s, SmallBytes::from("nvim"));
 
-    state.modules.load(SmallBytes::from("zsh/datetime"));
-    let policy = state.options;
+    state.session.modules.load(SmallBytes::from("zsh/datetime"));
+    let policy = state.core.options;
     let sym_path_upper = state.intern_str("PATH");
     state
+        .core
         .scopes
         .set_var(
             sym_path_upper,
@@ -198,53 +200,45 @@ fn subscript_pattern_flags_filtering_and_word_count() {
     let mut world = MockWorld::new();
     world.set_hostname("zenbook");
 
-    state.modules.load("zsh/parameter");
-    state.modules.load("zsh/zle");
-    state.modules.autoload("zsh/datetime");
-    let widgets = &mut state.zle_mut().widgets;
+    state.session.modules.load("zsh/parameter");
+    state.session.modules.load("zsh/zle");
+    state.session.modules.autoload("zsh/datetime");
+    let widgets = &mut state.ensure_zle_mut().widgets;
     widgets.define_user("zle-line-init", "_my_init");
     widgets.define_user("zle-line-finish", "_my_fin");
 
     let sym_arr = state.intern_str("arr");
     let sym_words = state.intern_str("words_str");
     let sym_pats = state.intern_str("pats");
-    let policy = state.options;
-    state
-        .scopes
-        .set_var(
-            sym_arr,
-            Value::DenseArray(vec![
-                SmallBytes::from("foo1"),
-                SmallBytes::from("bar"),
-                SmallBytes::from("foo2"),
-                SmallBytes::from("baz"),
-            ]),
-            AssignScope::Default,
-            &policy,
-        )
-        .unwrap();
-    state
-        .scopes
-        .set_var(
-            sym_words,
-            Value::Scalar(SmallBytes::from("  alpha   beta  gamma ")),
-            AssignScope::Default,
-            &policy,
-        )
-        .unwrap();
+    let policy = state.core.options;
+    let set = |st: &mut ShellState, s, v, sc| st.core.scopes.set_var(s, v, sc, &policy).unwrap();
+    set(
+        &mut state,
+        sym_arr,
+        Value::DenseArray(vec![
+            SmallBytes::from("foo1"),
+            SmallBytes::from("bar"),
+            SmallBytes::from("foo2"),
+            SmallBytes::from("baz"),
+        ]),
+        AssignScope::Default,
+    );
+    set(
+        &mut state,
+        sym_words,
+        Value::Scalar(SmallBytes::from("  alpha   beta  gamma ")),
+        AssignScope::Default,
+    );
 
     let mut pat_map = FxHashMap::default();
     pat_map.insert(SmallBytes::from("a*"), SmallBytes::from("match_a"));
     pat_map.insert(SmallBytes::from("b*"), SmallBytes::from("match_b"));
-    state
-        .scopes
-        .set_var(
-            sym_pats,
-            Value::AssocArray(Arc::new(pat_map)),
-            AssignScope::Assoc,
-            &policy,
-        )
-        .unwrap();
+    set(
+        &mut state,
+        sym_pats,
+        Value::AssocArray(Arc::new(pat_map)),
+        AssignScope::Assoc,
+    );
 
     let sym_modules = state.intern_str("modules");
     let sym_widgets = state.intern_str("widgets");
@@ -358,7 +352,7 @@ fn subscript_pattern_flags_filtering_and_word_count() {
 #[test]
 fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
     let mut state = ShellState::new(DialectId::Zsh, false);
-    state.arg0 = SmallBytes::from("osh");
+    state.core.arg0 = SmallBytes::from("osh");
     let sym_m = state.intern_str("m");
     let sym_k = state.intern_str("k");
     let sym_cmds = state.intern_str("commands");
@@ -369,13 +363,13 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
     let sym_opt = state.intern_str("options");
     let sym_par = state.intern_str("parameters");
 
-    let policy = state.options;
+    let policy = state.core.options;
     let mut assoc = rustc_hash::FxHashMap::default();
     assoc.insert(SmallBytes::from("a*b"), SmallBytes::from("star"));
     assoc.insert(SmallBytes::from("(hello)"), SmallBytes::from("paren"));
     assoc.insert(SmallBytes::from("(e)foo"), SmallBytes::from("lit_ek"));
-    state
-        .scopes
+    let scopes = &mut state.core.scopes;
+    scopes
         .set_var(
             sym_m,
             Value::AssocArray(Arc::new(assoc)),
@@ -383,8 +377,7 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
             &policy,
         )
         .unwrap();
-    state
-        .scopes
+    scopes
         .set_var(
             sym_k,
             Value::Scalar(SmallBytes::from("(e)foo")),
@@ -413,6 +406,7 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
     world.close_fd(fd).unwrap();
     let sym_path = state.intern_str("PATH");
     state
+        .core
         .scopes
         .set_var(
             sym_path,
@@ -534,35 +528,38 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
     let outer_sym = state.intern_str("outer");
     let inner_sym = state.intern_str("inner");
     state.push_function_frame(outer_sym, DialectId::Zsh, Vec::new());
-    assert_eq!(state.arg0.as_bytes(), b"outer");
+    assert_eq!(state.core.arg0.as_bytes(), b"outer");
     assert_eq!(
         crate::expand_prompt(b"%N", &state, &world).as_bytes(),
         b"outer"
     );
     // Simulate `source /tmp/plug.zsh` inside `outer`.
-    let prev_sn = state.script_name.replace(SmallBytes::from("/tmp/plug.zsh"));
-    let prev_a0 = std::mem::replace(&mut state.arg0, SmallBytes::from("/tmp/plug.zsh"));
+    let prev_sn = state
+        .core
+        .script_name
+        .replace(SmallBytes::from("/tmp/plug.zsh"));
+    let prev_a0 = std::mem::replace(&mut state.core.arg0, SmallBytes::from("/tmp/plug.zsh"));
     assert_eq!(
         crate::expand_prompt(b"%N", &state, &world).as_bytes(),
         b"/tmp/plug.zsh"
     );
     state.push_function_frame(inner_sym, DialectId::Zsh, Vec::new());
-    assert_eq!(state.arg0.as_bytes(), b"inner");
+    assert_eq!(state.core.arg0.as_bytes(), b"inner");
     assert_eq!(
         crate::expand_prompt(b"%N", &state, &world).as_bytes(),
         b"inner"
     );
     state.pop_function_frame();
-    assert_eq!(state.arg0.as_bytes(), b"/tmp/plug.zsh");
+    assert_eq!(state.core.arg0.as_bytes(), b"/tmp/plug.zsh");
     assert_eq!(
         crate::expand_prompt(b"%N", &state, &world).as_bytes(),
         b"/tmp/plug.zsh"
     );
-    state.script_name = prev_sn;
-    state.arg0 = prev_a0;
-    assert_eq!(state.arg0.as_bytes(), b"outer");
+    state.core.script_name = prev_sn;
+    state.core.arg0 = prev_a0;
+    assert_eq!(state.core.arg0.as_bytes(), b"outer");
     state.pop_function_frame();
-    assert_eq!(state.arg0.as_bytes(), b"osh");
+    assert_eq!(state.core.arg0.as_bytes(), b"osh");
     assert_eq!(
         crate::expand_prompt(b"%N", &state, &world).as_bytes(),
         b"osh"
@@ -576,10 +573,11 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
     let mut builtins = TestBuiltins;
     let mut host = NoopEvalHost;
     let mut vm = ShellVm::new(None);
-    let pol = state.options;
+    let pol = state.core.options;
 
     let sym_w = state.intern_str("W");
     state
+        .core
         .scopes
         .set_var(
             sym_w,
@@ -590,6 +588,7 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
         .unwrap();
     let sym_s = state.intern_str("string");
     state
+        .core
         .scopes
         .set_var(
             sym_s,
@@ -600,6 +599,7 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
         .unwrap();
     let sym_lc = state.intern_str("LC_ALL");
     state
+        .core
         .scopes
         .set_var(sym_lc, Value::Scalar("C".into()), AssignScope::Global, &pol)
         .unwrap();
@@ -722,6 +722,7 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
     // 6. `${lines[(f)2]}` splits a scalar on newlines (`(f)` flag).
     let sym_lines = ctx.state.intern_str("lines");
     ctx.state
+        .core
         .scopes
         .set_var(
             sym_lines,

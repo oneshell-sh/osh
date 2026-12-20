@@ -19,8 +19,7 @@ const LINEAR_SCAN_LIMIT: usize = 8;
 pub struct ScopeFrame {
     pub kind: ScopeKind,
     pub slots: Vec<ScopeCell>,
-    /// Where each name is in `slots`. Namerefs and unset marks can only be found through it, so it
-    /// must not be dropped.
+    /// Rebuildable acceleration index mapping each live cell's name to its index in `slots`.
     pub(crate) index: Option<FxHashMap<Symbol, u32>>,
     pub(crate) touched_export: bool,
     /// Scoped `getopts` `(optind, char_offset)` cursor owned by this frame's `OPTIND`.
@@ -47,9 +46,7 @@ impl ScopeFrame {
         if let Some(ref map) = self.index {
             map.get(&name).map(|&idx| idx as usize)
         } else {
-            self.slots
-                .iter()
-                .position(|cell| matches!(cell, ScopeCell::Slot(slot) if slot.name == name))
+            self.slots.iter().position(|cell| cell.name() == Some(name))
         }
     }
 
@@ -58,9 +55,9 @@ impl ScopeFrame {
         if self.index.is_none() {
             let mut map = FxHashMap::with_capacity_and_hasher(self.slots.len(), Default::default());
             for (idx, cell) in self.slots.iter().enumerate() {
-                if let ScopeCell::Slot(slot) = cell {
+                if let Some(name) = cell.name() {
                     let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
-                    map.insert(slot.name, idx_u32);
+                    map.insert(name, idx_u32);
                 }
             }
             self.index = Some(map);
@@ -111,24 +108,15 @@ impl ScopeFrame {
     /// Forgets `name` in this frame.
     pub fn remove_slot(&mut self, name: Symbol) {
         if let Some(idx) = self.ensure_index().remove(&name) {
-            self.slots[idx as usize] = ScopeCell::UnsetShadow;
+            self.slots[idx as usize] = ScopeCell::Tombstone;
         }
     }
 
     /// Every name that this frame knows about, in no particular order.
     pub fn cells(&self) -> impl Iterator<Item = (Symbol, &ScopeCell)> {
-        let indexed = self.index.iter().flatten();
-        let indexed = indexed.map(|(&name, &idx)| (name, &self.slots[idx as usize]));
-        // Without an index there are only slots, which know their name.
-        let unindexed = if self.index.is_none() {
-            &self.slots[..]
-        } else {
-            &[]
-        };
-        indexed.chain(unindexed.iter().filter_map(|cell| match cell {
-            ScopeCell::Slot(slot) => Some((slot.name, cell)),
-            ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow => None,
-        }))
+        self.slots
+            .iter()
+            .filter_map(|cell| cell.name().map(|name| (name, cell)))
     }
 }
 
@@ -148,10 +136,10 @@ impl ScopeStack {
                     {
                         visible.insert(name, Some(slot));
                     }
-                    ScopeCell::UnsetShadow => {
+                    ScopeCell::UnsetShadow { .. } => {
                         visible.insert(name, None);
                     }
-                    ScopeCell::Slot(_) | ScopeCell::Nameref { .. } => {}
+                    ScopeCell::Slot(_) | ScopeCell::Nameref { .. } | ScopeCell::Tombstone => {}
                 }
             }
         }
@@ -462,7 +450,8 @@ mod tests {
         frame.set_non_slot_cell(
             nameref,
             ScopeCell::Nameref {
-                target: plain,
+                name: nameref,
+                target: Some(plain),
                 subscript: None,
                 flags: VarFlags::empty(),
             },
@@ -473,6 +462,17 @@ mod tests {
         let mut names: Vec<Symbol> = frame.cells().map(|(name, _)| name).collect();
         names.sort_unstable();
         assert_eq!(names, [nameref, later]);
+
+        // Dropping the acceleration index must preserve every live cell and rebuild identically.
+        frame.index = None;
+        let mut after_drop: Vec<Symbol> = frame.cells().map(|(name, _)| name).collect();
+        after_drop.sort_unstable();
+        assert_eq!(after_drop, [nameref, later]);
+        assert!(frame.find_slot(plain).is_none());
+        assert!(frame.find_slot(nameref).is_some());
+        frame.ensure_index();
+        assert!(frame.find_slot(plain).is_none());
+        assert!(frame.find_slot(nameref).is_some());
     }
 
     #[test]
@@ -489,7 +489,7 @@ mod tests {
         // 1. Single global frame (fast path): exported scalar, PATH_SPLIT array, unset value,
         //    non-exported slot, UnsetShadow, and non-exported nameref.
         let mut sh = crate::ShellState::new(osh_core::DialectId::Bash, false);
-        let policy = sh.options;
+        let policy = sh.core.options;
         let (exp, path, none, priv_v, gone, nr, func) = (
             sh.intern_str("EXP"),
             sh.intern_str("MYPATH"),
@@ -500,7 +500,8 @@ mod tests {
             sh.intern_str("f"),
         );
 
-        sh.scopes
+        sh.core
+            .scopes
             .set_var(
                 exp,
                 Value::Scalar("v1".into()),
@@ -508,17 +509,20 @@ mod tests {
                 &policy,
             )
             .unwrap();
-        sh.scopes
+        sh.core
+            .scopes
             .declare_local(
                 path,
                 Some(Value::DenseArray(vec!["/a".into(), "/b".into()])),
                 VarFlags::EXPORT | VarFlags::PATH_SPLIT,
             )
             .unwrap();
-        sh.scopes
+        sh.core
+            .scopes
             .declare_local(none, None, VarFlags::EXPORT)
             .unwrap();
-        sh.scopes
+        sh.core
+            .scopes
             .set_var(
                 priv_v,
                 Value::Scalar("secret".into()),
@@ -526,22 +530,24 @@ mod tests {
                 &policy,
             )
             .unwrap();
-        sh.scopes.frames[GLOBAL_FRAME_IDX].set_non_slot_cell(gone, ScopeCell::UnsetShadow);
-        sh.scopes.declare_nameref(nr, exp, VarFlags::empty());
-        assert_eq!(sh.scopes.frames.len(), 1);
-        assert_eq_slow(&sh.scopes, &sh.interner);
+        sh.core.scopes.frames[GLOBAL_FRAME_IDX]
+            .set_non_slot_cell(gone, ScopeCell::UnsetShadow { name: gone });
+        sh.core.scopes.declare_nameref(nr, exp, VarFlags::empty());
+        assert_eq!(sh.core.scopes.frames.len(), 1);
+        assert_eq_slow(&sh.core.scopes, &sh.core.interner);
 
         // 2. Local shadow in a function frame (slow path).
         sh.push_function_frame(func, osh_core::DialectId::Bash, Vec::new());
-        sh.scopes
+        sh.core
+            .scopes
             .declare_local(exp, Some(Value::Scalar("shadow".into())), VarFlags::LOCAL)
             .unwrap();
-        assert_eq_slow(&sh.scopes, &sh.interner);
+        assert_eq_slow(&sh.core.scopes, &sh.core.interner);
         let _ = sh.pop_function_frame();
-        assert_eq_slow(&sh.scopes, &sh.interner);
+        assert_eq_slow(&sh.core.scopes, &sh.core.interner);
 
         // 3. Global exported nameref (slow path).
-        sh.scopes.declare_nameref(nr, exp, VarFlags::EXPORT);
-        assert_eq_slow(&sh.scopes, &sh.interner);
+        sh.core.scopes.declare_nameref(nr, exp, VarFlags::EXPORT);
+        assert_eq_slow(&sh.core.scopes, &sh.core.interner);
     }
 }

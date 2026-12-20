@@ -24,9 +24,10 @@ fn find_autoload_module<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     feat: &ModuleFeature,
 ) -> Option<SmallBytes> {
-    if ctx.state.modules.is_empty()
+    if ctx.state.session.modules.is_empty()
         && ctx
             .state
+            .session
             .modules
             .features
             .all_autoload_features()
@@ -34,6 +35,7 @@ fn find_autoload_module<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_none()
         && ctx
             .state
+            .session
             .modules
             .features
             .legacy_autoloads()
@@ -42,16 +44,16 @@ fn find_autoload_module<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return None;
     }
-    for (mod_name, feats) in ctx.state.modules.features.all_autoload_features() {
-        if ctx.state.modules.is_loaded(mod_name.as_bytes()) {
+    for (mod_name, feats) in ctx.state.session.modules.features.all_autoload_features() {
+        if ctx.state.session.modules.is_loaded(mod_name.as_bytes()) {
             continue;
         }
         if feats.iter().any(|(f, enabled)| *enabled && f == feat) {
             return Some(mod_name.clone());
         }
     }
-    for (f, mod_name) in ctx.state.modules.features.legacy_autoloads() {
-        if f == feat && !ctx.state.modules.is_loaded(mod_name.as_bytes()) {
+    for (f, mod_name) in ctx.state.session.modules.features.legacy_autoloads() {
+        if f == feat && !ctx.state.session.modules.is_loaded(mod_name.as_bytes()) {
             return Some(mod_name.clone());
         }
     }
@@ -70,19 +72,25 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
 ) -> Result<ModAutoloadOutcome, VmError> {
     // Fast path: skip allocation when no autoloads exist at all.
-    if !ctx.state.modules.features.has_any_autoloads() {
+    if !ctx.state.session.modules.features.has_any_autoloads() {
         return Ok(ModAutoloadOutcome::NotRegistered);
     }
     let target = ModuleFeature::new(kind, SmallBytes::from_slice(name));
     let Some(raw_mod) = find_autoload_module(ctx, &target) else {
         return Ok(ModAutoloadOutcome::NotRegistered);
     };
-    let canon =
-        SmallBytes::from_slice(ctx.state.modules.features.resolve_alias(raw_mod.as_bytes()));
+    let canon = SmallBytes::from_slice(
+        ctx.state
+            .session
+            .modules
+            .features
+            .resolve_alias(raw_mod.as_bytes()),
+    );
 
     // Snapshot all enabled autoload features registered for this module before loading.
     let mut pending_feats: Vec<ModuleFeature> = ctx
         .state
+        .session
         .modules
         .features
         .autoload_features(raw_mod.as_bytes())
@@ -94,6 +102,7 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
         .unwrap_or_default();
     let legacy_for_mod: Vec<ModuleFeature> = ctx
         .state
+        .session
         .modules
         .features
         .legacy_autoloads()
@@ -117,18 +126,24 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.host,
     )?;
 
-    if !load_status.is_success() || !ctx.state.modules.is_loaded(canon.as_bytes()) {
+    if !load_status.is_success() || !ctx.state.session.modules.is_loaded(canon.as_bytes()) {
         ctx.state
+            .session
             .modules
             .features
             .remove_autoload_feature(raw_mod.as_bytes(), &target);
-        ctx.state.modules.features.remove_legacy_autoload(&target);
+        ctx.state
+            .session
+            .modules
+            .features
+            .remove_legacy_autoload(&target);
         return Ok(ModAutoloadOutcome::Failed);
     }
 
     // Validate every autoloaded feature for this module against the loaded module's real features.
     let valid_feats: Vec<ModuleFeature> = ctx
         .state
+        .session
         .modules
         .features
         .enabled_features(canon.as_bytes())
@@ -145,10 +160,15 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
             );
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             ctx.state
+                .session
                 .modules
                 .features
                 .remove_autoload_feature(raw_mod.as_bytes(), feat);
-            ctx.state.modules.features.remove_legacy_autoload(feat);
+            ctx.state
+                .session
+                .modules
+                .features
+                .remove_legacy_autoload(feat);
             if *feat == target {
                 target_valid = false;
             }

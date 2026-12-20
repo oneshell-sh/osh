@@ -30,7 +30,13 @@ pub(crate) fn run_test<W: OsWorld>(
     };
     let words: Vec<&[u8]> = args.iter().map(SmallBytes::as_bytes).collect();
     let result = parse_test(&words, TestToken::of)
-        .map_err(|err| TestError::Usage(describe_parse_error(err, &words, state.options.dialect)))
+        .map_err(|err| {
+            TestError::Usage(describe_parse_error(
+                err,
+                &words,
+                state.core.options.dialect,
+            ))
+        })
         .and_then(|expr| eval(&expr, state, world, host));
     match result {
         Ok(true) => Ok(ExitStatus::SUCCESS),
@@ -80,7 +86,7 @@ fn eval<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, TestError> {
-    let dialect = state.options.dialect;
+    let dialect = state.core.options.dialect;
     Ok(match expr {
         TestExpr::Missing => false,
         TestExpr::NonEmpty(word) => !word.is_empty(),

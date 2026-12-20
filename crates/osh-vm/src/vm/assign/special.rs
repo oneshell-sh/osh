@@ -21,22 +21,22 @@ pub(crate) fn assign_for_var<W: OsWorld>(
     var: Symbol,
     val: SmallBytes,
 ) -> Result<(), VmError> {
-    if let Some(name) = state.interner.try_resolve(var)
+    if let Some(name) = state.core.interner.try_resolve(var)
         && !name.is_empty()
         && name.iter().all(u8::is_ascii_digit)
         && let Ok(s) = std::str::from_utf8(name)
         && let Ok(n) = s.parse::<usize>()
     {
         if n == 0 {
-            state.arg0 = val;
+            state.core.arg0 = val;
         } else {
-            let mut params = state.scopes.positional_params().to_vec();
+            let mut params = state.core.scopes.positional_params().to_vec();
             if params.len() < n {
                 check_dense_subscript(i64::try_from(n).unwrap_or(i64::MAX))?;
                 params.resize(n, SmallBytes::empty());
             }
             params[n - 1] = val;
-            state.scopes.set_positional_params(params);
+            state.core.scopes.set_positional_params(params);
         }
         return Ok(());
     }
@@ -108,22 +108,22 @@ pub(crate) fn advance_exec_opt_scan(
 /// user function or autoload.
 #[inline]
 pub(crate) fn is_unshadowed_builtin_cmd(state: &ShellState) -> bool {
-    !state.disabled_builtins.contains(b"builtin".as_slice())
-        && state
-            .interner
-            .lookup(b"builtin")
-            .is_none_or(|s| !state.functions.contains(s) && !state.autoloads.contains(s))
+    !state.core.disabled_builtins.contains(b"builtin".as_slice())
+        && state.core.interner.lookup(b"builtin").is_none_or(|s| {
+            !state.core.functions.contains(s) && !state.session.autoloads.contains(s)
+        })
 }
 
 /// Returns `true` when the Zsh `-` precommand modifier is active and unshadowed.
 #[inline]
 pub(crate) fn is_unshadowed_dash_precommand(state: &ShellState) -> bool {
-    state.options.dialect == DialectId::Zsh
-        && !state.disabled_builtins.contains(b"-".as_slice())
+    state.core.options.dialect == DialectId::Zsh
+        && !state.core.disabled_builtins.contains(b"-".as_slice())
         && state
+            .core
             .interner
             .lookup(b"-")
-            .is_none_or(|s| !state.functions.contains(s))
+            .is_none_or(|s| !state.core.functions.contains(s))
 }
 
 /// Outcome of applying simple-command assignments.
@@ -159,9 +159,9 @@ pub(crate) fn get_alias_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
 ) -> Option<SmallBytes> {
     match kind {
-        SpecialAliasTable::Normal => ctx.state.aliases.get_normal(sym).cloned(),
-        SpecialAliasTable::Global => ctx.state.aliases.get_global(sym).cloned(),
-        SpecialAliasTable::Suffix => ctx.state.aliases.get_suffix(sym).cloned(),
+        SpecialAliasTable::Normal => ctx.state.core.aliases.get_normal(sym).cloned(),
+        SpecialAliasTable::Global => ctx.state.core.aliases.get_global(sym).cloned(),
+        SpecialAliasTable::Suffix => ctx.state.core.aliases.get_suffix(sym).cloned(),
     }
 }
 
@@ -246,7 +246,7 @@ pub(crate) fn apply_functions_table_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     append: bool,
 ) {
     if !append {
-        let names: Vec<Symbol> = ctx.state.functions.iter().map(|(&s, _)| s).collect();
+        let names: Vec<Symbol> = ctx.state.core.functions.iter().map(|(&s, _)| s).collect();
         let funcs = ctx.state.functions_mut();
         for sym in names {
             funcs.remove(sym);
@@ -264,10 +264,10 @@ pub(crate) fn define_function_from_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
     body: &[u8],
 ) {
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     if let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) {
         let opts = ctx.state.syntax_view();
-        let interner = Arc::make_mut(&mut ctx.state.interner);
+        let interner = Arc::make_mut(&mut ctx.state.core.interner);
         if let Err(error) = (parser.commands)(interner, &opts, body) {
             for message in [error.as_str(), "invalid function definition"] {
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, message.as_bytes());
@@ -321,7 +321,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
     val: &Value,
 ) -> bool {
     let is_euid = name == b"EUID";
-    if state.options.dialect != DialectId::Zsh || (name != b"UID" && !is_euid) {
+    if state.core.options.dialect != DialectId::Zsh || (name != b"UID" && !is_euid) {
         return true;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -355,8 +355,8 @@ pub(crate) fn ensure_special_tied_on_assign(state: &mut ShellState, name: &[u8])
         _ => return,
     };
     for side in [pair.0, pair.1] {
-        if let Some(sym) = state.interner.lookup(side)
-            && let Some(slot) = state.scopes.get(sym)
+        if let Some(sym) = state.core.interner.lookup(side)
+            && let Some(slot) = state.core.scopes.get(sym)
             && slot.flags.contains(VarFlags::HIDE_SPECIAL)
         {
             return;
@@ -365,17 +365,21 @@ pub(crate) fn ensure_special_tied_on_assign(state: &mut ShellState, name: &[u8])
     let scalar_sym = state.intern(pair.0);
     let array_sym = state.intern(pair.1);
     let already_tied = state
+        .core
         .scopes
         .global_frame()
         .find_slot(scalar_sym)
         .is_some_and(|i| {
             matches!(
-                &state.scopes.global_frame().slots[i],
+                &state.core.scopes.global_frame().slots[i],
                 ScopeCell::Slot(s) if s.tied_peer.is_some_and(|(p, _)| p == array_sym)
             )
         });
     if !already_tied {
-        let _ = state.scopes.tie_vars(scalar_sym, array_sym, b':', false);
+        let _ = state
+            .core
+            .scopes
+            .tie_vars(scalar_sym, array_sym, b':', false);
     }
 }
 
@@ -400,13 +404,14 @@ pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
     sym: Symbol,
     kind_label: &str,
 ) {
-    let warn_nested_opt = state.options.get(osh_core::OptId::WarnNestedVar);
-    let warn_global = state.options.get(osh_core::OptId::WarnCreateGlobal);
-    if !warn_nested_opt && !warn_global && !state.functions.has_warn_nested() {
+    let warn_nested_opt = state.core.options.get(osh_core::OptId::WarnNestedVar);
+    let warn_global = state.core.options.get(osh_core::OptId::WarnCreateGlobal);
+    if !warn_nested_opt && !warn_global && !state.core.functions.has_warn_nested() {
         return;
     }
     let Some((fn_frame_idx, fn_sym)) =
         state
+            .core
             .scopes
             .frames
             .iter()
@@ -421,6 +426,7 @@ pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
     };
     let warn_nested = warn_nested_opt
         || state
+            .core
             .functions
             .get(fn_sym)
             .is_some_and(|e| e.warn_nested_var);
@@ -428,12 +434,15 @@ pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
         return;
     }
     // If the current function frame has a slot OR UnsetShadow for `sym`, it's local.
-    if state.scopes.frames[fn_frame_idx].find_slot(sym).is_some() {
+    if state.core.scopes.frames[fn_frame_idx]
+        .find_slot(sym)
+        .is_some()
+    {
         return;
     }
     // Check whether an enclosing frame holds an active slot (or an unset local slot in a
     // function frame, matching Zsh where `local x; unset x; callee sets x` stays local).
-    let exists_in_enclosing = state.scopes.frames[..fn_frame_idx]
+    let exists_in_enclosing = state.core.scopes.frames[..fn_frame_idx]
         .iter()
         .enumerate()
         .rev()
@@ -442,21 +451,23 @@ pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
                 .find_slot(sym)
                 .is_some_and(|si| match &frame.slots[si] {
                     ScopeCell::Slot(slot) => !slot.flags.contains(VarFlags::PRIVATE),
-                    ScopeCell::UnsetShadow => fi > 1,
-                    ScopeCell::Nameref { .. } => false,
+                    ScopeCell::UnsetShadow { .. } => fi > 1,
+                    ScopeCell::Nameref { .. } | ScopeCell::Tombstone => false,
                 })
         });
     let var_name = state
+        .core
         .interner
         .try_resolve(sym)
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
     let fn_name = state
+        .core
         .interner
         .try_resolve(fn_sym)
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_else(|| "(anon)".to_owned());
-    let lineno = state.current_lineno;
+    let lineno = state.core.current_lineno;
     if exists_in_enclosing {
         if warn_nested {
             let msg = if lineno > 0 {
@@ -500,8 +511,8 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     val: &mut Value,
 ) {
     if name != b"IFS"
-        || state.options.dialect != DialectId::Zsh
-        || !state.options.get(osh_core::OptId::Multibyte)
+        || state.core.options.dialect != DialectId::Zsh
+        || !state.core.options.get(osh_core::OptId::Multibyte)
     {
         return;
     }
@@ -537,8 +548,9 @@ mod ifs_tests {
 
     fn set_locale(state: &mut ShellState, name: &str, val: &str) {
         let sym = state.intern_str(name);
-        let policy = state.options;
+        let policy = state.core.options;
         state
+            .core
             .scopes
             .set_var(
                 sym,

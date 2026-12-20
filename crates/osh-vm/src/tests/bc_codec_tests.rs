@@ -11,8 +11,9 @@ use smallvec::smallvec;
 
 use crate::bytecode::codec::{
     BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeCodecError,
-    CachedChunk, CachedChunkRef, FileStamp, decode_bytecode_bundle, encode_bytecode_bundle,
-    fast_hash64, read_aligned_bundle, verify_bytecode_bundle_header,
+    CachedChunk, CachedChunkRef, CachedEntry, FileStamp, decode_bytecode_bundle,
+    decode_bytecode_bundle_lazy, encode_bytecode_bundle, exec_cached_entry, fast_hash64,
+    read_aligned_bundle, verify_bytecode_bundle_header,
 };
 use crate::bytecode::compile_hir;
 use crate::traits::{NoopBuiltins, NoopEvalHost};
@@ -28,9 +29,10 @@ fn round_trip_bytecode_bundle_symbol_remap_and_direct_exec_chunk() {
     unit.source_byte_base = 0;
     unit.source_line_base = 1;
     unit.source = Some(SmallBytes::from_slice(source));
-    let sp0 = Span::new(SourceId(1), 0, 16);
-    let sp1 = Span::new(SourceId(1), 19, 30);
-
+    let (sp0, sp1) = (
+        Span::new(SourceId(1), 0, 16),
+        Span::new(SourceId(1), 19, 30),
+    );
     let a = unit.alloc_arith(ArithExpr::Int(1), sp1);
     let b = unit.alloc_arith(ArithExpr::Int(2), sp1);
     let sum = unit.alloc_arith(
@@ -90,7 +92,7 @@ fn round_trip_bytecode_bundle_symbol_remap_and_direct_exec_chunk() {
     // Shift symbol IDs in a fresh Interner and execute decoded chunk directly via `exec_chunk`.
     let mut state = ShellState::new(DialectId::Zsh, false);
     {
-        let interner2 = Arc::make_mut(&mut state.interner);
+        let interner2 = Arc::make_mut(&mut state.core.interner);
         interner2.intern_str("pad_0");
         interner2.intern_str("pad_1");
         interner2.intern_str("pad_2");
@@ -100,7 +102,7 @@ fn round_trip_bytecode_bundle_symbol_remap_and_direct_exec_chunk() {
         Some(stamp),
         source,
         SourceId(99),
-        Arc::make_mut(&mut state.interner),
+        Arc::make_mut(&mut state.core.interner),
     )
     .unwrap();
     assert_eq!(decoded_stamp, stamp);
@@ -136,8 +138,9 @@ fn round_trip_bytecode_bundle_symbol_remap_and_direct_exec_chunk() {
         )
         .unwrap();
     assert_eq!(st, ExitStatus::SUCCESS);
-    let x_sym2 = state.interner.lookup(b"x").unwrap();
-    let val = state
+    let x_sym2 = state.core.interner.lookup(b"x").unwrap();
+    let core = &state.core;
+    let val = core
         .scopes
         .get(x_sym2)
         .and_then(|s| s.value.as_ref())
@@ -480,15 +483,15 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
         ) -> Result<ExitStatus, crate::error::VmError> {
             let mut rec = vec![name.to_vec()];
             rec.extend(args.iter().map(|a| a.as_bytes().to_vec()));
-            self.calls.push((state.subshell_depth, rec));
+            self.calls.push((state.core.subshell_depth, rec));
             // Mutate a probe variable to verify whether execution shared the parent ShellState
             // (in-process zero-fork) vs an isolated logical subshell fork.
             let probe = state.intern_str("__zstat_probe");
-            let pol = state.options;
             let val = osh_state::Value::Scalar(SmallBytes::from(self.calls.len().to_string()));
-            let _ = state
+            let core = &mut state.core;
+            let _ = core
                 .scopes
-                .set_var(probe, val, osh_hir::AssignScope::Global, &pol);
+                .set_var(probe, val, osh_hir::AssignScope::Global, &core.options);
             let _ = world.write_fd(Fd::STDOUT, b"1700000000\n");
             Ok(ExitStatus::SUCCESS)
         }
@@ -523,7 +526,7 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     };
 
     let mut state = ShellState::new(DialectId::Zsh, false);
-    state.modules.load("zsh/stat");
+    state.session.modules.load("zsh/stat");
     let mut world = MockWorld::new();
     let mut builtins = ZstatMockBuiltins { calls: Vec::new() };
     let mut host = NoopEvalHost;
@@ -546,14 +549,20 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
         builtins.calls[0].0, 1,
         "pure zstat inside $(...) must observe ZSH_SUBSHELL == 1"
     );
-    assert_eq!(state.subshell_depth, 0, "subshell_depth must be restored");
-    let probe_sym = state.interner.lookup(b"__zstat_probe").unwrap();
     assert_eq!(
-        state
+        state.core.subshell_depth, 0,
+        "subshell_depth must be restored"
+    );
+    let probe_sym = state.core.interner.lookup(b"__zstat_probe").unwrap();
+    let get_probe = |st: &ShellState| {
+        st.core
             .scopes
             .get(probe_sym)
             .and_then(|s| s.value.as_ref())
-            .map(|v| v.to_scalar_bytes(b' ')),
+            .map(|v| v.to_scalar_bytes(b' '))
+    };
+    assert_eq!(
+        get_probe(&state),
         Some(SmallBytes::from("1")),
         "pure zstat must run in-process without forking"
     );
@@ -574,11 +583,7 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     assert_eq!(builtins.calls[1].0, 1, "zstat -H must isolate in subshell");
     assert_eq!(builtins.calls[2].0, 1, "zstat -A must isolate in subshell");
     assert_eq!(
-        state
-            .scopes
-            .get(probe_sym)
-            .and_then(|s| s.value.as_ref())
-            .map(|v| v.to_scalar_bytes(b' ')),
+        get_probe(&state),
         Some(SmallBytes::from("1")),
         "mutating zstat -H/-A must isolate state mutations in subshell"
     );
@@ -587,10 +592,6 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
 #[test]
 fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identically() {
     use osh_hir::{AssignRhs, AssignScope, AssignTarget, Assignment, FuncDefAttrs};
-
-    use crate::bytecode::codec::{
-        CachedEntry, decode_bytecode_bundle_lazy, exec_cached_entry, read_aligned_bundle,
-    };
 
     let source = b"my_lazy_fn() { lazy_out=ok; }\n";
     let mut interner1 = Interner::new();
@@ -648,13 +649,13 @@ fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identica
         .unwrap();
 
     let mut state = ShellState::new(DialectId::Zsh, false);
-    let _ = Arc::make_mut(&mut state.interner).intern_str("pad_shift");
+    let _ = Arc::make_mut(&mut state.core.interner).intern_str("pad_shift");
     let (dec_stamp, entries) = decode_bytecode_bundle_lazy(
         Arc::new(aligned),
         Some(stamp),
         source,
         SourceId(7),
-        Arc::make_mut(&mut state.interner),
+        Arc::make_mut(&mut state.core.interner),
     )
     .unwrap();
     assert_eq!(dec_stamp, stamp);
@@ -674,8 +675,8 @@ fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identica
     .unwrap();
     assert_eq!(st, ExitStatus::SUCCESS);
 
-    let fn_sym = state.interner.lookup(b"my_lazy_fn").unwrap();
-    assert!(state.functions.get(fn_sym).unwrap().is_lazy_unloaded());
+    let fn_sym = state.core.interner.lookup(b"my_lazy_fn").unwrap();
+    assert!(state.core.functions.get(fn_sym).unwrap().is_lazy_unloaded());
 
     // Invoke `my_lazy_fn` and verify it lazily decodes and runs cleanly.
     let mut call_unit = HirUnit::new(DialectId::Zsh);
@@ -694,9 +695,10 @@ fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identica
             .unwrap(),
         ExitStatus::SUCCESS
     );
-    assert!(!state.functions.get(fn_sym).unwrap().is_lazy_unloaded());
-    let out_sym = state.interner.lookup(b"lazy_out").unwrap();
+    assert!(!state.core.functions.get(fn_sym).unwrap().is_lazy_unloaded());
+    let out_sym = state.core.interner.lookup(b"lazy_out").unwrap();
     let out_val = state
+        .core
         .scopes
         .get(out_sym)
         .and_then(|s| s.value.as_ref())

@@ -20,8 +20,9 @@ pub(super) fn store_int(
     if uses.written_as_scalar && !uses.written_as_arith {
         let text = Value::Scalar(val.to_small_bytes());
         state
+            .core
             .scopes
-            .set_var(sym, text, AssignScope::Default, &state.options)?;
+            .set_var(sym, text, AssignScope::Default, &state.core.options)?;
         return Ok(());
     }
     NumberStore::plan(state, sym, val, None)?.commit(state, sym, val)?;

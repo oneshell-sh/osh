@@ -75,8 +75,8 @@ fn run_osh_dialect(
                 .unwrap_or_else(|| SmallBytes::from("/usr/bin:/bin"));
             let pairs = vec![(SmallBytes::from("PATH"), path_env)];
             let mut state = ShellState::from_env_pairs_with(dialect, false, &pairs);
-            state.command_source = osh_state::CommandSource::Argument;
-            state.arg0 = SmallBytes::from(if dialect == DialectId::Posix {
+            state.core.command_source = osh_state::CommandSource::Argument;
+            state.core.arg0 = SmallBytes::from(if dialect == DialectId::Posix {
                 "sh"
             } else {
                 "bash"

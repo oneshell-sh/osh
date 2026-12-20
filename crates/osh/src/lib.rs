@@ -11,9 +11,6 @@ pub mod bc_cache;
 pub mod cli;
 pub mod dialect_dispatch;
 mod eval_cache;
-mod histfile;
-mod histfile_io;
-mod histfile_lock;
 pub mod histfile_trace;
 pub mod interactive;
 pub mod session;
@@ -112,28 +109,35 @@ mod tests {
             ),
             ExitStatus::SUCCESS
         );
-        sess.host
-            .hist_tracker
+        sess.state
+            .session
+            .histfile
             .record_unreadable(Some((42, 777)), b"/hist_protected");
 
         // Inject `fstat_fd` failure: neither `on_startup` (`inspect_disk_hist`) nor
         // `on_pre_prompt` (`sync_locked`) may clear inode `(42, 777)` protection.
         sess.world.set_fail_fstat(true);
-        sess.host
-            .hist_tracker
-            .on_startup(&mut sess.state, &mut sess.world);
+        sess.state.session.histfile.on_startup(
+            &sess.state.core,
+            &mut sess.state.session.history,
+            &mut sess.world,
+        );
         assert!(
-            sess.host
-                .hist_tracker
+            sess.state
+                .session
+                .histfile
                 .is_write_protected(Some((42, 777)), b"/hist_protected"),
             "inspect_disk_hist must fail closed and retain inode protection when fstat_fd fails"
         );
-        sess.host
-            .hist_tracker
-            .on_pre_prompt(&mut sess.state, &mut sess.world);
+        sess.state.session.histfile.on_pre_prompt(
+            &sess.state.core,
+            &mut sess.state.session.history,
+            &mut sess.world,
+        );
         assert!(
-            sess.host
-                .hist_tracker
+            sess.state
+                .session
+                .histfile
                 .is_write_protected(Some((42, 777)), b"/hist_protected"),
             "sync_locked must fail closed and retain inode protection when fstat_fd fails"
         );
@@ -179,18 +183,25 @@ mod tests {
             assert_eq!(sess.eval_source(setup.as_bytes()), ExitStatus::SUCCESS);
             // None of startup (`inspect_disk_hist`), pre-prompt sync (`sync_locked`), or
             // exit (`inspect_disk_hist`) may block on a writerless FIFO.
-            sess.host
-                .hist_tracker
-                .on_startup(&mut sess.state, &mut sess.world);
-            sess.host
-                .hist_tracker
-                .on_pre_prompt(&mut sess.state, &mut sess.world);
+            sess.state.session.histfile.on_startup(
+                &sess.state.core,
+                &mut sess.state.session.history,
+                &mut sess.world,
+            );
+            sess.state.session.histfile.on_pre_prompt(
+                &sess.state.core,
+                &mut sess.state.session.history,
+                &mut sess.world,
+            );
             sess.state
+                .session
                 .history
                 .push(0, SmallBytes::from("echo after_fifo"));
-            sess.host
-                .hist_tracker
-                .on_exit(&mut sess.state, &mut sess.world);
+            sess.state.session.histfile.on_exit(
+                &sess.state.core,
+                &mut sess.state.session.history,
+                &mut sess.world,
+            );
             let _ = tx.send(());
         });
 

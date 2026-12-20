@@ -124,7 +124,8 @@ pub(super) fn format_time_spec<W: OsWorld>(
                 world.realtime_now().0
             } else if read.value == -2 {
                 let now = world.realtime_now().0;
-                let elapsed = i64::try_from(state.seconds_start.elapsed().as_secs()).unwrap_or(0);
+                let elapsed =
+                    i64::try_from(state.core.seconds_start.elapsed().as_secs()).unwrap_or(0);
                 now.saturating_sub(elapsed)
             } else {
                 read.value
@@ -140,7 +141,7 @@ pub(super) fn format_time_spec<W: OsWorld>(
         lc_time.as_ref().map(SmallBytes::as_bytes),
     )
     .unwrap_or_default();
-    let multibyte = state.options.get(osh_core::OptId::Multibyte);
+    let multibyte = state.core.options.get(osh_core::OptId::Multibyte);
     let utf8 = crate::util::is_utf8_locale(state);
     format_string_spec(&formatted, spec, multibyte, utf8, out);
 }
@@ -334,9 +335,12 @@ pub(super) fn store_printf_scalar<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     if is_bash
-        && let Ok((_, None, true, _)) = state.scopes.resolve_nameref_for_declare(sym, false, false)
+        && let Ok((_, None, true, _)) = state
+            .core
+            .scopes
+            .resolve_nameref_for_declare(sym, false, false)
     {
         let valid_nr_val = !combined.is_empty()
             && (is_valid_ident(&combined)
@@ -375,10 +379,10 @@ pub(super) fn check_printf_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.options.dialect != DialectId::Bash
+    if state.core.options.dialect != DialectId::Bash
         || !target.contains(&b'[')
         || (state.get_bash_shopt("assoc_expand_once") == Some(true)
-            && !state.scopes.bash_unquoted_array_refs.is_empty())
+            && !state.core.scopes.bash_unquoted_array_refs.is_empty())
     {
         return check_target("printf", target, state, world);
     }

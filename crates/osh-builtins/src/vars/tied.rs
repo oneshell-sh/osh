@@ -25,7 +25,7 @@ pub(super) const SPECIAL_TIED_PAIRS: &[(&[u8], &[u8])] = &[
 /// Looks up whether `name` is one side of a built-in special tied pair, which only Zsh has.
 /// Returns `(peer_name, is_scalar)`.
 pub(super) fn special_tied_peer(state: &ShellState, name: &[u8]) -> Option<(&'static [u8], bool)> {
-    if !state.options.supports_tied_vars() {
+    if !state.core.options.supports_tied_vars() {
         return None;
     }
     for &(scalar, array) in SPECIAL_TIED_PAIRS {
@@ -41,10 +41,11 @@ pub(super) fn special_tied_peer(state: &ShellState, name: &[u8]) -> Option<(&'st
 
 /// Returns `true` if `name` is currently hidden from specialness via `typeset -h`.
 pub(super) fn is_hidden_special(state: &ShellState, name: &[u8]) -> bool {
-    let Some(sym) = state.interner.lookup(name) else {
+    let Some(sym) = state.core.interner.lookup(name) else {
         return false;
     };
     state
+        .core
         .scopes
         .get(sym)
         .is_some_and(|slot| slot.flags.contains(VarFlags::HIDE_SPECIAL))
@@ -54,10 +55,10 @@ pub(super) fn is_hidden_special(state: &ShellState, name: &[u8]) -> bool {
 /// (`--dialect posix` or `--emulate sh` before entering a function with `emulate -L sh`),
 /// where Zsh does not tie special scalar parameters like `PATH` to lowercase array peers.
 pub(super) fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
-    state.options.dialect == osh_core::DialectId::Posix
-        || (state.options.get(osh_core::OptId::PosixBuiltins)
-            && state.options.word_split_default()
-            && !state.options.local_options()
+    state.core.options.dialect == osh_core::DialectId::Posix
+        || (state.core.options.get(osh_core::OptId::PosixBuiltins)
+            && state.core.options.word_split_default()
+            && !state.core.options.local_options()
             && !is_in_function(state))
 }
 
@@ -82,19 +83,24 @@ pub(super) fn ensure_special_tied_initialized(state: &mut ShellState, name: &[u8
     }
     let scalar_sym = state.intern(scalar_name);
     let array_sym = state.intern(array_name);
-    let already_tied = state.scopes.frames[GLOBAL_FRAME_IDX]
+    let already_tied = state.core.scopes.frames[GLOBAL_FRAME_IDX]
         .find_slot(scalar_sym)
-        .and_then(|i| match &state.scopes.frames[GLOBAL_FRAME_IDX].slots[i] {
-            ScopeCell::Slot(s) => s.tied_peer,
-            _ => None,
-        })
+        .and_then(
+            |i| match &state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[i] {
+                ScopeCell::Slot(s) => s.tied_peer,
+                _ => None,
+            },
+        )
         .is_some_and(|(p, _)| p == array_sym);
     if !already_tied {
-        let _ = state.scopes.tie_vars(scalar_sym, array_sym, b':', false);
+        let _ = state
+            .core
+            .scopes
+            .tie_vars(scalar_sym, array_sym, b':', false);
         for sym in [scalar_sym, array_sym] {
-            if let Some(si) = state.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+            if let Some(si) = state.core.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
                 && let ScopeCell::Slot(ref mut slot) =
-                    state.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
+                    state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
             {
                 slot.flags |= VarFlags::SPECIAL;
                 if slot.value.is_none() {
@@ -200,8 +206,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
     } else {
         GLOBAL_FRAME_IDX
     };
-    if let Some(si) = state.scopes.frames[check_frame].find_slot(scalar_sym)
-        && let ScopeCell::Slot(ref slot) = state.scopes.frames[check_frame].slots[si]
+    if let Some(si) = state.core.scopes.frames[check_frame].find_slot(scalar_sym)
+        && let ScopeCell::Slot(ref slot) = state.core.scopes.frames[check_frame].slots[si]
         && slot.tied_peer.is_some()
         && (slot.flags.contains(VarFlags::ARRAY)
             || matches!(slot.value, Some(Value::DenseArray(_))))
@@ -217,8 +223,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         );
         return Ok(ExitStatus::FAILURE);
     }
-    if let Some(si) = state.scopes.frames[check_frame].find_slot(array_sym)
-        && let ScopeCell::Slot(ref slot) = state.scopes.frames[check_frame].slots[si]
+    if let Some(si) = state.core.scopes.frames[check_frame].find_slot(array_sym)
+        && let ScopeCell::Slot(ref slot) = state.core.scopes.frames[check_frame].slots[si]
         && slot.tied_peer.is_some()
         && !slot.flags.contains(VarFlags::ARRAY)
         && !matches!(slot.value, Some(Value::DenseArray(_)))
@@ -235,7 +241,10 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    state.scopes.tie_vars(scalar_sym, array_sym, sep, local)?;
+    state
+        .core
+        .scopes
+        .tie_vars(scalar_sym, array_sym, sep, local)?;
 
     if !opts.add_flags.is_empty() || !opts.remove_flags.is_empty() || opts.justify_width.is_some() {
         let scalar_only = VarFlags::EXPORT
@@ -265,8 +274,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         } else {
             AssignScope::Global
         };
-        let policy = state.options;
-        state.scopes.set_var(
+        let policy = state.core.options;
+        state.core.scopes.set_var(
             scalar_sym,
             Value::Scalar(SmallBytes::from_slice(val)),
             scope,
@@ -278,21 +287,30 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         } else {
             GLOBAL_FRAME_IDX
         };
-        let existing = state.scopes.frames[frame_idx]
+        let existing = state.core.scopes.frames[frame_idx]
             .find_slot(scalar_sym)
-            .and_then(|si| match &state.scopes.frames[frame_idx].slots[si] {
+            .and_then(|si| match &state.core.scopes.frames[frame_idx].slots[si] {
                 ScopeCell::Slot(s) => s.value.clone(),
                 _ => None,
             })
-            .or_else(|| state.scopes.get(scalar_sym).and_then(|s| s.value.clone()));
+            .or_else(|| {
+                state
+                    .core
+                    .scopes
+                    .get(scalar_sym)
+                    .and_then(|s| s.value.clone())
+            });
         if let Some(existing) = existing {
             let scope = if local {
                 AssignScope::Local
             } else {
                 AssignScope::Global
             };
-            let policy = state.options;
-            state.scopes.set_var(scalar_sym, existing, scope, &policy)?;
+            let policy = state.core.options;
+            state
+                .core
+                .scopes
+                .set_var(scalar_sym, existing, scope, &policy)?;
         }
     }
     Ok(ExitStatus::SUCCESS)
@@ -307,7 +325,7 @@ pub(super) fn materialize_unhidden_lazy_special<W: OsWorld>(
     world: &W,
 ) -> bool {
     if !crate::zmodload_catalog::is_vm_lazy_param(name)
-        || !state.modules.is_param_feature_enabled(name)
+        || !state.session.modules.is_param_feature_enabled(name)
     {
         return false;
     }
@@ -343,7 +361,7 @@ pub(super) fn materialize_unhidden_lazy_special<W: OsWorld>(
     } else {
         GLOBAL_FRAME_IDX
     };
-    state.scopes.frames[frame_idx].put_slot(osh_state::VarSlot::new(sym, Some(val), flags));
+    state.core.scopes.frames[frame_idx].put_slot(osh_state::VarSlot::new(sym, Some(val), flags));
     true
 }
 
@@ -366,7 +384,7 @@ pub(super) fn check_local_special_decl<W: OsWorld>(
     }
     if !opts.add_flags.contains(VarFlags::HIDE_SPECIAL)
         && val_present
-        && state.scopes.get(sym).is_some_and(|slot| {
+        && state.core.scopes.get(sym).is_some_and(|slot| {
             slot.flags.contains(VarFlags::SPECIAL | VarFlags::READONLY)
                 && !slot.flags.contains(VarFlags::HIDE_SPECIAL)
         })

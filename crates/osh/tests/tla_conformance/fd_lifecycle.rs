@@ -34,6 +34,7 @@ fn cloexec_set_json(world: &MockWorld) -> String {
 
 fn reserved_set_json(state: &ShellState) -> String {
     let fds: Vec<i32> = state
+        .core
         .private_fds
         .restore_reserved_fds()
         .into_iter()
@@ -44,6 +45,7 @@ fn reserved_set_json(state: &ShellState) -> String {
 
 fn pending_set_json(state: &ShellState) -> String {
     let fds: Vec<i32> = state
+        .core
         .private_fds
         .pending_target_fds()
         .into_iter()
@@ -83,7 +85,7 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         .expect("save fd 3");
     world.set_cloexec(fd3, false).expect("clear cloexec fd 3");
     let backup_raw = (0..6)
-        .find(|&n| state.private_fds.contains_fd(Fd::new(n).expect("fd")))
+        .find(|&n| state.core.private_fds.contains_fd(Fd::new(n).expect("fd")))
         .expect("backup fd");
     assert_eq!(backup_raw, 4);
     let s1 = format!(
@@ -162,7 +164,7 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     frame2
         .save_fd(&mut state, &mut world, fd4)
         .expect("reserve closed fd 4");
-    assert!(state.private_fds.is_restore_reserved(fd4));
+    assert!(state.core.private_fds.is_restore_reserved(fd4));
     let t1 = format!(
         r#"{{"action":"EnterFrameClosed","params":[4],"state":{{"openFds":{},"cloexecFds":{},"reservedFds":{},"pendingTargets":{},"frameTarget":4,"frameOrigOpen":false,"frameOrigCloexec":false}}}}"#,
         open_set_json(&world),
@@ -188,7 +190,7 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     frame2
         .restore(&mut state, &mut world)
         .expect("restore closed fd 4");
-    assert!(!state.private_fds.is_restore_reserved(fd4));
+    assert!(!state.core.private_fds.is_restore_reserved(fd4));
     let t3 = format!(
         r#"{{"action":"RestoreFrame","state":{{"openFds":{},"cloexecFds":{},"anchorFd":{anchor2_raw},"reservedFds":{},"pendingTargets":{},"frameTarget":-1,"restoreNeededAlloc":false}}}}"#,
         open_set_json(&world),
@@ -210,7 +212,7 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     let mut frame3 = SavedFdFrame::new();
     assert!(frame3.save_fd(&mut state, &mut world, fd3).is_err());
     world.set_fail_get_cloexec(false);
-    assert!(frame3.is_empty() && !state.private_fds.is_restore_reserved(fd3));
+    assert!(frame3.is_empty() && !state.core.private_fds.is_restore_reserved(fd3));
     let g1 = format!(
         r#"{{"action":"EnterFrameOpenGetCloexecErr","params":[3],"state":{{"openFds":{},"cloexecFds":{},"backupFd":-1,"reservedFds":{},"pendingTargets":{},"frameTarget":-1,"cloexecMismatch":false}}}}"#,
         open_set_json(&world),
@@ -233,6 +235,7 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         .expect("open anchor on 4");
     assert_eq!(raw4, fd4);
     let anchor4 = state
+        .core
         .private_fds
         .register(PrivateFdKind::TempDirAnchor, raw4);
     assert_eq!(anchor4.current(), Some(fd4));
@@ -244,9 +247,9 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         pending_set_json(&state),
     );
 
-    state.private_fds.reserve_pending_target(fd4);
-    assert_eq!(state.private_fds.pending_target_fds(), vec![fd4]);
-    assert!(state.private_fds.restore_reserved_fds().is_empty());
+    state.core.private_fds.reserve_pending_target(fd4);
+    assert_eq!(state.core.private_fds.pending_target_fds(), vec![fd4]);
+    assert!(state.core.private_fds.restore_reserved_fds().is_empty());
     let p2 = format!(
         r#"{{"action":"EnterPendingTarget","params":[4],"state":{{"anchorFd":4,"pendingTargets":{},"reservedFds":{}}}}}"#,
         pending_set_json(&state),
@@ -258,8 +261,8 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         .save_fd(&mut state, &mut world, fd4)
         .expect("save_fd relocates anchor 4->5 and promotes 4 to restore_reservations");
     assert_eq!(anchor4.current().map(Fd::as_raw), Some(5));
-    assert_eq!(state.private_fds.restore_reserved_fds(), vec![fd4]);
-    assert_eq!(state.private_fds.pending_target_fds(), vec![fd4]);
+    assert_eq!(state.core.private_fds.restore_reserved_fds(), vec![fd4]);
+    assert_eq!(state.core.private_fds.pending_target_fds(), vec![fd4]);
     let p3 = format!(
         r#"{{"action":"EnterFrameClosed","params":[4],"state":{{"openFds":{},"cloexecFds":{},"anchorFd":5,"reservedFds":{},"pendingTargets":{},"frameTarget":4,"frameOrigOpen":false,"frameOrigCloexec":false,"allocInPending":false}}}}"#,
         open_set_json(&world),
@@ -268,9 +271,9 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         pending_set_json(&state),
     );
 
-    state.private_fds.release_pending_target(fd4);
-    assert!(state.private_fds.pending_target_fds().is_empty());
-    assert_eq!(state.private_fds.restore_reserved_fds(), vec![fd4]);
+    state.core.private_fds.release_pending_target(fd4);
+    assert!(state.core.private_fds.pending_target_fds().is_empty());
+    assert_eq!(state.core.private_fds.restore_reserved_fds(), vec![fd4]);
     let p4 = format!(
         r#"{{"action":"LeavePendingTarget","params":[4],"state":{{"pendingTargets":{},"reservedFds":{},"anchorFd":5}}}}"#,
         pending_set_json(&state),
@@ -280,8 +283,8 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     frame4
         .restore(&mut state, &mut world)
         .expect("restore fd4 cleanly");
-    assert!(state.private_fds.restore_reserved_fds().is_empty());
-    assert!(state.private_fds.pending_target_fds().is_empty());
+    assert!(state.core.private_fds.restore_reserved_fds().is_empty());
+    assert!(state.core.private_fds.pending_target_fds().is_empty());
     let p5 = format!(
         r#"{{"action":"RestoreFrame","state":{{"openFds":{},"cloexecFds":{},"anchorFd":5,"reservedFds":{},"pendingTargets":{},"frameTarget":-1,"restoreNeededAlloc":false}}}}"#,
         open_set_json(&world),

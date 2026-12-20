@@ -51,9 +51,9 @@ fn parse_no_flags<'a, W: OsWorld>(
 }
 
 fn job_marker(state: &ShellState, id: JobId) -> char {
-    if state.jobs.current() == Some(id) {
+    if state.session.jobs.current() == Some(id) {
         '+'
-    } else if state.jobs.previous() == Some(id) {
+    } else if state.session.jobs.previous() == Some(id) {
         '-'
     } else {
         ' '
@@ -67,20 +67,20 @@ fn resolve_bash_job_spec(
 ) -> Result<JobId, &'static str> {
     if let Some(rest) = raw.strip_prefix(b"%") {
         if rest.is_empty() || rest == b"+" || rest == b"%" {
-            return state.jobs.current().ok_or("no such job");
+            return state.session.jobs.current().ok_or("no such job");
         }
         if rest == b"-" {
-            return state.jobs.previous().ok_or("no such job");
+            return state.session.jobs.previous().ok_or("no such job");
         }
         if let Ok(s) = std::str::from_utf8(rest)
             && let Ok(num) = s.parse::<u32>()
         {
             let id = JobId(num);
-            return state.jobs.get(id).map(|_| id).ok_or("no such job");
+            return state.session.jobs.get(id).map(|_| id).ok_or("no such job");
         }
         if let Some(needle) = rest.strip_prefix(b"?") {
             let mut found = None;
-            for (id, entry) in state.jobs.iter() {
+            for (id, entry) in state.session.jobs.iter() {
                 if !needle.is_empty()
                     && entry
                         .command
@@ -97,7 +97,7 @@ fn resolve_bash_job_spec(
             return found.ok_or("no such job");
         }
         let mut found = None;
-        for (id, entry) in state.jobs.iter() {
+        for (id, entry) in state.session.jobs.iter() {
             if entry.command.as_bytes().starts_with(rest) {
                 if found.is_some() {
                     return Err("ambiguous job spec");
@@ -112,7 +112,7 @@ fn resolve_bash_job_spec(
         && raw.iter().all(u8::is_ascii_digit)
         && let Ok(s) = std::str::from_utf8(raw)
         && let Ok(pid_n) = s.parse::<i32>()
-        && let Some(entry) = state.jobs.find_by_pid(Pid(pid_n))
+        && let Some(entry) = state.session.jobs.find_by_pid(Pid(pid_n))
     {
         return Ok(entry.id);
     }
@@ -145,7 +145,7 @@ fn resolve_bash_job_or_err<W: OsWorld>(
                 }
             }
         }
-        None => state.jobs.current().or_else(|| {
+        None => state.session.jobs.current().or_else(|| {
             write_builtin_stderr(state, world, cmd, "current: no such job");
             None
         }),
@@ -183,7 +183,7 @@ pub(crate) fn bash_disown<W: OsWorld>(
         rest.push(b);
     }
 
-    if state.jobs.is_inherited_snapshot() {
+    if state.session.jobs.is_inherited_snapshot() {
         if rest.is_empty() {
             if all || running_only {
                 return Ok(ExitStatus::SUCCESS);
@@ -208,6 +208,7 @@ pub(crate) fn bash_disown<W: OsWorld>(
     if rest.is_empty() {
         if all || running_only {
             let ids: Vec<JobId> = state
+                .session
                 .jobs
                 .iter()
                 .filter(|(_, e)| !running_only || matches!(e.state, JobState::Running))
@@ -215,7 +216,7 @@ pub(crate) fn bash_disown<W: OsWorld>(
                 .collect();
             if !no_hup {
                 for id in ids {
-                    let _ = state.jobs.remove(id);
+                    let _ = state.session.jobs.remove(id);
                 }
             }
             return Ok(ExitStatus::SUCCESS);
@@ -224,7 +225,7 @@ pub(crate) fn bash_disown<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         };
         if !no_hup {
-            let _ = state.jobs.remove(cur);
+            let _ = state.session.jobs.remove(cur);
         }
         return Ok(ExitStatus::SUCCESS);
     }
@@ -233,7 +234,7 @@ pub(crate) fn bash_disown<W: OsWorld>(
     for spec in rest {
         if let Some(id) = resolve_bash_job_or_err("disown", Some(spec), true, true, state, world) {
             if !no_hup {
-                let _ = state.jobs.remove(id);
+                let _ = state.session.jobs.remove(id);
             }
         } else {
             status = ExitStatus::FAILURE;
@@ -247,7 +248,7 @@ fn resume_bash_bg_job<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let Some(mut entry) = state.jobs.get(id).cloned() else {
+    let Some(mut entry) = state.session.jobs.get(id).cloned() else {
         write_builtin_stderr(state, world, "bg", &format!("{}: no such job", id.0));
         return Ok(ExitStatus::FAILURE);
     };
@@ -259,12 +260,12 @@ fn resume_bash_bg_job<W: OsWorld>(
         for &pid in &entry.pids {
             if let Ok(WaitStatus::Stopped(sig)) = world.wait_pid(pid, poll_opts) {
                 entry.state = JobState::Stopped(sig);
-                state.jobs.update_state(id, JobState::Stopped(sig));
+                state.session.jobs.update_state(id, JobState::Stopped(sig));
                 break;
             }
         }
     }
-    if !state.options.get(OptId::Monitor) {
+    if !state.core.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "bg", "no job control");
         return Ok(ExitStatus::FAILURE);
     }
@@ -287,8 +288,8 @@ fn resume_bash_bg_job<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     let _ = world.send_signal(KillTarget::Pgid(entry.pgid), Signal::CONT);
-    state.jobs.update_state(id, JobState::Running);
-    state.jobs.promote_to_current(id);
+    state.session.jobs.update_state(id, JobState::Running);
+    state.session.jobs.promote_to_current(id);
     let marker = job_marker(state, id);
     let msg = format!(
         "[{}]{marker} {} &\n",
@@ -308,11 +309,11 @@ pub(crate) fn bash_bg<W: OsWorld>(
         Ok(r) => r,
         Err(st) => return Ok(st),
     };
-    if state.jobs.is_inherited_snapshot() {
+    if state.session.jobs.is_inherited_snapshot() {
         write_builtin_stderr(state, world, "bg", "no current jobs");
         return Ok(ExitStatus::FAILURE);
     }
-    if !state.options.get(OptId::Monitor) {
+    if !state.core.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "bg", "no job control");
         return Ok(ExitStatus::FAILURE);
     }
@@ -344,11 +345,11 @@ pub(crate) fn bash_fg<W: OsWorld>(
         Ok(r) => r,
         Err(st) => return Ok(st),
     };
-    if state.jobs.is_inherited_snapshot() {
+    if state.session.jobs.is_inherited_snapshot() {
         write_builtin_stderr(state, world, "fg", "no current jobs");
         return Ok(ExitStatus::FAILURE);
     }
-    if !state.options.get(OptId::Monitor) {
+    if !state.core.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "fg", "no job control");
         return Ok(ExitStatus::FAILURE);
     }
@@ -356,7 +357,7 @@ pub(crate) fn bash_fg<W: OsWorld>(
     else {
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(entry) = state.jobs.get(id).cloned() else {
+    let Some(entry) = state.session.jobs.get(id).cloned() else {
         write_builtin_stderr(state, world, "fg", "current: no such job");
         return Ok(ExitStatus::FAILURE);
     };
@@ -392,7 +393,7 @@ pub(crate) fn bash_fg<W: OsWorld>(
         let _ = guard
             .world
             .send_signal(KillTarget::Pgid(entry.pgid), Signal::CONT);
-        state.jobs.update_state(id, JobState::Running);
+        state.session.jobs.update_state(id, JobState::Running);
 
         let wait_opts = WaitOpts {
             nohang: false,
@@ -426,10 +427,10 @@ pub(crate) fn bash_fg<W: OsWorld>(
     }
 
     if let Some(sig) = stopped_sig {
-        state.jobs.update_state(id, JobState::Stopped(sig));
-        state.jobs.promote_to_current(id);
+        state.session.jobs.update_state(id, JobState::Stopped(sig));
+        state.session.jobs.promote_to_current(id);
     } else {
-        let _ = state.jobs.remove(id);
+        let _ = state.session.jobs.remove(id);
     }
     Ok(last_status)
 }
@@ -459,11 +460,11 @@ pub(crate) fn builtin_suspend<W: OsWorld>(
         }
     }
 
-    if !state.options.get(OptId::Monitor) {
+    if !state.core.options.get(OptId::Monitor) {
         write_builtin_stderr(state, world, "suspend", "cannot suspend: no job control");
         return Ok(ExitStatus::FAILURE);
     }
-    if !force && state.options.get(osh_core::OptId::Login) {
+    if !force && state.core.options.get(osh_core::OptId::Login) {
         write_builtin_stderr(state, world, "suspend", "cannot suspend a login shell");
         return Ok(ExitStatus::FAILURE);
     }

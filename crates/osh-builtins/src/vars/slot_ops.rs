@@ -12,7 +12,7 @@ use super::apply::GLOBAL_FRAME_IDX;
 use crate::util::{write_builtin_stderr, write_shell_stderr};
 
 pub(super) fn local_frame_idx(state: &ShellState) -> usize {
-    for (idx, frame) in state.scopes.frames.iter().enumerate().rev() {
+    for (idx, frame) in state.core.scopes.frames.iter().enumerate().rev() {
         if !matches!(frame.kind, ScopeKind::TempEnv) {
             return idx;
         }
@@ -26,14 +26,14 @@ pub(super) fn find_slot_location(
     local_only: bool,
 ) -> Option<(usize, usize)> {
     let slot_in = |fi: usize| {
-        state.scopes.frames[fi].find_slot(sym).and_then(|si| {
-            matches!(state.scopes.frames[fi].slots[si], ScopeCell::Slot(_)).then_some((fi, si))
+        state.core.scopes.frames[fi].find_slot(sym).and_then(|si| {
+            matches!(state.core.scopes.frames[fi].slots[si], ScopeCell::Slot(_)).then_some((fi, si))
         })
     };
     if local_only {
         slot_in(local_frame_idx(state))
     } else {
-        (0..state.scopes.frames.len()).rev().find_map(slot_in)
+        (0..state.core.scopes.frames.len()).rev().find_map(slot_in)
     }
 }
 
@@ -54,7 +54,7 @@ pub(super) fn report_var_state_err_opts<W: OsWorld>(
     err: &osh_state::StateError,
 ) {
     let msg = state.describe_error(err);
-    let prefix_ro = state.options.dialect == DialectId::Bash
+    let prefix_ro = state.core.options.dialect == DialectId::Bash
         && (matches!(cmd_name, "declare" | "local" | "typeset") || is_array_cmd);
     if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) && !prefix_ro {
         write_shell_stderr(state, world, &msg);
@@ -87,8 +87,8 @@ pub(super) fn update_slot_flags(
         return Ok(());
     };
     let mut resync_tied: Option<Value> = None;
-    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        let non_hide_rem = if state.options.dialect == DialectId::Bash {
+    if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
+        let non_hide_rem = if state.core.options.dialect == DialectId::Bash {
             remove.difference(VarFlags::HIDE_SPECIAL | VarFlags::EXPORT)
         } else {
             remove.difference(VarFlags::HIDE_SPECIAL)
@@ -103,13 +103,13 @@ pub(super) fn update_slot_flags(
         slot.flags |= add;
         let export_changed = slot.flags.contains(VarFlags::EXPORT) != old_export;
         if add.contains(VarFlags::PRIVATE) {
-            state.scopes.has_private_vars = true;
+            state.core.scopes.has_private_vars = true;
         }
         if let Some(w) = justify_width {
             slot.justify_width = w;
         }
         if let Some(ref mut val) = slot.value {
-            convert_stored(val, slot.flags, state.options.dialect);
+            convert_stored(val, slot.flags, state.core.options.dialect);
             if slot.flags.contains(VarFlags::UNIQUE) {
                 val.apply_unique();
                 if slot.tied_peer.is_some() {
@@ -118,17 +118,17 @@ pub(super) fn update_slot_flags(
             }
         }
         if export_changed {
-            state.scopes.mark_export_change(fi);
+            state.core.scopes.mark_export_change(fi);
         }
     }
     if let Some(val) = resync_tied {
-        let policy = state.options;
+        let policy = state.core.options;
         let scope = if local_only {
             AssignScope::Local
         } else {
             AssignScope::Default
         };
-        let _ = state.scopes.set_var(sym, val, scope, &policy);
+        let _ = state.core.scopes.set_var(sym, val, scope, &policy);
     }
     Ok(())
 }

@@ -48,7 +48,7 @@ impl ShellState {
     /// Writes a line split at the cursor to `$BUFFER`, `$LBUFFER`, `$RBUFFER`, and `$CURSOR`.
     pub fn publish_zle_line(&mut self, lbuffer: &str, rbuffer: &str) {
         let vars = ZleLineVars::new(lbuffer, rbuffer);
-        let policy = self.options;
+        let policy = self.core.options;
         for (name, val) in [
             (b"LBUFFER".as_slice(), Value::Scalar(lbuffer.into())),
             (b"RBUFFER".as_slice(), Value::Scalar(rbuffer.into())),
@@ -59,9 +59,12 @@ impl ShellState {
             (b"CURSOR".as_slice(), Value::Integer(vars.cursor as i64)),
         ] {
             let sym = self.intern(name);
-            let _ = self.scopes.set_var(sym, val, AssignScope::Default, &policy);
+            let _ = self
+                .core
+                .scopes
+                .set_var(sym, val, AssignScope::Default, &policy);
         }
-        self.zle_mut().line = Some(vars);
+        self.ensure_zle_mut().line = Some(vars);
     }
 
     /// Resolves the edited line as `(text, cursor in characters)` from whichever ZLE parameters
@@ -70,8 +73,8 @@ impl ShellState {
     #[must_use]
     pub fn resolve_zle_line(&self) -> (String, usize) {
         let read = |name: &[u8]| {
-            let sym = self.interner.lookup(name)?;
-            self.scopes.get(sym)?.value.as_ref().cloned()
+            let sym = self.core.interner.lookup(name)?;
+            self.core.scopes.get(sym)?.value.as_ref().cloned()
         };
         let text = |name: &[u8]| {
             read(name).map(|v| {
@@ -80,9 +83,8 @@ impl ShellState {
             })
         };
         let base = self
-            .zle
-            .line
-            .clone()
+            .zle_ref()
+            .and_then(|z| z.line.clone())
             .unwrap_or_else(|| ZleLineVars::new("", ""));
         let buffer = text(b"BUFFER").unwrap_or_else(|| base.buffer.clone());
         let lbuffer = text(b"LBUFFER").unwrap_or_else(|| base.lbuffer.clone());

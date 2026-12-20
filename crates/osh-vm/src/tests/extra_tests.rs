@@ -161,7 +161,7 @@ fn cfor_break_continue_pathname_glob_and_not_found_status() {
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
         .unwrap();
     assert_eq!(
-        state.scopes.get(sym_acc).unwrap().value,
+        state.core.scopes.get(sym_acc).unwrap().value,
         Some(Value::Integer(12))
     );
 
@@ -225,7 +225,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     let mut builtins = TestBuiltins;
     let mut host = NoopEvalHost;
     let mut vm = ShellVm::new(None);
-    let policy = state.options;
+    let policy = state.core.options;
 
     let sym_comps = state.intern_str("_comps");
     let sym_arr = state.intern_str("arr");
@@ -285,6 +285,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
 
     // `_comps[git]=_git`, `_comps[ls]=_ls`, `_comps[git]+=2`, plus invalid slice rollback.
     state
+        .core
         .scopes
         .set_var(
             sym_comps,
@@ -324,6 +325,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .is_err()
     );
     let comps_val = state
+        .core
         .scopes
         .get(sym_comps)
         .and_then(|s| s.value.as_ref())
@@ -334,6 +336,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
 
     // `arr=(a b)`, `arr[2]=B`, `arr[2]+=!`, `arr+=(c d)`, `arr+=e`, plus invalid `arr[0]=bad`.
     state
+        .core
         .scopes
         .set_var(
             sym_arr,
@@ -400,7 +403,11 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .is_err()
     );
     assert_eq!(
-        state.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
+        state
+            .core
+            .scopes
+            .get(sym_arr)
+            .and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![
             "a".into(),
             "B!".into(),
@@ -412,6 +419,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
 
     // `assoc+=(k1 v1 k2 v2)`, `assoc+=([k1]+=x [k3]=v3)`, plus odd-pair rollback.
     state
+        .core
         .scopes
         .set_var(
             sym_assoc,
@@ -484,6 +492,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .is_err()
     );
     let assoc_val = state
+        .core
         .scopes
         .get(sym_assoc)
         .and_then(|s| s.value.as_ref())
@@ -519,6 +528,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     .unwrap();
     assert_eq!(
         state
+            .core
             .scopes
             .get(sym_arr)
             .and_then(|s| s.value.as_ref())
@@ -527,6 +537,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     );
     assert_eq!(
         state
+            .core
             .scopes
             .get(sym_assoc)
             .and_then(|s| s.value.as_ref())
@@ -536,6 +547,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     state.pop_function_frame();
     assert_eq!(
         state
+            .core
             .scopes
             .get(sym_arr)
             .and_then(|s| s.value.as_ref())
@@ -544,6 +556,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     );
     assert_eq!(
         state
+            .core
             .scopes
             .get(sym_assoc)
             .and_then(|s| s.value.as_ref())
@@ -553,10 +566,12 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
 
     // Readonly error preservation across subscript and append mutations.
     state
+        .core
         .scopes
         .declare_local(sym_arr, None, VarFlags::READONLY)
         .unwrap();
     state
+        .core
         .scopes
         .declare_local(sym_assoc, None, VarFlags::READONLY)
         .unwrap();
@@ -613,7 +628,11 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .is_err()
     );
     assert_eq!(
-        state.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
+        state
+            .core
+            .scopes
+            .get(sym_arr)
+            .and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![
             "a".into(),
             "B!".into(),
@@ -624,6 +643,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     );
     assert_eq!(
         state
+            .core
             .scopes
             .get(sym_assoc)
             .and_then(|s| s.value.as_ref())

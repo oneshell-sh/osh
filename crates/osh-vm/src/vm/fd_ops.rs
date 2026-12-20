@@ -22,7 +22,7 @@ pub(crate) type ProcSubEntry = (u64, Pid);
 /// Takes deterministic ownership of process substitution `id` from `state.private_fds` and
 /// closes its exposed descriptor if it was not permanently replaced by a user redirection.
 pub(crate) fn close_proc_sub_by_id<W: OsWorld>(state: &mut ShellState, world: &mut W, id: u64) {
-    if let Some(entry) = state.private_fds.take_proc_sub(id) {
+    if let Some(entry) = state.core.private_fds.take_proc_sub(id) {
         let _ = world.close_fd(entry.fd);
     }
 }
@@ -30,7 +30,7 @@ pub(crate) fn close_proc_sub_by_id<W: OsWorld>(state: &mut ShellState, world: &m
 /// Preflight guard rejecting any redirection targeting a non-relocatable private descriptor
 /// (such as a POSIX `FlockLock`) **before** opening or truncating any source file.
 pub(crate) fn ensure_target_relocatable(state: &ShellState, target: Fd) -> Result<(), VmError> {
-    if let Some((kind, _)) = state.private_fds.find_entry_by_fd(target)
+    if let Some((kind, _)) = state.core.private_fds.find_entry_by_fd(target)
         && !kind.is_relocatable()
     {
         return Err(VmError::Sys(osh_sys::SysError::new(
@@ -112,7 +112,7 @@ impl ForkChildPolicy {
 #[inline]
 #[must_use]
 pub fn check_user_fd(state: &ShellState, fd: Fd) -> bool {
-    !state.private_fds.contains_fd(fd)
+    !state.core.private_fds.contains_fd(fd)
 }
 
 /// Duplicates `src` onto the lowest unused `O_CLOEXEC` descriptor `>= min_fd` that is NOT
@@ -133,7 +133,7 @@ pub fn dup_high_unreserved<W: OsWorld>(
         match world.dup_high_cloexec(src, next_min) {
             Ok(cand) => {
                 let forbidden =
-                    state.private_fds.is_reserved(cand) || avoid.is_some_and(|a| a == cand);
+                    state.core.private_fds.is_reserved(cand) || avoid.is_some_and(|a| a == cand);
                 if !forbidden {
                     break Ok(cand);
                 }
@@ -189,7 +189,7 @@ pub fn lift_to_protected_slot<W: OsWorld>(
     world: &mut W,
     raw: Fd,
 ) -> Result<Fd, VmError> {
-    let must_move = raw.as_raw() < ABOVE_STDIO_MIN || state.private_fds.is_reserved(raw);
+    let must_move = raw.as_raw() < ABOVE_STDIO_MIN || state.core.private_fds.is_reserved(raw);
     let want_move = must_move || raw.as_raw() < PRIVATE_FD_MIN;
     if !want_move {
         return Ok(raw);
@@ -222,7 +222,7 @@ pub fn promote_private_fd<W: OsWorld>(
     kind: PrivateFdKind,
 ) -> Result<PrivateFdHandle, VmError> {
     let final_fd = lift_to_protected_slot(state, world, raw)?;
-    Ok(state.private_fds.register(kind, final_fd))
+    Ok(state.core.private_fds.register(kind, final_fd))
 }
 
 /// Relocates any relocatable shell-private descriptor occupying `target` to an unreserved
@@ -236,7 +236,7 @@ pub fn relocate_private_fd<W: OsWorld>(
     world: &mut W,
     target: Fd,
 ) -> Result<(), VmError> {
-    let Some((kind, handle)) = state.private_fds.find_entry_by_fd(target) else {
+    let Some((kind, handle)) = state.core.private_fds.find_entry_by_fd(target) else {
         return Ok(());
     };
     if !kind.is_relocatable() {
@@ -259,7 +259,7 @@ pub fn close_private_handle<W: OsWorld>(
     world: &mut W,
     handle: &PrivateFdHandle,
 ) {
-    state.private_fds.unregister(handle);
+    state.core.private_fds.unregister(handle);
     if let Some(fd) = handle.take() {
         let _ = world.close_fd(fd);
     }
@@ -272,7 +272,7 @@ pub fn prepare_forked_child_fds<W: OsWorld>(
     world: &mut W,
     policy: ForkChildPolicy,
 ) {
-    for handle in state.private_fds.drain_matching(|k| {
+    for handle in state.core.private_fds.drain_matching(|k| {
         matches!(
             k,
             PrivateFdKind::TempDirAnchor
@@ -285,29 +285,29 @@ pub fn prepare_forked_child_fds<W: OsWorld>(
             let _ = world.close_fd(fd);
         }
     }
-    state.xtrace_fd = TraceSink::CurrentStderr;
+    state.core.xtrace_fd = TraceSink::CurrentStderr;
     if !policy.keep_zpty {
-        for handle in state.private_fds.drain_kind(PrivateFdKind::ZptyMaster) {
+        for handle in state.core.private_fds.drain_kind(PrivateFdKind::ZptyMaster) {
             if let Some(fd) = handle.take() {
                 let _ = world.close_fd(fd);
             }
         }
-        state.zpty_table.clear();
+        state.session.zpty_table.clear();
     }
     if !policy.keep_coproc {
-        for handle in state.private_fds.drain_kind(PrivateFdKind::CoprocPipe) {
+        for handle in state.core.private_fds.drain_kind(PrivateFdKind::CoprocPipe) {
             if let Some(fd) = handle.take() {
                 let _ = world.close_fd(fd);
             }
         }
-        state.coproc_fds = None;
+        state.session.coproc_fds = None;
     }
     if !policy.keep_proc_subs {
-        for entry in state.private_fds.drain_proc_subs() {
+        for entry in state.core.private_fds.drain_proc_subs() {
             let _ = world.close_fd(entry.fd);
         }
     }
-    state.private_fds.clear_reservations();
+    state.core.private_fds.clear_reservations();
 }
 
 /// Convenience helper closing inherited `TempDirAnchor` and parent-private FDs in helper forks
@@ -439,7 +439,7 @@ impl crate::vm::ShellVm {
         } else {
             let t = collect_static_redir_targets(unit, redirs);
             for &fd in &t {
-                state.private_fds.reserve_pending_target(fd);
+                state.core.private_fds.reserve_pending_target(fd);
             }
             t
         };
@@ -468,7 +468,7 @@ impl crate::vm::ShellVm {
     ) -> (Vec<ProcSubEntry>, Vec<crate::vm::tempfile::OwnedTempFile>) {
         if let Some(targets) = self.redir_target_scopes.pop() {
             for fd in targets {
-                state.private_fds.release_pending_target(fd);
+                state.core.private_fds.release_pending_target(fd);
             }
         }
         (
@@ -488,8 +488,8 @@ impl crate::vm::ShellVm {
         }
         for (_, pid) in items {
             let status = crate::vm::pipeline::wait_for_exit_status(world, pid);
-            if state.options.dialect == osh_core::DialectId::Bash {
-                state.jobs.record_procsub_status(pid, status);
+            if state.core.options.dialect == osh_core::DialectId::Bash {
+                state.session.jobs.record_procsub_status(pid, status);
             }
         }
         self.cleanup_temp_files(state, world, temps);

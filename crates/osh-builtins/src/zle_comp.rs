@@ -24,10 +24,10 @@ pub(crate) fn builtin_zle<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    state.modules.load("zsh/zle");
+    state.session.modules.load("zsh/zle");
     // `zle` with 0 arguments checks whether a ZLE widget is currently active.
     let Some(first) = args.first() else {
-        return Ok(if state.zle.active {
+        return Ok(if state.zle_ref().is_some_and(|z| z.active) {
             ExitStatus::SUCCESS
         } else {
             ExitStatus::FAILURE
@@ -44,7 +44,7 @@ pub(crate) fn builtin_zle<W: OsWorld>(
         b"-A" => zle_alias_widget(strip_double_dash(&args[1..]), state, world),
         b"-D" => {
             for w in strip_double_dash(&args[1..]) {
-                state.zle_mut().widgets.delete(w.as_bytes());
+                state.ensure_zle_mut().widgets.delete(w.as_bytes());
             }
             Ok(ExitStatus::SUCCESS)
         }
@@ -64,7 +64,7 @@ pub(crate) fn builtin_zle<W: OsWorld>(
                 write_builtin_stderr(state, world, "zle", "not enough arguments for -K");
                 return Ok(ExitStatus::FAILURE);
             };
-            if state.zle_mut().keymaps.select_main(km.clone()) {
+            if state.ensure_zle_mut().keymaps.select_main(km.clone()) {
                 Ok(ExitStatus::SUCCESS)
             } else {
                 write_builtin_stderr(
@@ -92,7 +92,7 @@ fn zle_invoke_widget<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.zle.active {
+    if !state.zle_ref().is_some_and(|z| z.active) {
         return Ok(ExitStatus::FAILURE);
     }
     let mut fp_pre = FlagParser::new(args);
@@ -120,13 +120,16 @@ fn zle_invoke_widget<W: OsWorld>(
     let rest = fp_post.rest();
 
     let raw_name = widget.as_bytes();
-    match state.zle.widgets.get(raw_name).cloned() {
+    match state
+        .zle_ref()
+        .and_then(|z| z.widgets.get(raw_name).cloned())
+    {
         Some(WidgetKind::User(func_name)) => {
             let saved_widget = if set_widget_name {
                 let sym = state.intern(b"WIDGET");
-                let prev = state.scopes.get(sym).and_then(|s| s.value.clone());
-                let policy = state.options;
-                let _ = state.scopes.set_var(
+                let prev = state.core.scopes.get(sym).and_then(|s| s.value.clone());
+                let policy = state.core.options;
+                let _ = state.core.scopes.set_var(
                     sym,
                     Value::Scalar(widget.clone()),
                     AssignScope::Default,
@@ -138,15 +141,16 @@ fn zle_invoke_widget<W: OsWorld>(
             };
             let status_res = host.call_function(state, world, func_name.as_bytes(), rest);
             if let Some((sym, prev)) = saved_widget {
-                let policy = state.options;
+                let policy = state.core.options;
                 match prev {
                     Some(val) => {
                         let _ = state
+                            .core
                             .scopes
                             .set_var(sym, val, AssignScope::Default, &policy);
                     }
                     None => {
-                        let _ = state.scopes.unset_var(sym);
+                        let _ = state.core.scopes.unset_var(sym);
                     }
                 }
             }
@@ -169,9 +173,9 @@ fn zle_invoke_widget<W: OsWorld>(
 fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
     let base = name.strip_prefix(b".").unwrap_or(name);
     if matches!(base, b"kill-whole-line" | b"kill-buffer") {
-        state.completion_mut().reset_menu();
+        state.ensure_completion_mut().reset_menu();
     }
-    if let Some(engine) = state.zle.engine.clone()
+    if let Some(engine) = state.zle_ref().and_then(|z| z.engine.clone())
         && let Ok(mut engine) = engine.try_lock()
         && let Some(status) = engine.run_widget(name, state)
     {
@@ -179,7 +183,7 @@ fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
     }
     match name {
         b"accept-and-hold" => {
-            state.zle_mut().end_line(LineEnd::Accept);
+            state.ensure_zle_mut().end_line(LineEnd::Accept);
             ExitStatus::SUCCESS
         }
         b"undefined-key" => ExitStatus::SUCCESS,
@@ -206,7 +210,7 @@ fn zle_define_user<W: OsWorld>(
     };
     let func = args.get(1).unwrap_or(widget);
     state
-        .zle_mut()
+        .ensure_zle_mut()
         .widgets
         .define_user(widget.clone(), func.clone());
     Ok(ExitStatus::SUCCESS)
@@ -221,10 +225,11 @@ fn zle_define_completion<W: OsWorld>(
         write_builtin_stderr(state, world, "zle", "not enough arguments for -C");
         return Ok(ExitStatus::FAILURE);
     }
-    state
-        .zle_mut()
-        .widgets
-        .define_completion(args[0].clone(), args[1].clone(), args[2].clone());
+    state.ensure_zle_mut().widgets.define_completion(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+    );
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -239,7 +244,11 @@ fn zle_alias_widget<W: OsWorld>(
     }
     let old_widget = args[0].as_bytes();
     let new_widget = args[1].clone();
-    if state.zle_mut().widgets.alias_widget(new_widget, old_widget) {
+    if state
+        .ensure_zle_mut()
+        .widgets
+        .alias_widget(new_widget, old_widget)
+    {
         Ok(ExitStatus::SUCCESS)
     } else {
         write_builtin_stderr(
@@ -260,9 +269,9 @@ fn zle_list_widgets<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut items: Vec<(&[u8], &WidgetKind)> = state
-        .zle
-        .widgets
-        .iter()
+        .zle_ref()
+        .into_iter()
+        .flat_map(|z| z.widgets.iter())
         .filter_map(|(name, kind)| {
             if !include_all && matches!(kind, WidgetKind::Builtin(_)) {
                 return None;
@@ -340,7 +349,7 @@ pub(crate) fn builtin_compdef<W: OsWorld>(
     let rest = fp.rest();
     if delete_mode {
         for cmd in rest {
-            let _ = state.completion_mut().defs.remove(cmd.as_bytes());
+            let _ = state.ensure_completion_mut().defs.remove(cmd.as_bytes());
         }
         return Ok(ExitStatus::SUCCESS);
     }
@@ -354,17 +363,15 @@ pub(crate) fn builtin_compdef<W: OsWorld>(
             if let Some(eq) = raw.iter().position(|&b| b == b'=') {
                 let cmd = &raw[..eq];
                 let svc = &raw[eq + 1..];
-                if no_overwrite && state.completion.defs.contains(cmd) {
+                if no_overwrite && state.completion_ref().is_some_and(|c| c.defs.contains(cmd)) {
                     continue;
                 }
                 let target = state
-                    .completion
-                    .defs
-                    .get(svc)
-                    .cloned()
+                    .completion_ref()
+                    .and_then(|c| c.defs.get(svc).cloned())
                     .unwrap_or_else(|| SmallBytes::from_slice(svc));
                 state
-                    .completion_mut()
+                    .ensure_completion_mut()
                     .defs
                     .set(SmallBytes::from_slice(cmd), target);
             }
@@ -379,11 +386,11 @@ pub(crate) fn builtin_compdef<W: OsWorld>(
             Some(eq) => &raw[..eq],
             None => raw,
         };
-        if no_overwrite && state.completion.defs.contains(cmd) {
+        if no_overwrite && state.completion_ref().is_some_and(|c| c.defs.contains(cmd)) {
             continue;
         }
         state
-            .completion_mut()
+            .ensure_completion_mut()
             .defs
             .set(SmallBytes::from_slice(cmd), func.clone());
     }
@@ -397,9 +404,9 @@ pub(crate) fn builtin_compinit<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    state.modules.load("zsh/complete");
-    state.modules.load("zsh/computil");
-    state.modules.load("zsh/zutil");
+    state.session.modules.load("zsh/complete");
+    state.session.modules.load("zsh/computil");
+    state.session.modules.load("zsh/zutil");
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -419,12 +426,12 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
     }
     let quote_char = crate::comp::read_compstate_entry(state, b"quote");
     let q = quote_char.as_bytes().first().copied();
-    let policy = state.options;
+    let policy = state.core.options;
     for name in fp.rest() {
-        let Some(sym) = state.interner.lookup(name.as_bytes()) else {
+        let Some(sym) = state.core.interner.lookup(name.as_bytes()) else {
             continue;
         };
-        let Some(val) = state.scopes.get(sym).and_then(|s| s.value.clone()) else {
+        let Some(val) = state.core.scopes.get(sym).and_then(|s| s.value.clone()) else {
             continue;
         };
         let quoted = match val {
@@ -438,6 +445,7 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
             other => other,
         };
         let _ = state
+            .core
             .scopes
             .set_var(sym, quoted, AssignScope::Default, &policy);
     }

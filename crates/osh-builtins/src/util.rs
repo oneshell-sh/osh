@@ -7,15 +7,16 @@ use osh_sys::OsWorld;
 pub(crate) use osh_sys::write_all_fd;
 
 fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.options.dialect == DialectId::Zsh {
-        for frame in state.eval_context.iter().rev() {
+    if state.core.options.dialect == DialectId::Zsh {
+        for frame in state.core.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" | b"file" => return state.diag_prefix(builtin),
-                b"eval" if state.options.get(osh_core::OptId::EvalLineno) => {
+                b"eval" if state.core.options.get(osh_core::OptId::EvalLineno) => {
                     return state.diag_prefix(builtin);
                 }
                 b"cmdarg" => {
                     let label: &[u8] = state
+                        .core
                         .current_source_file
                         .as_ref()
                         .filter(|s| !s.is_empty())
@@ -28,12 +29,16 @@ fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
                         buf.extend_from_slice(b.as_bytes());
                         buf.push(b':');
                     }
-                    buf.extend_from_slice(state.current_lineno.max(1).to_string().as_bytes());
+                    buf.extend_from_slice(state.core.current_lineno.max(1).to_string().as_bytes());
                     buf.extend_from_slice(b": ");
                     return buf;
                 }
                 b"toplevel" => {
-                    if let Some(src) = state.current_source_file.as_ref().filter(|s| !s.is_empty())
+                    if let Some(src) = state
+                        .core
+                        .current_source_file
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
                     {
                         let mut buf =
                             Vec::with_capacity(src.len() + builtin.map_or(16, |b| b.len() + 20));
@@ -43,7 +48,9 @@ fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
                             buf.extend_from_slice(b.as_bytes());
                             buf.push(b':');
                         }
-                        buf.extend_from_slice(state.current_lineno.max(1).to_string().as_bytes());
+                        buf.extend_from_slice(
+                            state.core.current_lineno.max(1).to_string().as_bytes(),
+                        );
                         buf.extend_from_slice(b": ");
                         return buf;
                     }
@@ -90,7 +97,7 @@ pub(crate) fn write_builtin_stderr<W: OsWorld>(
 /// `LANG`) is UTF-8 rather than `C`/`POSIX`.
 #[must_use]
 pub(crate) fn is_utf8_locale(state: &ShellState) -> bool {
-    state.options.get(osh_core::OptId::Multibyte) && state.is_utf8_locale()
+    state.core.options.get(osh_core::OptId::Multibyte) && state.is_utf8_locale()
 }
 
 /// Parses a signed decimal or prefixed (`0x`, `0`, `base#num`) integer from bytes.
@@ -345,8 +352,8 @@ pub(crate) fn quote_zsh_minimal(bytes: &[u8]) -> Vec<u8> {
 /// Looks up a scalar variable in `state` by ASCII name.
 #[must_use]
 pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
-    let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name)?;
+    let slot = state.core.scopes.get(sym)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(b':'))
 }
 
@@ -375,12 +382,12 @@ fn scan_path_execs<W: OsWorld>(
     let path_bytes = match path_override {
         Some(p) => p,
         None => {
-            path_owned = (state.options.dialect == DialectId::Zsh)
+            path_owned = (state.core.options.dialect == DialectId::Zsh)
                 .then(|| get_var_scalar(state, b"path"))
                 .flatten()
                 .or_else(|| get_var_scalar(state, b"PATH"))
                 .unwrap_or_else(|| {
-                    if state.options.dialect == DialectId::Bash {
+                    if state.core.options.dialect == DialectId::Bash {
                         world
                             .getcwd()
                             .map(|p| SmallBytes::from_slice(p.as_bytes()))
@@ -471,7 +478,7 @@ pub(crate) fn count_arg<W: OsWorld>(
     world: &mut W,
     host: &mut dyn osh_vm::EvalHost<W>,
 ) -> Result<CountArg, osh_vm::VmError> {
-    if state.options.dialect == osh_core::DialectId::Zsh {
+    if state.core.options.dialect == osh_core::DialectId::Zsh {
         return match args.first() {
             None => Ok(CountArg::Absent),
             Some(arg) => {
@@ -495,10 +502,10 @@ pub(crate) fn count_arg<W: OsWorld>(
     if args.len() > 1 {
         write_builtin_stderr(state, world, cmd, "too many arguments");
         // Bash drops the line, or all of `-c`.
-        state.last_status = osh_core::ExitStatus::MISUSE;
-        return Err(match state.command_source {
+        state.core.last_status = osh_core::ExitStatus::MISUSE;
+        return Err(match state.core.command_source {
             CommandSource::Argument => osh_vm::VmError::Exit(osh_core::ExitStatus::FAILURE),
-            _ => osh_vm::VmError::Aborted(state.last_status),
+            _ => osh_vm::VmError::Aborted(state.core.last_status),
         });
     }
     Ok(CountArg::Number(number))

@@ -181,7 +181,7 @@ impl ShellState {
         self.set_option(resolved.option, on != resolved.negated)
     }
 
-    /// Enables or disables `option` directly on [`ShellState::options`].
+    /// Enables or disables `option` directly on [`crate::CoreState::options`].
     ///
     /// # Errors
     ///
@@ -189,22 +189,22 @@ impl ShellState {
     pub fn set_option(&mut self, option: OptId, eff: bool) -> Result<(), StateError> {
         match option {
             OptId::Interactive => {
-                self.interactive = eff;
-                self.options.set_explicit(OptId::Interactive, eff);
+                self.core.interactive = eff;
+                self.core.options.set_explicit(OptId::Interactive, eff);
             }
             OptId::Restricted => {
-                if !eff && self.options.get(OptId::Restricted) {
+                if !eff && self.core.options.get(OptId::Restricted) {
                     return Err(StateError::FixedOption { name: "restricted" });
                 }
-                self.options.set_explicit(OptId::Restricted, eff);
+                self.core.options.set_explicit(OptId::Restricted, eff);
             }
             OptId::Monitor => {
-                if eff && !self.interactive && !self.has_tty.unwrap_or(false) {
+                if eff && !self.core.interactive && !self.core.has_tty.unwrap_or(false) {
                     return Err(StateError::FixedOption { name: "monitor" });
                 }
-                self.options.set_explicit(OptId::Monitor, eff);
+                self.core.options.set_explicit(OptId::Monitor, eff);
             }
-            _ => self.options.set_explicit(option, eff),
+            _ => self.core.options.set_explicit(option, eff),
         }
         Ok(())
     }
@@ -212,8 +212,8 @@ impl ShellState {
     #[inline(always)]
     pub(crate) fn read_option(&self, option: OptId) -> bool {
         match option {
-            OptId::Interactive => self.interactive,
-            _ => self.options.get(option),
+            OptId::Interactive => self.core.interactive,
+            _ => self.core.options.get(option),
         }
     }
 }

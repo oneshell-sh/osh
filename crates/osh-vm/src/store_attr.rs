@@ -51,6 +51,7 @@ impl StoreAttr {
     /// The flags of the visible variable `sym`.
     pub(crate) fn flags_of(state: &ShellState, sym: Symbol) -> VarFlags {
         state
+            .core
             .scopes
             .get(sym)
             .map_or(VarFlags::empty(), |slot| slot.flags)
@@ -173,23 +174,25 @@ pub fn store_text<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
-    let text =
-        match state
-            .scopes
-            .try_set_plain_scalar(sym, text, AssignScope::Default, &state.options)?
-        {
-            None => return Ok(()),
-            Some(t) => t,
-        };
-    let attr = StoreAttr::of(StoreAttr::flags_of(state, sym), state.options.dialect);
+    let text = match state.core.scopes.try_set_plain_scalar(
+        sym,
+        text,
+        AssignScope::Default,
+        &state.core.options,
+    )? {
+        None => return Ok(()),
+        Some(t) => t,
+    };
+    let attr = StoreAttr::of(StoreAttr::flags_of(state, sym), state.core.options.dialect);
     let value = attr.scalar(text, |raw| {
         let number = host.eval_arith(state, world, raw)?;
         adopt_text_base(state, sym, raw);
         Ok(number)
     })?;
     state
+        .core
         .scopes
-        .set_var(sym, value, AssignScope::Default, &state.options)?;
+        .set_var(sym, value, AssignScope::Default, &state.core.options)?;
     Ok(())
 }
 
@@ -206,6 +209,6 @@ pub fn element_text<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<SmallBytes, VmError> {
-    let attr = StoreAttr::of_elements(StoreAttr::flags_of(state, sym), state.options.dialect);
+    let attr = StoreAttr::of_elements(StoreAttr::flags_of(state, sym), state.core.options.dialect);
     attr.element(text, |raw| host.eval_arith(state, world, raw))
 }

@@ -49,8 +49,8 @@ pub(crate) fn builtin_command<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     if use_default_path
-        && state.options.dialect == DialectId::Bash
-        && state.options.get(osh_core::OptId::Restricted)
+        && state.core.options.dialect == DialectId::Bash
+        && state.core.options.get(osh_core::OptId::Restricted)
     {
         write_builtin_stderr(state, world, "command", "-p: restricted");
         return Ok(ExitStatus::FAILURE);
@@ -58,7 +58,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
 
     let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 
-    if (describe_short || describe_long) && state.options.dialect != DialectId::Zsh {
+    if (describe_short || describe_long) && state.core.options.dialect != DialectId::Zsh {
         return describe_commands(rest, describe_long, path_override, state, world);
     }
     if describe_short || describe_long {
@@ -72,9 +72,9 @@ pub(crate) fn builtin_command<W: OsWorld>(
     }
 
     let cmd = rest[0].as_bytes();
-    if (state.options.dialect != DialectId::Zsh
-        || state.options.get(osh_core::OptId::PosixBuiltins))
-        && is_builtin_for_world(cmd, state.options.dialect, world)
+    if (state.core.options.dialect != DialectId::Zsh
+        || state.core.options.get(osh_core::OptId::PosixBuiltins))
+        && is_builtin_for_world(cmd, state.core.options.dialect, world)
     {
         if cmd == b"." || cmd == b"source" {
             return crate::control::run_source_nonfatal(
@@ -87,9 +87,9 @@ pub(crate) fn builtin_command<W: OsWorld>(
         }
         return match dispatch_builtin(cmd, &rest[1..], state, world, host) {
             Err(VmError::Exit(st) | VmError::Aborted(st))
-                if cmd != b"exit" && state.options.dialect != DialectId::Zsh =>
+                if cmd != b"exit" && state.core.options.dialect != DialectId::Zsh =>
             {
-                state.last_status = st;
+                state.core.last_status = st;
                 Ok(st)
             }
             other => other,
@@ -106,8 +106,8 @@ fn describe_command_v<W: OsWorld>(
     world: &mut W,
 ) -> Result<bool, VmError> {
     let ns = String::from_utf8_lossy(name);
-    let line = if let Some(sym) = state.interner.lookup(name)
-        && let Some(val) = state.aliases.get_normal(sym)
+    let line = if let Some(sym) = state.core.interner.lookup(name)
+        && let Some(val) = state.core.aliases.get_normal(sym)
     {
         let vs = String::from_utf8_lossy(val.as_bytes());
         if verbose {
@@ -115,8 +115,8 @@ fn describe_command_v<W: OsWorld>(
         } else {
             format!("alias {ns}='{vs}'\n")
         }
-    } else if let Some(sym) = state.interner.lookup(name)
-        && let Some(val) = state.aliases.get_global(sym)
+    } else if let Some(sym) = state.core.interner.lookup(name)
+        && let Some(val) = state.core.aliases.get_global(sym)
     {
         let vs = String::from_utf8_lossy(val.as_bytes());
         if verbose {
@@ -132,19 +132,20 @@ fn describe_command_v<W: OsWorld>(
             format!("{ns}\n")
         }
     } else if state
+        .core
         .interner
         .lookup(name)
-        .is_some_and(|s| state.functions.contains(s))
+        .is_some_and(|s| state.core.functions.contains(s))
     {
         if verbose {
             format!("{ns} is a shell function\n")
         } else {
             format!("{ns}\n")
         }
-    } else if is_builtin_for_world(name, state.options.dialect, world)
-        && state.modules.is_builtin_enabled(name)
+    } else if is_builtin_for_world(name, state.core.options.dialect, world)
+        && state.session.modules.is_builtin_enabled(name)
         && crate::zmodload_features::is_catalog_builtin_enabled(state, name)
-        && !state.disabled_builtins.contains(name)
+        && !state.core.disabled_builtins.contains(name)
     {
         if verbose {
             format!("{ns} is a shell builtin\n")
@@ -175,7 +176,7 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let args = if state.options.dialect == DialectId::Bash {
+    let args = if state.core.options.dialect == DialectId::Bash {
         let mut fp = FlagParser::new(args);
         if let Some((_, c)) = fp.next_flag() {
             return Ok(fp.bad_option(state, world, "builtin", c));
@@ -192,13 +193,13 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     {
         return Ok(ExitStatus::FAILURE);
     }
-    if !is_builtin_for_world(name.as_bytes(), state.options.dialect, world)
-        || !state.modules.is_builtin_enabled(name.as_bytes())
+    if !is_builtin_for_world(name.as_bytes(), state.core.options.dialect, world)
+        || !state.session.modules.is_builtin_enabled(name.as_bytes())
         || !crate::zmodload_features::is_catalog_builtin_enabled(state, name.as_bytes())
-        || state.disabled_builtins.contains(name.as_bytes())
+        || state.core.disabled_builtins.contains(name.as_bytes())
     {
         let s = String::from_utf8_lossy(name.as_bytes());
-        let msg = if state.options.dialect == DialectId::Bash {
+        let msg = if state.core.options.dialect == DialectId::Bash {
             format!("{s}: not a shell builtin")
         } else {
             format!("no such builtin: {s}")
@@ -221,7 +222,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
-    if state.options.get(osh_core::OptId::Restricted) {
+    if state.core.options.get(osh_core::OptId::Restricted) {
         write_builtin_stderr(
             state,
             world,
@@ -234,19 +235,20 @@ pub(crate) fn builtin_exec<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let cmd = rest[0].as_bytes();
-    if state.options.dialect == DialectId::Zsh
-        && !state.options.get(osh_core::OptId::PosixBuiltins)
+    if state.core.options.dialect == DialectId::Zsh
+        && !state.core.options.get(osh_core::OptId::PosixBuiltins)
         && state
+            .core
             .interner
             .lookup(cmd)
-            .is_some_and(|sym| state.functions.contains(sym))
+            .is_some_and(|sym| state.core.functions.contains(sym))
     {
         let status = host.call_function(state, world, cmd, &rest[1..])?;
-        state.last_status = status;
+        state.core.last_status = status;
         return Err(VmError::Exit(status));
     }
     let status = spawn_external_direct(rest, None, state, world)?;
-    state.last_status = status;
+    state.core.last_status = status;
     Err(VmError::Exit(status))
 }
 
@@ -258,8 +260,8 @@ fn spawn_external_direct<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     if cmd.contains(&b'/')
-        && state.options.dialect == DialectId::Bash
-        && state.options.get(osh_core::OptId::Restricted)
+        && state.core.options.dialect == DialectId::Bash
+        && state.core.options.get(osh_core::OptId::Restricted)
     {
         let text = format!(
             "{}: restricted: cannot specify `/' in command names",
@@ -274,9 +276,8 @@ fn spawn_external_direct<W: OsWorld>(
         resolve_path_exec(state, world, cmd, path_override)
     };
     let Some(program) = program else {
-        return Ok(
-            LaunchError::unresolved(state.options.dialect, cmd).report(state, world, cmd, None)
-        );
+        return Ok(LaunchError::unresolved(state.core.options.dialect, cmd)
+            .report(state, world, cmd, None));
     };
     let mut c_argv = Vec::with_capacity(argv.len());
     for a in argv {
@@ -286,7 +287,7 @@ fn spawn_external_direct<W: OsWorld>(
             .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))?;
         c_argv.push(nfb);
     }
-    let envp = state.scopes.export_env_pairs(&state.interner);
+    let envp = state.core.scopes.export_env_pairs(&state.core.interner);
     let spec = SpawnSpec {
         program,
         argv: c_argv,
@@ -300,7 +301,7 @@ fn spawn_external_direct<W: OsWorld>(
     let pid = match world.spawn_external(&spec) {
         Ok(pid) => pid,
         Err(error) => {
-            let error = LaunchError::new(state.options.dialect, world, &spec.program, error);
+            let error = LaunchError::new(state.core.options.dialect, world, &spec.program, error);
             return Ok(error.report(state, world, cmd, None));
         }
     };
@@ -333,7 +334,7 @@ pub(crate) fn builtin_type<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect != DialectId::Zsh {
         return builtin_bash_type(args, state, world);
     }
     run_whence(args, true, false, state, world)
@@ -396,11 +397,11 @@ fn run_whence<W: OsWorld>(
         if pattern_mode {
             let pat = compile_pattern_bytes(
                 raw,
-                PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
+                PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase()),
             );
             let mut matched = false;
-            for (&sym, _) in state.functions.iter() {
-                if let Some(n) = state.interner.try_resolve(sym)
+            for (&sym, _) in state.core.functions.iter() {
+                if let Some(n) = state.core.interner.try_resolve(sym)
                     && pat.is_match(n)
                 {
                     matched = true;
@@ -432,8 +433,8 @@ fn run_whence<W: OsWorld>(
                     }
                 };
 
-            if let Some(sym) = state.interner.lookup(raw) {
-                if let Some(val) = state.aliases.get_normal(sym) {
+            if let Some(sym) = state.core.interner.lookup(raw) {
+                if let Some(val) = state.core.aliases.get_normal(sym) {
                     found = true;
                     let vs = String::from_utf8_lossy(val.as_bytes());
                     emit(
@@ -446,7 +447,7 @@ fn run_whence<W: OsWorld>(
                     if !all {
                         continue;
                     }
-                } else if let Some(val) = state.aliases.get_global(sym) {
+                } else if let Some(val) = state.core.aliases.get_global(sym) {
                     found = true;
                     let vs = String::from_utf8_lossy(val.as_bytes());
                     emit(
@@ -476,11 +477,11 @@ fn run_whence<W: OsWorld>(
                 }
             }
 
-            if let Some(sym) = state.interner.lookup(raw) {
-                let func_entry = state.functions.get(sym);
+            if let Some(sym) = state.core.interner.lookup(raw) {
+                let func_entry = state.core.functions.get(sym);
                 let auto_entry = func_entry
                     .is_none()
-                    .then(|| state.autoloads.get(sym))
+                    .then(|| state.session.autoloads.get(sym))
                     .flatten();
                 if func_entry.is_some() || auto_entry.is_some() {
                     found = true;
@@ -518,10 +519,10 @@ fn run_whence<W: OsWorld>(
                 }
             }
 
-            if is_builtin_for_world(raw, state.options.dialect, world)
-                && state.modules.is_builtin_enabled(raw)
+            if is_builtin_for_world(raw, state.core.options.dialect, world)
+                && state.session.modules.is_builtin_enabled(raw)
                 && crate::zmodload_features::is_catalog_builtin_enabled(state, raw)
-                && !state.disabled_builtins.contains(raw)
+                && !state.core.disabled_builtins.contains(raw)
             {
                 found = true;
                 emit(
@@ -578,8 +579,8 @@ fn run_whence<W: OsWorld>(
             && dot + 1 < raw.len()
         {
             let suffix = &raw[dot + 1..];
-            if let Some(sym) = state.interner.lookup(suffix)
-                && let Some(val) = state.aliases.get_suffix(sym)
+            if let Some(sym) = state.core.interner.lookup(suffix)
+                && let Some(val) = state.core.aliases.get_suffix(sym)
             {
                 found = true;
                 let suf_s = String::from_utf8_lossy(suffix);

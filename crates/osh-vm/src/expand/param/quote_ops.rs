@@ -572,7 +572,7 @@ pub(crate) fn apply_zsh_codepoint_flag<
     has_x_flag: bool,
     indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
-    let multibyte = ctx.state.options.get(osh_core::OptId::Multibyte);
+    let multibyte = ctx.state.core.options.get(osh_core::OptId::Multibyte);
     let convert = |ctx: &mut ExecCtx<'_, W, B>, input: &[u8]| -> Result<SmallBytes, VmError> {
         let n = match eval_arith_strict_bytes(ctx, input) {
             Ok(v) => v,
@@ -624,7 +624,7 @@ fn eval_arith_strict_bytes<W: osh_sys::OsWorld, B: crate::traits::BuiltinDispatc
     if input.iter().all(u8::is_ascii_whitespace) {
         return Ok(0);
     }
-    let mut mini = osh_hir::HirUnit::new(ctx.state.options.dialect);
+    let mut mini = osh_hir::HirUnit::new(ctx.state.core.options.dialect);
     let sp = osh_core::Span::new(osh_core::SourceId(0), 0, 0);
     let wid = mini.alloc_word(
         osh_hir::WordExpr {

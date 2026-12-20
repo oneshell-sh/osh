@@ -119,7 +119,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = partial.restore(ctx.state, ctx.world);
             ctx.vm
                 .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             return Ok(());
         }
     };
@@ -134,7 +134,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     match run_res {
         Ok(agg_status) => {
             restore_res?;
-            ctx.state.last_status = agg_status;
+            ctx.state.core.last_status = agg_status;
             Ok(())
         }
         Err(err) => Err(err),
@@ -161,8 +161,8 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut expanded_ops = Vec::with_capacity(cmd.operands.len());
     let is_traced = xtrace::is_xtrace_active(ctx.state);
     let mut traced = Vec::new();
-    let decl_glob_mode = if ctx.state.options.dialect == osh_core::DialectId::Bash
-        || !ctx.state.options.get(osh_core::OptId::GlobAssign)
+    let decl_glob_mode = if ctx.state.core.options.dialect == osh_core::DialectId::Bash
+        || !ctx.state.core.options.get(osh_core::OptId::GlobAssign)
     {
         GlobMode::SuppressOnAssign
     } else {
@@ -183,7 +183,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             DeclOperand::Array(arr_a) => match arr_a.target {
                 AssignTarget::Var(sym) => {
-                    let name = ctx.state.interner.resolve_small(sym).clone();
+                    let name = ctx.state.core.interner.resolve_small(sym).clone();
                     let is_assoc = resolve_operand_is_assoc(ctx.state, sym, target_scope, &hdr);
                     let items = match &arr_a.rhs {
                         AssignRhs::Array(items) => items.as_slice(),
@@ -203,7 +203,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                     // Bash `W_COMPASSIGN`: compound array operands assign during word expansion
                     // (without applying `-r` yet) so later operands observe the array value
                     // while ordinary scalar `x=new` operands still wait for builtin dispatch.
-                    if ctx.state.options.dialect == osh_core::DialectId::Bash
+                    if ctx.state.core.options.dialect == osh_core::DialectId::Bash
                         && let Some(finalize_on_err) = crate::vm::diag::precheck_bash_compound_decl(
                             ctx.state,
                             ctx.world,
@@ -211,7 +211,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                             (hdr.is_array, hdr.is_assoc, hdr.is_global, hdr.is_inherit),
                             lookup_target_slot(ctx.state, sym, AssignScope::Local),
                             if cmd_name == b"local" {
-                                ctx.state.scopes.get(sym)
+                                ctx.state.core.scopes.get(sym)
                             } else {
                                 lookup_target_or_inherited_slot(
                                     ctx.state,
@@ -284,7 +284,7 @@ fn trace_array<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Vec<u8> {
     let operator = if append { b"+=".as_slice() } else { b"=" };
     let text = [name.as_bytes(), operator, rhs].concat();
-    if ctx.state.options.dialect == osh_core::DialectId::Zsh {
+    if ctx.state.core.options.dialect == osh_core::DialectId::Zsh {
         return text;
     }
     xtrace::emit_line(ctx.state, ctx.world, ctx.host, &text);
@@ -332,22 +332,23 @@ fn run_decl_phase2<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut agg_status = ExitStatus::SUCCESS;
     if has_temp_env {
         ctx.state
+            .core
             .scopes
             .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
         match apply_assignments(ctx, unit, &cmd.assigns, true) {
             Ok(AssignOutcome::Ok) => {}
             Ok(AssignOutcome::AbortCommand) => {
-                let _ = ctx.state.scopes.pop_frame();
+                let _ = ctx.state.core.scopes.pop_frame();
                 return Ok(ExitStatus::FAILURE);
             }
             Err(VmError::State(err)) => {
                 let msg = ctx.state.describe_error(&err);
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-                let _ = ctx.state.scopes.pop_frame();
+                let _ = ctx.state.core.scopes.pop_frame();
                 return Ok(ExitStatus::FAILURE);
             }
             Err(err) => {
-                let _ = ctx.state.scopes.pop_frame();
+                let _ = ctx.state.core.scopes.pop_frame();
                 return Err(err);
             }
         }
@@ -358,7 +359,7 @@ fn run_decl_phase2<W: OsWorld, B: BuiltinDispatcher<W>>(
         commit_decl_operands(ctx, unit, cmd_name, flags, &hdr, operands, &mut agg_status);
 
     if has_temp_env {
-        let _ = ctx.state.scopes.pop_frame();
+        let _ = ctx.state.core.scopes.pop_frame();
     }
     commit_res?;
     Ok(agg_status)
@@ -446,13 +447,13 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     scope: AssignScope,
 ) -> Result<ExitStatus, VmError> {
     let flags = lookup_target_slot(ctx.state, sym, scope).map_or(VarFlags::empty(), |s| s.flags);
-    let attr = StoreAttr::of_elements(flags, ctx.state.options.dialect);
+    let attr = StoreAttr::of_elements(flags, ctx.state.core.options.dialect);
     let payload = match payload {
         ExpandedArray::Assoc(delta) => ExpandedArray::Assoc(delta.convert(ctx, attr)?),
         ExpandedArray::Indexed(delta) => ExpandedArray::Indexed(delta.convert(ctx, attr)?),
     };
     let existing = || lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref());
-    let is_bash = ctx.state.options.dialect == osh_core::DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect == osh_core::DialectId::Bash;
     let built = match payload {
         ExpandedArray::Assoc(delta) => {
             let mut map = match existing() {
@@ -471,8 +472,18 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 Vec::new()
             };
-            let ksh_zero = ctx.state.options.get(osh_core::OptId::KshZeroSubscript);
-            apply_dense_decl(name, elems, delta, ctx.state.options.array_base(), ksh_zero)
+            let ksh_zero = ctx
+                .state
+                .core
+                .options
+                .get(osh_core::OptId::KshZeroSubscript);
+            apply_dense_decl(
+                name,
+                elems,
+                delta,
+                ctx.state.core.options.array_base(),
+                ksh_zero,
+            )
         }
     };
     let val = match built {
@@ -483,12 +494,11 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
-    ctx.state
-        .scopes
-        .set_var(sym, val, scope, &ctx.state.options)
-        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+    let core = &mut ctx.state.core;
+    let set_res = core.scopes.set_var(sym, val, scope, &core.options);
+    set_res.map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if matches!(name.as_bytes(), b"PATH" | b"path") {
-        ctx.state.path_cache.clear();
+        ctx.state.core.path_table.clear();
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -577,7 +587,7 @@ fn apply_dense_decl(
 fn array_target_scope(state: &ShellState, cmd_name: &[u8], is_global: bool) -> AssignScope {
     if is_global {
         // Zsh `-g` resolves to the innermost visible parameter; Bash `-g` to the global frame.
-        match state.options.dialect {
+        match state.core.options.dialect {
             osh_core::DialectId::Bash => AssignScope::Global,
             _ => AssignScope::Default,
         }
@@ -594,6 +604,7 @@ fn array_target_scope(state: &ShellState, cmd_name: &[u8], is_global: bool) -> A
 
 fn lookup_target_slot(state: &ShellState, sym: Symbol, scope: AssignScope) -> Option<&VarSlot> {
     let target = state
+        .core
         .scopes
         .resolve_nameref_for_declare(
             sym,
@@ -603,12 +614,12 @@ fn lookup_target_slot(state: &ShellState, sym: Symbol, scope: AssignScope) -> Op
         .ok()
         .map_or(sym, |(t, _, _, _)| t);
     if target != sym {
-        return state.scopes.get(target);
+        return state.core.scopes.get(target);
     }
     let frame = match scope {
-        AssignScope::Global => state.scopes.global_frame(),
-        AssignScope::Local => &state.scopes.frames[state.scopes.active_local_frame_idx()],
-        _ => return state.scopes.get(sym),
+        AssignScope::Global => state.core.scopes.global_frame(),
+        AssignScope::Local => &state.core.scopes.frames[state.core.scopes.active_local_frame_idx()],
+        _ => return state.core.scopes.get(sym),
     };
     let idx = frame.find_slot(sym)?;
     match &frame.slots[idx] {
@@ -628,7 +639,7 @@ fn lookup_target_or_inherited_slot(
         (!is_global
             && target_scope == AssignScope::Local
             && (is_inherit || state.get_bash_shopt("localvar_inherit") == Some(true)))
-        .then(|| state.scopes.get(sym))
+        .then(|| state.core.scopes.get(sym))
         .flatten()
     })
 }

@@ -37,10 +37,10 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
-    let saved_depth = ctx.state.subshell_depth;
-    ctx.state.subshell_depth = saved_depth.saturating_add(1);
+    let saved_depth = ctx.state.core.subshell_depth;
+    ctx.state.core.subshell_depth = saved_depth.saturating_add(1);
     let res = try_exec_cmd_subst_fast_inner(ctx, unit, body);
-    ctx.state.subshell_depth = saved_depth;
+    ctx.state.core.subshell_depth = saved_depth;
     res
 }
 
@@ -120,8 +120,9 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     // Expand inline env assignments BEFORE opening any pipe so errors (e.g. `nounset`) never leak FDs.
     let base_envp = ctx
         .state
+        .core
         .scopes
-        .export_env_pairs_cached(&ctx.state.interner);
+        .export_env_pairs_cached(&ctx.state.core.interner);
     let custom_envp = if simple.assigns.is_empty() {
         None
     } else {
@@ -160,7 +161,7 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(wfd);
             let raw = read_all_fd(ctx.world, rfd);
             let _ = ctx.world.close_fd(rfd);
-            ctx.state.last_status = wait_for_exit_status(ctx.world, pid);
+            ctx.state.core.last_status = wait_for_exit_status(ctx.world, pid);
             Ok(Some(strip_trailing_newlines(raw)))
         }
         Err(_) => {
@@ -183,7 +184,7 @@ fn build_custom_envp<W: OsWorld, B: BuiltinDispatcher<W>>(
             continue;
         };
         let val = expand_word_scalar(ctx, unit, *wid)?;
-        let name = ctx.state.interner.resolve_small(*sym);
+        let name = ctx.state.core.interner.resolve_small(*sym);
         let mut entry = Vec::with_capacity(name.as_bytes().len() + 1 + val.as_bytes().len());
         entry.extend_from_slice(name.as_bytes());
         entry.push(b'=');
@@ -237,7 +238,7 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     target,
                 },
             ) => {
-                if stdin_open.is_some() && ctx.state.options.multios() {
+                if stdin_open.is_some() && ctx.state.core.options.multios() {
                     return Ok(None);
                 }
                 let Some(nfb) = expand_pure_path(ctx, unit, *target)? else {
@@ -248,13 +249,13 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                 stdin_open = Some((nfb, flags));
             }
             (RedirFd::Explicit(Fd::STDERR), RedirKind::File { mode, target }) => {
-                if ctx.state.options.get(osh_core::OptId::Restricted)
-                    || (!stderr_actions.is_empty() && ctx.state.options.multios())
+                if ctx.state.core.options.get(osh_core::OptId::Restricted)
+                    || (!stderr_actions.is_empty() && ctx.state.core.options.multios())
                 {
                     return Ok(None);
                 }
                 let mut flags = match mode {
-                    OpenMode::Write if ctx.state.options.get(osh_core::OptId::Clobber) => {
+                    OpenMode::Write if ctx.state.core.options.get(osh_core::OptId::Clobber) => {
                         OpenFlags::WRITE_TRUNC
                     }
                     OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
@@ -314,22 +315,21 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (cmd, args) = (slice[0].as_bytes(), &slice[1..]);
 
     // Respect user function / autoload shadowing unless `builtin` prefix was explicit.
-    let shadowed =
-        !forced_builtin
-            && ctx.state.interner.lookup(cmd).is_some_and(|s| {
-                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
-            });
+    let shadowed = !forced_builtin
+        && ctx.state.core.interner.lookup(cmd).is_some_and(|s| {
+            ctx.state.core.functions.contains(s) || ctx.state.session.autoloads.contains(s)
+        });
     if shadowed
-        || ctx.state.disabled_builtins.contains(cmd)
-        || !ctx.builtins.is_builtin(cmd, ctx.state.options.dialect)
-        || !ctx.state.modules.is_builtin_enabled(cmd)
+        || ctx.state.core.disabled_builtins.contains(cmd)
+        || !ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
+        || !ctx.state.session.modules.is_builtin_enabled(cmd)
     {
         return Ok(None);
     }
 
     // Zero-syscall fast path for `:` / `true` / `false`.
     if redirs.stderr_actions.is_empty() && matches!(cmd, b":" | b"true" | b"false") {
-        ctx.state.last_status = if cmd == b"false" {
+        ctx.state.core.last_status = if cmd == b"false" {
             ExitStatus::FAILURE
         } else {
             ExitStatus::SUCCESS
@@ -378,7 +378,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let raw = read_all_fd(ctx.world, rfd);
     let _ = ctx.world.close_fd(rfd);
 
-    ctx.state.last_status = match res {
+    ctx.state.core.last_status = match res {
         Ok(st) => st,
         Err(
             VmError::Exit(st)
@@ -498,11 +498,12 @@ fn lookup_args_bounded(state: &osh_state::ShellState, args: &[SmallBytes]) -> bo
         && args.iter().all(|a| {
             let b = a.as_bytes();
             b.starts_with(b"-")
-                || state.interner.lookup(b).is_none_or(|sym| {
+                || state.core.interner.lookup(b).is_none_or(|sym| {
                     state
+                        .core
                         .aliases
                         .get_normal(sym)
-                        .or_else(|| state.aliases.get_global(sym))
+                        .or_else(|| state.core.aliases.get_global(sym))
                         .is_none_or(|v| v.as_bytes().len() <= 256)
                 })
         })
@@ -643,7 +644,7 @@ fn try_read_file_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let raw = read_all_fd(ctx.world, fd);
     let _ = ctx.world.close_fd(fd);
-    ctx.state.last_status = ExitStatus::SUCCESS;
+    ctx.state.core.last_status = ExitStatus::SUCCESS;
     Ok(Some(strip_trailing_newlines(raw)))
 }
 

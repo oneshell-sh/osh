@@ -14,9 +14,10 @@ pub(super) fn prompt<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Vec<u8> {
     let Some(raw) = state
+        .core
         .interner
         .lookup(b"PS4")
-        .and_then(|sym| state.scopes.get(sym))
+        .and_then(|sym| state.core.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
     else {
@@ -41,11 +42,11 @@ fn expand_prompt<W: OsWorld>(
         return raw;
     }
     let text = expand_bash_prompt_escapes(state, world, raw.as_bytes());
-    let status = state.last_status;
-    state.options.set(OptId::Xtrace, false);
+    let status = state.core.last_status;
+    state.core.options.set(OptId::Xtrace, false);
     let expanded = host.expand_text(state, world, text.clone());
-    state.options.set(OptId::Xtrace, true);
-    state.last_status = status;
+    state.core.options.set(OptId::Xtrace, true);
+    state.core.last_status = status;
     expanded.unwrap_or(text)
 }
 
@@ -54,6 +55,7 @@ fn expand_prompt<W: OsWorld>(
 /// A top-level trap runs at index 0 with no surrounding command, so it does not add a nesting level.
 fn nesting(state: &ShellState) -> usize {
     state
+        .core
         .eval_context
         .iter()
         .enumerate()

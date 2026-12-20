@@ -60,7 +60,7 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.completion.session.active {
+    if !state.completion_ref().is_some_and(|c| c.session.active) {
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -184,7 +184,7 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
     let sorted = !opts.group_unsorted;
 
     let added_any = {
-        let sess = &mut state.completion_mut().session;
+        let sess = &mut state.ensure_completion_mut().session;
         let grp = sess.group_mut(group_name.as_bytes(), sorted);
         if let Some(order) = sort_order_override {
             grp.sort_order = order;
@@ -318,8 +318,8 @@ fn read_candidates_from_var<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Option<Vec<SmallBytes>> {
-    if let Some(sym) = state.interner.lookup(name)
-        && let Some(val) = state.scopes.get(sym).and_then(|s| s.value.as_ref())
+    if let Some(sym) = state.core.interner.lookup(name)
+        && let Some(val) = state.core.scopes.get(sym).and_then(|s| s.value.as_ref())
     {
         if assoc_keys {
             if let Value::AssocArray(map) = val {

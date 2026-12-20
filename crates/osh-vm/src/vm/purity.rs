@@ -10,7 +10,9 @@ pub(super) fn cmd_subst_needs_alias_reparse(
     body: StmtId,
     state: &osh_state::ShellState,
 ) -> bool {
-    if state.aliases.is_empty() || state.options.alias_mode() == osh_core::AliasMode::Disabled {
+    if state.core.aliases.is_empty()
+        || state.core.options.alias_mode() == osh_core::AliasMode::Disabled
+    {
         return false;
     }
     stmt_matches_live_alias(unit, body, state)
@@ -24,9 +26,9 @@ fn stmt_matches_live_alias(unit: &HirUnit, stmt_id: StmtId, state: &osh_state::S
         Stmt::Simple(sc) => sc.args.iter().enumerate().any(|(idx, &wid)| {
             unit.word(wid).is_some_and(|(w, _)| {
                 matches!(w.parts.as_slice(), [WordPart::Literal { bytes, quoted: false }]
-                if state.interner.lookup(bytes.as_bytes()).is_some_and(|sym| {
-                    (idx == 0 && state.aliases.get_normal(sym).is_some())
-                        || state.aliases.get_global(sym).is_some()
+                if state.core.interner.lookup(bytes.as_bytes()).is_some_and(|sym| {
+                    (idx == 0 && state.core.aliases.get_normal(sym).is_some())
+                        || state.core.aliases.get_global(sym).is_some()
                 }))
             })
         }),

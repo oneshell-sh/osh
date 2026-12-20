@@ -30,7 +30,7 @@ impl EvalHost<MockWorld> for TestEvalHost {
             source,
             SourceId(0),
             &view,
-            Arc::make_mut(&mut state.interner),
+            Arc::make_mut(&mut state.core.interner),
         )
         .map_err(|d| VmError::Runtime(d.message))?;
         let mut vm = ShellVm::new_lazy_jit(true);
@@ -81,7 +81,7 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
         script.as_bytes(),
         SourceId(0),
         &view,
-        Arc::make_mut(&mut state.interner),
+        Arc::make_mut(&mut state.core.interner),
     )
     .expect("valid Zsh script");
     let mut st = ExitStatus::SUCCESS;
@@ -136,21 +136,21 @@ fn jit_protector_key_tracks_every_structural_mutation() {
     let mut prev = state.jit_protector_key();
 
     // Option bit change (errreturn).
-    state.options.set(OptId::ErrReturn, true);
+    state.core.options.set(OptId::ErrReturn, true);
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "option change must bump protector key");
     assert_ne!(next.option_words, prev.option_words);
     prev = next;
 
     // Nounset bit change.
-    state.options.set(OptId::Unset, false);
+    state.core.options.set(OptId::Unset, false);
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "nounset change must bump protector key");
     assert_ne!(next.option_words, prev.option_words);
     prev = next;
 
     // Trap set and remove.
-    state.traps.set(
+    state.core.traps.set(
         TrapTrigger::Zerr,
         TrapAction::Run {
             source: SmallBytes::from(":"),
@@ -162,39 +162,45 @@ fn jit_protector_key_tracks_every_structural_mutation() {
     assert_ne!(next.trap_epoch, prev.trap_epoch);
     prev = next;
 
-    state.traps.remove(TrapTrigger::Zerr);
+    state.core.traps.remove(TrapTrigger::Zerr);
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "trap remove must bump protector key");
     assert_ne!(next.trap_epoch, prev.trap_epoch);
     prev = next;
 
     // Disabled builtins insert/remove (and duplicate no-op).
-    state.disabled_builtins.insert(SmallBytes::from("echo"));
+    state
+        .core
+        .disabled_builtins
+        .insert(SmallBytes::from("echo"));
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "disable builtin must bump protector key");
     assert_ne!(next.disabled_builtins_epoch, prev.disabled_builtins_epoch);
     prev = next;
 
-    state.disabled_builtins.insert(SmallBytes::from("echo"));
+    state
+        .core
+        .disabled_builtins
+        .insert(SmallBytes::from("echo"));
     assert_eq!(
         state.jit_protector_key(),
         prev,
         "duplicate disable must not bump protector key"
     );
 
-    state.disabled_builtins.remove(b"echo".as_slice());
+    state.core.disabled_builtins.remove(b"echo".as_slice());
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "enable builtin must bump protector key");
     prev = next;
 
     // Disabled patterns insert/remove.
-    state.disabled_patterns.insert(SmallBytes::from("*"));
+    state.core.disabled_patterns.insert(SmallBytes::from("*"));
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "disable -p must bump protector key");
     assert_ne!(next.disabled_patterns_epoch, prev.disabled_patterns_epoch);
     prev = next;
 
-    state.disabled_patterns.remove(b"*".as_slice());
+    state.core.disabled_patterns.remove(b"*".as_slice());
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "enable -p must bump protector key");
     prev = next;
@@ -232,9 +238,9 @@ fn jit_protector_key_tracks_every_structural_mutation() {
     prev = next;
 
     // Frame push/pop updates both scope_epoch and func_frame_depth in O(1).
-    assert_eq!(state.scopes.func_frame_depth(), 0);
+    assert_eq!(state.core.scopes.func_frame_depth(), 0);
     state.push_function_frame(f_sym, DialectId::Zsh, Vec::new());
-    assert_eq!(state.scopes.func_frame_depth(), 1);
+    assert_eq!(state.core.scopes.func_frame_depth(), 1);
     let next = state.jit_protector_key();
     assert_ne!(next, prev, "push_function_frame must bump protector key");
     assert_ne!(next.scope_epoch, prev.scope_epoch);
@@ -242,8 +248,9 @@ fn jit_protector_key_tracks_every_structural_mutation() {
 
     // Local shadowing variable bumps scope_epoch.
     let x_sym = state.intern_str("x");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(x_sym, Value::Integer(1), AssignScope::Global, &policy)
         .expect("set global x");
@@ -255,6 +262,7 @@ fn jit_protector_key_tracks_every_structural_mutation() {
 
     // Plain value overwrite does NOT bump scope_epoch.
     state
+        .core
         .scopes
         .set_var(x_sym, Value::Integer(2), AssignScope::Global, &policy)
         .expect("overwrite global x");
@@ -262,6 +270,7 @@ fn jit_protector_key_tracks_every_structural_mutation() {
 
     // Local shadow bumps scope_epoch.
     state
+        .core
         .scopes
         .declare_local(x_sym, Some(Value::Integer(99)), VarFlags::empty())
         .expect("declare local shadow");
@@ -272,7 +281,7 @@ fn jit_protector_key_tracks_every_structural_mutation() {
     );
 
     state.pop_function_frame();
-    assert_eq!(state.scopes.func_frame_depth(), 0);
+    assert_eq!(state.core.scopes.func_frame_depth(), 0);
     assert_ne!(state.jit_protector_key(), after_local);
 }
 

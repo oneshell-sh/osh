@@ -26,8 +26,8 @@ fn run<H: EvalHost<MockWorld>>(
 }
 
 fn get_var(state: &ShellState, name: &str) -> Option<Value> {
-    let sym = state.interner.lookup(name.as_bytes())?;
-    state.scopes.get(sym)?.value.clone()
+    let sym = state.core.interner.lookup(name.as_bytes())?;
+    state.core.scopes.get(sym)?.value.clone()
 }
 
 struct EvalRecorder {
@@ -55,8 +55,8 @@ impl EvalHost<MockWorld> for EvalRecorder {
         self.evals.push(source.to_vec());
         if let Some(ref vals) = self.reply_override {
             let sym = state.intern_str("reply");
-            let policy = state.options;
-            state.scopes.set_var(
+            let policy = state.core.options;
+            state.core.scopes.set_var(
                 sym,
                 Value::DenseArray(vals.clone()),
                 AssignScope::Default,
@@ -125,7 +125,7 @@ fn autoload_registers_lazy_and_plus_x_loads_from_fpath() {
     let mut world = MockWorld::new();
     let mut host = EvalRecorder::new();
 
-    state.fpath.push(SmallBytes::from("/fpath"));
+    state.core.fpath.push(SmallBytes::from("/fpath"));
     world.add_dir("/fpath");
     world.add_file("/fpath/myfn", b"echo from_fpath\n".to_vec());
 
@@ -140,8 +140,8 @@ fn autoload_registers_lazy_and_plus_x_loads_from_fpath() {
         ),
         ExitStatus::SUCCESS
     );
-    let sym = state.interner.lookup(b"myfn").unwrap();
-    let spec = state.autoloads.get(sym).unwrap();
+    let sym = state.core.interner.lookup(b"myfn").unwrap();
+    let spec = state.session.autoloads.get(sym).unwrap();
     assert!(spec.unaliased && spec.zsh_style && !spec.ksh_style);
     assert!(host.evals.is_empty());
 
@@ -158,7 +158,7 @@ fn autoload_registers_lazy_and_plus_x_loads_from_fpath() {
     );
     assert_eq!(host.evals.len(), 1);
     assert!(host.evals[0].starts_with(b"myfn () {\necho from_fpath"));
-    assert!(!state.autoloads.contains(sym));
+    assert!(!state.session.autoloads.contains(sym));
 
     assert_eq!(
         run(
@@ -185,11 +185,12 @@ fn print_dash_p_expands_prompt_escapes() {
         .chdir(&NulFreeBytes::new("/home/alice/proj").unwrap())
         .unwrap();
     world.set_hostname("devbox.local");
-    state.current_source_file = Some(SmallBytes::from("init.zsh"));
-    let policy = state.options;
+    state.core.current_source_file = Some(SmallBytes::from("init.zsh"));
+    let policy = state.core.options;
     let u = state.intern_str("USER");
     let h = state.intern_str("HOME");
     state
+        .core
         .scopes
         .set_var(
             u,
@@ -199,6 +200,7 @@ fn print_dash_p_expands_prompt_escapes() {
         )
         .unwrap();
     state
+        .core
         .scopes
         .set_var(
             h,
@@ -417,7 +419,7 @@ fn zparseopts_and_zformat_behavior() {
     let mut world = MockWorld::new();
     let mut host = NoopEvalHost;
 
-    state.scopes.set_positional_params(sb(&[
+    state.core.scopes.set_positional_params(sb(&[
         "-v", "-v", "-o", "out.txt", "-cOpt", "--long", "val", "pos1",
     ]));
     assert_eq!(
@@ -451,9 +453,12 @@ fn zparseopts_and_zformat_behavior() {
         get_var(&state, "larr"),
         Some(Value::DenseArray(sb(&["--long", "val"])))
     );
-    assert_eq!(state.scopes.positional_params(), sb(&["pos1"]).as_slice());
+    assert_eq!(
+        state.core.scopes.positional_params(),
+        sb(&["pos1"]).as_slice()
+    );
 
-    state.scopes.set_positional_params(sb(&["-z"]));
+    state.core.scopes.set_positional_params(sb(&["-z"]));
     assert_eq!(
         run(
             &mut reg,
@@ -522,7 +527,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.zle.widgets.get(b"my-widget"),
+        state.ensure_zle_mut().widgets.get(b"my-widget"),
         Some(&WidgetKind::User(SmallBytes::from("my_fn")))
     );
     assert_eq!(
@@ -537,7 +542,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.zle.widgets.get(b"hook-widget"),
+        state.ensure_zle_mut().widgets.get(b"hook-widget"),
         Some(&WidgetKind::User(SmallBytes::from("hook-widget")))
     );
     struct CaptureHost(Vec<Vec<u8>>);
@@ -582,7 +587,7 @@ fn zle_bindkey_and_compdef_builtins() {
         }
     }
     let mut cap_host = CaptureHost(Vec::new());
-    state.zle_mut().active = true;
+    state.ensure_zle_mut().active = true;
     assert_eq!(
         run(
             &mut reg,
@@ -594,7 +599,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    state.zle_mut().active = false;
+    state.ensure_zle_mut().active = false;
     assert_eq!(
         cap_host.0.last().map(Vec::as_slice),
         Some(b"hook-widget arg1".as_slice())
@@ -611,7 +616,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.zle.widgets.get(b"alias-widget"),
+        state.ensure_zle_mut().widgets.get(b"alias-widget"),
         Some(&WidgetKind::User(SmallBytes::from("my_fn")))
     );
 
@@ -640,7 +645,13 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert!(state.zle.widgets.get(b"alias-widget").is_none());
+    assert!(
+        state
+            .ensure_zle_mut()
+            .widgets
+            .get(b"alias-widget")
+            .is_none()
+    );
 
     assert_eq!(
         run(
@@ -653,7 +664,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert_eq!(state.zle.keymaps.main_target(), b"viins");
+    assert_eq!(state.ensure_zle_mut().keymaps.main_target(), b"viins");
     assert_eq!(
         run(
             &mut reg,
@@ -665,7 +676,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert_eq!(state.zle.keymaps.main_target(), b"emacs");
+    assert_eq!(state.ensure_zle_mut().keymaps.main_target(), b"emacs");
 
     assert_eq!(
         run(
@@ -679,7 +690,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.zle.keymaps.lookup(b"main", b"\x18\x05"),
+        state.ensure_zle_mut().keymaps.lookup(b"main", b"\x18\x05"),
         Some(&SmallBytes::from("my-widget"))
     );
     assert_eq!(
@@ -693,7 +704,13 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert!(state.zle.keymaps.lookup(b"main", b"\x18\x05").is_none());
+    assert!(
+        state
+            .ensure_zle_mut()
+            .keymaps
+            .lookup(b"main", b"\x18\x05")
+            .is_none()
+    );
 
     assert_eq!(
         run(
@@ -718,7 +735,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.completion.defs.get(b"g"),
+        state.ensure_completion_mut().defs.get(b"g"),
         Some(&SmallBytes::from("_git"))
     );
 }

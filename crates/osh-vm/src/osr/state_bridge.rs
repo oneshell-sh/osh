@@ -34,15 +34,15 @@ pub(super) type ScopeLoc = (usize, usize);
 /// Checks whether entering `additional_depth` nested shell function call(s) stays within
 /// `FUNCNEST` (or `state.max_call_depth` when unset/negative), matching Tier-1 `effective_funcnest`.
 pub(super) fn funcnest_allows_call(state: &ShellState, additional_depth: usize) -> bool {
-    let limit = match state.interner.lookup(b"FUNCNEST") {
-        None => state.max_call_depth as usize,
-        Some(sym) => match state.scopes.try_get(sym) {
-            Ok(Some(slot)) => parse_funcnest_slot(slot, state.max_call_depth),
-            Ok(None) => state.max_call_depth as usize,
+    let limit = match state.core.interner.lookup(b"FUNCNEST") {
+        None => state.core.max_call_depth as usize,
+        Some(sym) => match state.core.scopes.try_get(sym) {
+            Ok(Some(slot)) => parse_funcnest_slot(slot, state.core.max_call_depth),
+            Ok(None) => state.core.max_call_depth as usize,
             Err(_) => return false,
         },
     };
-    (state.scopes.func_frame_depth() as usize).saturating_add(additional_depth) <= limit
+    (state.core.scopes.func_frame_depth() as usize).saturating_add(additional_depth) <= limit
 }
 
 pub(super) fn parse_funcnest_slot(slot: &VarSlot, max_call_depth: u32) -> usize {
@@ -67,10 +67,10 @@ pub(super) fn settings_allow_native(state: &ShellState) -> bool {
         OptId::WarnNestedVar,
         OptId::WarnCreateGlobal,
     ]);
-    !state.options.any_mask(OBSERVED)
+    !state.core.options.any_mask(OBSERVED)
         && [TrapTrigger::Debug, TrapTrigger::Err, TrapTrigger::Zerr]
             .into_iter()
-            .all(|trigger| state.traps.get(trigger).is_none())
+            .all(|trigger| state.core.traps.get(trigger).is_none())
 }
 
 /// Checks the settings that the compiled code depends on. `argc` counts the arguments of a
@@ -78,21 +78,22 @@ pub(super) fn settings_allow_native(state: &ShellState) -> bool {
 pub(super) fn state_allows_layout(state: &ShellState, layout: &SlotLayout, argc: usize) -> bool {
     let footprint = &layout.footprint;
     let is_renamed = |name: &[u8]| {
-        state.disabled_builtins.contains(name)
+        state.core.disabled_builtins.contains(name)
             || state
+                .core
                 .interner
                 .lookup(name)
-                .is_some_and(|sym| state.functions.get(sym).is_some())
+                .is_some_and(|sym| state.core.functions.get(sym).is_some())
     };
     let reads_may_fail =
         footprint.has_array_index_get || footprint.has_assoc_get || argc < footprint.max_pos_arg;
     let writes_export = footprint.has_assoc_set
         || footprint.has_local_decl
         || footprint.array_vars.iter().any(|a| a.written);
-    (layout.match_pat_raws.is_empty() || state.disabled_patterns.is_empty())
-        && !(footprint.has_array_index_get && state.options.get(OptId::KshZeroSubscript))
-        && !(state.options.nounset() && reads_may_fail)
-        && !(state.options.allexport() && writes_export)
+    (layout.match_pat_raws.is_empty() || state.core.disabled_patterns.is_empty())
+        && !(footprint.has_array_index_get && state.core.options.get(OptId::KshZeroSubscript))
+        && !(state.core.options.nounset() && reads_may_fail)
+        && !(state.core.options.allexport() && writes_export)
         && unquoted_args_allow_osr(footprint.unquoted_args, state)
         && !footprint
             .checked_builtins
@@ -177,8 +178,9 @@ impl NativeFrame {
             {
                 let text = Value::Scalar(std::mem::take(&mut self.bytes_vars[var.init_bytes_idx]));
                 state
+                    .core
                     .scopes
-                    .set_var(sym, text, AssignScope::Default, &state.options)?;
+                    .set_var(sym, text, AssignScope::Default, &state.core.options)?;
             }
         }
         Ok(())
@@ -251,7 +253,7 @@ pub(super) fn assoc_slot_is_plain(slot: &VarSlot, var: &AssocVar) -> bool {
 pub(super) fn get_slot(scopes: &ScopeStack, (frame, slot): ScopeLoc) -> Option<&VarSlot> {
     match scopes.frames.get(frame)?.slots.get(slot)? {
         ScopeCell::Slot(s) => Some(s),
-        ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow => None,
+        ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow { .. } | ScopeCell::Tombstone => None,
     }
 }
 
@@ -262,7 +264,7 @@ pub(super) fn get_slot_mut(
 ) -> Option<&mut VarSlot> {
     match scopes.frames.get_mut(frame)?.slots.get_mut(slot)? {
         ScopeCell::Slot(s) => Some(s),
-        ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow => None,
+        ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow { .. } | ScopeCell::Tombstone => None,
     }
 }
 
@@ -293,7 +295,8 @@ pub(super) fn resolve_slot_state(scopes: &ScopeStack, sym: Symbol) -> SlotLookup
                     }
                     return SlotLookup::Found((idx, slot_idx), s);
                 }
-                ScopeCell::UnsetShadow => return SlotLookup::Missing,
+                ScopeCell::UnsetShadow { .. } => return SlotLookup::Missing,
+                ScopeCell::Tombstone => continue,
                 ScopeCell::Nameref { .. } => return SlotLookup::Dynamic,
             }
         }
@@ -361,7 +364,7 @@ pub(super) fn cache_global_slot(
     allow_direct: bool,
     reject_flags: VarFlags,
 ) -> Option<CachedGlobalSlot> {
-    match resolve_slot_state(&state.scopes, sym) {
+    match resolve_slot_state(&state.core.scopes, sym) {
         SlotLookup::Found(loc, slot) => Some(CachedGlobalSlot {
             loc: Some(loc),
             expected_flags: slot.flags,
@@ -369,7 +372,7 @@ pub(super) fn cache_global_slot(
             missing_ok: false,
             direct_store_ok: allow_direct
                 && loc.0 == 0
-                && !state.options.allexport()
+                && !state.core.options.allexport()
                 && slot.tied_peer.is_none()
                 && !slot.flags.intersects(reject_flags),
         }),
@@ -390,7 +393,7 @@ pub(super) fn collect_container_slots(
 ) -> Option<SmallVec<[CachedContainerSlot; 4]>> {
     let mut out: SmallVec<[CachedContainerSlot; 4]> = SmallVec::new();
     for sym in syms {
-        let (loc, slot) = locate_plain_slot(&state.scopes, sym)?;
+        let (loc, slot) = locate_plain_slot(&state.core.scopes, sym)?;
         if out.iter().any(|c| c.loc == loc) {
             return None;
         }
@@ -415,7 +418,7 @@ pub(super) fn load_int_cached(
             Err(CachedLoadStatus::ValueRejected)
         };
     };
-    let Some(slot) = get_slot(&state.scopes, loc) else {
+    let Some(slot) = get_slot(&state.core.scopes, loc) else {
         return Err(CachedLoadStatus::Stale);
     };
     if slot.flags != meta.expected_flags || slot.tied_peer.is_some() != meta.is_tied {
@@ -456,7 +459,7 @@ pub(super) fn borrow_bytes_cached<'a>(
             Err(CachedLoadStatus::ValueRejected)
         };
     };
-    let Some(slot) = get_slot(&state.scopes, loc) else {
+    let Some(slot) = get_slot(&state.core.scopes, loc) else {
         return Err(CachedLoadStatus::Stale);
     };
     if slot.flags != meta.expected_flags || slot.tied_peer.is_some() != meta.is_tied {
@@ -489,8 +492,8 @@ pub(super) fn store_int_direct(
     var: &IntVar,
     val: i64,
 ) -> bool {
-    let posix_ids = state.options.get(osh_core::OptId::PosixIdentifiers);
-    let Some(slot) = get_slot_mut(&mut state.scopes, loc) else {
+    let posix_ids = state.core.options.get(osh_core::OptId::PosixIdentifiers);
+    let Some(slot) = get_slot_mut(&mut state.core.scopes, loc) else {
         return false;
     };
     if slot.flags != meta.expected_flags || slot.tied_peer.is_some() {
@@ -560,10 +563,10 @@ pub(super) fn funcnest_val_matches(slot: &VarSlot, expected: &FuncnestRawVal) ->
 }
 
 pub(super) fn resolve_funcnest_cache(state: &ShellState) -> FuncnestCache {
-    let Some(sym) = state.interner.lookup(b"FUNCNEST") else {
+    let Some(sym) = state.core.interner.lookup(b"FUNCNEST") else {
         return FuncnestCache::Unset;
     };
-    match resolve_slot_state(&state.scopes, sym) {
+    match resolve_slot_state(&state.core.scopes, sym) {
         SlotLookup::Missing => FuncnestCache::Unset,
         SlotLookup::Found(loc, slot) => {
             let expected_val = match &slot.value {
@@ -577,7 +580,7 @@ pub(super) fn resolve_funcnest_cache(state: &ShellState) -> FuncnestCache {
                     loc,
                     expected_val,
                     expected_flags: slot.flags,
-                    limit: parse_funcnest_slot(slot, state.max_call_depth),
+                    limit: parse_funcnest_slot(slot, state.core.max_call_depth),
                 },
                 None => FuncnestCache::Dynamic,
             }
@@ -588,7 +591,7 @@ pub(super) fn resolve_funcnest_cache(state: &ShellState) -> FuncnestCache {
 
 /// Reads `(is_set, optional_int)` for a global variable without mutating state.
 pub(super) fn read_var_state(state: &ShellState, sym: Symbol) -> (bool, Option<i64>) {
-    match resolve_slot_state(&state.scopes, sym) {
+    match resolve_slot_state(&state.core.scopes, sym) {
         SlotLookup::Found(_, slot) => match &slot.value {
             None => (false, None),
             Some(Value::Integer(n)) => (true, Some(*n)),
@@ -618,7 +621,7 @@ pub(super) fn snapshot_osr_pre(
         .iter()
         .filter_map(|var| {
             let sym = var.global()?;
-            let name = state.interner.resolve(sym).to_vec();
+            let name = state.core.interner.resolve(sym).to_vec();
             let (pre_set, pre_val) = read_var_state(state, sym);
             Some((sym, name, pre_set, pre_val))
         })

@@ -231,11 +231,11 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     i += 2;
                 }
                 b'!' => {
-                    out.extend_from_slice((state.history.len() + 1).to_string().as_bytes());
+                    out.extend_from_slice((state.session.history.len() + 1).to_string().as_bytes());
                     i += 2;
                 }
                 b'j' => {
-                    out.extend_from_slice(state.jobs.len().to_string().as_bytes());
+                    out.extend_from_slice(state.session.jobs.len().to_string().as_bytes());
                     i += 2;
                 }
                 b'0'..=b'7' => {
@@ -262,7 +262,7 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                 }
                 b's' => {
                     let arg0_os = std::env::args_os().next();
-                    let fallback = state.arg0.as_bytes();
+                    let fallback = state.core.arg0.as_bytes();
                     let name_bytes = arg0_os
                         .as_deref()
                         .map(|s| s.as_encoded_bytes())
@@ -286,9 +286,10 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                         .map(|c| c.as_bytes().to_vec())
                         .unwrap_or_else(|_| b"/".to_vec());
                     let home = state
+                        .core
                         .interner
                         .lookup(b"HOME")
-                        .and_then(|sym| state.scopes.get(sym))
+                        .and_then(|sym| state.core.scopes.get(sym))
                         .and_then(|slot| slot.value.as_ref())
                         .map(|v| v.to_scalar_bytes(b' '))
                         .unwrap_or_default();
@@ -315,8 +316,8 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     i += 2;
                 }
                 b'u' => {
-                    if let Some(sym) = state.interner.lookup(b"USER")
-                        && let Some(slot) = state.scopes.get(sym)
+                    if let Some(sym) = state.core.interner.lookup(b"USER")
+                        && let Some(slot) = state.core.scopes.get(sym)
                         && let Some(ref val) = slot.value
                     {
                         out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
@@ -334,7 +335,7 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                 out.push(b'!');
                 i += 2;
             } else {
-                out.extend_from_slice((state.history.len() + 1).to_string().as_bytes());
+                out.extend_from_slice((state.session.history.len() + 1).to_string().as_bytes());
                 i += 1;
             }
         } else {
@@ -351,7 +352,8 @@ fn resolve_nameref_final_sym<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Symbol {
     let mut current = sym;
     for _ in 0..64 {
-        let Some((next, sub, _)) = ctx.state.scopes.lookup_nameref_direct(current) else {
+        let Some((Some(next), sub, _)) = ctx.state.core.scopes.lookup_nameref_direct(current)
+        else {
             break;
         };
         if sub.is_some() {
@@ -370,6 +372,7 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
         return SmallBytes::empty();
     };
     ctx.state
+        .core
         .scopes
         .get(sym)
         .map(|slot| SmallBytes::from(bash_attribute_letters(slot)))
@@ -395,7 +398,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
         return SmallBytes::empty();
     };
     let sym = resolve_nameref_final_sym(ctx, raw_sym);
-    let Some(name) = ctx.state.interner.try_resolve(sym) else {
+    let Some(name) = ctx.state.core.interner.try_resolve(sym) else {
         return SmallBytes::empty();
     };
     let attrs = format_bash_attrs(ctx, Some(sym));
@@ -418,7 +421,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
         match val {
             ParamVal::Array(elems) => {
                 out.push(b'(');
-                if let Some(slot) = ctx.state.scopes.get(sym)
+                if let Some(slot) = ctx.state.core.scopes.get(sym)
                     && let Some(Value::SparseArray(map)) = slot.value.as_ref()
                 {
                     for (pos, (idx, elem)) in map.iter().enumerate() {
@@ -482,7 +485,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> ParamVal {
     let quoter = ctx.state.bash_quoter();
     if let Some(sym) = target_sym
-        && let Some(slot) = ctx.state.scopes.get(sym)
+        && let Some(slot) = ctx.state.core.scopes.get(sym)
         && let Some(Value::SparseArray(map)) = slot.value.as_ref()
     {
         let mut parts: Vec<SmallBytes> = Vec::with_capacity(map.len() * 2);
@@ -564,9 +567,14 @@ pub(crate) fn resolve_bash_nameref_cycle_expand<W: OsWorld, B: BuiltinDispatcher
     ctx: &mut ExecCtx<'_, W, B>,
     name: Symbol,
 ) -> ParamVal {
-    let (is_circular, fallback) = ctx.state.scopes.resolve_bash_nameref_cycle_fallback(name);
+    let (is_circular, fallback) = ctx
+        .state
+        .core
+        .scopes
+        .resolve_bash_nameref_cycle_fallback(name);
     let vname = ctx
         .state
+        .core
         .interner
         .try_resolve(name)
         .map(|b| String::from_utf8_lossy(b).into_owned())

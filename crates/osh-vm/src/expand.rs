@@ -105,13 +105,13 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv: &mut Vec<SmallBytes>,
 ) -> Result<(), VmError> {
     ctx.vm.cmd_subst_ran = false;
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     let mut suppress_all_glob = false;
     let mut decl_suppress_assign_glob = false;
     let mut csh_tracker = CshNullGlobTracker {
         active: dialect == DialectId::Zsh
-            && ctx.state.options.glob_nomatch() != NoMatchPolicy::NullGlob
-            && ctx.state.options.get(osh_core::OptId::CshNullGlob),
+            && ctx.state.core.options.glob_nomatch() != NoMatchPolicy::NullGlob
+            && ctx.state.core.options.get(osh_core::OptId::CshNullGlob),
         any_nomatch: false,
         any_match: false,
     };
@@ -189,8 +189,8 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
             decl_suppress_assign_glob = true;
         }
     }
-    ctx.state.scopes.bash_unset_no_reexpand = unset_no_reexpand;
-    ctx.state.scopes.bash_unquoted_array_refs = unquoted_arr_refs;
+    ctx.state.core.scopes.bash_unset_no_reexpand = unset_no_reexpand;
+    ctx.state.core.scopes.bash_unquoted_array_refs = unquoted_arr_refs;
     if csh_tracker.active && csh_tracker.any_nomatch && !csh_tracker.any_match {
         return Err(VmError::Runtime("no match".to_owned()));
     }
@@ -232,14 +232,14 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
         .0;
 
     let effective_glob =
-        if glob_mode == GlobMode::Disabled || !ctx.state.options.get(osh_core::OptId::Glob) {
+        if glob_mode == GlobMode::Disabled || !ctx.state.core.options.get(osh_core::OptId::Glob) {
             GlobMode::Disabled
         } else {
             glob_mode
         };
 
     if glob_mode == GlobMode::SuppressOnAssign
-        && ctx.state.options.dialect == DialectId::Bash
+        && ctx.state.core.options.dialect == DialectId::Bash
         && starts_with_assign_literal(&word.parts)
     {
         out.push(bash_ops::expand_bash_word_scalar(ctx, unit, word_id)?);
@@ -286,10 +286,10 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     let mut after_split: Vec<Vec<Segment>> = Vec::new();
-    let ksh_typeset_no_split = ctx.state.options.get(osh_core::OptId::KshTypeset)
+    let ksh_typeset_no_split = ctx.state.core.options.get(osh_core::OptId::KshTypeset)
         && (glob_mode == GlobMode::SuppressOnAssign
-            || ctx.state.options.get(osh_core::OptId::MagicEqualSubst));
-    let has_brace = !ctx.state.options.get(osh_core::OptId::IgnoreBraces)
+            || ctx.state.core.options.get(osh_core::OptId::MagicEqualSubst));
+    let has_brace = !ctx.state.core.options.get(osh_core::OptId::IgnoreBraces)
         && parts_have_brace_syntax(&word.parts[part_start..]);
     if has_brace {
         let combined = expand_parts_with_braces(
@@ -340,7 +340,12 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                 }
             } else {
-                split_fields_by_ifs(combined, &ifs, ctx.state.options.dialect, &mut after_split);
+                split_fields_by_ifs(
+                    combined,
+                    &ifs,
+                    ctx.state.core.options.dialect,
+                    &mut after_split,
+                );
             }
         } else {
             let leading_frags = fragments.len().saturating_sub(part_ifs.len());
@@ -397,7 +402,7 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if word.parts.len() == 1 {
         match &word.parts[0] {
             WordPart::Literal { bytes, quoted } => {
-                if ctx.state.options.get(osh_core::OptId::PosixStrings) {
+                if ctx.state.core.options.get(osh_core::OptId::PosixStrings) {
                     let bytes = truncate_posix_nul(ctx.state, bytes);
                     return dyn_dir::expand_scalar_literal(ctx, &bytes, *quoted);
                 }
@@ -406,7 +411,7 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
             WordPart::Param(p) => return expand_param_scalar(ctx, unit, p),
             WordPart::Arith(a) => {
                 let v = eval_arith(ctx, unit, *a)?;
-                ctx.state.last_arith_val = match v {
+                ctx.state.core.last_arith_val = match v {
                     crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
                     _ => (v.to_int(), false, v.to_float()),
                 };
@@ -417,7 +422,7 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let sep = param::slice_ops::first_ifs_sep(ctx);
-    let splice_sep = if ctx.state.options.dialect != DialectId::Zsh {
+    let splice_sep = if ctx.state.core.options.dialect != DialectId::Zsh {
         b" "
     } else {
         sep.as_bytes()
@@ -446,7 +451,7 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
-    let ifs_sep = if ctx.state.options.dialect == DialectId::Bash {
+    let ifs_sep = if ctx.state.core.options.dialect == DialectId::Bash {
         Some(crate::expand::param::slice_ops::first_ifs_sep(ctx))
     } else {
         None
@@ -478,7 +483,7 @@ fn was_empty_check(
     dialect: DialectId,
     state: &osh_state::ShellState,
 ) -> bool {
-    if !was_empty || argv.is_empty() || state.options.get(osh_core::OptId::GlobAssign) {
+    if !was_empty || argv.is_empty() || state.core.options.get(osh_core::OptId::GlobAssign) {
         return false;
     }
     let cmd = argv[0].as_bytes();
@@ -488,14 +493,14 @@ fn was_empty_check(
             b"export" | b"typeset" | b"local" | b"declare" | b"readonly"
         )
     } else {
-        (dialect == DialectId::Zsh || state.options.get(osh_core::OptId::KshTypeset))
+        (dialect == DialectId::Zsh || state.core.options.get(osh_core::OptId::KshTypeset))
             && crate::vm::exec::is_zsh_decl_builtin(cmd)
     }
 }
 
 #[inline]
 fn truncate_posix_nul(state: &osh_state::ShellState, bytes: &SmallBytes) -> SmallBytes {
-    if state.options.get(osh_core::OptId::PosixStrings)
+    if state.core.options.get(osh_core::OptId::PosixStrings)
         && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
     {
         bytes.slice(..nul)
@@ -527,14 +532,14 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
                     out.push(bytes.clone());
                     return Ok(true);
                 }
-                let opts = ctx.state.options;
+                let opts = ctx.state.core.options;
                 if raw.starts_with(b"~[")
                     || (raw.starts_with(b"=")
                         && raw.len() > 1
-                        && ctx.state.options.dialect == DialectId::Zsh
+                        && ctx.state.core.options.dialect == DialectId::Zsh
                         && opts.get(osh_core::OptId::Equals))
                     || (opts.get(osh_core::OptId::MagicEqualSubst) && raw.contains(&b'='))
-                    || (ctx.state.options.dialect == DialectId::Bash
+                    || (ctx.state.core.options.dialect == DialectId::Bash
                         && raw.contains(&b'=')
                         && raw.contains(&b'~'))
                     || (glob_mode != GlobMode::Disabled
@@ -563,7 +568,7 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             WordPart::Arith(a) => {
                 let v = eval_arith(ctx, unit, *a)?;
-                ctx.state.last_arith_val = match v {
+                ctx.state.core.last_arith_val = match v {
                     crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
                     _ => (v.to_int(), false, v.to_float()),
                 };
@@ -573,11 +578,11 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => Ok(false),
         },
         WordPart::Arith(a)
-            if !ctx.state.options.word_split_default()
-                && !ctx.state.options.glob_on_expansion() =>
+            if !ctx.state.core.options.word_split_default()
+                && !ctx.state.core.options.glob_on_expansion() =>
         {
             let v = eval_arith(ctx, unit, *a)?;
-            ctx.state.last_arith_val = match v {
+            ctx.state.core.last_arith_val = match v {
                 crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
                 _ => (v.to_int(), false, v.to_float()),
             };
@@ -614,7 +619,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                     glob_eligible: false,
                 }]));
             }
-            let is_bash_dq = ctx.state.options.dialect != DialectId::Zsh;
+            let is_bash_dq = ctx.state.core.options.dialect != DialectId::Zsh;
             let mut sub_frags = Vec::with_capacity(inner.len());
             for sub in inner {
                 let mut frag = expand_part(ctx, unit, sub, true, qualifiers)?;
@@ -663,7 +668,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         WordPart::UnicodeEscape(ch) => locale::expand_unicode_escape(ctx, *ch),
         WordPart::Arith(arith_id) => {
             let v = eval_arith(ctx, unit, *arith_id)?;
-            ctx.state.last_arith_val = match v {
+            ctx.state.core.last_arith_val = match v {
                 crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
                 _ => (v.to_int(), false, v.to_float()),
             };
@@ -671,8 +676,8 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(WordFragment::Single(vec![Segment {
                 bytes: s,
                 quoted: in_double_quotes,
-                split_eligible: !in_double_quotes && ctx.state.options.word_split_default(),
-                glob_eligible: !in_double_quotes && ctx.state.options.glob_on_expansion(),
+                split_eligible: !in_double_quotes && ctx.state.core.options.word_split_default(),
+                glob_eligible: !in_double_quotes && ctx.state.core.options.glob_on_expansion(),
             }]))
         }
         WordPart::CmdSubst { body, mode } => {
@@ -681,7 +686,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                 bytes: captured,
                 quoted: in_double_quotes,
                 split_eligible: !in_double_quotes,
-                glob_eligible: !in_double_quotes && ctx.state.options.glob_on_expansion(),
+                glob_eligible: !in_double_quotes && ctx.state.core.options.glob_on_expansion(),
             }]))
         }
         WordPart::ProcSubst { dir, body } => {
@@ -695,7 +700,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         WordPart::Glob(gp) => {
             if let GlobPart::ZshQualifiers(qs) = gp {
-                if ctx.state.options.get(osh_core::OptId::BareGlobQual) {
+                if ctx.state.core.options.get(osh_core::OptId::BareGlobQual) {
                     qualifiers.extend(qs.iter().cloned());
                     return Ok(WordFragment::Single(Vec::new()));
                 }

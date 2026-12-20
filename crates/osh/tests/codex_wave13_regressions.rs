@@ -64,6 +64,7 @@ fn finding1_write_only_histfile_not_truncated_by_first_precmd_fc_write() {
     let fc_rc_sym = sess.state.intern_str("FC_RC");
     let fc_rc = sess
         .state
+        .core
         .scopes
         .get(fc_rc_sym)
         .and_then(|s| s.value.as_ref())
@@ -214,7 +215,7 @@ fn finding4_functions_assoc_expansion_propagates_deferred_lazy_hir_verify_error(
     );
 
     let bad_sym = sess.state.intern_str("bad_lazy_fn");
-    Arc::make_mut(&mut sess.state.functions).define_lazy(
+    Arc::make_mut(&mut sess.state.core.functions).define_lazy(
         bad_sym,
         DialectId::Zsh,
         Arc::new(archive),
@@ -317,6 +318,7 @@ fn finding_hist_identity_blocks_aliases_links_and_histfile_switch_until_read_suc
         let sym = sess.state.intern_str(var);
         let val = sess
             .state
+            .core
             .scopes
             .get(sym)
             .and_then(|s| s.value.as_ref())
@@ -492,6 +494,7 @@ fn wave15_histfile_hardlink_fc_read_clears_original_path_and_no_append_exit() {
     let get_var = |sess: &mut ShellSession<UnixWorld>, name: &str| {
         let sym = sess.state.intern_str(name);
         sess.state
+            .core
             .scopes
             .get(sym)
             .and_then(|s| s.value.as_ref())

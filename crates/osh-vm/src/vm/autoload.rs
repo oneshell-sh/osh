@@ -47,24 +47,25 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         .sticky_emulation
         .as_deref()
         .cloned()
-        .or_else(|| ctx.state.active_sticky.as_deref().cloned());
+        .or_else(|| ctx.state.core.active_sticky.as_deref().cloned());
     let saved_sticky = sticky_for_load
         .as_ref()
         .and_then(|s| crate::vm::sticky::enter_sticky_emulation(ctx.state, Some(s)));
 
-    let saved_aliases = ctx.state.options.get(osh_core::OptId::Aliases);
-    let saved_source_file = ctx.state.current_source_file.clone();
-    let saved_lineno = ctx.state.current_lineno;
+    let saved_aliases = ctx.state.core.options.get(osh_core::OptId::Aliases);
+    let saved_source_file = ctx.state.core.current_source_file.clone();
+    let saved_lineno = ctx.state.core.current_lineno;
     if spec.unaliased {
-        ctx.state.options.set(osh_core::OptId::Aliases, false);
+        ctx.state.core.options.set(osh_core::OptId::Aliases, false);
     }
-    ctx.state.current_source_file = Some(found_path.clone());
+    ctx.state.core.current_source_file = Some(found_path.clone());
     ctx.state
+        .core
         .eval_context
         .push(SmallBytes::from("loadautofunc"));
 
-    let load_dialect = ctx.state.options.dialect;
-    let ksh_style = spec.ksh_style || ctx.state.options.get(osh_core::OptId::KshAutoload);
+    let load_dialect = ctx.state.core.options.dialect;
+    let ksh_style = spec.ksh_style || ctx.state.core.options.get(osh_core::OptId::KshAutoload);
     let is_sole_fn_def = !ksh_style && looks_like_sole_fn_def(cmd_name, &file_bytes);
     let eval_res = if is_sole_fn_def {
         ctx.host.eval_autoload_bytes(
@@ -97,7 +98,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
             &file_bytes,
             false,
         );
-        if res.is_ok() && !ctx.state.functions.contains(sym) {
+        if res.is_ok() && !ctx.state.core.functions.contains(sym) {
             let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
             ctx.host.eval_autoload_bytes(
                 ctx.state,
@@ -113,24 +114,25 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
-    ctx.state.eval_context.pop();
+    ctx.state.core.eval_context.pop();
     ctx.state
+        .core
         .options
         .set(osh_core::OptId::Aliases, saved_aliases);
-    ctx.state.current_source_file = saved_source_file;
-    ctx.state.current_lineno = saved_lineno;
+    ctx.state.core.current_source_file = saved_source_file;
+    ctx.state.core.current_lineno = saved_lineno;
     if let Some(saved) = saved_sticky {
         crate::vm::sticky::leave_sticky_emulation(ctx.state, *saved);
     }
     match eval_res {
         Ok(_) => {}
         Err(VmError::Control(ControlFlow::Return(st))) => {
-            ctx.state.last_status = st;
+            ctx.state.core.last_status = st;
             return Ok(AutoloadOutcome::Returned(st));
         }
         Err(VmError::SyntaxError(msg)) => {
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-            ctx.state.last_status = osh_core::ExitStatus::FAILURE;
+            ctx.state.core.last_status = osh_core::ExitStatus::FAILURE;
             return Ok(AutoloadOutcome::Returned(osh_core::ExitStatus::FAILURE));
         }
         Err(err) => return Err(err),
@@ -146,9 +148,9 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
             .functions_mut()
             .set_sticky_emulation(sym, Some(sticky));
     }
-    ctx.state.autoloads.remove(sym);
+    ctx.state.session.autoloads.remove(sym);
 
-    Ok(match ctx.state.functions.get(sym).cloned() {
+    Ok(match ctx.state.core.functions.get(sym).cloned() {
         Some(entry) => AutoloadOutcome::Loaded(entry),
         None => AutoloadOutcome::NotFound,
     })
@@ -221,8 +223,8 @@ pub(crate) fn read_shebang<W: OsWorld>(
 fn resolve_fpath_dirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
 ) -> Vec<SmallBytes> {
-    if let Some(sym) = ctx.state.interner.lookup(b"fpath")
-        && let Some(slot) = ctx.state.scopes.get(sym)
+    if let Some(sym) = ctx.state.core.interner.lookup(b"fpath")
+        && let Some(slot) = ctx.state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let elems = val.as_slice_elements();
@@ -230,8 +232,8 @@ fn resolve_fpath_dirs<W: OsWorld, B: BuiltinDispatcher<W>>(
             return elems;
         }
     }
-    if let Some(sym) = ctx.state.interner.lookup(b"FPATH")
-        && let Some(slot) = ctx.state.scopes.get(sym)
+    if let Some(sym) = ctx.state.core.interner.lookup(b"FPATH")
+        && let Some(slot) = ctx.state.core.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let raw = val.to_scalar_bytes(b':');
@@ -245,10 +247,10 @@ fn resolve_fpath_dirs<W: OsWorld, B: BuiltinDispatcher<W>>(
             return elems;
         }
     }
-    if ctx.state.fpath.is_empty() {
+    if ctx.state.core.fpath.is_empty() {
         ctx.state.init_default_fpath();
     }
-    ctx.state.fpath.clone()
+    ctx.state.core.fpath.clone()
 }
 
 fn read_autoload_file<W: OsWorld>(

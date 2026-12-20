@@ -22,15 +22,18 @@ impl<W: OsWorld> ShellSession<W> {
     /// interactive non-ZLE (`+Z` or non-TTY `-is`) prompt rendering, history recording,
     /// top-level error recovery (`${...?...}`), and `PRINT_EXIT_VALUE`.
     pub fn run_stdin(&mut self) -> ExitStatus {
-        let pushed_toplevel = self.state.eval_context.is_empty();
+        let pushed_toplevel = self.state.core.eval_context.is_empty();
         if pushed_toplevel {
-            self.state.eval_context.push(SmallBytes::from("toplevel"));
+            self.state
+                .core
+                .eval_context
+                .push(SmallBytes::from("toplevel"));
         }
-        if self.state.interactive {
+        if self.state.core.interactive {
             crate::interactive::install_interactive_signals(&self.state, &mut self.world);
             let is_tty = self.world.isatty(Fd::STDIN);
             let _ = crate::interactive::capture_shell_pgid(&mut self.world, is_tty);
-            if self.state.options.dialect == osh_core::DialectId::Bash {
+            if self.state.core.options.dialect == osh_core::DialectId::Bash {
                 osh_builtins::modules::load_bash_histfile_on_startup(
                     &mut self.state,
                     &mut self.world,
@@ -38,21 +41,23 @@ impl<W: OsWorld> ShellSession<W> {
             }
         }
         let status = self.run_stdin_loop();
-        if self.state.interactive {
+        if self.state.core.interactive {
             if !self.should_exit() {
                 let _ =
                     osh_vm::check_interactive_exit_jobs(&mut self.state, &mut self.world, false);
             }
-            if self.state.options.dialect == osh_core::DialectId::Bash {
+            if self.state.core.options.dialect == osh_core::DialectId::Bash {
                 osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
             } else {
-                self.host
-                    .hist_tracker
-                    .on_exit(&mut self.state, &mut self.world);
+                self.state.session.histfile.on_exit(
+                    &self.state.core,
+                    &mut self.state.session.history,
+                    &mut self.world,
+                );
             }
         }
         if pushed_toplevel {
-            self.state.eval_context.pop();
+            self.state.core.eval_context.pop();
         }
         status
     }
@@ -64,20 +69,20 @@ impl<W: OsWorld> ShellSession<W> {
         let mut operate_next_id: Option<u64> = None;
 
         loop {
-            if self.state.interactive
+            if self.state.core.interactive
                 && pending.is_empty()
                 && self.world.isatty(Fd::STDIN)
                 && self.state.get_zsh_option("zle") == Some(true)
             {
                 return self.run_interactive_zle();
             }
-            if self.state.interactive {
+            if self.state.core.interactive {
                 osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
                 self.write_stdin_prompt(pending.is_empty());
             }
 
-            let echo_bash_stdin = self.state.options.dialect == osh_core::DialectId::Bash
-                && self.state.interactive
+            let echo_bash_stdin = self.state.core.options.dialect == osh_core::DialectId::Bash
+                && self.state.core.interactive
                 && !self.world.isatty(Fd::STDIN);
             line.clear();
             let read_res = if echo_bash_stdin {
@@ -105,7 +110,7 @@ impl<W: OsWorld> ShellSession<W> {
                         write_stderr_all(&mut self.world, &line);
                     }
                 }
-                Err(err) if self.state.interactive && err.is_io_error() => {
+                Err(err) if self.state.core.interactive && err.is_io_error() => {
                     if !pending.is_empty() {
                         let _ = self.exec_stdin_unit(&pending);
                     }
@@ -114,13 +119,13 @@ impl<W: OsWorld> ShellSession<W> {
                 Err(err) => {
                     let msg = format!("{}: stdin read error: {err}\n", self.prog_basename());
                     write_stderr_all(&mut self.world, msg.as_bytes());
-                    self.state.last_status = ExitStatus::FAILURE;
+                    self.state.core.last_status = ExitStatus::FAILURE;
                     return ExitStatus::FAILURE;
                 }
             }
 
             if pending.is_empty() {
-                self.state.text_line_base = lines_read;
+                self.state.core.text_line_base = lines_read;
             }
             lines_read += 1;
             if pending.is_empty() && is_blank_line(&line) {
@@ -134,23 +139,23 @@ impl<W: OsWorld> ShellSession<W> {
 
             let cmd_bytes = std::mem::take(&mut pending);
             let status = self.exec_stdin_unit(&cmd_bytes);
-            self.state.jobs.finish_command_turn();
-            if self.state.interactive && self.state.options.get(osh_core::OptId::Notify) {
+            self.state.session.jobs.finish_command_turn();
+            if self.state.core.interactive && self.state.core.options.get(osh_core::OptId::Notify) {
                 osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             }
 
-            if self.should_exit() || (self.host.stdin_rejected && !self.state.interactive) {
+            if self.should_exit() || (self.host.stdin_rejected && !self.state.core.interactive) {
                 break;
             }
-            if !self.state.interactive
+            if !self.state.core.interactive
                 && status != ExitStatus::SUCCESS
-                && self.state.options.get(osh_core::OptId::ErrExit)
+                && self.state.core.options.get(osh_core::OptId::ErrExit)
             {
                 // `errexit` is handled inside the VM; stop only on explicit exit.
             }
         }
 
-        self.state.last_status
+        self.state.core.last_status
     }
 
     fn write_stdin_prompt(&mut self, primary: bool) {
@@ -177,9 +182,10 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn exec_stdin_unit(&mut self, source: &[u8]) -> ExitStatus {
-        let is_bash = self.state.options.dialect == osh_core::DialectId::Bash;
+        let is_bash = self.state.core.options.dialect == osh_core::DialectId::Bash;
         let (effective_src, did_expand, print_only) = if is_bash {
-            if self.state.interactive && self.state.get_bash_option("histexpand") == Some(true) {
+            if self.state.core.interactive && self.state.get_bash_option("histexpand") == Some(true)
+            {
                 let cwd = self.world.getcwd().map_or_else(
                     |_| std::path::PathBuf::from("/"),
                     |c| {
@@ -190,7 +196,7 @@ impl<W: OsWorld> ShellSession<W> {
                 let posix = self.state.get_bash_option("posix") == Some(true);
                 match osh_zle::history_expand::expand_bash_history_line_with_opts_mut(
                     source,
-                    &mut self.state.history,
+                    &mut self.state.session.history,
                     &cwd,
                     hc,
                     posix,
@@ -203,24 +209,26 @@ impl<W: OsWorld> ShellSession<W> {
                     Err(err) => {
                         let line = format!("{}: {}\n", self.prog_basename(), err.message);
                         write_stderr_all(&mut self.world, line.as_bytes());
-                        self.state.last_status = ExitStatus::FAILURE;
+                        self.state.core.last_status = ExitStatus::FAILURE;
                         return ExitStatus::FAILURE;
                     }
                 }
             } else {
                 (source.to_vec(), false, false)
             }
-        } else if self.state.interactive && self.state.get_zsh_option("banghist") != Some(false) {
+        } else if self.state.core.interactive
+            && self.state.get_zsh_option("banghist") != Some(false)
+        {
             let cwd = self.world.getcwd().map_or_else(
                 |_| std::path::PathBuf::from("/"),
                 |c| std::path::PathBuf::from(String::from_utf8_lossy(c.as_bytes()).into_owned()),
             );
-            match osh_zle::expand_history_line_mut(source, &mut self.state.history, &cwd) {
+            match osh_zle::expand_history_line_mut(source, &mut self.state.session.history, &cwd) {
                 Ok(outcome) => (outcome.line.as_bytes().to_vec(), outcome.expanded, false),
                 Err(err) => {
                     let line = format!("{}: {}\n", self.prog_basename(), err.message);
                     write_stderr_all(&mut self.world, line.as_bytes());
-                    self.state.last_status = ExitStatus::FAILURE;
+                    self.state.core.last_status = ExitStatus::FAILURE;
                     return ExitStatus::FAILURE;
                 }
             }
@@ -239,7 +247,7 @@ impl<W: OsWorld> ShellSession<W> {
                 let ts = self.world.realtime_now().0;
                 osh_builtins::modules::record_bash_history_entry(trimmed, ts, &mut self.state);
             }
-            self.state.last_status = ExitStatus::SUCCESS;
+            self.state.core.last_status = ExitStatus::SUCCESS;
             return ExitStatus::SUCCESS;
         }
         let res = self.host.eval_incremental_with_origin(
@@ -253,7 +261,7 @@ impl<W: OsWorld> ShellSession<W> {
             ParseOrigin::Stdin,
         );
         let status = self.handle_eval_result(res);
-        if self.state.interactive {
+        if self.state.core.interactive {
             let trimmed = trim_trailing_eol(&effective_src);
             if is_bash {
                 if self.state.get_bash_option("history") == Some(true) {
@@ -265,7 +273,10 @@ impl<W: OsWorld> ShellSession<W> {
                     && trimmed.starts_with(b" ");
                 if !trimmed.is_empty() && !ignore_space {
                     let ts = self.world.realtime_now().0;
-                    self.state.history.push(ts, SmallBytes::from_slice(trimmed));
+                    self.state
+                        .session
+                        .history
+                        .push(ts, SmallBytes::from_slice(trimmed));
                 }
             }
         }
@@ -288,7 +299,7 @@ pub(crate) fn confirm_rm_star_if_needed<W: OsWorld>(
     world: &mut W,
     unit: &HirUnit,
 ) -> bool {
-    if !state.interactive || state.get_zsh_option("rmstarsilent") == Some(true) {
+    if !state.core.interactive || state.get_zsh_option("rmstarsilent") == Some(true) {
         return true;
     }
     confirm_stmt_rm_star(state, world, unit, unit.root)
@@ -379,7 +390,7 @@ fn confirm_simple_rm_star<W: OsWorld>(
         } else {
             format!("all {count}")
         };
-        let prog = arg0_basename(state.arg0.as_bytes());
+        let prog = arg0_basename(state.core.arg0.as_bytes());
         let prompt = format!(
             "{prog}: sure you want to delete {count_desc} files in {} [yn]? \x07",
             String::from_utf8_lossy(&dir_bytes)
@@ -414,8 +425,8 @@ fn read_yes_confirmation<W: OsWorld>(world: &mut W) -> bool {
 }
 
 fn current_dir_bytes<W: OsWorld>(state: &ShellState, world: &W) -> Vec<u8> {
-    if let Some(sym) = state.interner.lookup(b"PWD")
-        && let Some(slot) = state.scopes.get(sym)
+    if let Some(sym) = state.core.interner.lookup(b"PWD")
+        && let Some(slot) = state.core.scopes.get(sym)
         && let Some(val) = slot.value.as_ref()
     {
         let b = val.to_scalar_bytes(b' ');
@@ -452,19 +463,24 @@ fn read_bash_nontty_readline<W: OsWorld>(
     operate_next_id: &mut Option<u64>,
 ) -> Result<usize, osh_sys::SysError> {
     let mut buf = Vec::new();
-    let mut cur_idx = state.history.entries().len();
+    let mut cur_idx = state.session.history.entries().len();
     let mut cur_id: Option<u64> = None;
     if let Some(next_id) = operate_next_id.take()
-        && let Some(pos) = state.history.entries().iter().position(|e| e.id == next_id)
+        && let Some(pos) = state
+            .session
+            .history
+            .entries()
+            .iter()
+            .position(|e| e.id == next_id)
     {
-        let entry = &state.history.entries()[pos];
+        let entry = &state.session.history.entries()[pos];
         buf.extend_from_slice(entry.command.as_bytes());
         cur_idx = pos;
         cur_id = Some(entry.id);
     }
     let mut in_search = false;
     let mut search_query: Vec<u8> = Vec::new();
-    let mut search_limit = state.history.entries().len();
+    let mut search_limit = state.session.history.entries().len();
     let mut saw_any = false;
     let mut byte = [0u8; 1];
 
@@ -480,7 +496,7 @@ fn read_bash_nontty_readline<W: OsWorld>(
             }
             Ok(_) => {
                 saw_any = true;
-                let entries = state.history.entries();
+                let entries = state.session.history.entries();
                 match byte[0] {
                     b'\n' | b'\r' => {
                         out.extend_from_slice(&buf);
@@ -566,7 +582,7 @@ fn read_bash_nontty_readline<W: OsWorld>(
                 }
             }
             Err(e) if e.is_interrupted() => {
-                if state.interactive && state.options.get(osh_core::OptId::Notify) {
+                if state.core.interactive && state.core.options.get(osh_core::OptId::Notify) {
                     osh_vm::reap_and_notify_bg_jobs(state, world);
                 }
                 continue;
@@ -594,7 +610,7 @@ fn read_stdin_line<W: OsWorld>(
                 }
             }
             Err(e) if e.is_interrupted() => {
-                if state.interactive && state.options.get(osh_core::OptId::Notify) {
+                if state.core.interactive && state.core.options.get(osh_core::OptId::Notify) {
                     osh_vm::reap_and_notify_bg_jobs(state, world);
                 }
                 continue;
@@ -605,8 +621,8 @@ fn read_stdin_line<W: OsWorld>(
 }
 
 fn read_prompt_var(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
-    let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name)?;
+    let slot = state.core.scopes.get(sym)?;
     Some(slot.value.as_ref()?.to_scalar_bytes(b' '))
 }
 
@@ -650,11 +666,11 @@ fn is_stdin_unit_complete(buf: &[u8], state: &ShellState, host: &mut SessionHost
     }
 
     let opts = state.syntax_view();
-    let use_aliases = !state.aliases.is_empty() || !state.disabled_reswords.is_empty();
+    let use_aliases = !state.core.aliases.is_empty() || !state.core.disabled_reswords.is_empty();
     if use_aliases {
-        host.aliases.sync(&state.aliases, &state.interner);
+        host.aliases.sync(&state.core.aliases, &state.core.interner);
         host.aliases
-            .sync_disabled_reswords(&state.disabled_reswords);
+            .sync_disabled_reswords(&state.core.disabled_reswords);
     }
     let view = if use_aliases {
         SyntaxView::new(&opts, &host.aliases)

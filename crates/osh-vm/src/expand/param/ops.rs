@@ -21,7 +21,7 @@ use crate::vm::assign::assign_element;
 
 /// The error for using an unset parameter under `set -u`.
 pub(crate) fn unset_error(state: &ShellState, label: Option<&str>) -> VmError {
-    let (text, is_zsh) = match state.options.nounset_error_kind() {
+    let (text, is_zsh) = match state.core.options.nounset_error_kind() {
         osh_core::NounsetErrorKind::ZshParameterNotSet => ("parameter not set", true),
         osh_core::NounsetErrorKind::UnboundVariable => ("unbound variable", false),
     };
@@ -38,7 +38,7 @@ pub(crate) fn unset_error(state: &ShellState, label: Option<&str>) -> VmError {
 }
 
 pub(super) fn missing_value_error(state: &ShellState, message: String) -> VmError {
-    match state.options.dialect {
+    match state.core.options.dialect {
         DialectId::Zsh => VmError::Runtime(message),
         _ => VmError::Fatal(message),
     }
@@ -65,7 +65,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     word: WordId,
     param: &ParamExpand,
 ) -> Result<ParamVal, VmError> {
-    if place.sym.is_none() && ctx.state.options.dialect != DialectId::Zsh {
+    if place.sym.is_none() && ctx.state.core.options.dialect != DialectId::Zsh {
         let label = match &param.target {
             osh_hir::ParamTarget::Positional(n) => format!("${n}"),
             osh_hir::ParamTarget::Special(sp) => format!(
@@ -96,8 +96,8 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     if param.flags().assign_array {
         let elems = expand_assign_array_elems(ctx, unit, word, param.split_override)?;
         if let Some(sym) = place.sym {
-            let policy = ctx.state.options;
-            ctx.state.scopes.set_var(
+            let policy = ctx.state.core.options;
+            ctx.state.core.scopes.set_var(
                 sym,
                 Value::DenseArray(elems.clone()),
                 AssignScope::Default,
@@ -108,7 +108,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let fallback = crate::expand::bash_ops::expand_bash_word_scalar(ctx, unit, word)?;
     if let Some(sym) = place.sym {
-        let is_bash = ctx.state.options.dialect == DialectId::Bash;
+        let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
         if let Some(sub) = &param.subscript {
             let eff_val = if is_bash {
                 let flags = crate::store_attr::StoreAttr::flags_of(ctx.state, sym);
@@ -121,22 +121,22 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             };
             let is_assoc_wildcard = is_bash
                 && matches!(sub, Subscript::At | Subscript::Star)
-                && ctx.state.scopes.try_get(sym)?.is_some_and(|s| {
+                && ctx.state.core.scopes.try_get(sym)?.is_some_and(|s| {
                     matches!(s.value, Some(Value::AssocArray(_)))
                         || s.flags.contains(osh_state::VarFlags::ASSOC)
                 });
             if is_assoc_wildcard {
                 let key = osh_core::SmallBytes::from("@");
-                let slot = ctx.state.scopes.try_get(sym)?;
+                let slot = ctx.state.core.scopes.try_get(sym)?;
                 let mut map = slot
                     .and_then(|s| s.value.as_ref())
                     .map_or_else(rustc_hash::FxHashMap::default, Value::to_assoc);
                 map.insert(key, eff_val.clone());
-                ctx.state.scopes.set_var(
+                ctx.state.core.scopes.set_var(
                     sym,
                     Value::AssocArray(Arc::new(map)),
                     AssignScope::Default,
-                    &ctx.state.options,
+                    &ctx.state.core.options,
                 )?;
                 return Ok(ParamVal::Scalar(eff_val));
             }
@@ -147,12 +147,12 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(resolve_named(ctx, sym)?.val);
         }
         if is_bash
-            && let Some((nr_fi, _, target, None, nr_flags)) =
-                ctx.state.scopes.lookup_nameref_cell(sym)
-            && ctx.state.scopes.is_empty_nameref_target(target)
+            && let Some((nr_fi, _, None, None, nr_flags)) =
+                ctx.state.core.scopes.lookup_nameref_cell(sym)
         {
             let vname = ctx
                 .state
+                .core
                 .interner
                 .try_resolve(sym)
                 .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -184,7 +184,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(open) = rhs.iter().position(|&b| b == b'[') {
                 let nt = ctx.state.intern(&rhs[..open]);
                 let sub = SmallBytes::from_slice(&rhs[open + 1..rhs.len() - 1]);
-                ctx.state.scopes.update_nameref_cell(
+                ctx.state.core.scopes.update_nameref_cell(
                     nr_fi,
                     sym,
                     Some((nt, Some(sub))),
@@ -193,7 +193,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 );
             } else {
                 let nt = ctx.state.intern(rhs);
-                ctx.state.scopes.update_nameref_cell(
+                ctx.state.core.scopes.update_nameref_cell(
                     nr_fi,
                     sym,
                     Some((nt, None)),
@@ -204,7 +204,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(ParamVal::Scalar(fallback));
         }
         store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
-        if ctx.state.options.dialect != DialectId::Zsh {
+        if ctx.state.core.options.dialect != DialectId::Zsh {
             return Ok(resolve_named(ctx, sym)?.val);
         }
     }
@@ -236,12 +236,16 @@ pub(super) fn combine_arrays<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Ok(())
     };
-    check_set(val, lhs_label, ctx.state.options.nounset())?;
-    let other_val = match ctx.state.interner.lookup(other_name.as_bytes()) {
+    check_set(val, lhs_label, ctx.state.core.options.nounset())?;
+    let other_val = match ctx.state.core.interner.lookup(other_name.as_bytes()) {
         Some(sym) => resolve_named(ctx, sym)?.val,
         None => ParamVal::Unset,
     };
-    check_set(&other_val, Some(&other_label), ctx.state.options.nounset())?;
+    check_set(
+        &other_val,
+        Some(&other_label),
+        ctx.state.core.options.nounset(),
+    )?;
     let other: Vec<SmallBytes> = other_val.into_elements();
     let mut lhs = match val {
         ParamVal::Unset => Vec::new(),
@@ -476,7 +480,7 @@ pub(super) fn as_tested_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ParamVal,
     joined: bool,
 ) -> ParamVal {
-    let is_bash = ctx.state.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
     let len = match &val {
         ParamVal::Array(elems) => elems.len(),
         ParamVal::Assoc(pairs) => pairs.len(),
@@ -507,15 +511,16 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Option<Symbol>,
     val: &ParamVal,
 ) -> Result<bool, VmError> {
-    if !ctx.state.options.nounset() {
+    if !ctx.state.core.options.nounset() {
         return Ok(false);
     }
     let is_unset = matches!(val, ParamVal::Unset);
-    if ctx.state.options.dialect != DialectId::Bash {
+    if ctx.state.core.options.dialect != DialectId::Bash {
         return Ok(is_unset);
     }
     let is_at_nameref = matches!(param.target, osh_hir::ParamTarget::Named(named) if ctx
         .state
+        .core
         .scopes
         .resolve_nameref_subscript(named)
         .ok()
@@ -530,7 +535,7 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (Some(sym), Some(_)) = (sym, &param.subscript) else {
         return Ok(is_unset);
     };
-    let slot = ctx.state.scopes.try_get(sym)?;
+    let slot = ctx.state.core.scopes.try_get(sym)?;
     let value = slot.and_then(|slot| slot.value.as_ref());
     Ok(match value {
         Some(value) => !value.is_array(),

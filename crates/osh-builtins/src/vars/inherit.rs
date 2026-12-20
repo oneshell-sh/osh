@@ -18,7 +18,7 @@ pub(super) fn own_tempenv_binding(
     state: &ShellState,
 ) -> Option<(Option<Value>, VarFlags)> {
     let lf = local_frame_idx(state);
-    for frame in state.scopes.frames[lf + 1..].iter().rev() {
+    for frame in state.core.scopes.frames[lf + 1..].iter().rev() {
         if !matches!(frame.kind, ScopeKind::TempEnv) {
             continue;
         }
@@ -39,7 +39,7 @@ pub(super) fn tempenv_binding_for_local(
         return Some(own);
     }
     let lf = local_frame_idx(state);
-    for frame in state.scopes.frames[..lf].iter().rev() {
+    for frame in state.core.scopes.frames[..lf].iter().rev() {
         if !matches!(frame.kind, ScopeKind::TempEnv) {
             break;
         }
@@ -63,9 +63,9 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
 ) -> Option<ExitStatus> {
     let (tval, tflags) = own_tempenv_binding(sym, state)?;
     let is_global_explicit =
-        opts.global_flag == Some(true) && state.options.dialect == DialectId::Bash;
-    let is_posix_special = (state.options.get(osh_core::OptId::PosixBuiltins)
-        || state.options.get(osh_core::OptId::BashPosix))
+        opts.global_flag == Some(true) && state.core.options.dialect == DialectId::Bash;
+    let is_posix_special = (state.core.options.get(osh_core::OptId::PosixBuiltins)
+        || state.core.options.get(osh_core::OptId::BashPosix))
         && matches!(cmd_name, "export" | "readonly");
     let lf = local_frame_idx(state);
     let target_fi = if is_global_explicit {
@@ -74,18 +74,20 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         (0..=lf)
             .rev()
             .filter(|&i| {
-                !is_posix_special || !matches!(state.scopes.frames[i].kind, ScopeKind::TempEnv)
+                !is_posix_special || !matches!(state.core.scopes.frames[i].kind, ScopeKind::TempEnv)
             })
             .find(|&i| {
-                state.scopes.frames[i].find_slot(sym).is_some_and(|si| {
-                    matches!(state.scopes.frames[i].slots[si], ScopeCell::Slot(_))
-                })
+                state.core.scopes.frames[i]
+                    .find_slot(sym)
+                    .is_some_and(|si| {
+                        matches!(state.core.scopes.frames[i].slots[si], ScopeCell::Slot(_))
+                    })
             })
             .unwrap_or(GLOBAL_FRAME_IDX)
     };
-    let existing_slot = state.scopes.frames[target_fi]
+    let existing_slot = state.core.scopes.frames[target_fi]
         .find_slot(sym)
-        .and_then(|si| match &state.scopes.frames[target_fi].slots[si] {
+        .and_then(|si| match &state.core.scopes.frames[target_fi].slots[si] {
             ScopeCell::Slot(s) => Some(s.clone()),
             _ => None,
         });
@@ -110,7 +112,7 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .union(effective_add)
         .difference(effective_remove);
     if target_fi > GLOBAL_FRAME_IDX
-        && !matches!(state.scopes.frames[target_fi].kind, ScopeKind::TempEnv)
+        && !matches!(state.core.scopes.frames[target_fi].kind, ScopeKind::TempEnv)
     {
         new_flags |= VarFlags::LOCAL;
     }
@@ -118,13 +120,13 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .or(tval)
         .or_else(|| existing_slot.as_ref().and_then(|s| s.value.clone()));
     if let Some(ref mut v) = new_val {
-        super::slot_ops::convert_stored(v, new_flags, state.options.dialect);
+        super::slot_ops::convert_stored(v, new_flags, state.core.options.dialect);
     }
     if is_posix_special {
         for i in (GLOBAL_FRAME_IDX + 1..=lf).rev() {
-            if matches!(state.scopes.frames[i].kind, ScopeKind::TempEnv)
-                && let Some(si) = state.scopes.frames[i].find_slot(sym)
-                && let ScopeCell::Slot(ref mut ts) = state.scopes.frames[i].slots[si]
+            if matches!(state.core.scopes.frames[i].kind, ScopeKind::TempEnv)
+                && let Some(si) = state.core.scopes.frames[i].find_slot(sym)
+                && let ScopeCell::Slot(ref mut ts) = state.core.scopes.frames[i].slots[si]
             {
                 ts.value = new_val.clone();
                 ts.flags |= effective_add;
@@ -136,9 +138,9 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .justify_width
         .unwrap_or_else(|| existing_slot.as_ref().map_or(0, |s| s.justify_width));
     slot.tied_peer = existing_slot.and_then(|s| s.tied_peer);
-    state.scopes.frames[target_fi].put_slot(slot);
-    state.scopes.bump_epoch_pub();
-    state.scopes.mark_export_change(target_fi);
+    state.core.scopes.frames[target_fi].put_slot(slot);
+    state.core.scopes.bump_epoch_pub();
+    state.core.scopes.mark_export_change(target_fi);
     Some(ExitStatus::SUCCESS)
 }
 
@@ -155,7 +157,7 @@ pub(super) fn check_local_outer_readonly<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if let Some(outer) = state.scopes.get(sym)
+    if let Some(outer) = state.core.scopes.get(sym)
         && !outer.flags.contains(VarFlags::LOCAL)
         && outer.flags.contains(VarFlags::READONLY)
     {
@@ -184,7 +186,7 @@ pub(super) fn check_outer_inherit_conflict<W: OsWorld>(
     if !is_inherit_active(opts, state) {
         return Ok((false, false));
     }
-    let Some(outer) = state.scopes.get(sym) else {
+    let Some(outer) = state.core.scopes.get(sym) else {
         return Ok((false, false));
     };
     let outer_is_assoc =
@@ -212,7 +214,7 @@ pub(super) fn inherited_slot_for_local(
     if !is_inherit_active(opts, state) {
         return None;
     }
-    let outer = state.scopes.get(sym)?;
+    let outer = state.core.scopes.get(sym)?;
     let flags = outer.flags.difference(VarFlags::READONLY | VarFlags::LOCAL);
     Some((outer.value.clone(), flags))
 }
@@ -300,7 +302,11 @@ pub(super) fn declare_inherited_local<W: OsWorld>(
     } else {
         converted_val
     };
-    if let Err(err) = state.scopes.declare_local(sym, final_val, effective_add) {
+    if let Err(err) = state
+        .core
+        .scopes
+        .declare_local(sym, final_val, effective_add)
+    {
         report_var_state_err(state, world, cmd_name, &err);
         return Ok(Some(ExitStatus::FAILURE));
     }
@@ -312,6 +318,7 @@ pub(super) fn declare_inherited_local<W: OsWorld>(
         let _ = update_slot_flags(state, sym, fmt_add, clear, opts.justify_width, true);
     }
     if let Some(slot) = state
+        .core
         .scopes
         .frames
         .get(local_frame_idx(state))

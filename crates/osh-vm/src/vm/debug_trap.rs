@@ -73,14 +73,15 @@ fn run_bash_debug_trap<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<DebugTrapOutcome, VmError> {
-    if state.trap_run.is_running(TrapTrigger::Debug) {
+    if state.core.trap_run.is_running(TrapTrigger::Debug) {
         return Ok(DebugTrapOutcome::Continue);
     }
-    let Some(TrapAction::Run { source, dialect }) = state.traps.get(TrapTrigger::Debug).cloned()
+    let Some(TrapAction::Run { source, dialect }) =
+        state.core.traps.get(TrapTrigger::Debug).cloned()
     else {
         return Ok(DebugTrapOutcome::Continue);
     };
-    let before = state.last_status;
+    let before = state.core.last_status;
     let status = match run_trap_text(state, world, host, TrapTrigger::Debug, dialect, &source) {
         Ok(status) => status,
         Err(VmError::Exit(status)) => {
@@ -89,14 +90,14 @@ fn run_bash_debug_trap<W: OsWorld>(
         Err(VmError::Control(flow)) => return Ok(DebugTrapOutcome::Flow(flow)),
         Err(err) => return Err(err),
     };
-    state.last_status = before;
+    state.core.last_status = before;
     if status.is_success() || state.get_bash_shopt("extdebug") != Some(true) {
         return Ok(DebugTrapOutcome::Continue);
     }
-    if status == ExitStatus(2) && !state.call_trace.is_empty() {
+    if status == ExitStatus(2) && !state.core.call_trace.is_empty() {
         return Ok(DebugTrapOutcome::Flow(ControlFlow::Return(status)));
     }
-    state.last_status = ExitStatus::SUCCESS;
+    state.core.last_status = ExitStatus::SUCCESS;
     Ok(DebugTrapOutcome::Skip)
 }
 
@@ -115,12 +116,12 @@ pub(super) fn announce_children<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt: StmtId,
     is_async: bool,
 ) -> Result<(), VmError> {
-    if ctx.state.options.dialect == DialectId::Zsh || !tracks_commands(ctx.state) {
+    if ctx.state.core.options.dialect == DialectId::Zsh || !tracks_commands(ctx.state) {
         return Ok(());
     }
     let stages = match unit.stmt(stmt) {
         Some((Stmt::Pipeline { stages, .. }, _)) if stages.len() > 1 => {
-            let stays = !is_async && ctx.state.options.lastpipe();
+            let stays = !is_async && ctx.state.core.options.lastpipe();
             &stages[..stages.len() - usize::from(stays)]
         }
         _ if is_async => &[stmt],
@@ -128,7 +129,7 @@ pub(super) fn announce_children<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     for &stage in stages.iter().filter(|&&stage| is_simple(unit, stage)) {
         let part = CommandPart::Whole(stage);
-        ctx.state.trap_run.set_command(unit, part);
+        ctx.state.core.trap_run.set_command(unit, part);
         if let DebugTrapOutcome::Flow(flow) = run_bash_debug_trap(ctx.state, ctx.world, ctx.host)? {
             return Err(VmError::Control(flow));
         }
@@ -138,12 +139,12 @@ pub(super) fn announce_children<W: OsWorld, B: BuiltinDispatcher<W>>(
 
 /// Says in a child process that [`announce_children`] has taken care of its command.
 pub(super) fn enter_child(state: &mut ShellState, unit: &HirUnit, stmt: StmtId) {
-    state.trap_run.is_announced =
-        state.traps.get(TrapTrigger::Debug).is_some() && is_simple(unit, stmt);
+    state.core.trap_run.is_announced =
+        state.core.traps.get(TrapTrigger::Debug).is_some() && is_simple(unit, stmt);
 }
 
 fn tracks_commands(state: &ShellState) -> bool {
-    state.trap_run.names_command || !state.traps.is_empty()
+    state.core.trap_run.names_command || !state.core.traps.is_empty()
 }
 
 impl ShellVm {
@@ -160,8 +161,8 @@ impl ShellVm {
         world: &mut W,
         host: &mut dyn EvalHost<W>,
     ) -> Result<bool, VmError> {
-        let outcome = if state.options.dialect == DialectId::Zsh {
-            if !state.options.get(OptId::DebugBeforeCmd) || !has_debug_trap(state) {
+        let outcome = if state.core.options.dialect == DialectId::Zsh {
+            if !state.core.options.get(OptId::DebugBeforeCmd) || !has_debug_trap(state) {
                 return Ok(false);
             }
             let Some(hook) = chunk.debug_before_at(pc as u32) else {
@@ -203,18 +204,18 @@ impl ShellVm {
         host: &mut dyn EvalHost<W>,
     ) -> Result<DebugTrapOutcome, VmError> {
         let frame = frames.last_mut().expect("active frame");
-        if pc == 0 && frame.is_function && state.traps.get(TrapTrigger::Debug).is_some() {
-            let function = state.call_trace.last().and_then(|call| call.callee);
-            let first_line = state.current_lineno;
-            if let Some(entry) = function.and_then(|name| state.functions.get(name)) {
+        if pc == 0 && frame.is_function && state.core.traps.get(TrapTrigger::Debug).is_some() {
+            let function = state.core.call_trace.last().and_then(|call| call.callee);
+            let first_line = state.core.current_lineno;
+            if let Some(entry) = function.and_then(|name| state.core.functions.get(name)) {
                 let body_line = chunk
                     .unit
                     .stmt(entry.root)
                     .and_then(|(_, span)| self.file_line_at_offset_cached(&chunk.unit, span.start));
-                state.current_lineno = body_line.unwrap_or(entry.source_line);
+                state.core.current_lineno = body_line.unwrap_or(entry.source_line);
             }
             let outcome = run_bash_debug_trap(state, world, host)?;
-            state.current_lineno = first_line;
+            state.core.current_lineno = first_line;
             match outcome {
                 DebugTrapOutcome::Continue => {}
                 DebugTrapOutcome::Skip => {
@@ -227,8 +228,8 @@ impl ShellVm {
         let Some(part) = command_at(frame, chunk, pc) else {
             return Ok(DebugTrapOutcome::Continue);
         };
-        state.trap_run.set_command(&chunk.unit, part);
-        if std::mem::take(&mut state.trap_run.is_announced) {
+        state.core.trap_run.set_command(&chunk.unit, part);
+        if std::mem::take(&mut state.core.trap_run.is_announced) {
             return Ok(DebugTrapOutcome::Continue);
         }
         let outcome = run_bash_debug_trap(state, world, host)?;
@@ -248,9 +249,9 @@ impl ShellVm {
         world: &mut W,
         host: &mut dyn EvalHost<W>,
     ) -> Result<(), VmError> {
-        if state.options.dialect != DialectId::Zsh
+        if state.core.options.dialect != DialectId::Zsh
             || !has_debug_trap(state)
-            || state.options.get(OptId::DebugBeforeCmd)
+            || state.core.options.get(OptId::DebugBeforeCmd)
         {
             return Ok(());
         }
@@ -289,12 +290,13 @@ enum DebugTrapOutcome {
 /// Fast O(1) check for whether a `DEBUG` trap (`trap '...' DEBUG` or `TRAPDEBUG`) is active.
 #[inline]
 pub(crate) fn has_debug_trap(state: &ShellState) -> bool {
-    (!state.traps.is_empty() && state.traps.get(TrapTrigger::Debug).is_some())
-        || (!state.active_trap_fns.is_empty()
+    (!state.core.traps.is_empty() && state.core.traps.get(TrapTrigger::Debug).is_some())
+        || (!state.core.active_trap_fns.is_empty()
             && state
+                .core
                 .interner
                 .lookup(b"TRAPDEBUG")
-                .is_some_and(|sym| state.active_trap_fns.contains(&sym)))
+                .is_some_and(|sym| state.core.active_trap_fns.contains(&sym)))
 }
 
 /// Runs the active Zsh `DEBUG` trap for `stmt_id` at `lineno`, setting `ZSH_DEBUG_CMD` and
@@ -308,36 +310,36 @@ fn run_zsh_debug_trap<W: OsWorld>(
     lineno: u32,
     before_cmd: bool,
 ) -> Result<DebugTrapOutcome, VmError> {
-    let saved_trap_cmd = state.traps.remove(TrapTrigger::Debug);
-    let trap_fn_sym = state
-        .interner
-        .lookup(b"TRAPDEBUG")
-        .filter(|sym| state.active_trap_fns.contains(sym) && state.functions.contains(*sym));
+    let saved_trap_cmd = state.core.traps.remove(TrapTrigger::Debug);
+    let trap_fn_sym = state.core.interner.lookup(b"TRAPDEBUG").filter(|sym| {
+        state.core.active_trap_fns.contains(sym) && state.core.functions.contains(*sym)
+    });
     if saved_trap_cmd.is_none() && trap_fn_sym.is_none() {
         return Ok(DebugTrapOutcome::Continue);
     }
     if let Some(sym) = trap_fn_sym {
-        state.active_trap_fns.retain(|&s| s != sym);
+        state.core.active_trap_fns.retain(|&s| s != sym);
     }
 
-    let saved_status = state.last_status;
-    let saved_lineno = state.current_lineno;
-    let prev_errexit = state.options.get(OptId::ErrExit);
-    let prev_noerr = state.noerrexit;
-    let prev_noerrret = state.noerrreturn;
-    state.current_lineno = lineno;
-    state.noerrexit += 1;
-    state.noerrreturn += 1;
+    let saved_status = state.core.last_status;
+    let saved_lineno = state.core.current_lineno;
+    let prev_errexit = state.core.options.get(OptId::ErrExit);
+    let prev_noerr = state.core.noerrexit;
+    let prev_noerrret = state.core.noerrreturn;
+    state.core.current_lineno = lineno;
+    state.core.noerrexit += 1;
+    state.core.noerrreturn += 1;
 
     // Set `ZSH_DEBUG_CMD` for the duration of the DEBUG trap.
     let debug_cmd_sym = state.intern_str("ZSH_DEBUG_CMD");
     let prev_debug_cmd = state
+        .core
         .scopes
         .get(debug_cmd_sym)
         .and_then(|slot| slot.value.clone());
-    let cmd_text = format_zsh_stmt(unit, stmt_id, &state.interner);
-    let policy_snap = state.options;
-    let _ = state.scopes.set_var(
+    let cmd_text = format_zsh_stmt(unit, stmt_id, &state.core.interner);
+    let policy_snap = state.core.options;
+    let _ = state.core.scopes.set_var(
         debug_cmd_sym,
         Value::Scalar(SmallBytes::from(cmd_text)),
         AssignScope::Default,
@@ -355,8 +357,8 @@ fn run_zsh_debug_trap<W: OsWorld>(
         } else {
             match run_trap_text(state, world, host, TrapTrigger::Debug, dialect, source) {
                 Ok(_) => {
-                    if before_cmd && !prev_errexit && state.options.get(OptId::ErrExit) {
-                        state.options.set(osh_core::OptId::ErrExit, false);
+                    if before_cmd && !prev_errexit && state.core.options.get(OptId::ErrExit) {
+                        state.core.options.set(osh_core::OptId::ErrExit, false);
                         skip_cmd = true;
                     }
                     Ok(None)
@@ -396,50 +398,51 @@ fn run_zsh_debug_trap<W: OsWorld>(
     // Restore `ZSH_DEBUG_CMD`, `noerrexit`, `LINENO`, and re-arm the DEBUG trap if unchanged.
     match prev_debug_cmd {
         Some(val) => {
-            let pol = state.options;
+            let pol = state.core.options;
             let _ = state
+                .core
                 .scopes
                 .set_var(debug_cmd_sym, val, AssignScope::Default, &pol);
         }
         None => {
-            let _ = state.scopes.unset_var(debug_cmd_sym);
+            let _ = state.core.scopes.unset_var(debug_cmd_sym);
         }
     }
-    state.noerrexit = prev_noerr;
-    state.noerrreturn = prev_noerrret;
-    state.current_lineno = saved_lineno;
+    state.core.noerrexit = prev_noerr;
+    state.core.noerrreturn = prev_noerrret;
+    state.core.current_lineno = saved_lineno;
     if let Some(cmd) = saved_trap_cmd
-        && state.traps.get(TrapTrigger::Debug).is_none()
+        && state.core.traps.get(TrapTrigger::Debug).is_none()
     {
-        state.traps.set(TrapTrigger::Debug, cmd);
+        state.core.traps.set(TrapTrigger::Debug, cmd);
     }
     if let Some(sym) = trap_fn_sym
-        && state.functions.contains(sym)
-        && !state.active_trap_fns.contains(&sym)
+        && state.core.functions.contains(sym)
+        && !state.core.active_trap_fns.contains(&sym)
     {
-        state.active_trap_fns.push(sym);
+        state.core.active_trap_fns.push(sym);
     }
 
     match eval_res {
         Ok(Some(flow @ (ControlFlow::Return(st) | ControlFlow::Exit(st)))) => {
-            state.last_status = st;
+            state.core.last_status = st;
             Ok(DebugTrapOutcome::Flow(flow))
         }
         Ok(Some(flow)) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Ok(DebugTrapOutcome::Flow(flow))
         }
         Ok(None) => {
             if skip_cmd {
-                state.last_status = ExitStatus::FAILURE;
+                state.core.last_status = ExitStatus::FAILURE;
                 Ok(DebugTrapOutcome::Skip)
             } else {
-                state.last_status = saved_status;
+                state.core.last_status = saved_status;
                 Ok(DebugTrapOutcome::Continue)
             }
         }
         Err(e) => {
-            state.last_status = saved_status;
+            state.core.last_status = saved_status;
             Err(e)
         }
     }

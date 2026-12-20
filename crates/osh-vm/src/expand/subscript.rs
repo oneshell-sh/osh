@@ -166,8 +166,11 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !matches!(val, ParamVal::Assoc(_))
         && let Some((lhs_parts, rhs_parts)) = range::split_parts_at_top_level_comma(&word.parts)
     {
-        let opts = PatternOpts::of(&ctx.state.syntax_view(), ctx.state.options.glob_nocase());
-        let base = ctx.state.options.array_base();
+        let opts = PatternOpts::of(
+            &ctx.state.syntax_view(),
+            ctx.state.core.options.glob_nocase(),
+        );
+        let base = ctx.state.core.options.array_base();
         if let Some(sliced) = range::try_apply_pattern_range_parts(
             ctx, unit, val, &lhs_parts, &rhs_parts, opts, base,
         )? {
@@ -216,7 +219,11 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
 
     let indexing = &active_str_indexing(ctx);
-    let ksh_zero = ctx.state.options.get(osh_core::OptId::KshZeroSubscript);
+    let ksh_zero = ctx
+        .state
+        .core
+        .options
+        .get(osh_core::OptId::KshZeroSubscript);
     let count = match &flags.count_expr {
         Some(expr) => {
             let n = coerce_scalar_to_arith(ctx, expr.as_bytes(), 0)?.to_int();
@@ -230,9 +237,12 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let ParamVal::Scalar(s) = val
     {
         let words = scalar::split_scalar_sub_words(ctx, s.as_bytes(), &flags);
-        let base = ctx.state.options.array_base();
+        let base = ctx.state.core.options.array_base();
         if let Some(mode) = flags.mode {
-            let opts = PatternOpts::of(&ctx.state.syntax_view(), ctx.state.options.glob_nocase());
+            let opts = PatternOpts::of(
+                &ctx.state.syntax_view(),
+                ctx.state.core.options.glob_nocase(),
+            );
             let begin = match &flags.begin_expr {
                 Some(expr) => Some(coerce_scalar_to_arith(ctx, expr.as_bytes(), 0)?.to_int()),
                 None => None,
@@ -283,8 +293,11 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     };
 
-    let opts = PatternOpts::of(&ctx.state.syntax_view(), ctx.state.options.glob_nocase());
-    let base = ctx.state.options.array_base();
+    let opts = PatternOpts::of(
+        &ctx.state.syntax_view(),
+        ctx.state.core.options.glob_nocase(),
+    );
+    let base = ctx.state.core.options.array_base();
 
     let begin = match &flags.begin_expr {
         Some(expr) => Some(coerce_scalar_to_arith(ctx, expr.as_bytes(), 0)?.to_int()),

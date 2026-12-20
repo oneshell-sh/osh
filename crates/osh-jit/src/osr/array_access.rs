@@ -89,7 +89,7 @@ impl Analyzer<'_> {
             let is_name = text.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
                 && !text.first()?.is_ascii_digit();
             if is_name {
-                let sym = self.state.interner.lookup(text)?;
+                let sym = self.state.core.interner.lookup(text)?;
                 return self.use_int_var(sym, true, false, false).map(IntExpr::Var);
             }
         } else {
@@ -118,7 +118,7 @@ impl Analyzer<'_> {
         let ParamTarget::Named(var) = p.target else {
             return None;
         };
-        let allow_bare = self.state.options.array_base() == ArrayBase::OneBased;
+        let allow_bare = self.state.core.options.array_base() == ArrayBase::OneBased;
         if !has_no_param_mods_in(p, allow_bare) {
             return None;
         }

@@ -19,7 +19,7 @@ pub(crate) fn builtin_compset<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let active = state.completion.session.active;
+    let active = state.completion_ref().is_some_and(|c| c.session.active);
     if !active {
         return Ok(ExitStatus::FAILURE);
     }
@@ -312,8 +312,8 @@ fn compset_unquote(state: &mut ShellState) -> bool {
         }
     }
     let sym_p = state.intern(b"PREFIX");
-    let policy = state.options;
-    let _ = state.scopes.set_var(
+    let policy = state.core.options;
+    let _ = state.core.scopes.set_var(
         sym_p,
         Value::Scalar(SmallBytes::from(new_pre)),
         AssignScope::Default,

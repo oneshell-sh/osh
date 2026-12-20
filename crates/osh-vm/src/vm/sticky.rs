@@ -9,36 +9,44 @@ use rustc_hash::FxHashSet;
 pub(crate) fn push_call_site(state: &mut ShellState, callee: Option<Symbol>) {
     let site = CallSite {
         caller: current_caller_label(state),
-        line: state.current_lineno,
+        line: state.core.current_lineno,
         callee,
-        file: state.current_source_file.clone(),
+        file: state.core.current_source_file.clone(),
     };
-    state.call_trace.push(site);
+    state.core.call_trace.push(site);
 }
 
 fn current_caller_label(state: &ShellState) -> SmallBytes {
-    if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {
-        if last_ctx == b"eval" && state.options.get(OptId::EvalLineno) {
+    if let Some(last_ctx) = state.core.eval_context.last().map(SmallBytes::as_bytes) {
+        if last_ctx == b"eval" && state.core.options.get(OptId::EvalLineno) {
             return SmallBytes::from("(eval)");
         }
         if last_ctx == b"file"
-            && let Some(ref sf) = state.current_source_file
+            && let Some(ref sf) = state.core.current_source_file
         {
             return sf.clone();
         }
     }
-    if let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-        ScopeKind::Function { name, .. } => {
-            ((name.0 as usize) < state.interner.len()).then_some(name)
-        }
-        _ => None,
-    }) {
-        return state.interner.resolve_small(fn_sym).clone();
+    if let Some(fn_sym) = state
+        .core
+        .scopes
+        .frames
+        .iter()
+        .rev()
+        .find_map(|f| match f.kind {
+            ScopeKind::Function { name, .. } => {
+                ((name.0 as usize) < state.core.interner.len()).then_some(name)
+            }
+            _ => None,
+        })
+    {
+        return state.core.interner.resolve_small(fn_sym).clone();
     }
     state
+        .core
         .current_source_file
         .clone()
-        .or_else(|| (!state.arg0.is_empty()).then(|| state.arg0.clone()))
+        .or_else(|| (!state.core.arg0.is_empty()).then(|| state.core.arg0.clone()))
         .unwrap_or_else(|| SmallBytes::from("osh"))
 }
 
@@ -56,7 +64,7 @@ pub(crate) fn enter_sticky_emulation(
     state: &mut ShellState,
     callee_sticky: Option<&StickyEmulation>,
 ) -> Option<Box<SavedStickyState>> {
-    match (state.active_sticky.as_deref(), callee_sticky) {
+    match (state.core.active_sticky.as_deref(), callee_sticky) {
         (None, None) => None,
         (Some(cur), Some(target)) if cur == target => {
             // Identical sticky emulation: do not reset or save options; changes propagate (`B07 #8, #13`).
@@ -64,11 +72,14 @@ pub(crate) fn enter_sticky_emulation(
         }
         (_, Some(target)) => {
             let saved = Box::new(SavedStickyState {
-                options: Some((state.save_options(), state.disabled_patterns.clone_inner())),
-                prev_sticky: state.active_sticky.take(),
+                options: Some((
+                    state.save_options(),
+                    state.core.disabled_patterns.clone_inner(),
+                )),
+                prev_sticky: state.core.active_sticky.take(),
             });
             state.enter_sticky_emulation(target);
-            state.active_sticky = Some(Box::new(target.clone()));
+            state.core.active_sticky = Some(Box::new(target.clone()));
             Some(saved)
         }
         (Some(_), None) => {
@@ -76,7 +87,7 @@ pub(crate) fn enter_sticky_emulation(
             // clear `active_sticky` during call, and restore `active_sticky` on return.
             let saved = Box::new(SavedStickyState {
                 options: None,
-                prev_sticky: state.active_sticky.take(),
+                prev_sticky: state.core.active_sticky.take(),
             });
             Some(saved)
         }
@@ -90,12 +101,12 @@ pub(crate) fn apply_func_emulation(
     func_dialect: DialectId,
     callee_sticky: Option<&StickyEmulation>,
 ) -> Option<Box<SavedStickyState>> {
-    if callee_sticky.is_some() || state.active_sticky.is_some() {
+    if callee_sticky.is_some() || state.core.active_sticky.is_some() {
         return enter_sticky_emulation(state, callee_sticky);
     }
-    if func_dialect != state.options.dialect {
-        state.options = ShellOptions::for_dialect(func_dialect, state.interactive);
-        state.options.set(osh_core::OptId::LocalOptions, true);
+    if func_dialect != state.core.options.dialect {
+        state.core.options = ShellOptions::for_dialect(func_dialect, state.core.interactive);
+        state.core.options.set(osh_core::OptId::LocalOptions, true);
         if func_dialect == DialectId::Posix {
             let _ = state.set_zsh_option("posixtraps", true);
             let _ = state.set_zsh_option("posixbuiltins", true);
@@ -109,7 +120,10 @@ pub(crate) fn apply_func_emulation(
 pub(crate) fn leave_sticky_emulation(state: &mut ShellState, saved: SavedStickyState) {
     if let Some((options, disabled_patterns)) = saved.options {
         state.restore_options(options);
-        state.disabled_patterns.replace_from(&disabled_patterns);
+        state
+            .core
+            .disabled_patterns
+            .replace_from(&disabled_patterns);
     }
-    state.active_sticky = saved.prev_sticky;
+    state.core.active_sticky = saved.prev_sticky;
 }

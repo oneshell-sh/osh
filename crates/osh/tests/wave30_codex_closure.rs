@@ -280,11 +280,11 @@ fn w31_deterministic_proc_sub_binding_ownership() {
 
     // 1) Outer temp frame parks ActiveProcSub; inner permanent exec replaces FD 10 without
     //    clobbering outer frame's parked binding; outer restore brings ActiveProcSub back.
-    let id1 = state.private_fds.register_proc_sub(fd10);
+    let id1 = state.core.private_fds.register_proc_sub(fd10);
     let mut outer = SavedFdFrame::new();
     outer.save_fd(&mut state, &mut w, fd10).expect("outer save");
     assert!(
-        state.private_fds.take_proc_sub(id1).is_none(),
+        state.core.private_fds.take_proc_sub(id1).is_none(),
         "active proc_sub must be parked inside outer SavedFdFrame"
     );
 
@@ -308,7 +308,7 @@ fn w31_deterministic_proc_sub_binding_ownership() {
         w.is_fd_cloexec(fd10).is_none(),
         "helper fork must close restored ActiveProcSub without relying on fstat"
     );
-    assert!(state.private_fds.take_proc_sub(id1).is_none());
+    assert!(state.core.private_fds.take_proc_sub(id1).is_none());
 
     // 2) Unguarded permanent replacement drops ActiveProcSub ownership cleanly while keeping
     //    the replacement user FD open.
@@ -317,12 +317,12 @@ fn w31_deterministic_proc_sub_binding_ownership() {
         .expect("open user file 2");
     w.dup2(ufd2, fd10).expect("install fd10");
     w.close_fd(ufd2).unwrap();
-    let id2 = state.private_fds.register_proc_sub(fd10);
+    let id2 = state.core.private_fds.register_proc_sub(fd10);
     let mut perm = SavedFdFrame::new();
     perm.save_fd(&mut state, &mut w, fd10).expect("save fd10");
     perm.commit_permanent(&mut state, &mut w);
     assert!(
-        state.private_fds.take_proc_sub(id2).is_none(),
+        state.core.private_fds.take_proc_sub(id2).is_none(),
         "commit_permanent must drop ActiveProcSub parked in its own frame"
     );
     assert!(

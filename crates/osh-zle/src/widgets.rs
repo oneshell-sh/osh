@@ -30,10 +30,9 @@ impl ZleEditor {
         event: &KeyEvent,
         state: &mut ShellState,
     ) {
-        let (suf_len, suf_ch) = (
-            state.completion.auto_suffix_len,
-            state.completion.auto_suffix_char,
-        );
+        let (suf_len, suf_ch) = state
+            .completion_ref()
+            .map_or((0, None), |c| (c.auto_suffix_len, c.auto_suffix_char));
         if suf_len == 0 {
             return;
         }
@@ -76,7 +75,7 @@ impl ZleEditor {
                 }
             }
         }
-        state.completion_mut().clear_auto_suffix();
+        state.ensure_completion_mut().clear_auto_suffix();
     }
 
     pub(crate) fn run_builtin_widget<W: OsWorld, H: ZleHost<W>>(
@@ -106,7 +105,7 @@ impl ZleEditor {
                     );
                     if let Ok(outcome) = crate::history_expand::expand_history_line_mut(
                         self.buffer.lbuffer().as_bytes(),
-                        &mut state.history,
+                        &mut state.session.history,
                         &cwd,
                     ) && outcome.expanded
                     {
@@ -197,12 +196,12 @@ impl ZleEditor {
             b"delete-char-or-list" => {
                 if self.buffer.is_completely_empty() {
                     if state.get_zsh_option("ignore_eof").unwrap_or(false) {
-                        let msg = if state.options.dialect == osh_core::DialectId::Bash {
+                        let msg = if state.core.options.dialect == osh_core::DialectId::Bash {
                             "Use \"exit\" to leave the shell."
                         } else {
                             "zsh: use 'exit' to exit."
                         };
-                        state.zle_mut().status_msg = Some(osh_core::SmallBytes::from(msg));
+                        state.ensure_zle_mut().status_msg = Some(osh_core::SmallBytes::from(msg));
                         return Some(LoopAction::Continue);
                     }
                     return Some(LoopAction::Eof);
@@ -222,7 +221,7 @@ impl ZleEditor {
                 }
             }
             // Zsh stops at the start of the next word, Bash at the end of the current one.
-            b"forward-word" if state.options.dialect != osh_core::DialectId::Bash => {
+            b"forward-word" if state.core.options.dialect != osh_core::DialectId::Bash => {
                 self.buffer.move_to_next_word(&wordchars);
             }
             b"forward-word" | b"emacs-forward-word" => self.buffer.move_forward_word(&wordchars),
@@ -273,17 +272,20 @@ impl ZleEditor {
             | b"up-line-or-search"
             | b"up-line-or-beginning-search"
             | b"history-beginning-search-backward" => {
-                self.history_nav.up(&mut self.buffer, &state.history);
+                self.history_nav
+                    .up(&mut self.buffer, &state.session.history);
             }
             b"down-line-or-history"
             | b"down-history"
             | b"down-line-or-search"
             | b"down-line-or-beginning-search"
             | b"history-beginning-search-forward" => {
-                self.history_nav.down(&mut self.buffer, &state.history);
+                self.history_nav
+                    .down(&mut self.buffer, &state.session.history);
             }
             b"beginning-of-history" | b"beginning-of-buffer-or-history" => {
-                self.history_nav.beginning(&mut self.buffer, &state.history);
+                self.history_nav
+                    .beginning(&mut self.buffer, &state.session.history);
             }
             b"end-of-history" | b"end-of-buffer-or-history" => {
                 if !self.history_nav.end(&mut self.buffer) {
@@ -373,25 +375,33 @@ impl ZleEditor {
             }
             KeyKind::Ctrl(b'R') => {
                 if let Some(search) = self.isearch.as_mut() {
-                    search.step(SearchDirection::Backward, &mut self.buffer, &state.history);
+                    search.step(
+                        SearchDirection::Backward,
+                        &mut self.buffer,
+                        &state.session.history,
+                    );
                 }
                 LoopAction::Continue
             }
             KeyKind::Ctrl(b'S') => {
                 if let Some(search) = self.isearch.as_mut() {
-                    search.step(SearchDirection::Forward, &mut self.buffer, &state.history);
+                    search.step(
+                        SearchDirection::Forward,
+                        &mut self.buffer,
+                        &state.session.history,
+                    );
                 }
                 LoopAction::Continue
             }
             KeyKind::Backspace | KeyKind::Ctrl(b'H') => {
                 if let Some(search) = self.isearch.as_mut() {
-                    search.pop_char(&mut self.buffer, &state.history);
+                    search.pop_char(&mut self.buffer, &state.session.history);
                 }
                 LoopAction::Continue
             }
             KeyKind::Char(ch) => {
                 if let Some(search) = self.isearch.as_mut() {
-                    search.push_char(*ch, &mut self.buffer, &state.history);
+                    search.push_char(*ch, &mut self.buffer, &state.session.history);
                 }
                 LoopAction::Continue
             }

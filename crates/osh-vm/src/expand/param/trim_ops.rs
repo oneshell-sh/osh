@@ -37,14 +37,14 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         || report.end
         || report.length
         || nth.is_some();
-    let ext_glob = ctx.state.options.get(osh_core::OptId::ExtendedGlob) || flags.extended_glob;
+    let ext_glob = ctx.state.core.options.get(osh_core::OptId::ExtendedGlob) || flags.extended_glob;
     if !special_trim
-        && !ctx.state.options.glob_nocase()
+        && !ctx.state.core.options.glob_nocase()
         && let Some(lit) = try_literal_trim_pattern(
             unit,
             pattern,
             ext_glob,
-            ctx.state.options.get(osh_core::OptId::KshGlob),
+            ctx.state.core.options.get(osh_core::OptId::KshGlob),
         )
     {
         return Ok(val.map_strings(|s| {
@@ -75,7 +75,10 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         pat_bytes.as_bytes(),
         PatternOpts {
             extended_glob: ext_glob,
-            ..PatternOpts::of(&ctx.state.syntax_view(), ctx.state.options.glob_nocase())
+            ..PatternOpts::of(
+                &ctx.state.syntax_view(),
+                ctx.state.core.options.glob_nocase(),
+            )
         },
     )
     .with_multibyte(utf8_pat);
@@ -90,7 +93,7 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             flags,
             nth.unwrap_or(1),
             indexing,
-            ctx.state.options.glob_nocase(),
+            ctx.state.core.options.glob_nocase(),
             set_b,
             set_m,
         );
@@ -134,16 +137,16 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     replacement: WordId,
     flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
-    let ext_glob = ctx.state.options.get(osh_core::OptId::ExtendedGlob) || flags.extended_glob;
-    let is_bash = ctx.state.options.dialect == osh_core::DialectId::Bash;
-    let nocase = ctx.state.options.glob_nocase() || (is_bash && ctx.state.bash_nocasematch());
+    let ext_glob = ctx.state.core.options.get(osh_core::OptId::ExtendedGlob) || flags.extended_glob;
+    let is_bash = ctx.state.core.options.dialect == osh_core::DialectId::Bash;
+    let nocase = ctx.state.core.options.glob_nocase() || (is_bash && ctx.state.bash_nocasematch());
     let literal_pat = (!nocase && !flags.substring && flags.match_index.is_none())
         .then(|| {
             try_literal_trim_pattern(
                 unit,
                 pattern,
                 ext_glob,
-                ctx.state.options.get(osh_core::OptId::KshGlob),
+                ctx.state.core.options.get(osh_core::OptId::KshGlob),
             )
         })
         .flatten()
@@ -184,7 +187,7 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }));
     }
     let raw_pat_bytes = crate::expand::bash_ops::expand_bash_trim_pattern(ctx, unit, pattern)?;
-    let (eff_mode, pat_slice) = if ctx.state.options.dialect == osh_core::DialectId::Zsh {
+    let (eff_mode, pat_slice) = if ctx.state.core.options.dialect == osh_core::DialectId::Zsh {
         crate::expand::bash_ops::normalize_replace_anchors(mode, raw_pat_bytes.as_bytes())
     } else {
         (mode, raw_pat_bytes.as_bytes())
@@ -390,16 +393,15 @@ fn expand_bash_replace_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     lit: &[u8],
 ) -> Option<Vec<u8>> {
-    if ctx.state.options.dialect != osh_core::DialectId::Bash || !lit.starts_with(b"~") {
+    if ctx.state.core.options.dialect != osh_core::DialectId::Bash || !lit.starts_with(b"~") {
         return None;
     }
-    let slash_or_end = lit.iter().position(|&b| b == b'/').unwrap_or(lit.len());
-    if slash_or_end == 1 {
-        let home = ctx
-            .state
+    if lit.iter().position(|&b| b == b'/').unwrap_or(lit.len()) == 1 {
+        let core = &ctx.state.core;
+        let home = core
             .interner
             .lookup(b"HOME")
-            .and_then(|s| ctx.state.scopes.get(s))
+            .and_then(|s| core.scopes.get(s))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '))?;
         let mut out = home.as_bytes().to_vec();
@@ -414,7 +416,7 @@ fn expand_bash_replace_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.options.dialect == osh_core::DialectId::Bash
+    if ctx.state.core.options.dialect == osh_core::DialectId::Bash
         && let Some((w, _)) = unit.word(word_id)
         && let [
             osh_hir::WordPart::Literal {

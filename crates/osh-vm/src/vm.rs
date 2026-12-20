@@ -288,7 +288,6 @@ pub struct ShellVm {
     pub(crate) runtime_parser: Option<fn(DialectId) -> RuntimeParser>,
     pub(crate) arith_str_depth: u8,
     pub(crate) last_err_aborted: bool,
-    pub(crate) rng_state: u64,
     start_instant: Instant,
     pub(crate) fg_job_observer: Option<trace::FgJobObserver>,
     pub(crate) osr_observer: Option<trace::OsrObserver>,
@@ -356,7 +355,6 @@ impl ShellVm {
             runtime_parser: None,
             arith_str_depth: 0,
             last_err_aborted: false,
-            rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
             fg_job_observer: None,
             osr_observer: None,
@@ -508,17 +506,6 @@ impl ShellVm {
         self.start_instant.elapsed().as_secs()
     }
 
-    /// Produces the next pseudo-random integer in `0..32768` (`$RANDOM`).
-    #[inline]
-    pub fn next_random(&mut self) -> u16 {
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 49) & 0x7fff) as u16
-    }
-
     /// Compiles and executes `unit` against `state` and `world`.
     ///
     /// # Errors
@@ -598,9 +585,9 @@ impl ShellVm {
         host: &mut dyn EvalHost<W>,
         root_chunk: Arc<BytecodeChunk>,
     ) -> Result<ExitStatus, VmError> {
-        if state.options.no_exec() {
+        if state.core.options.no_exec() {
             step::report_no_exec_bad_subst(&root_chunk.unit, state, world);
-            return Ok(state.last_status);
+            return Ok(state.core.last_status);
         }
         let mut frames = std::mem::take(&mut self.reusable_frames);
         frames.clear();
@@ -608,28 +595,30 @@ impl ShellVm {
         let outer_line_base =
             std::mem::replace(&mut self.func_line_base, root_chunk.func_line_base);
         let res = (|| -> Result<ExitStatus, VmError> {
-            let pushed_base_eval_ctx = state.eval_context.is_empty();
+            let pushed_base_eval_ctx = state.core.eval_context.is_empty();
             if pushed_base_eval_ctx {
-                let base = if state.interactive || state.script_name.is_some() {
+                let base = if state.core.interactive || state.core.script_name.is_some() {
                     "toplevel"
                 } else {
                     "cmdarg"
                 };
-                state.eval_context.push(SmallBytes::from(base));
+                state.core.eval_context.push(SmallBytes::from(base));
             }
-            state.trap_run.names_command |= state.options.dialect != DialectId::Zsh
-                && state.interner.lookup(b"BASH_COMMAND").is_some();
+            state.core.trap_run.names_command |= state.core.options.dialect != DialectId::Zsh
+                && state.core.interner.lookup(b"BASH_COMMAND").is_some();
             let mut cur_chunk = Arc::clone(&root_chunk);
             let in_eval_no_lineno = state
+                .core
                 .eval_context
                 .last()
                 .is_some_and(|tok| tok.as_bytes() == b"eval")
-                && !state.options.get(osh_core::OptId::EvalLineno);
+                && !state.core.options.get(osh_core::OptId::EvalLineno);
             let preserve_root_lineno = in_eval_no_lineno
                 || self
-                    .lookup_sym_cached(0, &state.interner, b"ZSH_DEBUG_CMD")
+                    .lookup_sym_cached(0, &state.core.interner, b"ZSH_DEBUG_CMD")
                     .is_some_and(|sym| {
                         state
+                            .core
                             .scopes
                             .get(sym)
                             .is_some_and(|slot| slot.value.is_some())
@@ -639,13 +628,13 @@ impl ShellVm {
             frames.push(root_frame);
 
             loop {
-                if state.options.no_exec() {
+                if state.core.options.no_exec() {
                     step::report_no_exec_bad_subst(&cur_chunk.unit, state, world);
                     self.drain_all_frames(&mut frames, state, world, host);
-                    return Ok(state.last_status);
+                    return Ok(state.core.last_status);
                 }
                 let Some(frame) = frames.last_mut() else {
-                    return Ok(state.last_status);
+                    return Ok(state.core.last_status);
                 };
                 if frame.pc >= frame.chunk.ops.len() {
                     let finished = frames.pop().expect("checked non-empty");
@@ -676,7 +665,7 @@ impl ShellVm {
                     && let Some(&ln) = cur_chunk.pc_lines.get(cur_pc)
                     && ln != u32::MAX
                 {
-                    state.current_lineno = ln;
+                    state.core.current_lineno = ln;
                 }
                 if self.before_op(&mut frames, &cur_chunk, cur_pc, state, world, host)? {
                     continue;
@@ -687,7 +676,7 @@ impl ShellVm {
                     self.tail_exit_eligible && unwind::is_tail_exit_op(op, &frames, state);
                 let mut op_res =
                     self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
-                if state.options.dialect != osh_core::DialectId::Zsh {
+                if state.core.options.dialect != osh_core::DialectId::Zsh {
                     op_res = op_res.map_err(|err| diag::report_sh_error(err, state, world));
                 }
                 self.in_tail_exec = false;
@@ -742,7 +731,7 @@ impl ShellVm {
         if self.reusable_frames.capacity() < frames.capacity() {
             self.reusable_frames = frames;
         }
-        self.sync_func_jit_cache(&state.functions);
+        self.sync_func_jit_cache(&state.core.functions);
         res
     }
 }

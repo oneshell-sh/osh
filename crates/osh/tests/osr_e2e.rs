@@ -514,7 +514,7 @@ print -r -- "$acc"
         script.as_bytes(),
         osh_core::SourceId(0),
         &view,
-        std::sync::Arc::make_mut(&mut state.interner),
+        std::sync::Arc::make_mut(&mut state.core.interner),
     )
     .expect("valid zsh");
     for u in &units {

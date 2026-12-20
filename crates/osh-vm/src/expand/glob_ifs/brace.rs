@@ -18,7 +18,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     brace: &BraceExpr,
 ) -> Result<WordFragment, VmError> {
-    if ctx.state.options.get(osh_core::OptId::IgnoreBraces) {
+    if ctx.state.core.options.get(osh_core::OptId::IgnoreBraces) {
         let mut lit = Vec::new();
         lit.push(b'{');
         match brace {
@@ -66,7 +66,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_eligible: false,
         }]));
     }
-    let reverse_neg = ctx.state.options.dialect != osh_core::DialectId::Bash;
+    let reverse_neg = ctx.state.core.options.dialect != osh_core::DialectId::Bash;
     // Zsh only drops the braces of a sequence of numbers whose step is zero.
     if let BraceExpr::IntSeq {
         start,
@@ -133,7 +133,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                     empty_annihilates: false,
                 });
             }
-            if !ctx.state.options.get(osh_core::OptId::Multibyte)
+            if !ctx.state.core.options.get(osh_core::OptId::Multibyte)
                 && let Some((b0, b1, step)) = try_parse_byte_brace_seq(expanded.as_bytes())
             {
                 let utf8_loc = ctx.state.is_utf8_locale();
@@ -143,7 +143,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                     empty_annihilates: false,
                 });
             }
-            if !ctx.state.options.get(osh_core::OptId::BraceCcl) {
+            if !ctx.state.core.options.get(osh_core::OptId::BraceCcl) {
                 let mut lit = Vec::with_capacity(expanded.len() + 2);
                 lit.push(b'{');
                 lit.extend_from_slice(expanded.as_bytes());

@@ -2,11 +2,10 @@
 
 use osh_core::{ExitStatus, Fd, Pgid, Signal};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value};
+use osh_state::{HistFileTracker, ShellState, Value};
 use osh_sys::{OsWorld, SavedTermios, SigDisp, SignalSet};
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
-use crate::histfile::HistFileTracker;
 use crate::session::ShellSession;
 use crate::zle_host::SessionZleHost;
 
@@ -40,18 +39,21 @@ impl<W: OsWorld> ShellSession<W> {
         let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
         sync_terminal_size(&mut self.state, &self.world);
 
-        self.host.hist_tracker = HistFileTracker::default();
-        self.host
-            .hist_tracker
+        self.state.session.histfile = HistFileTracker::default();
+        self.state
+            .session
+            .histfile
             .set_observer(self.host.hist_observer.0.clone());
         self.host.interactive_hist_enabled = true;
         let mut editor = ZleEditor::new();
 
         loop {
             osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
-            self.host
-                .hist_tracker
-                .on_pre_prompt(&mut self.state, &mut self.world);
+            self.state.session.histfile.on_pre_prompt(
+                &self.state.core,
+                &mut self.state.session.history,
+                &mut self.world,
+            );
             let precmd_exit = {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
@@ -99,7 +101,7 @@ impl<W: OsWorld> ShellSession<W> {
                         }
 
                         let _ = self.eval_source(line.as_bytes());
-                        self.state.jobs.finish_command_turn();
+                        self.state.session.jobs.finish_command_turn();
 
                         // Restore foreground TTY ownership, cooked termios, signal
                         // dispositions, and current terminal dimensions after any
@@ -115,15 +117,17 @@ impl<W: OsWorld> ShellSession<W> {
                             break;
                         }
                     }
-                    self.host
-                        .hist_tracker
-                        .on_post_command(&mut self.state, &mut self.world);
+                    self.state.session.histfile.on_post_command(
+                        &self.state.core,
+                        &mut self.state.session.history,
+                        &mut self.world,
+                    );
                 }
                 ReadLineResult::Interrupted => {
                     if let Some(saved) = initial_termios.as_ref() {
                         let _ = self.world.raw_mode_restore(Fd::STDIN, saved);
                     }
-                    self.state.last_status = EXIT_INTERRUPTED;
+                    self.state.core.last_status = EXIT_INTERRUPTED;
                 }
                 ReadLineResult::Eof => {
                     let _ = osh_vm::check_interactive_exit_jobs(
@@ -140,11 +144,13 @@ impl<W: OsWorld> ShellSession<W> {
         if let Some(saved) = initial_termios.as_ref() {
             let _ = self.world.raw_mode_restore(Fd::STDIN, saved);
         }
-        self.host
-            .hist_tracker
-            .on_exit(&mut self.state, &mut self.world);
+        self.state.session.histfile.on_exit(
+            &self.state.core,
+            &mut self.state.session.history,
+            &mut self.world,
+        );
         self.host.interactive_hist_enabled = false;
-        self.state.last_status
+        self.state.core.last_status
     }
 }
 
@@ -159,7 +165,7 @@ pub(crate) fn install_interactive_signals<W: OsWorld>(state: &ShellState, world:
         (Signal::WINCH, SigDisp::Catch),
     ];
     for (sig, default_disp) in defaults {
-        let disp = match state.traps.get(osh_state::TrapTrigger::Signal(sig)) {
+        let disp = match state.core.traps.get(osh_state::TrapTrigger::Signal(sig)) {
             Some(osh_state::TrapAction::Ignore) => SigDisp::Ignore,
             Some(osh_state::TrapAction::Run { .. }) => SigDisp::Catch,
             Some(osh_state::TrapAction::Default) | None => {
@@ -219,21 +225,21 @@ fn sync_terminal_size<W: OsWorld>(state: &mut ShellState, world: &W) {
 }
 
 fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, default_if_unset: bool) {
-    let policy = state.options;
+    let policy = state.core.options;
     if let Some((cols, rows)) = world
         .term_size(Fd::STDOUT)
         .or_else(|| world.term_size(Fd::STDIN))
         .or_else(|| world.term_size(Fd::STDERR))
     {
         let col_sym = state.intern_str("COLUMNS");
-        let _ = state.scopes.set_var(
+        let _ = state.core.scopes.set_var(
             col_sym,
             Value::Integer(i64::from(cols)),
             AssignScope::Global,
             &policy,
         );
         let row_sym = state.intern_str("LINES");
-        let _ = state.scopes.set_var(
+        let _ = state.core.scopes.set_var(
             row_sym,
             Value::Integer(i64::from(rows)),
             AssignScope::Global,
@@ -245,16 +251,20 @@ fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, defaul
         return;
     }
     let col_sym = state.intern_str("COLUMNS");
-    if state.scopes.get(col_sym).is_none() {
-        let _ = state
-            .scopes
-            .set_var(col_sym, Value::Integer(80), AssignScope::Global, &policy);
+    if state.core.scopes.get(col_sym).is_none() {
+        let _ =
+            state
+                .core
+                .scopes
+                .set_var(col_sym, Value::Integer(80), AssignScope::Global, &policy);
     }
     let row_sym = state.intern_str("LINES");
-    if state.scopes.get(row_sym).is_none() {
-        let _ = state
-            .scopes
-            .set_var(row_sym, Value::Integer(24), AssignScope::Global, &policy);
+    if state.core.scopes.get(row_sym).is_none() {
+        let _ =
+            state
+                .core
+                .scopes
+                .set_var(row_sym, Value::Integer(24), AssignScope::Global, &policy);
     }
 }
 
@@ -313,7 +323,7 @@ zle -N zle-line-pre-redraw my_redraw
         world.set_tty(Fd::STDIN, "/dev/pts/0");
         let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
         sess.eval_source(b"setopt prompt_subst\nTAG=ok\n");
-        sess.state.last_status = ExitStatus(42);
+        sess.state.core.last_status = ExitStatus(42);
 
         let mut host = SessionZleHost::new(&mut sess.vm, &mut sess.builtins, &mut sess.host);
         let expanded = host.expand_prompt(
@@ -322,7 +332,7 @@ zle -N zle-line-pre-redraw my_redraw
             b"[$TAG:$(print -n sub):%?] ",
         );
         assert_eq!(expanded, SmallBytes::from("[ok:sub:42] "));
-        assert_eq!(sess.state.last_status, ExitStatus(42));
+        assert_eq!(sess.state.core.last_status, ExitStatus(42));
     }
 
     #[test]
@@ -388,17 +398,20 @@ compdef _my_deploy deploy
         world.tcsetpgrp(Fd::STDIN, Pgid(100)).unwrap();
 
         let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
-        let j1 =
-            sess.state
-                .jobs
-                .insert(Pgid(201), vec![Pid(201)], SmallBytes::from("sleep 5"), true);
-        let j2 = sess.state.jobs.insert(
+        let j1 = sess.state.session.jobs.insert(
+            Pgid(201),
+            vec![Pid(201)],
+            SmallBytes::from("sleep 5"),
+            true,
+        );
+        let j2 = sess.state.session.jobs.insert(
             Pgid(202),
             vec![Pid(202)],
             SmallBytes::from("vim notes"),
             true,
         );
         sess.state
+            .session
             .jobs
             .update_state(j2, JobState::Stopped(Signal::TSTP));
 
@@ -427,8 +440,8 @@ compdef _my_deploy deploy
         // `fg %2` hands off tty pgid, waits, and always restores shell pgid 100.
         assert_eq!(sess.eval_source(b"fg %2\n"), ExitStatus::SUCCESS);
         assert_eq!(sess.world.tcgetpgrp(Fd::STDIN).unwrap(), Pgid(100));
-        assert!(sess.state.jobs.get(j2).is_none());
-        assert!(sess.state.jobs.get(j1).is_some());
+        assert!(sess.state.session.jobs.get(j2).is_none());
+        assert!(sess.state.session.jobs.get(j1).is_some());
     }
 
     #[test]
@@ -450,6 +463,7 @@ compdef _my_deploy deploy
         // History records expanded commands rather than raw `!!` / `!$`.
         let hist: Vec<&str> = sess
             .state
+            .session
             .history
             .entries()
             .iter()
@@ -529,16 +543,16 @@ precmd_functions+=(on_precmd)
             "histfile must be loaded before first command runs; stdout={stdout:?}"
         );
         assert!(
-            sess.state.history.entries().len() >= 3,
+            sess.state.session.history.entries().len() >= 3,
             "histfile entries + interactive commands must be loaded after prompt #1: {:?}",
-            sess.state.history.entries()
+            sess.state.session.history.entries()
         );
         assert_eq!(
-            sess.state.history.entries()[0].command.as_bytes(),
+            sess.state.session.history.entries()[0].command.as_bytes(),
             b"echo seed_one"
         );
         assert_eq!(
-            sess.state.history.entries()[1].command.as_bytes(),
+            sess.state.session.history.entries()[1].command.as_bytes(),
             b"echo seed_two"
         );
     }
@@ -584,6 +598,7 @@ precmd() {
         );
         let cmds: Vec<&[u8]> = sess
             .state
+            .session
             .history
             .entries()
             .iter()

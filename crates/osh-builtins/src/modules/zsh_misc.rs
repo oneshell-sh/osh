@@ -115,19 +115,19 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     if autoload_flag && !rest.is_empty() && !names_only && !pattern_mode {
         for name in rest {
             let sym = state.intern(name.as_bytes());
-            state.autoloads.register(sym, spec.clone());
+            state.session.autoloads.register(sym, spec.clone());
         }
         return Ok(ExitStatus::SUCCESS);
     }
 
     let mut all_names: Vec<(&[u8], bool)> = Vec::new();
-    for (&sym, _) in state.functions.iter() {
-        if let Some(n) = state.interner.try_resolve(sym) {
+    for (&sym, _) in state.core.functions.iter() {
+        if let Some(n) = state.core.interner.try_resolve(sym) {
             all_names.push((n, false));
         }
     }
-    for (&sym, _) in state.autoloads.iter() {
-        if let Some(n) = state.interner.try_resolve(sym)
+    for (&sym, _) in state.session.autoloads.iter() {
+        if let Some(n) = state.core.interner.try_resolve(sym)
             && !all_names.iter().any(|&(existing, _)| existing == n)
         {
             all_names.push((n, true));
@@ -140,7 +140,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     if rest.is_empty() {
         selected = all_names;
     } else if pattern_mode {
-        let popts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+        let popts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
         for pat_arg in rest {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
             for &(name, is_auto) in &all_names {
@@ -168,14 +168,15 @@ pub(crate) fn builtin_functions<W: OsWorld>(
         }
         if is_auto {
             let aspec = state
+                .core
                 .interner
                 .lookup(name)
-                .and_then(|sym| state.autoloads.get(sym))
+                .and_then(|sym| state.session.autoloads.get(sym))
                 .cloned()
                 .unwrap_or_default();
             crate::vars::format::format_autoload_entry(name, &aspec, tab_spaces, state, &mut out);
-        } else if let Some(sym) = state.interner.lookup(name)
-            && let Some(entry) = state.functions.get(sym)
+        } else if let Some(sym) = state.core.interner.lookup(name)
+            && let Some(entry) = state.core.functions.get(sym)
         {
             crate::vars::format::format_function_entry(name, entry, tab_spaces, state, &mut out);
         } else {
@@ -206,7 +207,7 @@ pub(crate) fn builtin_enable<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return crate::bash_enable::builtin_bash_enable(args, state, world, host);
     }
     crate::bash_enable::zsh_toggle_disabled("enable", args, false, state, world)
@@ -219,7 +220,7 @@ pub(crate) fn builtin_times<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let digits = match state.options.dialect {
+    let digits = match state.core.options.dialect {
         DialectId::Zsh => 2,
         _ => 3,
     };
@@ -243,7 +244,7 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return super::bash_jobs::bash_disown(args, state, world);
     }
     let mut all = false;
@@ -254,9 +255,9 @@ pub(crate) fn builtin_disown<W: OsWorld>(
         }
     }
     if all {
-        let ids: Vec<JobId> = state.jobs.iter().map(|(&id, _)| id).collect();
+        let ids: Vec<JobId> = state.session.jobs.iter().map(|(&id, _)| id).collect();
         for id in ids {
-            let _ = state.jobs.remove(id);
+            let _ = state.session.jobs.remove(id);
         }
         return Ok(ExitStatus::SUCCESS);
     }
@@ -265,13 +266,13 @@ pub(crate) fn builtin_disown<W: OsWorld>(
         let Some(cur) = resolve_job_or_err("disown", None, state, world) else {
             return Ok(ExitStatus::FAILURE);
         };
-        let _ = state.jobs.remove(cur);
+        let _ = state.session.jobs.remove(cur);
         return Ok(ExitStatus::SUCCESS);
     }
     let mut status = ExitStatus::SUCCESS;
     for spec in rest {
         if let Some(id) = resolve_job_or_err("disown", Some(spec.as_bytes()), state, world) {
-            let _ = state.jobs.remove(id);
+            let _ = state.session.jobs.remove(id);
         } else {
             status = ExitStatus::FAILURE;
         }
@@ -300,7 +301,7 @@ pub(crate) fn builtin_bg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return super::bash_jobs::bash_bg(args, state, world);
     }
     if args.is_empty() {
@@ -338,12 +339,12 @@ fn resume_bg_job<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let Some(entry) = state.jobs.get(id).cloned() else {
+    let Some(entry) = state.session.jobs.get(id).cloned() else {
         write_builtin_stderr(state, world, "bg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
-    if state.options.dialect == osh_core::DialectId::Bash {
-        if !state.options.get(osh_core::OptId::Monitor) {
+    if state.core.options.dialect == osh_core::DialectId::Bash {
+        if !state.core.options.get(osh_core::OptId::Monitor) {
             write_builtin_stderr(state, world, "bg", "no job control");
             return Ok(ExitStatus::FAILURE);
         }
@@ -358,7 +359,7 @@ fn resume_bg_job<W: OsWorld>(
         }
     }
     let _ = world.send_signal(KillTarget::Pgid(entry.pgid), Signal::CONT);
-    state.jobs.update_state(id, JobState::Running);
+    state.session.jobs.update_state(id, JobState::Running);
     emit_job_continued(state, id, entry.command.as_bytes(), world);
     Ok(ExitStatus::SUCCESS)
 }
@@ -370,19 +371,19 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash {
+    if state.core.options.dialect == DialectId::Bash {
         return super::bash_jobs::bash_fg(args, state, world);
     }
     let Some(id) = resolve_job_or_err("fg", args.first().map(SmallBytes::as_bytes), state, world)
     else {
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(entry) = state.jobs.get(id).cloned() else {
+    let Some(entry) = state.session.jobs.get(id).cloned() else {
         write_builtin_stderr(state, world, "fg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
-    if state.options.dialect == osh_core::DialectId::Bash {
-        if !state.options.get(osh_core::OptId::Monitor) {
+    if state.core.options.dialect == osh_core::DialectId::Bash {
+        if !state.core.options.get(osh_core::OptId::Monitor) {
             write_builtin_stderr(state, world, "fg", "no job control");
             return Ok(ExitStatus::FAILURE);
         }
@@ -418,7 +419,7 @@ pub(crate) fn builtin_fg<W: OsWorld>(
         let _ = guard
             .world
             .send_signal(KillTarget::Pgid(entry.pgid), Signal::CONT);
-        state.jobs.update_state(id, JobState::Running);
+        state.session.jobs.update_state(id, JobState::Running);
 
         let wait_opts = WaitOpts {
             nohang: false,
@@ -452,7 +453,7 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     }
 
     if let Some(sig) = stopped_sig {
-        state.jobs.update_state(id, JobState::Stopped(sig));
+        state.session.jobs.update_state(id, JobState::Stopped(sig));
         let stop_msg = format!(
             "\n[{}]  + suspended  {}\n",
             id.0,
@@ -460,15 +461,15 @@ pub(crate) fn builtin_fg<W: OsWorld>(
         );
         let _ = write_all_fd(world, Fd::STDERR, stop_msg.as_bytes());
     } else {
-        let _ = state.jobs.remove(id);
+        let _ = state.session.jobs.remove(id);
     }
     Ok(last_status)
 }
 
 fn job_marker(state: &ShellState, id: JobId) -> char {
-    if state.jobs.current() == Some(id) {
+    if state.session.jobs.current() == Some(id) {
         '+'
-    } else if state.jobs.previous() == Some(id) {
+    } else if state.session.jobs.previous() == Some(id) {
         '-'
     } else {
         ' '
@@ -491,7 +492,7 @@ fn resolve_job_or_err<W: OsWorld>(
             );
             None
         }),
-        None => state.jobs.current().or_else(|| {
+        None => state.session.jobs.current().or_else(|| {
             write_builtin_stderr(state, world, cmd, "no current job");
             None
         }),
@@ -502,19 +503,19 @@ fn resolve_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
     let s = String::from_utf8_lossy(raw);
     if let Some(rest) = s.strip_prefix('%') {
         if rest.is_empty() || rest == "+" || rest == "%" {
-            return state.jobs.current();
+            return state.session.jobs.current();
         }
         if rest == "-" {
-            return state.jobs.previous();
+            return state.session.jobs.previous();
         }
         if let Ok(num) = rest.parse::<u32>() {
             let id = JobId(num);
-            return state.jobs.get(id).map(|_| id);
+            return state.session.jobs.get(id).map(|_| id);
         }
         return None;
     }
     if let Some(pid_n) = parse_int_arg(raw).and_then(|v| i32::try_from(v).ok()) {
-        return state.jobs.find_by_pid(Pid(pid_n)).map(|e| e.id);
+        return state.session.jobs.find_by_pid(Pid(pid_n)).map(|e| e.id);
     }
     None
 }
@@ -549,9 +550,10 @@ pub(crate) fn builtin_vared<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let exists = state
+        .core
         .interner
         .lookup(var.as_bytes())
-        .and_then(|s| state.scopes.get(s))
+        .and_then(|s| state.core.scopes.get(s))
         .is_some();
     if !exists && !create {
         write_builtin_stderr(
@@ -594,8 +596,8 @@ pub(crate) fn builtin_vared<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let sym = state.intern(var.as_bytes());
-    let policy = state.options;
-    state.scopes.set_var(
+    let policy = state.core.options;
+    state.core.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(line)),
         AssignScope::Default,

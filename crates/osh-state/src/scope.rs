@@ -119,11 +119,29 @@ impl VarSlot {
 pub enum ScopeCell {
     Slot(VarSlot),
     Nameref {
-        target: Symbol,
+        name: Symbol,
+        target: Option<Symbol>,
         subscript: Option<SmallBytes>,
         flags: VarFlags,
     },
-    UnsetShadow,
+    UnsetShadow {
+        name: Symbol,
+    },
+    /// Erased/tombstoned cell excluded from lookup and [`ScopeFrame::cells`].
+    Tombstone,
+}
+
+impl ScopeCell {
+    /// Returns the variable name owned by this cell, or `None` for [`Self::Tombstone`].
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> Option<Symbol> {
+        match self {
+            Self::Slot(slot) => Some(slot.name),
+            Self::Nameref { name, .. } | Self::UnsetShadow { name } => Some(*name),
+            Self::Tombstone => None,
+        }
+    }
 }
 
 /// Snapshot of `TRAP*` function entries saved across a `LOCAL_TRAPS` function call.
@@ -191,13 +209,6 @@ pub struct ScopeStack {
     pub(crate) has_sub_namerefs: bool,
     /// Cached `OPTIND` symbol so writes/unsets clear that frame's `getopts_cursor`.
     pub(crate) optind_sym: Option<Symbol>,
-    /// Cached empty symbol used as placeholder target for uninitialized namerefs (`declare -n r`).
-    pub empty_nameref_sym: Option<Symbol>,
-    /// Bash 5.3 Park-Miller LCRNG state for `$RANDOM`.
-    pub bash_rng: crate::bash_hash::BashRandom,
-    /// Ephemeral associative-array keys referenced by `__oshk_<idx>` during Bash dynamic
-    /// arithmetic evaluation.
-    pub bash_arith_keys: Vec<SmallBytes>,
     /// Exported Bash functions (`export -f`) emitted as `BASH_FUNC_<name>%%=<body>`.
     pub bash_exported_funcs: Vec<(Symbol, SmallBytes)>,
     /// Readonly Bash functions (`readonly -f` / `declare -rf`).
@@ -231,9 +242,6 @@ impl ScopeStack {
             has_private_vars: false,
             has_sub_namerefs: false,
             optind_sym: None,
-            empty_nameref_sym: None,
-            bash_rng: crate::bash_hash::BashRandom::new(),
-            bash_arith_keys: Vec::new(),
             bash_exported_funcs: Vec::new(),
             bash_readonly_funcs: Vec::new(),
             bash_unset_no_reexpand: Vec::new(),
@@ -536,7 +544,7 @@ impl ScopeStack {
         if let Some((peer_sym, _)) = tied_peer
             && let Some(peer_slot) = self.frames[frame].find_slot(peer_sym)
         {
-            self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow;
+            self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow { name: peer_sym };
         }
         self.bump_epoch();
         self.mark_export_change(frame);
@@ -663,8 +671,9 @@ impl ScopeStack {
                     self.local_target_frame_idx()
                 };
                 if let Some(slot) = self.frames[frame].find_slot(name)
-                    && let ScopeCell::Nameref { target, .. } = self.frames[frame].slots[slot]
-                    && !self.is_empty_nameref_target(target)
+                    && let ScopeCell::Nameref {
+                        target: Some(_), ..
+                    } = self.frames[frame].slots[slot]
                     && let Ok((resolved, _, false, _)) =
                         self.resolve_nameref_for_declare(name, !is_global, is_global)
                 {
@@ -699,10 +708,11 @@ impl ScopeStack {
                         ScopeCell::Slot(_) => {
                             return Ok((name, LookupHit::Slot { frame: idx, slot }));
                         }
-                        ScopeCell::UnsetShadow => {
+                        ScopeCell::UnsetShadow { .. } => {
                             return Ok((name, LookupHit::UnsetShadow { frame: idx, slot }));
                         }
                         ScopeCell::Nameref { .. } => return self.resolve_symbol_slow(name),
+                        ScopeCell::Tombstone => {}
                     }
                 }
             }
@@ -715,7 +725,7 @@ impl ScopeStack {
 impl crate::ShellState {
     /// Returns `true` and removes `arg_idx` if that Bash `read`/`printf` arg had unquoted `[`.
     pub fn take_bash_unquoted_array_ref(&mut self, arg_idx: usize) -> bool {
-        let refs = &mut self.scopes.bash_unquoted_array_refs;
+        let refs = &mut self.core.scopes.bash_unquoted_array_refs;
         let Some(pos) = refs.iter().position(|&i| i == arg_idx) else {
             return false;
         };
@@ -726,6 +736,6 @@ impl crate::ShellState {
     /// Checks whether Bash `read`/`printf` argument `arg_idx` had an unquoted literal `[`.
     #[must_use]
     pub fn is_bash_unquoted_array_ref(&self, arg_idx: usize) -> bool {
-        self.scopes.bash_unquoted_array_refs.contains(&arg_idx)
+        self.core.scopes.bash_unquoted_array_refs.contains(&arg_idx)
     }
 }

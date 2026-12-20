@@ -92,7 +92,7 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
         resolve_equivalences(&mut specs);
     }
 
-    let params = state.scopes.positional_params().to_vec();
+    let params = state.core.scopes.positional_params().to_vec();
     let mut remaining: Vec<SmallBytes> = Vec::new();
     let mut array_results: ArrayResults = FxHashMap::default();
     let mut assoc_results: FxHashMap<SmallBytes, SmallBytes> = FxHashMap::default();
@@ -215,7 +215,7 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
     }
 
     if flags.delete_matched {
-        state.scopes.set_positional_params(remaining);
+        state.core.scopes.set_positional_params(remaining);
     }
 
     commit_results(&flags, &specs, array_results, assoc_results, state, world)?;
@@ -465,7 +465,7 @@ fn commit_results<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<(), VmError> {
-    let policy = state.options;
+    let policy = state.core.options;
 
     if !flags.keep_defaults {
         let mut to_clear: Vec<SmallBytes> = Vec::new();
@@ -482,7 +482,7 @@ fn commit_results<W: OsWorld>(
         for name in to_clear {
             if !array_results.contains_key(&name) && is_valid_ident(name.as_bytes()) {
                 let sym = state.intern(name.as_bytes());
-                state.scopes.set_var(
+                state.core.scopes.set_var(
                     sym,
                     Value::DenseArray(Vec::new()),
                     AssignScope::Default,
@@ -512,6 +512,7 @@ fn commit_results<W: OsWorld>(
         }
         let sym = state.intern(name.as_bytes());
         state
+            .core
             .scopes
             .set_var(sym, Value::DenseArray(flat), AssignScope::Default, &policy)?;
     }
@@ -522,7 +523,7 @@ fn commit_results<W: OsWorld>(
         } else if !assoc_results.is_empty() || !flags.keep_defaults {
             let sym = state.intern(assoc_name.as_bytes());
             let mut merged = if flags.keep_defaults {
-                match state.scopes.get(sym).and_then(|s| s.value.clone()) {
+                match state.core.scopes.get(sym).and_then(|s| s.value.clone()) {
                     Some(Value::AssocArray(m)) => Arc::unwrap_or_clone(m),
                     _ => FxHashMap::default(),
                 }
@@ -532,7 +533,7 @@ fn commit_results<W: OsWorld>(
             for (k, v) in assoc_results {
                 merged.insert(k, v);
             }
-            state.scopes.set_var(
+            state.core.scopes.set_var(
                 sym,
                 Value::AssocArray(Arc::new(merged)),
                 AssignScope::Default,

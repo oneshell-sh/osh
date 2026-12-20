@@ -71,7 +71,7 @@ pub(crate) fn apply_redirs_unrestored<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let mut frame = SavedFdFrame::new();
-    let res = if ctx.state.options.multios() {
+    let res = if ctx.state.core.options.multios() {
         apply_redirs_multios(ctx, unit, redirs, &mut frame)
     } else {
         apply_redirs_sequential(ctx, unit, redirs, &mut frame)
@@ -144,7 +144,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         RedirKind::Dup { target, move_fd } => {
             let expanded = expand_redir_word(ctx, unit, *target, false, *move_fd)?;
             let raw = expanded.as_bytes();
-            let is_bash = ctx.state.options.dialect == DialectId::Bash;
+            let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
             if raw == b"-" {
                 frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                 match ctx.world.close_fd(target_fd) {
@@ -157,7 +157,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             } else if !is_bash && (raw == b"p" || raw == b"p-") {
                 let close_coproc = *move_fd || raw == b"p-";
-                let handle = match ctx.state.coproc_fds.as_ref() {
+                let handle = match ctx.state.session.coproc_fds.as_ref() {
                     Some((read_h, write_h)) => {
                         if target_fd == Fd::STDIN {
                             read_h.clone()
@@ -189,14 +189,14 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 install_opened_fd(ctx.state, ctx.world, frame, dup_copy, target_fd)?;
                 if close_coproc {
                     close_private_handle(ctx.state, ctx.world, &handle);
-                    if let Some((read_h, write_h)) = ctx.state.coproc_fds.as_mut() {
+                    if let Some((read_h, write_h)) = ctx.state.session.coproc_fds.as_mut() {
                         if target_fd == Fd::STDIN {
                             *read_h = None;
                         } else {
                             *write_h = None;
                         }
                         if read_h.is_none() && write_h.is_none() {
-                            ctx.state.coproc_fds = None;
+                            ctx.state.session.coproc_fds = None;
                         }
                     }
                 }
@@ -307,8 +307,8 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
     frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
-    let is_bash = ctx.state.options.dialect == DialectId::Bash;
-    let var_name = String::from_utf8_lossy(ctx.state.interner.resolve(sym)).into_owned();
+    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let var_name = String::from_utf8_lossy(ctx.state.core.interner.resolve(sym)).into_owned();
     let dup_expanded = match kind {
         RedirKind::Dup { target, move_fd } => {
             Some(expand_redir_word(ctx, unit, *target, false, *move_fd)?)
@@ -356,7 +356,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(VmError::Sys(err));
             }
             on_fd_closed(ctx.state, fd);
-            let _ = ctx.state.private_fds.take_proc_sub_by_fd(fd);
+            let _ = ctx.state.core.private_fds.take_proc_sub_by_fd(fd);
             return Ok(());
         }
         if is_bash {
@@ -372,7 +372,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         )));
     }
     if !is_bash
-        && !ctx.state.options.get(osh_core::OptId::Clobber)
+        && !ctx.state.core.options.get(osh_core::OptId::Clobber)
         && let Some(existing_fd) = param_value
             .as_ref()
             .and_then(|v| parse_fd_bytes(v.as_bytes()))
@@ -429,7 +429,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         _ => {
             let opened = open_redir_source_fd(ctx, unit, kind)?;
-            if opened.as_u32() >= SAVED_FD_MIN && !ctx.state.private_fds.is_reserved(opened) {
+            if opened.as_u32() >= SAVED_FD_MIN && !ctx.state.core.private_fds.is_reserved(opened) {
                 opened
             } else {
                 match dup_high_unreserved(ctx.state, ctx.world, opened, min_fd, None) {
@@ -449,7 +449,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = ctx.world.close_fd(hi_fd);
         return Err(VmError::Sys(err));
     }
-    let policy = ctx.state.options;
+    let policy = ctx.state.core.options;
     let assigned = if is_positional_name(ctx.state, sym) {
         let text = osh_core::SmallBytes::from(hi_fd.as_raw().to_string());
         crate::vm::assign::special::assign_for_var(ctx.state, ctx.world, ctx.host, sym, text)
@@ -459,6 +459,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         res
     } else {
         ctx.state
+            .core
             .scopes
             .set_var(
                 sym,
@@ -485,6 +486,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
 /// Returns `true` for Zsh positional `{param}` names (`{1}`, `{12}`), which address `$1`.
 fn is_positional_name(state: &osh_state::ShellState, sym: osh_core::Symbol) -> bool {
     state
+        .core
         .interner
         .try_resolve(sym)
         .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
@@ -498,17 +500,18 @@ fn fd_param_value(
 ) -> (bool, Option<osh_core::SmallBytes>) {
     if is_positional_name(state, sym) {
         let idx = state
+            .core
             .interner
             .try_resolve(sym)
             .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok());
         let value = match idx {
-            Some(0) => Some(state.arg0.clone()),
-            Some(n) => state.scopes.positional_params().get(n - 1).cloned(),
+            Some(0) => Some(state.core.arg0.clone()),
+            Some(n) => state.core.scopes.positional_params().get(n - 1).cloned(),
             None => None,
         };
         return (false, value);
     }
-    match state.scopes.get(sym) {
+    match state.core.scopes.get(sym) {
         Some(slot) => (
             slot.flags.contains(VarFlags::READONLY),
             slot.value.as_ref().map(|v| v.to_scalar_bytes(b' ')),
@@ -564,8 +567,8 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_path: &[u8],
     mode: OpenMode,
 ) -> Result<Fd, VmError> {
-    if mode != OpenMode::Read && ctx.state.options.get(osh_core::OptId::Restricted) {
-        if ctx.state.options.dialect == DialectId::Bash {
+    if mode != OpenMode::Read && ctx.state.core.options.get(osh_core::OptId::Restricted) {
+        if ctx.state.core.options.dialect == DialectId::Bash {
             return Err(VmError::Runtime(format!(
                 "{}: restricted: cannot redirect output",
                 String::from_utf8_lossy(raw_path)
@@ -577,12 +580,13 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let path = NulFreeBytes::new(raw_path)
         .map_err(|_| VmError::Runtime("redirection path contains NUL byte".to_owned()))?;
-    if !ctx.state.options.get(osh_core::OptId::Clobber)
+    if !ctx.state.core.options.get(osh_core::OptId::Clobber)
         && mode == OpenMode::Write
         && let Ok(meta) = ctx.world.stat(&path)
         && meta.is_file
     {
-        let allow_empty = meta.size == 0 && ctx.state.options.get(osh_core::OptId::ClobberEmpty);
+        let allow_empty =
+            meta.size == 0 && ctx.state.core.options.get(osh_core::OptId::ClobberEmpty);
         if !allow_empty {
             return Err(VmError::Runtime(ctx.state.message(Message::FileExists {
                 path: &String::from_utf8_lossy(raw_path),
@@ -592,7 +596,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     let flags = match mode {
         OpenMode::Read => OpenFlags::READ_ONLY,
         OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
-        OpenMode::Append if !ctx.state.options.get(osh_core::OptId::Clobber) => OpenFlags {
+        OpenMode::Append if !ctx.state.core.options.get(osh_core::OptId::Clobber) => OpenFlags {
             read: false,
             write: true,
             create: false,

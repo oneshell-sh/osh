@@ -80,25 +80,25 @@ impl Search<'_> {
         world: &W,
     ) -> Vec<Meaning<'a>> {
         let mut found = Vec::new();
-        let symbol = state.interner.lookup(name);
+        let symbol = state.core.interner.lookup(name);
         if !self.files_only {
-            if state.options.alias_mode() != AliasMode::Disabled
-                && let Some(value) = symbol.and_then(|s| state.aliases.get_normal(s))
+            if state.core.options.alias_mode() != AliasMode::Disabled
+                && let Some(value) = symbol.and_then(|s| state.core.aliases.get_normal(s))
             {
                 found.push(Meaning::Alias(value.as_bytes()));
             }
             if KEYWORDS.binary_search(&name).is_ok() {
                 found.push(Meaning::Keyword);
             }
-            let builtin_ok = is_builtin_for_world(name, state.options.dialect, world)
-                && !state.disabled_builtins.contains(name);
+            let builtin_ok = is_builtin_for_world(name, state.core.options.dialect, world)
+                && !state.core.disabled_builtins.contains(name);
             let posix_special =
                 builtin_ok && is_posix(state) && SPECIAL_BUILTINS.binary_search(&name).is_ok();
             if posix_special {
                 found.push(Meaning::Builtin);
             }
             if !self.no_functions
-                && let Some(entry) = symbol.and_then(|s| state.functions.get(s))
+                && let Some(entry) = symbol.and_then(|s| state.core.functions.get(s))
             {
                 found.push(Meaning::Function(entry));
             }
@@ -113,7 +113,7 @@ impl Search<'_> {
             let hashed = symbol.filter(|_| self.path.is_none());
             found.extend(
                 hashed
-                    .and_then(|s| state.path_cache.get(&s).cloned())
+                    .and_then(|s| state.core.path_table.get(&s).map(|e| e.path.clone()))
                     .map(Meaning::Hashed)
                     .or_else(|| {
                         resolve_path_exec(state, world, name, self.path).map(Meaning::File)
@@ -170,7 +170,7 @@ impl Meaning<'_> {
 }
 
 fn is_posix(state: &ShellState) -> bool {
-    state.options.posix_mode()
+    state.core.options.posix_mode()
 }
 
 /// Prints an alias as the command that defines it.
@@ -254,8 +254,11 @@ fn describe<W: OsWorld>(
             }
             (found.is_empty(), hit_hashed)
         };
-        if hit_hashed && let Some(sym) = state.interner.lookup(name) {
-            *state.path_hits.entry(sym).or_insert(0) += 1;
+        if hit_hashed
+            && let Some(sym) = state.core.interner.lookup(name)
+            && let Some(entry) = state.core.path_table.get_mut(&sym)
+        {
+            entry.hits = entry.hits.saturating_add(1);
         }
         if !is_empty {
             any_found = true;
@@ -292,10 +295,11 @@ pub(crate) fn builtin_bash_alias<W: OsWorld>(
     let mut out = Vec::new();
     if lists {
         let mut aliases: Vec<_> = state
+            .core
             .aliases
             .normal
             .iter()
-            .filter_map(|(&symbol, value)| Some((state.interner.try_resolve(symbol)?, value)))
+            .filter_map(|(&symbol, value)| Some((state.core.interner.try_resolve(symbol)?, value)))
             .collect();
         aliases.sort_unstable_by_key(|(name, _)| *name);
         for (name, value) in aliases {
@@ -318,8 +322,8 @@ pub(crate) fn builtin_bash_alias<W: OsWorld>(
             state.aliases_mut().set_normal(symbol, value);
             continue;
         }
-        let symbol = state.interner.lookup(text);
-        match symbol.and_then(|symbol| state.aliases.get_normal(symbol)) {
+        let symbol = state.core.interner.lookup(text);
+        match symbol.and_then(|symbol| state.core.aliases.get_normal(symbol)) {
             Some(value) => print_alias(text, value.as_bytes(), &mut out),
             None => {
                 write_all_fd(world, Fd::STDOUT, &std::mem::take(&mut out))?;
@@ -352,7 +356,7 @@ pub(crate) fn builtin_bash_unalias<W: OsWorld>(
     }
     let mut status = ExitStatus::SUCCESS;
     for name in flags.rest() {
-        let symbol = state.interner.lookup(name.as_bytes());
+        let symbol = state.core.interner.lookup(name.as_bytes());
         if symbol.is_none_or(|symbol| state.aliases_mut().remove_normal(symbol).is_none()) {
             report_not_found("unalias", name.as_bytes(), state, world);
             status = ExitStatus::FAILURE;

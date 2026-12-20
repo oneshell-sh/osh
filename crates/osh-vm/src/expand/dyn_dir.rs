@@ -21,21 +21,23 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<Option<SmallBytes>, VmError> {
     let has_fn = ctx
         .state
+        .core
         .interner
         .lookup(b"zsh_directory_name")
-        .is_some_and(|sym| ctx.state.functions.contains(sym));
+        .is_some_and(|sym| ctx.state.core.functions.contains(sym));
     if has_fn {
-        let saved_status = ctx.state.last_status;
-        let saved_lineno = ctx.state.current_lineno;
+        let saved_status = ctx.state.core.last_status;
+        let saved_lineno = ctx.state.core.current_lineno;
         let reply_sym = ctx.state.intern_str("reply");
-        let _ = ctx.state.scopes.unset_var(reply_sym);
+        let _ = ctx.state.core.scopes.unset_var(reply_sym);
         let args = [SmallBytes::from("n"), SmallBytes::from_slice(name)];
         let res = ctx
             .host
             .call_function(ctx.state, ctx.world, b"zsh_directory_name", &args);
-        ctx.state.current_lineno = saved_lineno;
+        ctx.state.core.current_lineno = saved_lineno;
         let resolved = if res.as_ref().is_ok_and(|st| st.is_success()) {
             ctx.state
+                .core
                 .scopes
                 .get(reply_sym)
                 .and_then(|slot| slot.value.as_ref())
@@ -44,12 +46,12 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             None
         };
-        ctx.state.last_status = saved_status;
+        ctx.state.core.last_status = saved_status;
         if let Some(dir) = resolved {
             return Ok(Some(dir));
         }
     }
-    if ctx.state.options.glob_nomatch() == NoMatchPolicy::KeepLiteral {
+    if ctx.state.core.options.glob_nomatch() == NoMatchPolicy::KeepLiteral {
         Ok(None)
     } else {
         Err(VmError::Runtime(format!(
@@ -69,12 +71,13 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     pwd: &[u8],
 ) -> Option<SmallBytes> {
-    let fn_sym = state.interner.lookup(b"zsh_directory_name")?;
-    if !state.functions.contains(fn_sym) {
+    let fn_sym = state.core.interner.lookup(b"zsh_directory_name")?;
+    if !state.core.functions.contains(fn_sym) {
         return None;
     }
     // Re-entrancy guard: do not re-invoke `zsh_directory_name` while it is already running.
     if state
+        .core
         .scopes
         .frames
         .iter()
@@ -82,15 +85,16 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
     {
         return None;
     }
-    let saved_status = state.last_status;
-    let saved_lineno = state.current_lineno;
+    let saved_status = state.core.last_status;
+    let saved_lineno = state.core.current_lineno;
     let reply_sym = state.intern_str("reply");
-    let _ = state.scopes.unset_var(reply_sym);
+    let _ = state.core.scopes.unset_var(reply_sym);
     let args = [SmallBytes::from("d"), SmallBytes::from_slice(pwd)];
     let res = host.call_function(state, world, b"zsh_directory_name", &args);
-    state.current_lineno = saved_lineno;
+    state.core.current_lineno = saved_lineno;
     let elems = if res.as_ref().is_ok_and(|st| st.is_success()) {
         state
+            .core
             .scopes
             .get(reply_sym)
             .and_then(|slot| slot.value.as_ref())
@@ -98,7 +102,7 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
     } else {
         None
     };
-    state.last_status = saved_status;
+    state.core.last_status = saved_status;
     let elems = elems?;
     let label = elems.first()?;
     let len: usize = elems
@@ -157,8 +161,8 @@ pub(crate) fn expand_scalar_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     quoted: bool,
 ) -> Result<SmallBytes, VmError> {
     if !quoted
-        && ctx.state.options.dialect == DialectId::Zsh
-        && ctx.state.options.get(osh_core::OptId::Equals)
+        && ctx.state.core.options.dialect == DialectId::Zsh
+        && ctx.state.core.options.get(osh_core::OptId::Equals)
         && let Some(cmd) = bytes.as_bytes().strip_prefix(b"=")
         && !cmd.is_empty()
         && !cmd.contains(&b'/')
@@ -178,7 +182,7 @@ pub(crate) fn allow_post_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     parts: &[WordPart],
     has_brace: bool,
 ) -> bool {
-    if !ctx.state.options.get(osh_core::OptId::ShFileExpansion) {
+    if !ctx.state.core.options.get(osh_core::OptId::ShFileExpansion) {
         return true;
     }
     !has_brace
@@ -200,8 +204,8 @@ pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         || !first.glob_eligible
         || !first.bytes.as_bytes().starts_with(b"=")
         || !field.iter().all(|s| !s.quoted)
-        || ctx.state.options.dialect != DialectId::Zsh
-        || !ctx.state.options.get(osh_core::OptId::Equals)
+        || ctx.state.core.options.dialect != DialectId::Zsh
+        || !ctx.state.core.options.get(osh_core::OptId::Equals)
     {
         return Ok(());
     }
@@ -236,7 +240,7 @@ pub(crate) fn try_apply_magic_equal_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     field: &mut Vec<Segment>,
 ) {
-    if !ctx.state.options.get(osh_core::OptId::MagicEqualSubst) {
+    if !ctx.state.core.options.get(osh_core::OptId::MagicEqualSubst) {
         return;
     }
     let mut seen_eq = false;
@@ -303,7 +307,7 @@ pub(crate) fn try_apply_bash_assign_arg_tildes<W: OsWorld, B: BuiltinDispatcher<
     ctx: &ExecCtx<'_, W, B>,
     field: &mut Vec<Segment>,
 ) {
-    if ctx.state.options.dialect != DialectId::Bash || ctx.state.options.posix_mode() {
+    if ctx.state.core.options.dialect != DialectId::Bash || ctx.state.core.options.posix_mode() {
         return;
     }
     let mut lhs = Vec::new();

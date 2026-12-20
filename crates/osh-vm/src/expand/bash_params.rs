@@ -54,16 +54,18 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
 ) -> ParamVal {
     match name {
-        b"LINENO" => return scalar(ctx.state.current_lineno),
+        b"LINENO" => return scalar(ctx.state.core.current_lineno),
         b"RANDOM" => {
-            return scalar(if ctx.state.options.dialect == DialectId::Bash {
-                ctx.state.scopes.bash_rng.next_val()
+            return scalar(if ctx.state.core.options.dialect == DialectId::Bash {
+                ctx.state.core.rng.bash.next_val()
             } else {
-                ctx.vm.next_random()
+                ctx.state.core.rng.next_zsh_random()
             });
         }
         b"SECONDS" => return scalar(ctx.state.elapsed_seconds_f64() as i64),
-        _ if ctx.state.options.dialect != DialectId::Bash || !name.iter().all(is_name_byte) => {
+        _ if ctx.state.core.options.dialect != DialectId::Bash
+            || !name.iter().all(is_name_byte) =>
+        {
             return ParamVal::Unset;
         }
         _ => {}
@@ -71,15 +73,16 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let state = &*ctx.state;
     match name {
         b"BASH_COMMAND" => state
+            .core
             .trap_run
-            .command_text(&state.interner)
+            .command_text(&state.core.interner)
             .map_or(ParamVal::Unset, ParamVal::Scalar),
-        b"BASH_TRAPSIG" => match state.trap_run.innermost() {
+        b"BASH_TRAPSIG" => match state.core.trap_run.innermost() {
             Some(trap) => scalar(trap_number(trap.trigger)),
             None => ParamVal::Unset,
         },
         b"BASHPID" => scalar(ctx.world.pid().0),
-        b"BASH_SUBSHELL" => scalar(state.subshell_depth),
+        b"BASH_SUBSHELL" => scalar(state.core.subshell_depth),
         b"BASH_ARGV0" => ParamVal::Scalar(resolve_arg0(ctx)),
         b"BASHOPTS" => option_names(state.list_bash_shopts()),
         b"SHELLOPTS" => option_names(state.list_bash_options()),
@@ -98,9 +101,10 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"DIRSTACK" => {
             let pwd = ctx
                 .state
+                .core
                 .interner
                 .lookup(b"PWD")
-                .and_then(|sym| ctx.state.scopes.get(sym))
+                .and_then(|sym| ctx.state.core.scopes.get(sym))
                 .and_then(|slot| slot.value.as_ref())
                 .map(|v| v.to_scalar_bytes(b' '));
             let current = pwd.or_else(|| {
@@ -112,20 +116,20 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Array(
                 current
                     .into_iter()
-                    .chain(state.dir_stack.iter().rev().cloned())
+                    .chain(state.session.dir_stack.iter().rev().cloned())
                     .collect(),
             )
         }
-        b"BASH_ALIASES" => build_alias_assoc(&state.interner, &state.aliases.normal),
-        b"BASH_CMDS" => sorted_assoc(state.path_cache.iter().filter_map(|(&name, path)| {
-            let name = SmallBytes::from_slice(state.interner.try_resolve(name)?);
-            Some((name, SmallBytes::from_slice(path.as_bytes())))
+        b"BASH_ALIASES" => build_alias_assoc(&state.core.interner, &state.core.aliases.normal),
+        b"BASH_CMDS" => sorted_assoc(state.core.path_table.iter().filter_map(|(&name, entry)| {
+            let name = SmallBytes::from_slice(state.core.interner.try_resolve(name)?);
+            Some((name, SmallBytes::from_slice(entry.path.as_bytes())))
         })),
         b"PIPESTATUS" => {
-            let statuses = if state.pipestatus.is_empty() {
-                std::slice::from_ref(&state.last_status)
+            let statuses = if state.core.pipestatus.is_empty() {
+                std::slice::from_ref(&state.core.last_status)
             } else {
-                &state.pipestatus
+                &state.core.pipestatus
             };
             let text = |status: &osh_core::ExitStatus| SmallBytes::from(status.code().to_string());
             ParamVal::Array(statuses.iter().map(text).collect())
@@ -137,10 +141,10 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"BASH_SOURCE" => array_or_unset(state.bash_calls().files),
         b"BASH_ARGV" if state.get_bash_shopt("extdebug") == Some(true) => {
-            array_or_unset(state.scopes.bash_arg_stack().0)
+            array_or_unset(state.core.scopes.bash_arg_stack().0)
         }
         b"BASH_ARGC" if state.get_bash_shopt("extdebug") == Some(true) => {
-            array_or_unset(state.scopes.bash_arg_stack().1)
+            array_or_unset(state.core.scopes.bash_arg_stack().1)
         }
         _ => ParamVal::Unset,
     }

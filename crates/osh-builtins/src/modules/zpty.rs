@@ -127,7 +127,7 @@ fn zpty_spawn<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.zpty_table.contains_key(name) {
+    if state.session.zpty_table.contains_key(name) {
         write_builtin_stderr(
             state,
             world,
@@ -240,10 +240,10 @@ fn zpty_spawn<W: OsWorld>(
                 world.exit_subshell(ZPTY_CHILD_SETUP_EXIT);
             }
             let _ = world.close_fd(sync_w);
-            state.interactive = false;
-            state.subshell_depth = state.subshell_depth.saturating_add(1);
+            state.core.interactive = false;
+            state.core.subshell_depth = state.core.subshell_depth.saturating_add(1);
             let status = host
-                .eval_bytes(state, world, state.options.dialect, &eval_cmdline)
+                .eval_bytes(state, world, state.core.options.dialect, &eval_cmdline)
                 .unwrap_or(ExitStatus::FAILURE);
             world.exit_subshell(status);
         }
@@ -279,10 +279,11 @@ fn zpty_spawn<W: OsWorld>(
                 return Ok(ExitStatus::FAILURE);
             };
             let master_handle = state
+                .core
                 .private_fds
                 .register(osh_state::PrivateFdKind::ZptyMaster, master_fd);
             let _ = pending.child.take();
-            state.zpty_table.insert(
+            state.session.zpty_table.insert(
                 name.clone(),
                 ZptyEntry {
                     master_fd: master_handle,
@@ -361,6 +362,7 @@ fn zpty_write<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let Some(master_fd) = state
+        .session
         .zpty_table
         .get(name)
         .and_then(|e| e.master_fd.current())
@@ -381,7 +383,7 @@ fn zpty_write<W: OsWorld>(
             payload.push(b'\n');
         }
         if write_all_fd(world, master_fd, &payload).is_err() {
-            if let Some(entry) = state.zpty_table.get_mut(name) {
+            if let Some(entry) = state.session.zpty_table.get_mut(name) {
                 let _ = poll_reap_entry(world, entry);
             }
             return Ok(ExitStatus::FAILURE);
@@ -395,7 +397,7 @@ fn zpty_write<W: OsWorld>(
             Ok(0) => break,
             Ok(n) => {
                 if write_all_fd(world, master_fd, &buf[..n]).is_err() {
-                    if let Some(entry) = state.zpty_table.get_mut(name) {
+                    if let Some(entry) = state.session.zpty_table.get_mut(name) {
                         let _ = poll_reap_entry(world, entry);
                     }
                     return Ok(ExitStatus::FAILURE);
@@ -419,6 +421,7 @@ fn zpty_read<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let Some(master_fd) = state
+        .session
         .zpty_table
         .get(name)
         .and_then(|e| e.master_fd.current())
@@ -440,7 +443,7 @@ fn zpty_read<W: OsWorld>(
         let ready = world.poll_readable(&[master_fd], 0).unwrap_or_default();
         if !ready.iter().any(|r| r.readable) {
             if ready.iter().any(|r| r.hangup || r.error)
-                && let Some(entry) = state.zpty_table.get_mut(name)
+                && let Some(entry) = state.session.zpty_table.get_mut(name)
             {
                 let _ = poll_reap_entry(world, entry);
             }
@@ -452,7 +455,7 @@ fn zpty_read<W: OsWorld>(
     if let Some(pat_arg) = pattern {
         let pat = compile_pattern_bytes(
             pat_arg.as_bytes(),
-            PatternOpts::of(&state.syntax_view(), state.options.glob_nocase()),
+            PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase()),
         );
         let mut byte = [0u8; 1];
         let matched = loop {
@@ -467,7 +470,7 @@ fn zpty_read<W: OsWorld>(
                     }
                 }
                 PtyRead::Eof => {
-                    if let Some(entry) = state.zpty_table.get_mut(name) {
+                    if let Some(entry) = state.session.zpty_table.get_mut(name) {
                         let _ = poll_reap_entry(world, entry);
                     }
                     break pat.is_match(&data);
@@ -477,8 +480,8 @@ fn zpty_read<W: OsWorld>(
         };
         if let Some(var_name) = param_name {
             let sym = state.intern(var_name.as_bytes());
-            let policy = state.options;
-            state.scopes.set_var(
+            let policy = state.core.options;
+            state.core.scopes.set_var(
                 sym,
                 Value::Scalar(SmallBytes::from(data)),
                 AssignScope::Default,
@@ -509,7 +512,7 @@ fn zpty_read<W: OsWorld>(
                     }
                 }
                 PtyRead::Eof => {
-                    if let Some(entry) = state.zpty_table.get_mut(name) {
+                    if let Some(entry) = state.session.zpty_table.get_mut(name) {
                         let _ = poll_reap_entry(world, entry);
                     }
                     break;
@@ -521,8 +524,8 @@ fn zpty_read<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.options;
-        state.scopes.set_var(
+        let policy = state.core.options;
+        state.core.scopes.set_var(
             sym,
             Value::Scalar(SmallBytes::from(data)),
             AssignScope::Default,
@@ -544,7 +547,7 @@ fn zpty_read<W: OsWorld>(
                 write_all_fd(world, Fd::STDOUT, &chunk[..n])?;
             }
             PtyRead::Eof => {
-                if let Some(entry) = state.zpty_table.get_mut(name) {
+                if let Some(entry) = state.session.zpty_table.get_mut(name) {
                     let _ = poll_reap_entry(world, entry);
                 }
                 break;
@@ -592,14 +595,14 @@ fn zpty_delete<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let targets: Vec<SmallBytes> = if rest.is_empty() {
-        state.zpty_table.keys().cloned().collect()
+        state.session.zpty_table.keys().cloned().collect()
     } else {
         rest.to_vec()
     };
 
     let mut status = ExitStatus::SUCCESS;
     for name in targets {
-        let Some(mut entry) = state.zpty_table.remove(&name) else {
+        let Some(mut entry) = state.session.zpty_table.remove(&name) else {
             report_no_such_pty(state, world, &name);
             status = ExitStatus::FAILURE;
             continue;
@@ -619,7 +622,7 @@ fn zpty_test<W: OsWorld>(
         write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(entry) = state.zpty_table.get_mut(name) else {
+    let Some(entry) = state.session.zpty_table.get_mut(name) else {
         return Ok(ExitStatus::FAILURE);
     };
     let alive = matches!(poll_reap_entry(world, entry), ReapPoll::Alive);
@@ -636,7 +639,7 @@ fn zpty_list<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut out = Vec::new();
-    for (name, entry) in &state.zpty_table {
+    for (name, entry) in &state.session.zpty_table {
         if as_commands {
             out.extend_from_slice(b"zpty ");
             if entry.echo {

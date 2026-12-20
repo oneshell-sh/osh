@@ -28,7 +28,7 @@ use crate::vm::step::keyword::{PrefixEnv, eval_prefix_assigns, pop_temp_env};
 /// and catch `Signal::INT` for the shell itself, while POSIX requires external children to inherit
 /// `SIG_DFL` unless the user explicitly installed `trap '' SIG` (`TrapAction::Ignore`).
 pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
-    if !state.interactive {
+    if !state.core.interactive {
         return SignalSet::EMPTY;
     }
     let mut set = SignalSet::EMPTY;
@@ -40,7 +40,7 @@ pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
         Signal::TTOU,
     ] {
         if !matches!(
-            state.traps.get(TrapTrigger::Signal(sig)),
+            state.core.traps.get(TrapTrigger::Signal(sig)),
             Some(TrapAction::Ignore)
         ) {
             set.insert(sig);
@@ -58,7 +58,7 @@ pub(crate) fn build_external_spawn_spec(
     fd_actions: Vec<FdAction>,
     pgid: Option<Pgid>,
 ) -> SpawnSpec {
-    let script_shell = (state.options.dialect == DialectId::Bash)
+    let script_shell = (state.core.options.dialect == DialectId::Bash)
         .then(bash_script_shell)
         .flatten();
     SpawnSpec {
@@ -184,43 +184,43 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm.cmd_subst_ran = false;
         if crate::vm::assign::try_exec_simple_arith_assign(ctx, unit, &cmd.assigns)? {
             if !ctx.vm.cmd_subst_ran {
-                ctx.state.last_status = ExitStatus::SUCCESS;
+                ctx.state.core.last_status = ExitStatus::SUCCESS;
             }
-            return Ok(SimpleOutcome::Done(ctx.state.last_status));
+            return Ok(SimpleOutcome::Done(ctx.state.core.last_status));
         }
         match apply_assignments(ctx, unit, &cmd.assigns, false) {
             Ok(AssignOutcome::Ok) => {}
             Ok(AssignOutcome::AbortCommand) => {
-                ctx.state.last_status = ExitStatus::FAILURE;
-                let posix = ctx.state.options.posix_mode();
-                if posix && !ctx.state.interactive {
+                ctx.state.core.last_status = ExitStatus::FAILURE;
+                let posix = ctx.state.core.options.posix_mode();
+                if posix && !ctx.state.core.interactive {
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
-                if ctx.state.options.dialect == DialectId::Bash {
+                if ctx.state.core.options.dialect == DialectId::Bash {
                     return Err(VmError::Aborted(ExitStatus::FAILURE));
                 }
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
             Err(VmError::Runtime(msg))
-                if ctx.state.options.dialect == DialectId::Bash
-                    && ctx.state.options.get(osh_core::OptId::BashPosix)
-                    && !ctx.state.interactive =>
+                if ctx.state.core.options.dialect == DialectId::Bash
+                    && ctx.state.core.options.get(osh_core::OptId::BashPosix)
+                    && !ctx.state.core.interactive =>
             {
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
             Err(err) => return Err(err),
         }
         crate::vm::xtrace::end_assigns(ctx, &cmd.assigns);
         if !ctx.vm.cmd_subst_ran {
-            ctx.state.last_status = ExitStatus::SUCCESS;
+            ctx.state.core.last_status = ExitStatus::SUCCESS;
         }
-        return Ok(SimpleOutcome::Done(ctx.state.last_status));
+        return Ok(SimpleOutcome::Done(ctx.state.core.last_status));
     }
 
     // 1. Expand argv words left-to-right (precommand modifiers, `GLOB_ASSIGN`, `CSH_NULL_GLOB`).
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     let first_is_non_dash_literal =
         cmd.args
             .first()
@@ -239,7 +239,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         cmd.args.as_slice()
     };
-    let kw_mode = dialect == DialectId::Bash && ctx.state.options.get(osh_core::OptId::BashKeyword);
+    let kw_mode =
+        dialect == DialectId::Bash && ctx.state.core.options.get(osh_core::OptId::BashKeyword);
     let mut kw_words: Vec<osh_hir::WordId> = Vec::new();
     let mut argv = std::mem::take(&mut ctx.vm.argv_scratch);
     let expand_res = if kw_mode {
@@ -283,7 +284,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                     err,
                     partial,
                 )?;
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
         };
@@ -325,16 +326,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let outcome = assign_res?;
         restore_res?;
         if outcome == AssignOutcome::AbortCommand {
-            ctx.state.last_status = ExitStatus::FAILURE;
-            if ctx.state.options.dialect == DialectId::Bash {
+            ctx.state.core.last_status = ExitStatus::FAILURE;
+            if ctx.state.core.options.dialect == DialectId::Bash {
                 return Err(VmError::Aborted(ExitStatus::FAILURE));
             }
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         }
         if !ctx.vm.cmd_subst_ran {
-            ctx.state.last_status = ExitStatus::SUCCESS;
+            ctx.state.core.last_status = ExitStatus::SUCCESS;
         }
-        return Ok(SimpleOutcome::Done(ctx.state.last_status));
+        return Ok(SimpleOutcome::Done(ctx.state.core.last_status));
     }
 
     // Track `$_` last argument in global scope so local `UnsetShadow` of `_` is never revived.
@@ -344,26 +345,28 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         .get_or_insert_with(|| ctx.state.intern_str("_"));
     let last_arg = argv.last().cloned().unwrap_or_default();
     ctx.state
+        .core
         .scopes
-        .set_global_underscore(sym_underscore, last_arg, &ctx.state.options);
+        .set_global_underscore(sym_underscore, last_arg, &ctx.state.core.options);
 
     let is_posix_special = (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
         || argv[0].as_bytes() == b"times")
         && (dialect == DialectId::Posix
-            || ctx.state.options.get(osh_core::OptId::PosixBuiltins)
-            || (dialect == DialectId::Bash && ctx.state.options.get(osh_core::OptId::BashPosix)));
+            || ctx.state.core.options.get(osh_core::OptId::PosixBuiltins)
+            || (dialect == DialectId::Bash
+                && ctx.state.core.options.get(osh_core::OptId::BashPosix)));
     let outlive_assigns = is_posix_special
         || crate::vm::step::keyword::bash_assigns_outlive(&argv, dialect, ctx.state.in_function());
     let cmd_sym = (!is_posix_special)
-        .then(|| ctx.state.interner.lookup(argv[0].as_bytes()))
+        .then(|| ctx.state.core.interner.lookup(argv[0].as_bytes()))
         .flatten();
     let mut func_target: Option<osh_core::Symbol> =
-        cmd_sym.filter(|sym| ctx.state.functions.contains(*sym));
+        cmd_sym.filter(|sym| ctx.state.core.functions.contains(*sym));
 
     // 2b. Lazy `$fpath` autoload dispatch (`autoload -Uz`).
     if func_target.is_none()
         && let Some(sym) = cmd_sym
-        && let Some(spec) = ctx.state.autoloads.get(sym).cloned()
+        && let Some(spec) = ctx.state.session.autoloads.get(sym).cloned()
     {
         let cmd_name = argv[0].clone();
         match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), &spec)? {
@@ -371,7 +374,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 func_target = Some(entry.name);
             }
             AutoloadOutcome::Returned(st) => {
-                ctx.state.last_status = st;
+                ctx.state.core.last_status = st;
                 return Ok(SimpleOutcome::Done(st));
             }
             AutoloadOutcome::NotFound => {
@@ -380,7 +383,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let text = format!("{name}: function definition file not found");
                     write_diag_stderr(ctx.state, ctx.world, None, text.as_bytes());
                 }
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
         }
@@ -389,7 +392,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     // 3. Trace the command, evaluate its assignments and apply its redirections.
     ctx.vm.pipe_multio_in = stage_pipe_in;
     ctx.vm.pipe_multio_out = stage_pipe_out;
-    let traced = !std::mem::take(&mut ctx.state.suppress_next_xtrace)
+    let traced = !std::mem::take(&mut ctx.state.core.suppress_next_xtrace)
         && crate::vm::xtrace::is_xtrace_active(ctx.state);
     let assigns_first =
         dialect != DialectId::Zsh && (!cmd.assigns.is_empty() || !kw_words.is_empty());
@@ -412,9 +415,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 PrefixEnv::Aborted => {
                     let posix = dialect == DialectId::Posix
                         || (dialect == DialectId::Bash
-                            && ctx.state.options.get(osh_core::OptId::BashPosix));
+                            && ctx.state.core.options.get(osh_core::OptId::BashPosix));
                     if posix {
-                        if is_posix_special && !ctx.state.interactive {
+                        if is_posix_special && !ctx.state.core.interactive {
                             return Err(VmError::Exit(ExitStatus::FAILURE));
                         }
                         return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
@@ -431,7 +434,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             &kw_words,
             !outlive_assigns,
         )? {
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         } else if !outlive_assigns {
             has_env = true;
@@ -458,10 +461,10 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 );
                 pop_temp_env(ctx, has_env);
                 res?;
-                ctx.state.last_status = ExitStatus::FAILURE;
+                ctx.state.core.last_status = ExitStatus::FAILURE;
                 if is_posix_special
-                    && !ctx.state.interactive
-                    && !ctx.state.options.get(osh_core::OptId::ContinueOnError)
+                    && !ctx.state.core.interactive
+                    && !ctx.state.core.options.get(osh_core::OptId::ContinueOnError)
                 {
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
@@ -483,7 +486,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         if traced && !matches!(applied, Ok(PrefixEnv::Aborted) | Err(_)) {
             crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
         }
-        ctx.state.xtrace_fd = outer_sink;
+        ctx.state.core.xtrace_fd = outer_sink;
         match applied {
             Ok(PrefixEnv::KeptPushed) => has_env = true,
             Ok(PrefixEnv::Detached(frame)) => env = Some(frame),
@@ -499,7 +502,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if let Some(frame) = env {
-        ctx.state.scopes.push_frame(*frame);
+        ctx.state.core.scopes.push_frame(*frame);
         has_env = true;
     }
     let target = CommandTarget {
@@ -530,11 +533,11 @@ fn trace_outside_redirs(
     state: &mut osh_state::ShellState,
     redirs: &SavedFdFrame,
 ) -> osh_state::TraceSink {
-    let outer = state.xtrace_fd.clone();
+    let outer = state.core.xtrace_fd.clone();
     if matches!(outer, osh_state::TraceSink::CurrentStderr)
         && let Some(sink) = redirs.trace_sink_for(Fd::STDERR)
     {
-        state.xtrace_fd = sink;
+        state.core.xtrace_fd = sink;
     }
     outer
 }
@@ -558,10 +561,10 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     target: CommandTarget,
     saved_redirs: SavedFdFrame,
 ) -> Result<SimpleOutcome, VmError> {
-    let dialect = ctx.state.options.dialect;
+    let dialect = ctx.state.core.options.dialect;
     // 4. Shell function dispatch -> native Whole-Function JIT when hot, else heap CallFrame.
     if let Some(func_sym) = target.function
-        && let Some(entry) = ctx.state.functions.get(func_sym).cloned()
+        && let Some(entry) = ctx.state.core.functions.get(func_sym).cloned()
     {
         let clean = cmd.assigns.is_empty() && saved_redirs.is_empty();
         if let Some(st) = crate::osr::try_fast_func_dispatch(ctx, &entry, &argv[1..], clean)? {
@@ -582,7 +585,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     match try_autoload_module_feature(ctx, ModuleFeatureKind::Builtin, argv[0].as_bytes()) {
         Ok(ModAutoloadOutcome::Failed) => {
             let _ = saved_redirs.restore(ctx.state, ctx.world);
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             return Err(VmError::Exit(ExitStatus::FAILURE));
         }
         Err(err) => {
@@ -592,7 +595,11 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(_) => {}
     }
     let decl_resword_active = is_zsh_decl_builtin(argv[0].as_bytes())
-        && !ctx.state.disabled_reswords.contains(argv[0].as_bytes());
+        && !ctx
+            .state
+            .core
+            .disabled_reswords
+            .contains(argv[0].as_bytes());
     let (is_builtin, direct_handler) =
         match ctx.builtins.resolve_builtin(argv[0].as_bytes(), dialect) {
             crate::traits::BuiltinLookup::Found(h) => (true, Some(h)),
@@ -605,13 +612,22 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
     if is_builtin
-        && ctx.state.modules.is_builtin_enabled(argv[0].as_bytes())
-        && (decl_resword_active || !ctx.state.disabled_builtins.contains(argv[0].as_bytes()))
+        && ctx
+            .state
+            .session
+            .modules
+            .is_builtin_enabled(argv[0].as_bytes())
+        && (decl_resword_active
+            || !ctx
+                .state
+                .core
+                .disabled_builtins
+                .contains(argv[0].as_bytes()))
     {
         let run_res = {
             let cmd_name = argv[0].as_bytes();
-            let prev_closed_stdout = ctx.state.cmd_closed_stdout;
-            ctx.state.cmd_closed_stdout = cmd.redirs.iter().any(|&rid| {
+            let prev_closed_stdout = ctx.state.core.cmd_closed_stdout;
+            ctx.state.core.cmd_closed_stdout = cmd.redirs.iter().any(|&rid| {
                 unit.redir(rid).is_some_and(|(r, _)| {
                     matches!(
                         r.fd,
@@ -641,14 +657,14 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                 other => other,
             };
             if pushed_source_trace {
-                ctx.state.call_trace.pop();
+                ctx.state.core.call_trace.pop();
             }
             if let Some(prev_fd) = prev_xtrace_fd {
-                ctx.state.xtrace_fd = prev_fd;
+                ctx.state.core.xtrace_fd = prev_fd;
             }
-            ctx.state.cmd_closed_stdout = prev_closed_stdout;
+            ctx.state.core.cmd_closed_stdout = prev_closed_stdout;
             let decl_word = cmd_name == b"autoload" && res.as_ref().is_ok_and(|st| st.is_success());
-            if decl_word && let Some(ref sticky) = ctx.state.active_sticky {
+            if decl_word && let Some(ref sticky) = ctx.state.core.active_sticky {
                 let sticky_clone = (**sticky).clone();
                 for arg in argv[1..]
                     .iter()
@@ -656,10 +672,11 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .filter(|b| !b.starts_with(b"-") && !b.starts_with(b"+"))
                 {
                     let base = arg.rsplit(|&c| c == b'/').next().unwrap_or(arg);
-                    if let Some(sym) = ctx.state.interner.lookup(base)
-                        && ctx.state.autoloads.contains(sym)
+                    if let Some(sym) = ctx.state.core.interner.lookup(base)
+                        && ctx.state.session.autoloads.contains(sym)
                     {
                         ctx.state
+                            .session
                             .autoloads
                             .set_sticky_emulation(sym, Some(Box::new(sticky_clone.clone())));
                     }
@@ -668,7 +685,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             res
         };
         if builtin_may_mutate_export_flags(argv) {
-            ctx.state.scopes.invalidate_env_cache();
+            ctx.state.core.scopes.invalidate_env_cache();
         }
         let restore_res = if saved_redirs.is_empty() {
             Ok(())
@@ -677,7 +694,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         let status = run_res?;
         restore_res?;
-        ctx.state.last_status = status;
+        ctx.state.core.last_status = status;
         return Ok(SimpleOutcome::Done(status));
     }
 
@@ -697,6 +714,6 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     let restore_res = saved_redirs.restore(ctx.state, ctx.world);
     let status = spawn_res?;
     restore_res?;
-    ctx.state.last_status = status;
+    ctx.state.core.last_status = status;
     Ok(SimpleOutcome::Done(status))
 }

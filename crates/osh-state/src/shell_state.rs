@@ -1,120 +1,32 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use osh_core::{
-    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, OptId, Pid, ShellOptions, SmallBytes,
-    SubshellExitTrapPolicy, Symbol, SyntaxOptions,
+    DialectId, Interner, NulPolicy, OptId, ShellOptions, SmallBytes, SubshellExitTrapPolicy,
+    Symbol, SyntaxOptions,
 };
 use osh_hir::AssignScope;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::comp_state::CompletionState;
-use crate::emulation::StickyEmulation;
-use crate::epoch_set::{EpochSet, JitProtectorKey};
-use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
-use crate::scope::{FuncExitTrap, ScopeCell, ScopeFrame, ScopeKind, ScopeStack};
-use crate::tables::{
-    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
-    ZshHookTable,
+pub use crate::core_state::{
+    CallSite, CommandSource, CoreState, DEFAULT_MAX_CALL_DEPTH, PathEntry,
 };
+use crate::epoch_set::JitProtectorKey;
+use crate::scope::{ScopeCell, ScopeFrame, ScopeKind};
+pub use crate::session_state::SessionState;
+use crate::tables::{AliasTable, FuncTable, FunctionEntry, TrapTable, TrapTrigger};
 use crate::value::Value;
 use crate::zle_state::ZleState;
-use crate::zpty::ZptyEntry;
-use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
 pub use crate::zsh_options::{ResolvedOption, resolve_option};
 
-/// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
-pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1000;
-
-/// Where the shell was told to read its commands from.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum CommandSource {
-    #[default]
-    File,
-    /// The text after `-c`.
-    Argument,
-    Stdin,
-}
-
-/// Complete, instantiable shell runtime state with zero process-global mutable state.
+/// Complete, instantiable shell runtime state split into lifecycle-scoped [`CoreState`]
+/// and [`SessionState`] with zero process-global mutable state.
 ///
 /// Cold construction via [`Self::new`] performs minimal allocations and no I/O so
 /// non-interactive `-fc ':'` startups stay sub-millisecond.
 #[derive(Clone, Debug)]
 pub struct ShellState {
-    pub interner: Arc<Interner>,
-    pub scopes: ScopeStack,
-    pub options: ShellOptions,
-    pub aliases: Arc<AliasTable>,
-    pub functions: Arc<FuncTable>,
-    pub path_cache: FxHashMap<Symbol, NulFreeBytes>,
-    pub path_hits: FxHashMap<Symbol, u32>,
-    pub traps: TrapTable,
-    pub hooks: ZshHookTable,
-    pub jobs: JobTable,
-    pub modules: ModuleRegistry,
-    pub dir_stack: Vec<SmallBytes>,
-    pub buffer_stack: Vec<SmallBytes>,
-    pub read_scratch: Vec<u8>,
-    pub fpath: Vec<SmallBytes>,
-    pub last_status: ExitStatus,
-    pub pipestatus: Vec<ExitStatus>,
-    pub last_bg_pid: Option<Pid>,
-    pub subshell_depth: u32,
-    pub max_call_depth: u32,
-    pub interactive: bool,
-    /// The line editor, shared with logical subshells until written to.
-    pub zle: Arc<ZleState>,
-    /// Programmable completion, shared with logical subshells until written to.
-    pub completion: Arc<CompletionState>,
-    pub cmd_closed_stdout: bool,
-    pub arg0: SmallBytes,
-    pub arg0_explicit: bool,
-    pub zsh_argzero: SmallBytes,
-    pub script_name: Option<SmallBytes>,
-    pub current_source_file: Option<SmallBytes>,
-    /// `$$`, which stays the same in subshells. `None` if the session has not recorded it.
-    pub shell_pid: Option<Pid>,
-    pub command_source: CommandSource,
-    pub current_lineno: u32,
-    /// How many lines came before the text being run: those already read from standard input, or
-    /// those above an `eval`, from which Bash goes on counting.
-    pub text_line_base: u32,
-    /// What `$0` is in the next function that starts, if not its name. A math function goes by the
-    /// name in the expression.
-    pub next_arg0: Option<SmallBytes>,
-    pub autoloads: AutoloadTable,
-    pub zstyles: ZStyleTable,
-    pub history: HistoryStore,
-    pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
-    pub disabled_builtins: EpochSet<SmallBytes>,
-    pub disabled_reswords: FxHashSet<SmallBytes>,
-    pub disabled_patterns: EpochSet<SmallBytes>,
-    pub xtrace_local: bool,
-    /// Preserved pre-redirection stderr sink used for `XTRACE` inside redirected builtins.
-    pub xtrace_fd: TraceSink,
-    pub noerrexit: u32,
-    pub noerrreturn: u32,
-    pub zerr_already_fired: bool,
-    pub trap_run: crate::TrapRun,
-    pub inherited_bash_exit_epoch: Option<u64>,
-    pub func_exit_trap: Option<FuncExitTrap>,
-    pub active_trap_fns: Vec<Symbol>,
-    pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
-    pub last_arith_val: (i64, bool, f64),
-    pub rand48_seed: u64,
-    pub eval_context: Vec<SmallBytes>,
-    pub coproc_fds: Option<(Option<PrivateFdHandle>, Option<PrivateFdHandle>)>,
-    pub zpty_table: BTreeMap<SmallBytes, ZptyEntry>,
-    pub call_trace: Vec<CallSite>,
-    pub active_sticky: Option<Box<StickyEmulation>>,
-    pub prompt_cmdstack: Vec<&'static str>,
-    pub suppress_next_xtrace: bool,
-    pub stdin_from_pipeline: bool,
-    pub has_tty: Option<bool>,
-    pub seconds_start: Instant,
-    pub private_fds: PrivateFdTable,
+    pub core: CoreState,
+    pub session: SessionState,
 }
 
 impl Default for ShellState {
@@ -123,87 +35,13 @@ impl Default for ShellState {
     }
 }
 
-/// Where a function was called or a file was sourced.
-#[derive(Clone, Debug)]
-pub struct CallSite {
-    /// How Zsh names the place.
-    pub caller: SmallBytes,
-    pub line: u32,
-    /// The function, or `None` for a file.
-    pub callee: Option<Symbol>,
-    /// The file that contains the place.
-    pub file: Option<SmallBytes>,
-}
-
 impl ShellState {
     /// Creates a minimal, lazily initialized shell state for `dialect` and `interactive`.
     #[must_use]
     pub fn new(dialect: DialectId, interactive: bool) -> Self {
         Self {
-            interner: Arc::new(Interner::new()),
-            scopes: ScopeStack::new(),
-            options: ShellOptions::for_dialect(dialect, interactive),
-            aliases: Arc::new(AliasTable::new()),
-            functions: Arc::new(FuncTable::new()),
-            path_cache: FxHashMap::default(),
-            path_hits: FxHashMap::default(),
-            traps: TrapTable::new(),
-            hooks: ZshHookTable::new(),
-            jobs: JobTable::new(),
-            modules: ModuleRegistry::new(),
-            dir_stack: Vec::new(),
-            buffer_stack: Vec::new(),
-            read_scratch: Vec::new(),
-            fpath: Vec::new(),
-            last_status: ExitStatus::SUCCESS,
-            pipestatus: Vec::new(),
-            last_bg_pid: None,
-            subshell_depth: 0,
-            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
-            interactive,
-            zle: Arc::default(),
-            completion: Arc::default(),
-            cmd_closed_stdout: false,
-            arg0: SmallBytes::empty(),
-            arg0_explicit: false,
-            zsh_argzero: SmallBytes::empty(),
-            script_name: None,
-            current_source_file: None,
-            shell_pid: None,
-            command_source: CommandSource::File,
-            current_lineno: 0,
-            text_line_base: 0,
-            next_arg0: None,
-            autoloads: AutoloadTable::new(),
-            zstyles: ZStyleTable::new(),
-            history: HistoryStore::new(),
-            named_dirs: FxHashMap::default(),
-            disabled_builtins: EpochSet::new(),
-            disabled_reswords: FxHashSet::default(),
-            disabled_patterns: EpochSet::new(),
-            xtrace_local: false,
-            xtrace_fd: TraceSink::CurrentStderr,
-            noerrexit: 0,
-            noerrreturn: 0,
-            zerr_already_fired: false,
-            trap_run: crate::TrapRun::default(),
-            inherited_bash_exit_epoch: None,
-            func_exit_trap: None,
-            active_trap_fns: Vec::new(),
-            math_funcs: FxHashMap::default(),
-            last_arith_val: (0, false, 0.0),
-            rand48_seed: 0x1234_ABCD_330E,
-            eval_context: Vec::new(),
-            coproc_fds: None,
-            zpty_table: BTreeMap::new(),
-            call_trace: Vec::new(),
-            active_sticky: None,
-            prompt_cmdstack: Vec::new(),
-            suppress_next_xtrace: false,
-            stdin_from_pipeline: false,
-            has_tty: None,
-            seconds_start: Instant::now(),
-            private_fds: PrivateFdTable::new(),
+            core: CoreState::new(dialect, interactive),
+            session: SessionState::new(),
         }
     }
 
@@ -236,13 +74,13 @@ impl ShellState {
         expected_len: usize,
         visit: impl FnOnce(&mut dyn FnMut(&[u8], &[u8])),
     ) {
-        if expected_len > 0 && self.interner.is_empty() {
-            self.interner = Arc::new(Interner::with_capacity(expected_len + 32));
+        if expected_len > 0 && self.core.interner.is_empty() {
+            self.core.interner = Arc::new(Interner::with_capacity(expected_len + 32));
         }
-        self.scopes.reserve_global_env(expected_len);
-        let strip_nul = self.options.nul_in_scalar() == NulPolicy::StripSilent;
-        let interner = Arc::make_mut(&mut self.interner);
-        let scopes = &mut self.scopes;
+        self.core.scopes.reserve_global_env(expected_len);
+        let strip_nul = self.core.options.nul_in_scalar() == NulPolicy::StripSilent;
+        let interner = Arc::make_mut(&mut self.core.interner);
+        let scopes = &mut self.core.scopes;
         let mut seeded = false;
         let mut insert = |kb: &[u8], vb: &[u8]| {
             if kb.is_empty() {
@@ -260,86 +98,106 @@ impl ShellState {
         };
         visit(&mut insert);
         if seeded {
-            self.scopes.finish_bulk_env_seed();
+            self.core.scopes.finish_bulk_env_seed();
         }
     }
 
     /// Drops the requests and the completion menu that an earlier edited line left behind.
     pub fn start_zle_line(&mut self) {
-        self.zle_mut().start_line();
-        self.completion_mut().reset_menu();
+        self.session.ensure_zle_mut().start_line();
+        if let Some(comp) = self.session.completion.as_deref_mut() {
+            comp.reset_menu();
+        }
     }
 
-    /// Returns a copy-on-write mutable handle to the line editor state.
-    pub fn zle_mut(&mut self) -> &mut ZleState {
-        Arc::make_mut(&mut self.zle)
+    /// Borrows the line editor state if initialized.
+    #[inline]
+    #[must_use]
+    pub fn zle_ref(&self) -> Option<&ZleState> {
+        self.session.zle_ref()
     }
 
-    /// Returns a copy-on-write mutable handle to the completion state.
-    pub fn completion_mut(&mut self) -> &mut CompletionState {
-        Arc::make_mut(&mut self.completion)
+    /// Lazily initializes and returns a mutable reference to the line editor state.
+    #[inline]
+    pub fn ensure_zle_mut(&mut self) -> &mut ZleState {
+        self.session.ensure_zle_mut()
+    }
+
+    /// Borrows the completion state if initialized.
+    #[inline]
+    #[must_use]
+    pub fn completion_ref(&self) -> Option<&CompletionState> {
+        self.session.completion_ref()
+    }
+
+    /// Lazily initializes and returns a mutable reference to the completion state.
+    #[inline]
+    pub fn ensure_completion_mut(&mut self) -> &mut CompletionState {
+        self.session.ensure_completion_mut()
     }
 
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)
     /// copy-on-write and incrementing `subshell_depth`.
     #[must_use]
     pub fn fork_logical(&self) -> Self {
-        let mut child = self.clone();
-        child.read_scratch = Vec::new();
-        child.subshell_depth = child.subshell_depth.saturating_add(1);
-        child
+        Self {
+            core: self.core.fork_logical(),
+            session: self.session.fork_logical(),
+        }
     }
 
     /// Interns a raw byte slice in this shell's [`Interner`].
     pub fn intern(&mut self, bytes: &[u8]) -> Symbol {
-        if let Some(sym) = self.interner.lookup(bytes) {
+        if let Some(sym) = self.core.interner.lookup(bytes) {
             return sym;
         }
-        Arc::make_mut(&mut self.interner).intern(bytes)
+        Arc::make_mut(&mut self.core.interner).intern(bytes)
     }
 
     /// Interns a UTF-8 identifier in this shell's [`Interner`].
     pub fn intern_str(&mut self, s: &str) -> Symbol {
-        if let Some(sym) = self.interner.lookup(s.as_bytes()) {
+        if let Some(sym) = self.core.interner.lookup(s.as_bytes()) {
             return sym;
         }
-        Arc::make_mut(&mut self.interner).intern_str(s)
+        Arc::make_mut(&mut self.core.interner).intern_str(s)
     }
 
     /// Returns a copy-on-write mutable handle to the alias table.
     pub fn aliases_mut(&mut self) -> &mut AliasTable {
-        Arc::make_mut(&mut self.aliases)
+        Arc::make_mut(&mut self.core.aliases)
     }
 
     /// Returns a copy-on-write mutable handle to the function table.
     pub fn functions_mut(&mut self) -> &mut FuncTable {
-        Arc::make_mut(&mut self.functions)
+        Arc::make_mut(&mut self.core.functions)
     }
 
     /// Projects the active parse-time syntax switches for `osh-parse` and `osh-pattern`.
     #[inline]
     #[must_use]
     pub const fn syntax_view(&self) -> SyntaxOptions {
-        self.options.syntax_view(self.interactive)
+        self.core.options.syntax_view(self.core.interactive)
     }
 
     /// Snapshots all shell options (zero-allocation `Copy`).
     #[inline]
     #[must_use]
     pub const fn save_options(&self) -> ShellOptions {
-        self.options
+        self.core.options
     }
 
     /// Restores all shell options from `saved`.
     #[inline]
     pub fn restore_options(&mut self, saved: ShellOptions) {
-        self.options = saved;
+        self.core.options = saved;
     }
 
     /// Switches to the default options for `target`, preserving `noexec` and session flags.
     #[inline]
     pub fn switch_dialect_options(&mut self, target: DialectId) {
-        self.options.switch_dialect(target, self.interactive);
+        self.core
+            .options
+            .switch_dialect(target, self.core.interactive);
     }
 
     /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.
@@ -357,33 +215,35 @@ impl ShellState {
         dialect: DialectId,
         positional: Vec<SmallBytes>,
     ) {
-        let saved_disabled_patterns = (!self.disabled_patterns.is_empty())
-            .then(|| Box::new(self.disabled_patterns.clone_inner()));
-        let fn_name = ((name.0 as usize) < self.interner.len())
-            .then(|| self.interner.resolve_small(name).clone());
+        let saved_disabled_patterns = (!self.core.disabled_patterns.is_empty())
+            .then(|| Box::new(self.core.disabled_patterns.clone_inner()));
+        let fn_name = ((name.0 as usize) < self.core.interner.len())
+            .then(|| self.core.interner.resolve_small(name).clone());
         let saved_script_name = if let Some(ref f) = fn_name {
-            self.script_name.replace(f.clone())
+            self.core.script_name.replace(f.clone())
         } else {
-            self.script_name.clone()
+            self.core.script_name.clone()
         };
-        let function_argzero = self.options.get(OptId::FunctionArgzero);
+        let function_argzero = self.core.options.get(OptId::FunctionArgzero);
         let saved_arg0 = self
+            .core
             .next_arg0
             .take()
             .or_else(|| fn_name.filter(|_| function_argzero))
-            .map(|name| std::mem::replace(&mut self.arg0, name));
-        let saved_traps = (!self.traps.is_empty()).then(|| Box::new(self.traps.clone()));
-        let saved_trap_fns = (!self.active_trap_fns.is_empty()).then(|| {
+            .map(|name| std::mem::replace(&mut self.core.arg0, name));
+        let saved_traps = (!self.core.traps.is_empty()).then(|| Box::new(self.core.traps.clone()));
+        let saved_trap_fns = (!self.core.active_trap_fns.is_empty()).then(|| {
             Box::new(
-                self.active_trap_fns
+                self.core
+                    .active_trap_fns
                     .iter()
-                    .map(|&sym| (sym, self.functions.get(sym).cloned()))
+                    .map(|&sym| (sym, self.core.functions.get(sym).cloned()))
                     .collect::<Vec<(Symbol, Option<Arc<FunctionEntry>>)>>(),
             )
         });
-        let saved_func_exit_trap = self.func_exit_trap.take().map(Box::new);
-        let saved_noerrreturn = std::mem::replace(&mut self.noerrreturn, 0);
-        let frame = self.scopes.take_recycled_frame(ScopeKind::Function {
+        let saved_func_exit_trap = self.core.func_exit_trap.take().map(Box::new);
+        let saved_noerrreturn = std::mem::replace(&mut self.core.noerrreturn, 0);
+        let frame = self.core.scopes.take_recycled_frame(ScopeKind::Function {
             name,
             dialect,
             positional,
@@ -396,8 +256,8 @@ impl ShellState {
             saved_arg0,
             saved_script_name,
         });
-        self.scopes.push_frame(frame);
-        if dialect != self.options.dialect {
+        self.core.scopes.push_frame(frame);
+        if dialect != self.core.options.dialect {
             self.switch_dialect_options(dialect);
         }
     }
@@ -405,7 +265,7 @@ impl ShellState {
     /// Pops the current function scope frame and restores saved options/traps if
     /// `LOCAL_OPTIONS` / `LOCAL_TRAPS` is enabled.
     pub fn pop_function_frame(&mut self) -> Option<ScopeFrame> {
-        let mut popped = self.scopes.pop_frame()?;
+        let mut popped = self.core.scopes.pop_frame()?;
         if let ScopeKind::Function {
             ref saved_options,
             ref mut saved_traps,
@@ -418,36 +278,36 @@ impl ShellState {
             ..
         } = popped.kind
         {
-            self.script_name = saved_script_name.take();
+            self.core.script_name = saved_script_name.take();
             if let Some(prev_arg0) = saved_arg0.take() {
-                self.arg0 = prev_arg0;
+                self.core.arg0 = prev_arg0;
             }
-            self.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
-            self.noerrreturn = saved_noerrreturn;
-            let restore_options =
-                self.options.local_options() || saved_options.dialect != self.options.dialect;
-            let restore_traps = self.options.local_traps();
-            let restore_patterns = (!self.disabled_patterns.is_empty()
+            self.core.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
+            self.core.noerrreturn = saved_noerrreturn;
+            let restore_options = self.core.options.local_options()
+                || saved_options.dialect != self.core.options.dialect;
+            let restore_traps = self.core.options.local_traps();
+            let restore_patterns = (!self.core.disabled_patterns.is_empty()
                 || saved_disabled_patterns.is_some())
-                && self.options.get(OptId::LocalPatterns);
+                && self.core.options.get(OptId::LocalPatterns);
             if restore_patterns {
                 match saved_disabled_patterns.take() {
-                    Some(saved) => self.disabled_patterns.replace_from(&saved),
-                    None => self.disabled_patterns.clear(),
+                    Some(saved) => self.core.disabled_patterns.replace_from(&saved),
+                    None => self.core.disabled_patterns.clear(),
                 }
             }
-            let prev_ignoreeof =
-                self.options.dialect == DialectId::Bash && self.options.get(OptId::IgnoreEof);
+            let prev_ignoreeof = self.core.options.dialect == DialectId::Bash
+                && self.core.options.get(OptId::IgnoreEof);
             if restore_options {
                 self.restore_options(**saved_options);
-                if self.options.dialect == DialectId::Bash
+                if self.core.options.dialect == DialectId::Bash
                     && !prev_ignoreeof
-                    && self.options.get(OptId::IgnoreEof)
+                    && self.core.options.get(OptId::IgnoreEof)
                 {
                     let sym = self.intern_str("IGNOREEOF");
-                    if self.scopes.get(sym).is_none() {
-                        let options = self.options;
-                        let _ = self.scopes.set_var(
+                    if self.core.scopes.get(sym).is_none() {
+                        let options = self.core.options;
+                        let _ = self.core.scopes.set_var(
                             sym,
                             Value::Scalar(SmallBytes::from("10")),
                             AssignScope::Default,
@@ -457,22 +317,23 @@ impl ShellState {
                 }
             }
             if restore_traps {
-                let keep_posix_exit = self.options.get(OptId::PosixTraps);
+                let keep_posix_exit = self.core.options.get(OptId::PosixTraps);
                 let cur_exit_trap = keep_posix_exit
-                    .then(|| self.traps.get(TrapTrigger::Exit).cloned())
+                    .then(|| self.core.traps.get(TrapTrigger::Exit).cloned())
                     .flatten();
                 let cur_trapexit_fn = keep_posix_exit
                     .then(|| {
-                        self.interner
+                        self.core
+                            .interner
                             .lookup(b"TRAPEXIT")
-                            .and_then(|s| self.functions.get(s).cloned().map(|e| (s, e)))
+                            .and_then(|s| self.core.functions.get(s).cloned().map(|e| (s, e)))
                     })
                     .flatten();
                 match saved_traps.take() {
-                    Some(traps) => self.traps = *traps,
-                    None => self.traps.clear(),
+                    Some(traps) => self.core.traps = *traps,
+                    None => self.core.traps.clear(),
                 }
-                let prev_active = std::mem::take(&mut self.active_trap_fns);
+                let prev_active = std::mem::take(&mut self.core.active_trap_fns);
                 let saved_list = saved_trap_fns.take().map(|b| *b).unwrap_or_default();
                 for sym in prev_active {
                     if !saved_list.iter().any(|(s, _)| *s == sym) {
@@ -488,7 +349,7 @@ impl ShellState {
                     }
                 }
                 if let Some(action) = cur_exit_trap {
-                    self.traps.set(TrapTrigger::Exit, action);
+                    self.core.traps.set(TrapTrigger::Exit, action);
                 }
                 if let Some((sym, entry)) = cur_trapexit_fn {
                     self.functions_mut().insert_entry(sym, entry);
@@ -498,7 +359,7 @@ impl ShellState {
         }
         let slots = std::mem::take(&mut popped.slots);
         let index = popped.index.take();
-        self.scopes.recycle_frame_storage(slots, index);
+        self.core.scopes.recycle_frame_storage(slots, index);
         Some(popped)
     }
 
@@ -512,31 +373,39 @@ impl ShellState {
     /// The name of the innermost shell function being executed.
     #[must_use]
     pub fn enclosing_function(&self) -> Option<Symbol> {
-        self.scopes.frames.iter().rev().find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => Some(name),
-            _ => None,
-        })
+        self.core
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| match f.kind {
+                ScopeKind::Function { name, .. } => Some(name),
+                _ => None,
+            })
     }
 
     /// Records `sym` as an active `TRAP*` function so `LOCAL_TRAPS` restores it in O(1) common case.
     pub fn record_trap_fn(&mut self, sym: Symbol) {
-        if !self.active_trap_fns.contains(&sym) {
-            self.active_trap_fns.push(sym);
+        if !self.core.active_trap_fns.contains(&sym) {
+            self.core.active_trap_fns.push(sym);
         }
     }
 
     /// Makes `$pipestatus` hold just the status of the last command.
     pub fn record_single_pipestatus(&mut self) {
-        self.pipestatus.clear();
-        self.pipestatus.push(self.last_status);
+        self.core.pipestatus.clear();
+        self.core.pipestatus.push(self.core.last_status);
     }
 
     /// The `TRAP*` function that traps `signal`, under any name of the signal.
     #[must_use]
     pub fn trap_fn(&self, signal: osh_core::Signal) -> Option<Symbol> {
         signal.names().find_map(|name| {
-            let sym = self.interner.lookup(format!("TRAP{name}").as_bytes())?;
-            self.functions.contains(sym).then_some(sym)
+            let sym = self
+                .core
+                .interner
+                .lookup(format!("TRAP{name}").as_bytes())?;
+            self.core.functions.contains(sym).then_some(sym)
         })
     }
 
@@ -551,33 +420,36 @@ impl ShellState {
     /// Takes out the traps that a Bash function or subshell does not inherit. `declare -ft` makes
     /// a function inherit those of `set -T`.
     pub fn take_uninherited_traps(&mut self, is_traced: bool) -> TrapTable {
-        let errtrace = self.options.get(OptId::BashErrTrace);
-        let functrace = is_traced || self.options.get(OptId::BashFuncTrace);
-        self.traps.take_uninherited(errtrace, functrace)
+        let errtrace = self.core.options.get(OptId::BashErrTrace);
+        let functrace = is_traced || self.core.options.get(OptId::BashFuncTrace);
+        self.core.traps.take_uninherited(errtrace, functrace)
     }
 
     /// Unrecords `sym` from active `TRAP*` functions.
     pub fn unrecord_trap_fn(&mut self, sym: Symbol) {
-        self.active_trap_fns.retain(|&s| s != sym);
+        self.core.active_trap_fns.retain(|&s| s != sym);
     }
 
     /// Resets inherited `EXIT` traps when entering a child subshell, pipeline stage, or `$(...)`.
     pub fn reset_subshell_exit_traps(&mut self) {
-        if self.options.subshell_exit_trap_policy() == SubshellExitTrapPolicy::InheritDeferred {
+        if self.core.options.subshell_exit_trap_policy() == SubshellExitTrapPolicy::InheritDeferred
+        {
             self.take_uninherited_traps(false);
-            self.traps
+            self.core
+                .traps
                 .remove(TrapTrigger::Signal(osh_core::Signal::CHLD));
-            self.inherited_bash_exit_epoch = self
+            self.core.inherited_bash_exit_epoch = self
+                .core
                 .traps
                 .get(TrapTrigger::Exit)
-                .map(|_| self.traps.epoch());
+                .map(|_| self.core.traps.epoch());
         } else {
-            self.traps.remove(TrapTrigger::Exit);
-            self.inherited_bash_exit_epoch = None;
+            self.core.traps.remove(TrapTrigger::Exit);
+            self.core.inherited_bash_exit_epoch = None;
         }
-        self.func_exit_trap = None;
-        self.jobs.mark_inherited_snapshot();
-        if let Some(sym) = self.interner.lookup(b"TRAPEXIT") {
+        self.core.func_exit_trap = None;
+        self.session.jobs.mark_inherited_snapshot();
+        if let Some(sym) = self.core.interner.lookup(b"TRAPEXIT") {
             self.functions_mut().remove(sym);
             self.unrecord_trap_fn(sym);
         }
@@ -586,19 +458,19 @@ impl ShellState {
     /// Unbinds a Bash coproc's `<name>_PID` variable directly without following namerefs or
     /// checking readonly status (matching GNU Bash `coproc_unsetvars` `makunbound`).
     pub fn unset_bash_coproc_pid_var(&mut self, pid_sym: Symbol) {
-        let Some((frame, slot)) = self.scopes.find_cell_in_visible_frames(pid_sym) else {
+        let Some((frame, slot)) = self.core.scopes.find_cell_in_visible_frames(pid_sym) else {
             return;
         };
         if matches!(
-            self.scopes.frames[frame].slots[slot],
-            ScopeCell::UnsetShadow
+            self.core.scopes.frames[frame].slots[slot],
+            ScopeCell::UnsetShadow { .. }
         ) {
             return;
         }
-        self.scopes.frames[frame].ensure_index();
-        self.scopes.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
-        self.scopes.bump_epoch_pub();
-        self.scopes.mark_export_change(frame);
+        self.core.scopes.frames[frame].ensure_index();
+        self.core.scopes.frames[frame].slots[slot] = ScopeCell::UnsetShadow { name: pid_sym };
+        self.core.scopes.bump_epoch_pub();
+        self.core.scopes.mark_export_change(frame);
     }
 
     /// Returns `true` if a subshell may execute `EXIT` traps on exit (`false` when Bash
@@ -606,7 +478,7 @@ impl ShellState {
     #[inline]
     #[must_use]
     pub fn should_run_subshell_exit_trap(&self) -> bool {
-        self.inherited_bash_exit_epoch != Some(self.traps.epoch())
+        self.core.inherited_bash_exit_epoch != Some(self.core.traps.epoch())
     }
 
     /// Lazily ties `PATH`/`path` and `FPATH`/`fpath` and populates `fpath` from standard
@@ -617,11 +489,12 @@ impl ShellState {
         let sym_path_upper = self.intern_str("PATH");
         let sym_path_lower = self.intern_str("path");
         let _ = self
+            .core
             .scopes
             .tie_vars(sym_path_upper, sym_path_lower, b':', false);
         let sym_fpath_upper = self.intern_str("FPATH");
         let sym_fpath_lower = self.intern_str("fpath");
-        let get_val = |sym| self.scopes.get(sym).and_then(|s| s.value.as_ref());
+        let get_val = |sym| self.core.scopes.get(sym).and_then(|s| s.value.as_ref());
         let existing = get_val(sym_fpath_lower)
             .map(Value::as_slice_elements)
             .filter(|v| !v.is_empty())
@@ -635,21 +508,23 @@ impl ShellState {
                     .collect();
                 (!parts.is_empty()).then_some(parts)
             });
-        let options = self.options;
+        let options = self.core.options;
         let mut sync_lower = existing.is_none();
-        if self.fpath.is_empty() {
-            self.fpath = existing.unwrap_or_else(crate::zsh_options::discover_system_fpath_dirs);
-            sync_lower = sync_lower && !self.fpath.is_empty();
+        if self.core.fpath.is_empty() {
+            self.core.fpath =
+                existing.unwrap_or_else(crate::zsh_options::discover_system_fpath_dirs);
+            sync_lower = sync_lower && !self.core.fpath.is_empty();
         }
         if sync_lower {
-            let _ = self.scopes.set_var(
+            let _ = self.core.scopes.set_var(
                 sym_fpath_lower,
-                Value::DenseArray(self.fpath.clone()),
+                Value::DenseArray(self.core.fpath.clone()),
                 AssignScope::Global,
                 &options,
             );
         }
         let _ = self
+            .core
             .scopes
             .tie_vars(sym_fpath_upper, sym_fpath_lower, b':', false);
     }
@@ -659,6 +534,7 @@ impl ShellState {
     pub fn init_defaults(&mut self) {
         let shlvl_sym = self.intern_str("SHLVL");
         let cur_shlvl = self
+            .core
             .scopes
             .get(shlvl_sym)
             .and_then(|s| s.value.as_ref())
@@ -666,10 +542,10 @@ impl ShellState {
                 crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
             });
         let shlvl = i64::from(cur_shlvl.saturating_add(1));
-        let options = self.options;
+        let options = self.core.options;
         let is_zsh = options.dialect == DialectId::Zsh;
         if is_zsh {
-            self.scopes.seed_global_special_int(shlvl_sym, shlvl);
+            self.core.scopes.seed_global_special_int(shlvl_sym, shlvl);
         } else {
             let shlvl = Value::Scalar(SmallBytes::from(shlvl.to_string()));
             self.seed("SHLVL", shlvl, crate::VarFlags::EXPORT);
@@ -681,8 +557,8 @@ impl ShellState {
         };
         for &(name, val) in params {
             let sym = self.intern_str(name);
-            if self.scopes.get(sym).is_none() {
-                let _ = self.scopes.set_var(
+            if self.core.scopes.get(sym).is_none() {
+                let _ = self.core.scopes.set_var(
                     sym,
                     Value::Scalar(SmallBytes::from(val)),
                     AssignScope::Global,
@@ -695,7 +571,7 @@ impl ShellState {
         }
         for (alias_name, exp) in [("run-help", "man"), ("which-command", "whence")] {
             let sym = self.intern_str(alias_name);
-            if self.aliases.get_normal(sym).is_none() {
+            if self.core.aliases.get_normal(sym).is_none() {
                 self.aliases_mut().set_normal(sym, SmallBytes::from(exp));
             }
         }

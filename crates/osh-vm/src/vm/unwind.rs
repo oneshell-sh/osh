@@ -48,7 +48,7 @@ impl ShellVm {
             && !frames.iter().any(|f| !f.loop_stack.is_empty())
             && frames.first().is_some_and(|f| f.pushed_eval_context)
         {
-            if state.options.dialect == osh_core::DialectId::Zsh {
+            if state.core.options.dialect == osh_core::DialectId::Zsh {
                 let kw = if matches!(flow, ControlFlow::Break(_)) {
                     "break"
                 } else {
@@ -60,10 +60,10 @@ impl ShellVm {
                     Some(kw),
                     b"not in while, until, select, or repeat loop",
                 );
-                state.last_status = ExitStatus::FAILURE;
+                state.core.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
-            state.last_status = ExitStatus::SUCCESS;
+            state.core.last_status = ExitStatus::SUCCESS;
             return Ok(());
         }
         while let Some(frame) = frames.last_mut() {
@@ -85,7 +85,7 @@ impl ShellVm {
                     self.last_err_aborted = true;
                 }
                 self.unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
-                let saved_status = state.last_status;
+                let saved_status = state.core.last_status;
                 let _ = set_try_block_error(state, i64::from(pending_err.is_some()));
                 frame.always_stack.push(PendingAlways {
                     flow,
@@ -115,7 +115,7 @@ impl ShellVm {
                     frame.loop_stack[target_idx].last_body_status = ExitStatus::SUCCESS;
                     frame.loop_stack[target_idx].ran_body = true;
                     frame.iter_stack.truncate(target_loop.iter_depth);
-                    state.last_status = ExitStatus::SUCCESS;
+                    state.core.last_status = ExitStatus::SUCCESS;
                     frame.pc = target_loop.break_pc as usize;
                     return Ok(());
                 }
@@ -134,7 +134,7 @@ impl ShellVm {
                     frame.loop_stack.truncate(target_idx + 1);
                     frame.loop_stack[target_idx].last_body_status = ExitStatus::SUCCESS;
                     frame.iter_stack.truncate(target_loop.continue_iter_depth);
-                    state.last_status = ExitStatus::SUCCESS;
+                    state.core.last_status = ExitStatus::SUCCESS;
                     frame.pc = target_loop.continue_pc as usize;
                     return Ok(());
                 }
@@ -143,14 +143,14 @@ impl ShellVm {
                     let was_fn = finished.is_function;
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
-                    if was_fn && state.options.get(osh_core::OptId::LocalLoops) {
+                    if was_fn && state.core.options.get(osh_core::OptId::LocalLoops) {
                         crate::vm::diag::write_diag_stderr(
                             state,
                             world,
                             None,
                             b"`break' active at end of function scope",
                         );
-                        state.last_status = ExitStatus::SUCCESS;
+                        state.core.last_status = ExitStatus::SUCCESS;
                         return Ok(());
                     }
                     flow = ControlFlow::Break(levels);
@@ -164,14 +164,14 @@ impl ShellVm {
                     let was_fn = finished.is_function;
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
-                    if was_fn && state.options.get(osh_core::OptId::LocalLoops) {
+                    if was_fn && state.core.options.get(osh_core::OptId::LocalLoops) {
                         crate::vm::diag::write_diag_stderr(
                             state,
                             world,
                             None,
                             b"`continue' active at end of function scope",
                         );
-                        state.last_status = ExitStatus::SUCCESS;
+                        state.core.last_status = ExitStatus::SUCCESS;
                         return Ok(());
                     }
                     flow = ControlFlow::Continue(levels);
@@ -198,7 +198,7 @@ impl ShellVm {
                     let mut effective_st = match always_override {
                         Some(Err(err)) => {
                             let _ = self.cleanup_finished_frame(finished, state, world, host)?;
-                            state.last_status = ExitStatus::FAILURE;
+                            state.core.last_status = ExitStatus::FAILURE;
                             pending_err = Some(err);
                             is_runtime_err = true;
                             flow = ControlFlow::Normal;
@@ -212,13 +212,13 @@ impl ShellVm {
                         Some(Ok(saved_st)) => saved_st,
                         None => st,
                     };
-                    state.last_status = effective_st;
+                    state.core.last_status = effective_st;
                     state.record_single_pipestatus();
                     if was_fn
-                        && state.options.dialect == osh_core::DialectId::Zsh
+                        && state.core.options.dialect == osh_core::DialectId::Zsh
                         && !effective_st.is_success()
-                        && state.noerrexit == 0
-                        && !state.zerr_already_fired
+                        && state.core.noerrexit == 0
+                        && !state.core.zerr_already_fired
                         && has_zerr_trap(state)
                     {
                         let zerr_res = try_run_zerr_trap(self, state, world, host, effective_st);
@@ -229,15 +229,15 @@ impl ShellVm {
                             }
                             Ok(Some(ControlFlow::Return(r))) => {
                                 effective_st = r;
-                                state.last_status = effective_st;
+                                state.core.last_status = effective_st;
                             }
                             Ok(Some(ControlFlow::Exit(e))) => {
-                                state.last_status = e;
+                                state.core.last_status = e;
                                 let _ =
                                     self.cleanup_finished_frame(finished, state, world, host)?;
                                 flow = ControlFlow::Exit(e);
                                 if frames.is_empty() {
-                                    return Err(VmError::Exit(state.last_status));
+                                    return Err(VmError::Exit(state.core.last_status));
                                 }
                                 continue;
                             }
@@ -249,7 +249,7 @@ impl ShellVm {
                         flow = tf;
                         continue;
                     }
-                    state.last_status = effective_st;
+                    state.core.last_status = effective_st;
                     if was_fn {
                         if !frames.is_empty() {
                             let err_flow = check_err_action(self, state, world, host)?;
@@ -266,10 +266,10 @@ impl ShellVm {
                     self.last_err_aborted = false;
                     let finished = frames.pop().expect("active frame");
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
-                    state.last_status = st;
+                    state.core.last_status = st;
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
                     if frames.is_empty() {
-                        return Err(VmError::Exit(state.last_status));
+                        return Err(VmError::Exit(state.core.last_status));
                     }
                     continue;
                 }
@@ -280,8 +280,8 @@ impl ShellVm {
                             .as_ref()
                             .is_some_and(|r| !r.is_empty());
                     let will_run_zerr = !ran_err_zerr
-                        && state.noerrexit == 0
-                        && !state.zerr_already_fired
+                        && state.core.noerrexit == 0
+                        && !state.core.zerr_already_fired
                         && has_zerr_trap(state);
                     if (has_active_redir || will_run_zerr)
                         && let Some(ref err) = pending_err
@@ -300,8 +300,8 @@ impl ShellVm {
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
                     if is_runtime_err && !ran_err_zerr {
                         ran_err_zerr = true;
-                        state.last_status = ExitStatus::FAILURE;
-                        if state.noerrexit == 0 && !state.zerr_already_fired {
+                        state.core.last_status = ExitStatus::FAILURE;
+                        if state.core.noerrexit == 0 && !state.core.zerr_already_fired {
                             let saved_abort = self.last_err_aborted;
                             if let Some(tf) =
                                 try_run_zerr_trap(self, state, world, host, ExitStatus::FAILURE)?
@@ -311,12 +311,12 @@ impl ShellVm {
                                 pending_err = None;
                                 is_runtime_err = false;
                                 if frames.is_empty() {
-                                    return Err(VmError::Exit(state.last_status));
+                                    return Err(VmError::Exit(state.core.last_status));
                                 }
                                 continue;
                             }
                             self.last_err_aborted = saved_abort;
-                            state.last_status = ExitStatus::FAILURE;
+                            state.core.last_status = ExitStatus::FAILURE;
                         }
                     }
                     if frames.is_empty() {
@@ -359,24 +359,29 @@ impl ShellVm {
         self.cleanup_temp_files(state, world, frame.caller_temp_files);
         while frame.lexical_scopes > 0 {
             frame.lexical_scopes -= 1;
-            let _ = state.scopes.pop_frame();
+            let _ = state.core.scopes.pop_frame();
         }
         if frame.is_function {
-            let exit_trap = state.func_exit_trap.take();
-            let return_trap = state.traps.get(osh_state::TrapTrigger::Return).cloned();
-            if state.options.dialect == osh_core::DialectId::Bash
+            let exit_trap = state.core.func_exit_trap.take();
+            let return_trap = state
+                .core
+                .traps
+                .get(osh_state::TrapTrigger::Return)
+                .cloned();
+            if state.core.options.dialect == osh_core::DialectId::Bash
                 && let Some(action) = return_trap
             {
                 if frame.pc >= frame.chunk.ops.len()
                     && let Some(line) = state
+                        .core
                         .call_trace
                         .last()
                         .and_then(|call| call.callee)
-                        .and_then(|name| state.functions.get(name))
+                        .and_then(|name| state.core.functions.get(name))
                         .map(|entry| entry.source_line)
                         .filter(|&line| line > 0)
                 {
-                    state.current_lineno = line;
+                    state.core.current_lineno = line;
                 }
                 match crate::vm::traps::run_return_trap(action, state, world, host) {
                     Ok(tf) => trap_flow = tf,
@@ -384,17 +389,20 @@ impl ShellVm {
                     Err(_) => {}
                 }
             }
-            if state.options.dialect != osh_core::DialectId::Zsh {
+            if state.core.options.dialect != osh_core::DialectId::Zsh {
                 // The call fails on its own, after the command in the function.
-                state.zerr_already_fired = false;
+                state.core.zerr_already_fired = false;
                 state.record_single_pipestatus();
             }
             let _ = state.pop_function_frame();
-            state.traps.restore_uninherited(frame.uninherited_traps);
+            state
+                .core
+                .traps
+                .restore_uninherited(frame.uninherited_traps);
             if let Some(trap) = exit_trap {
                 let mut should_run = true;
                 if matches!(trap, osh_state::FuncExitTrap::Fn(_))
-                    && let Some(sym) = state.interner.lookup(b"TRAPEXIT")
+                    && let Some(sym) = state.core.interner.lookup(b"TRAPEXIT")
                 {
                     should_run = state.functions_mut().remove(sym).is_some();
                 }
@@ -405,12 +413,12 @@ impl ShellVm {
                         Err(_) => {}
                     }
                 }
-                if let Some(outer) = match state.func_exit_trap {
+                if let Some(outer) = match state.core.func_exit_trap {
                     Some(osh_state::FuncExitTrap::Fn(ref outer)) => {
                         Some(std::sync::Arc::clone(outer))
                     }
                     _ => None,
-                } && let Some(sym) = state.interner.lookup(b"TRAPEXIT")
+                } && let Some(sym) = state.core.interner.lookup(b"TRAPEXIT")
                 {
                     state.functions_mut().insert_entry(sym, outer);
                 }
@@ -423,33 +431,33 @@ impl ShellVm {
             crate::vm::sticky::leave_sticky_emulation(state, *saved_sticky);
         }
         if frame.pushed_call_trace {
-            state.call_trace.pop();
+            state.core.call_trace.pop();
         }
         if frame.pushed_eval_context {
-            state.eval_context.pop();
+            state.core.eval_context.pop();
         }
         if let Some(underscore_val) = frame.saved_underscore
-            && let Some(sym) = state.interner.lookup(b"_")
+            && let Some(sym) = state.core.interner.lookup(b"_")
         {
-            let _ = state.scopes.set_var(
+            let _ = state.core.scopes.set_var(
                 sym,
                 Value::Scalar(underscore_val),
                 AssignScope::Global,
-                &state.options,
+                &state.core.options,
             );
         }
         if let Some(prev_lineno) = frame.saved_lineno {
-            state.current_lineno = prev_lineno;
+            state.core.current_lineno = prev_lineno;
         }
         if let Some(prev_sf) = frame.saved_source_file {
-            state.current_source_file = prev_sf;
+            state.core.current_source_file = prev_sf;
         }
         if let Some((prev_xtrace, prev_local)) = frame.saved_xtrace {
             let _ = state.set_zsh_option("xtrace", prev_xtrace);
-            state.xtrace_local = prev_local;
+            state.core.xtrace_local = prev_local;
         }
         if frame.caller_temp_env_on_return {
-            let _ = state.scopes.pop_frame();
+            let _ = state.core.scopes.pop_frame();
         }
         if let Some(caller_redirs) = frame.caller_redirs_on_return
             && let Err(err) = caller_redirs.restore(state, world)
@@ -499,15 +507,15 @@ impl ShellVm {
                 UnwindKind::PopScope => {
                     if frame.lexical_scopes > 0 {
                         frame.lexical_scopes -= 1;
-                        let _ = state.scopes.pop_frame();
+                        let _ = state.core.scopes.pop_frame();
                     }
                 }
                 UnwindKind::PopCase => {
                     let _ = frame.case_stack.pop();
                 }
                 UnwindKind::LeaveSuppressErr => {
-                    state.noerrexit = state.noerrexit.saturating_sub(1);
-                    state.noerrreturn = state.noerrreturn.saturating_sub(1);
+                    state.core.noerrexit = state.core.noerrexit.saturating_sub(1);
+                    state.core.noerrreturn = state.core.noerrreturn.saturating_sub(1);
                 }
                 UnwindKind::RunAlways { .. } => {}
             }
@@ -533,7 +541,7 @@ impl ShellVm {
         }
         while frame.lexical_scopes > lexical_depth {
             frame.lexical_scopes -= 1;
-            let _ = state.scopes.pop_frame();
+            let _ = state.core.scopes.pop_frame();
         }
         frame.case_stack.truncate(case_depth);
         Ok(())
@@ -543,24 +551,25 @@ impl ShellVm {
 fn unwind_inner_entries_before_drop(frame: &CallFrame, pc: u32, state: &mut ShellState) {
     for entry in &frame.chunk.unwind {
         if entry.contains(pc) && matches!(entry.kind, UnwindKind::LeaveSuppressErr) {
-            state.noerrexit = state.noerrexit.saturating_sub(1);
-            state.noerrreturn = state.noerrreturn.saturating_sub(1);
+            state.core.noerrexit = state.core.noerrexit.saturating_sub(1);
+            state.core.noerrreturn = state.core.noerrreturn.saturating_sub(1);
         }
     }
 }
 
 pub(super) fn set_try_block_error(state: &mut ShellState, val: i64) -> Result<(), VmError> {
     let sym = state.intern_str("TRY_BLOCK_ERROR");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(sym, Value::Integer(val), AssignScope::Default, &policy)?;
     Ok(())
 }
 
 pub(super) fn read_try_block_error(state: &ShellState) -> Option<i64> {
-    let sym = state.interner.lookup(b"TRY_BLOCK_ERROR")?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(b"TRY_BLOCK_ERROR")?;
+    let slot = state.core.scopes.get(sym)?;
     slot.value.as_ref().map(Value::to_int)
 }
 
@@ -586,17 +595,20 @@ pub(crate) fn save_zsh_getopts_for_call(
     if dialect != osh_core::DialectId::Zsh {
         return None;
     }
-    let optind_sym = vm.lookup_optind_sym(&state.interner);
-    let saved_cursor = optind_sym.and_then(|sym| state.scopes.getopts_cursor_for(sym));
+    let optind_sym = vm.lookup_optind_sym(&state.core.interner);
+    let saved_cursor = optind_sym.and_then(|sym| state.core.scopes.getopts_cursor_for(sym));
     let saved_optind = optind_sym.and_then(|sym| {
-        let prev = state.scopes.get(sym).and_then(|s| s.value.clone())?;
-        let _ = state
-            .scopes
-            .set_var(sym, Value::Integer(1), AssignScope::Default, &state.options);
+        let prev = state.core.scopes.get(sym).and_then(|s| s.value.clone())?;
+        let _ = state.core.scopes.set_var(
+            sym,
+            Value::Integer(1),
+            AssignScope::Default,
+            &state.core.options,
+        );
         Some(prev)
     });
     if let Some(sym) = optind_sym {
-        state.scopes.set_getopts_cursor_for(sym, None);
+        state.core.scopes.set_getopts_cursor_for(sym, None);
     }
     Some((saved_optind, saved_cursor))
 }
@@ -605,14 +617,15 @@ fn restore_zsh_getopts(
     state: &mut ShellState,
     (prev_optind, prev_cursor): crate::vm::SavedZshGetopts,
 ) {
-    if let Some(sym) = state.interner.lookup(b"OPTIND") {
+    if let Some(sym) = state.core.interner.lookup(b"OPTIND") {
         let _ = match prev_optind {
             Some(v) => state
+                .core
                 .scopes
-                .set_var(sym, v, AssignScope::Default, &state.options),
-            None => state.scopes.unset_var(sym).map(|_| ()),
+                .set_var(sym, v, AssignScope::Default, &state.core.options),
+            None => state.core.scopes.unset_var(sym).map(|_| ()),
         };
-        state.scopes.set_getopts_cursor_for(sym, prev_cursor);
+        state.core.scopes.set_getopts_cursor_for(sym, prev_cursor);
     }
 }
 
@@ -628,20 +641,22 @@ pub(super) fn is_tail_exit_op(
         || !frames[0].loop_stack.is_empty()
         || !frames[0].always_stack.is_empty()
         || frames[0].lexical_scopes != 0
-        || state.interactive
-        || !state.traps.is_empty()
-        || !state.active_trap_fns.is_empty()
-        || state.func_exit_trap.is_some()
-        || !state.hooks.zshexit.is_empty()
-        || state.eval_context.len() > 1
+        || state.core.interactive
+        || !state.core.traps.is_empty()
+        || !state.core.active_trap_fns.is_empty()
+        || state.core.func_exit_trap.is_some()
+        || !state.session.hooks.zshexit.is_empty()
+        || state.core.eval_context.len() > 1
         || state
+            .core
             .eval_context
             .first()
             .is_some_and(|t| !matches!(t.as_bytes(), b"cmdarg" | b"toplevel"))
         || state
+            .core
             .interner
             .lookup(b"zshexit")
-            .is_some_and(|s| state.functions.contains(s))
+            .is_some_and(|s| state.core.functions.contains(s))
     {
         return false;
     }
@@ -655,8 +670,8 @@ pub(super) fn is_tail_exit_op(
 
 /// Returns `true` when `ARGV0=` is active (Zsh dialect only) and present in `envp`.
 pub(crate) fn needs_zsh_argv0_strip(state: &ShellState, envp: &[osh_core::NulFreeBytes]) -> bool {
-    state.options.dialect == osh_core::DialectId::Zsh
-        && state.interner.lookup(b"ARGV0").is_some()
+    state.core.options.dialect == osh_core::DialectId::Zsh
+        && state.core.interner.lookup(b"ARGV0").is_some()
         && envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0="))
 }
 
@@ -685,7 +700,7 @@ pub(crate) fn adjust_owned_child_env(
     envp: &mut Vec<osh_core::NulFreeBytes>,
     decrement_shlvl: bool,
 ) -> Option<osh_core::SmallBytes> {
-    let strip_argv0 = state.options.dialect == osh_core::DialectId::Zsh;
+    let strip_argv0 = state.core.options.dialect == osh_core::DialectId::Zsh;
     if !strip_argv0 && !decrement_shlvl {
         return None;
     }

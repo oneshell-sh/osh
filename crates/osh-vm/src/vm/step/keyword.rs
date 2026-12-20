@@ -52,6 +52,7 @@ pub(crate) fn apply_keyword_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sym = ctx.state.intern(name);
     let existing_readonly = ctx
         .state
+        .core
         .scopes
         .try_get(sym)
         .ok()
@@ -71,8 +72,9 @@ pub(crate) fn apply_keyword_word<W: OsWorld, B: BuiltinDispatcher<W>>(
         AssignScope::Default
     };
     ctx.state
+        .core
         .scopes
-        .set_var(sym, Value::Scalar(val), scope, &ctx.state.options)
+        .set_var(sym, Value::Scalar(val), scope, &ctx.state.core.options)
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(true)
 }
@@ -87,21 +89,25 @@ pub(crate) fn apply_command_and_keyword_assigns<W: OsWorld, B: BuiltinDispatcher
     env_prefix: bool,
 ) -> Result<bool, VmError> {
     if env_prefix {
-        let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
-        ctx.state.scopes.push_frame(frame);
+        let frame = ctx
+            .state
+            .core
+            .scopes
+            .take_recycled_frame(ScopeKind::TempEnv);
+        ctx.state.core.scopes.push_frame(frame);
     }
     if !assigns.is_empty()
         && apply_assignments(ctx, unit, assigns, env_prefix)? == AssignOutcome::AbortCommand
     {
-        if env_prefix && let Some(f) = ctx.state.scopes.pop_frame() {
-            ctx.state.scopes.recycle_frame(f);
+        if env_prefix && let Some(f) = ctx.state.core.scopes.pop_frame() {
+            ctx.state.core.scopes.recycle_frame(f);
         }
         return Ok(false);
     }
     for &wid in kw_words {
         if !apply_keyword_word(ctx, unit, wid, env_prefix)? {
-            if env_prefix && let Some(f) = ctx.state.scopes.pop_frame() {
-                ctx.state.scopes.recycle_frame(f);
+            if env_prefix && let Some(f) = ctx.state.core.scopes.pop_frame() {
+                ctx.state.core.scopes.recycle_frame(f);
             }
             return Ok(false);
         }
@@ -153,7 +159,7 @@ pub(crate) fn exec_bash_jobspec<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let status = run_res?;
     restore_res?;
-    ctx.state.last_status = status;
+    ctx.state.core.last_status = status;
     Ok(status)
 }
 
@@ -170,8 +176,8 @@ pub(crate) fn pop_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     active: bool,
 ) {
-    if active && let Some(frame) = ctx.state.scopes.pop_frame() {
-        ctx.state.scopes.recycle_frame(frame);
+    if active && let Some(frame) = ctx.state.core.scopes.pop_frame() {
+        ctx.state.core.scopes.recycle_frame(frame);
     }
 }
 
@@ -190,10 +196,14 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
         if keep_pushed && super::special::try_eval_simple_temp_env(ctx, unit, assigns).is_some() {
             return Ok(PrefixEnv::KeptPushed);
         }
-        let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
-        ctx.state.scopes.push_frame(frame);
+        let frame = ctx
+            .state
+            .core
+            .scopes
+            .take_recycled_frame(ScopeKind::TempEnv);
+        ctx.state.core.scopes.push_frame(frame);
     }
-    let outcome = if outlive_command && ctx.state.options.dialect == DialectId::Bash {
+    let outcome = if outlive_command && ctx.state.core.options.dialect == DialectId::Bash {
         let patched: smallvec::SmallVec<[osh_hir::Assignment; 4]> = assigns
             .iter()
             .cloned()
@@ -218,7 +228,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     let frame = if outlive_command {
         None
     } else {
-        ctx.state.scopes.pop_frame()
+        ctx.state.core.scopes.pop_frame()
     };
     match outcome {
         Ok(AssignOutcome::Ok) => {
@@ -226,35 +236,35 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Ok(_) => {
             if let Some(f) = frame {
-                ctx.state.scopes.recycle_frame(f);
+                ctx.state.core.scopes.recycle_frame(f);
             }
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             Ok(PrefixEnv::Aborted)
         }
         Err(VmError::Runtime(msg))
-            if !outlive_command && ctx.state.options.dialect == DialectId::Bash =>
+            if !outlive_command && ctx.state.core.options.dialect == DialectId::Bash =>
         {
             if let Some(f) = frame {
-                ctx.state.scopes.recycle_frame(f);
+                ctx.state.core.scopes.recycle_frame(f);
             }
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             Ok(PrefixEnv::Aborted)
         }
         Err(VmError::State(se))
-            if !outlive_command && ctx.state.options.dialect == DialectId::Bash =>
+            if !outlive_command && ctx.state.core.options.dialect == DialectId::Bash =>
         {
             if let Some(f) = frame {
-                ctx.state.scopes.recycle_frame(f);
+                ctx.state.core.scopes.recycle_frame(f);
             }
             let msg = ctx.state.describe_error(&se);
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.core.last_status = ExitStatus::FAILURE;
             Ok(PrefixEnv::Aborted)
         }
         Err(err) => {
             if let Some(f) = frame {
-                ctx.state.scopes.recycle_frame(f);
+                ctx.state.core.scopes.recycle_frame(f);
             }
             Err(err)
         }
@@ -269,35 +279,39 @@ fn propagate_posix_special_out_of_tempenv(
         let osh_hir::AssignTarget::Var(sym) = assign.target else {
             continue;
         };
-        let top_idx = (0..state.scopes.frames.len())
+        let top_idx = (0..state.core.scopes.frames.len())
             .rev()
-            .find(|&i| state.scopes.frames[i].find_slot(sym).is_some());
+            .find(|&i| state.core.scopes.frames[i].find_slot(sym).is_some());
         let Some(top_idx) = top_idx else {
             continue;
         };
-        if !matches!(state.scopes.frames[top_idx].kind, ScopeKind::TempEnv) {
+        if !matches!(state.core.scopes.frames[top_idx].kind, ScopeKind::TempEnv) {
             continue;
         }
-        let cloned_val = state.scopes.frames[top_idx].find_slot(sym).and_then(|si| {
-            match &state.scopes.frames[top_idx].slots[si] {
-                osh_state::ScopeCell::Slot(s) => s.value.clone(),
-                _ => None,
-            }
-        });
+        let cloned_val =
+            state.core.scopes.frames[top_idx]
+                .find_slot(sym)
+                .and_then(|si| match &state.core.scopes.frames[top_idx].slots[si] {
+                    osh_state::ScopeCell::Slot(s) => s.value.clone(),
+                    _ => None,
+                });
         let Some(val) = cloned_val else {
             continue;
         };
         let mut temp_frames: Vec<(usize, ScopeFrame)> = Vec::new();
-        for idx in (0..state.scopes.frames.len()).rev() {
-            if matches!(state.scopes.frames[idx].kind, ScopeKind::TempEnv) {
-                temp_frames.push((idx, state.scopes.frames.remove(idx)));
+        for idx in (0..state.core.scopes.frames.len()).rev() {
+            if matches!(state.core.scopes.frames[idx].kind, ScopeKind::TempEnv) {
+                temp_frames.push((idx, state.core.scopes.frames.remove(idx)));
             }
         }
-        let policy = state.options;
-        let _ = state.scopes.set_var(sym, val, AssignScope::Export, &policy);
+        let policy = state.core.options;
+        let _ = state
+            .core
+            .scopes
+            .set_var(sym, val, AssignScope::Export, &policy);
         for (idx, frame) in temp_frames.into_iter().rev() {
-            state.scopes.frames.insert(idx, frame);
+            state.core.scopes.frames.insert(idx, frame);
         }
-        state.scopes.invalidate_env_cache();
+        state.core.scopes.invalidate_env_cache();
     }
 }

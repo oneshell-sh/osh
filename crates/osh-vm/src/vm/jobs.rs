@@ -62,7 +62,10 @@ impl FgJobControl {
         world: &W,
         observer: Option<&FgJobObserver>,
     ) -> Option<Self> {
-        if !state.interactive || state.subshell_depth > 0 || !state.options.get(OptId::Monitor) {
+        if !state.core.interactive
+            || state.core.subshell_depth > 0
+            || !state.core.options.get(OptId::Monitor)
+        {
             return None;
         }
         let tty_fd = [Fd::STDIN, Fd::STDERR, Fd::STDOUT]
@@ -166,11 +169,15 @@ impl FgJobControl {
                 .unwrap_or(self.shell_pgid);
             let cmd_text = command(state);
             let cwd = current_cwd_bytes(world);
-            let id =
-                state
-                    .jobs
-                    .insert_with_context(pgid, live_pids, cmd_text.clone(), false, cwd, true);
-            state.jobs.update_state(id, JobState::Stopped(sig));
+            let id = state.session.jobs.insert_with_context(
+                pgid,
+                live_pids,
+                cmd_text.clone(),
+                false,
+                cwd,
+                true,
+            );
+            state.session.jobs.update_state(id, JobState::Stopped(sig));
             let msg = format!(
                 "\n[{}]  + suspended  {}\n",
                 id.0,
@@ -183,6 +190,7 @@ impl FgJobControl {
                 FgJobTraceEvent::WaitStopped {
                     tty_owner_is_shell,
                     job_registered: state
+                        .session
                         .jobs
                         .get(id)
                         .is_some_and(|j| matches!(j.state, JobState::Stopped(s) if s == sig)),
@@ -219,15 +227,15 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt: StmtId,
     disown: bool,
 ) -> Result<ExitStatus, VmError> {
-    let monitor = ctx.state.options.get(OptId::Monitor);
-    let cmd_text = if ctx.state.options.dialect == DialectId::Bash {
+    let monitor = ctx.state.core.options.get(OptId::Monitor);
+    let cmd_text = if ctx.state.core.options.dialect == DialectId::Bash {
         SmallBytes::from(format_bash_command(
             unit,
             CommandPart::Whole(stmt),
-            &ctx.state.interner,
+            &ctx.state.core.interner,
         ))
     } else {
-        SmallBytes::from(format_zsh_stmt(unit, stmt, &ctx.state.interner))
+        SmallBytes::from(format_zsh_stmt(unit, stmt, &ctx.state.core.interner))
     };
 
     if let Some((
@@ -243,15 +251,16 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
         return exec_async_pipeline(ctx, unit, stages, pipe_stderr, disown, monitor, cmd_text);
     }
 
-    let redirect_stdin_devnull =
-        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.state.stdin_from_pipeline;
+    let redirect_stdin_devnull = !monitor
+        && !ctx.state.core.private_fds.is_reserved(Fd::STDIN)
+        && !ctx.state.core.stdin_from_pipeline;
 
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             if monitor {
                 FgJobControl::init_forked_child(ctx.state, ctx.world, Pgid(0));
             }
-            ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.state.reset_subshell_exit_traps();
             if redirect_stdin_devnull {
@@ -269,11 +278,11 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
             if monitor {
                 let _ = ctx.world.setpgid(child, Pgid(child.0));
             }
-            ctx.state.last_bg_pid = Some(child);
+            ctx.state.core.last_bg_pid = Some(child);
             if !disown {
                 let cwd = current_cwd_bytes(ctx.world);
-                let track_current = ctx.state.subshell_depth == 0;
-                let id = ctx.state.jobs.insert_with_context(
+                let track_current = ctx.state.core.subshell_depth == 0;
+                let id = ctx.state.session.jobs.insert_with_context(
                     Pgid(child.0),
                     vec![child],
                     cmd_text,
@@ -281,7 +290,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
                     cwd,
                     track_current,
                 );
-                ctx.state.jobs.set_job_control(id, monitor);
+                ctx.state.session.jobs.set_job_control(id, monitor);
                 if should_emit_bg_launch_notice(ctx.state, monitor) {
                     emit_bg_launch_notice(ctx.world, id.0, &[child]);
                 }
@@ -292,7 +301,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Err(err) => return Err(VmError::Sys(err)),
     }
-    ctx.state.last_status = ExitStatus::SUCCESS;
+    ctx.state.core.last_status = ExitStatus::SUCCESS;
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -315,8 +324,9 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         );
     }
 
-    let redirect_stdin_devnull =
-        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.state.stdin_from_pipeline;
+    let redirect_stdin_devnull = !monitor
+        && !ctx.state.core.private_fds.is_reserved(Fd::STDIN)
+        && !ctx.state.core.stdin_from_pipeline;
     let mut job_pgid: Option<Pgid> = None;
     let mut child_pids: Vec<Pid> = Vec::with_capacity(n);
     for (i, &stage_id) in stages.iter().enumerate() {
@@ -326,7 +336,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if monitor {
                     FgJobControl::init_forked_child(ctx.state, ctx.world, child_pgid);
                 }
-                ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
                 ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
                 ctx.state.reset_subshell_exit_traps();
                 if i > 0 {
@@ -343,7 +353,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 close_all_pipes(ctx.world, &pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
                 if i > 0 {
-                    ctx.state.stdin_from_pipeline = true;
+                    ctx.state.core.stdin_from_pipeline = true;
                 }
                 enter_child(ctx.state, unit, stage_id);
                 let res = exec_pipeline_stage_stmt(ctx, unit, stage_id);
@@ -361,7 +371,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 for &sid in stages {
                     let _ = ctx.exec_substatement_isolated(unit, sid);
                 }
-                ctx.state.last_status = ExitStatus::SUCCESS;
+                ctx.state.core.last_status = ExitStatus::SUCCESS;
                 return Ok(ExitStatus::SUCCESS);
             }
             Err(err) => {
@@ -373,12 +383,12 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     close_all_pipes(ctx.world, &pipes);
     if let Some(&last_pid) = child_pids.last() {
-        ctx.state.last_bg_pid = Some(last_pid);
+        ctx.state.core.last_bg_pid = Some(last_pid);
     }
     if !disown && let Some(pgid) = job_pgid {
         let cwd = current_cwd_bytes(ctx.world);
-        let track_current = ctx.state.subshell_depth == 0;
-        let id = ctx.state.jobs.insert_with_context(
+        let track_current = ctx.state.core.subshell_depth == 0;
+        let id = ctx.state.session.jobs.insert_with_context(
             pgid,
             child_pids.clone(),
             cmd_text,
@@ -386,12 +396,12 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             cwd,
             track_current,
         );
-        ctx.state.jobs.set_job_control(id, monitor);
+        ctx.state.session.jobs.set_job_control(id, monitor);
         if should_emit_bg_launch_notice(ctx.state, monitor) {
             emit_bg_launch_notice(ctx.world, id.0, &child_pids);
         }
     }
-    ctx.state.last_status = ExitStatus::SUCCESS;
+    ctx.state.core.last_status = ExitStatus::SUCCESS;
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -425,10 +435,10 @@ fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
-    if state.options.dialect == DialectId::Bash {
-        state.interactive && monitor && state.subshell_depth == 0
+    if state.core.options.dialect == DialectId::Bash {
+        state.core.interactive && monitor && state.core.subshell_depth == 0
     } else {
-        monitor && state.subshell_depth == 0
+        monitor && state.core.subshell_depth == 0
     }
 }
 
@@ -478,11 +488,15 @@ fn signal_status_label(sig: Signal) -> &'static str {
 
 /// Prints Zsh interactive completion notifications for finished jobs and removes them from `jobs`.
 pub fn notify_done_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    if !state.interactive || state.subshell_depth > 0 || state.jobs.is_inherited_snapshot() {
+    if !state.core.interactive
+        || state.core.subshell_depth > 0
+        || state.session.jobs.is_inherited_snapshot()
+    {
         return;
     }
     let long_fmt = state.get_zsh_option("longlistjobs") == Some(true);
     let done_ids: Vec<JobId> = state
+        .session
         .jobs
         .iter()
         .filter(|(_, e)| matches!(e.state, JobState::Done(_)) && !e.notified)
@@ -493,12 +507,12 @@ pub fn notify_done_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) {
     }
     let mut out = Vec::new();
     for &id in &done_ids {
-        let Some(entry) = state.jobs.get(id) else {
+        let Some(entry) = state.session.jobs.get(id) else {
             continue;
         };
-        let marker = if state.jobs.current() == Some(id) {
+        let marker = if state.session.jobs.current() == Some(id) {
             '+'
-        } else if state.jobs.previous() == Some(id) {
+        } else if state.session.jobs.previous() == Some(id) {
             '-'
         } else {
             ' '
@@ -513,7 +527,7 @@ pub fn notify_done_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) {
         out.extend_from_slice(line.as_bytes());
     }
     for id in done_ids {
-        let _ = state.jobs.remove(id);
+        let _ = state.session.jobs.remove(id);
     }
     if !out.is_empty() {
         let _ = write_all_fd(world, Fd::STDERR, &out);
@@ -535,18 +549,23 @@ pub fn check_interactive_exit_jobs<W: OsWorld>(
     world: &mut W,
     allow_warn: bool,
 ) -> bool {
-    if !state.interactive || state.subshell_depth > 0 || state.jobs.is_inherited_snapshot() {
+    if !state.core.interactive
+        || state.core.subshell_depth > 0
+        || state.session.jobs.is_inherited_snapshot()
+    {
         return true;
     }
     reap_and_notify_bg_jobs(state, world);
 
     let stopped: Vec<JobEntry> = state
+        .session
         .jobs
         .iter()
         .filter(|(_, e)| matches!(e.state, JobState::Stopped(_)))
         .map(|(_, e)| e.clone())
         .collect();
     let running: Vec<JobEntry> = state
+        .session
         .jobs
         .iter()
         .filter(|(_, e)| matches!(e.state, JobState::Running))
@@ -556,17 +575,17 @@ pub fn check_interactive_exit_jobs<W: OsWorld>(
     let prog = shell_prog_name(state);
     let check_jobs = state.get_zsh_option("checkjobs") != Some(false);
     let check_running = state.get_zsh_option("checkrunningjobs") != Some(false);
-    if allow_warn && check_jobs && !state.jobs.warned_on_exit() {
+    if allow_warn && check_jobs && !state.session.jobs.warned_on_exit() {
         if !stopped.is_empty() {
             let msg = format!("{prog}: you have suspended jobs.\n");
             let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
-            state.jobs.set_exit_warning();
+            state.session.jobs.set_exit_warning();
             return false;
         }
         if !running.is_empty() && check_running {
             let msg = format!("{prog}: you have running jobs.\n");
             let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
-            state.jobs.set_exit_warning();
+            state.session.jobs.set_exit_warning();
             return false;
         }
     }
@@ -590,7 +609,7 @@ pub fn check_interactive_exit_jobs<W: OsWorld>(
 }
 
 fn shell_prog_name(state: &ShellState) -> String {
-    let raw = state.arg0.as_bytes();
+    let raw = state.core.arg0.as_bytes();
     if raw.is_empty() {
         return "osh".to_owned();
     }

@@ -214,6 +214,7 @@ fn target_text<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let mut out = ctx
         .state
+        .core
         .interner
         .try_resolve(var)
         .unwrap_or_default()

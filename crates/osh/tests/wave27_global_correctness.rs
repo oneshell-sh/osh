@@ -30,7 +30,7 @@ fn b1_interactive_sigint_aborts_loop_and_preserves_trap_ignore() {
     let mut session = osh::ShellSession::new_fast(world, DialectId::Zsh, true);
     let _ = session.eval_source(b"trap '' INT");
     assert!(matches!(
-        session.state.traps.get(TrapTrigger::Signal(Signal(2))),
+        session.state.core.traps.get(TrapTrigger::Signal(Signal(2))),
         Some(osh_state::TrapAction::Ignore)
     ));
     // Queued SIGINT with no trap in interactive mode must abort a running loop with exit 130.

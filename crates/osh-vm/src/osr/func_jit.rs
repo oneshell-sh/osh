@@ -76,7 +76,7 @@ pub(crate) fn try_fast_func_dispatch<W: OsWorld, B: BuiltinDispatcher<W>>(
         .vm
         .try_exec_jit_function(entry, args, ctx.state, ctx.world)?;
     if let Some(st) = res {
-        ctx.state.last_status = st;
+        ctx.state.core.last_status = st;
     }
     Ok(res)
 }
@@ -120,9 +120,9 @@ impl ShellVm {
             || entry.trace_local
             || entry.sticky_emulation.is_some()
             || entry.warn_nested_var
-            || entry.dialect != state.options.dialect
-            || state.xtrace_local
-            || state.func_exit_trap.is_some()
+            || entry.dialect != state.core.options.dialect
+            || state.core.xtrace_local
+            || state.core.func_exit_trap.is_some()
         {
             return Ok(None);
         }
@@ -163,7 +163,7 @@ impl ShellVm {
                         func.code.literals(),
                         cache,
                         args,
-                        state.last_status,
+                        state.core.last_status,
                         state,
                         Some(&mut borrowed),
                     ) == CachedLoadStatus::Loaded
@@ -256,7 +256,7 @@ impl ShellVm {
                 protector,
                 &mut frame,
                 args,
-                state.last_status,
+                state.core.last_status,
                 state,
             ) {
                 CachedLoadStatus::Loaded => {

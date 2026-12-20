@@ -68,11 +68,12 @@ impl ShellState {
         };
         let eff = if option.negated { !on } else { on };
         // In Bash, `set -m` / `set -o monitor` updates `monitor` even without a terminal.
-        self.options.set_explicit(option.opt, eff);
+        self.core.options.set_explicit(option.opt, eff);
         if option.opt == OptId::BashPosix {
-            self.options
-                .set_explicit(OptId::Aliases, on || self.interactive);
-            self.options.set_explicit(OptId::PosixAliases, on);
+            self.core
+                .options
+                .set_explicit(OptId::Aliases, on || self.core.interactive);
+            self.core.options.set_explicit(OptId::PosixAliases, on);
         }
         true
     }
@@ -95,11 +96,11 @@ impl ShellState {
             .filter(|(_, (_, on))| *on)
             .filter_map(|(option, _)| option.letter)
             .collect();
-        if self.interactive {
+        if self.core.interactive {
             letters.push(b'i');
         }
         letters.sort_unstable_by_key(|letter| (letter.is_ascii_uppercase(), *letter));
-        match self.command_source {
+        match self.core.command_source {
             CommandSource::File => {}
             CommandSource::Argument => letters.push(b'c'),
             CommandSource::Stdin => letters.push(b's'),
@@ -111,14 +112,14 @@ impl ShellState {
     #[must_use]
     pub fn get_bash_option(&self, name: &str) -> Option<bool> {
         let option = SET_OPTIONS.iter().find(|option| option.name == name)?;
-        let raw = self.options.get(option.opt);
+        let raw = self.core.options.get(option.opt);
         Some(if option.negated { !raw } else { raw })
     }
 
     /// Every `set -o` option with its value.
     pub fn list_bash_options(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
         SET_OPTIONS.iter().map(|option| {
-            let raw = self.options.get(option.opt);
+            let raw = self.core.options.get(option.opt);
             (option.name, if option.negated { !raw } else { raw })
         })
     }
@@ -132,13 +133,13 @@ impl ShellState {
     #[inline]
     #[must_use]
     pub const fn bash_hist_cursor(&self) -> usize {
-        self.history.bash_hist_cursor()
+        self.session.history.bash_hist_cursor()
     }
 
     /// Updates the Bash history-file sync cursor stored across `history -a/-n/-r/-w`.
     #[inline]
     pub fn set_bash_hist_cursor(&mut self, val: usize) {
-        self.history.set_bash_hist_cursor(val);
+        self.session.history.set_bash_hist_cursor(val);
     }
 
     /// Enables Bash restricted mode (`-r`, `--restricted`, `rbash`).
@@ -149,7 +150,7 @@ impl ShellState {
             for name in [b"PATH".as_slice(), b"SHELL", b"ENV", b"BASH_ENV"] {
                 let sym = self.intern(name);
                 let mut found = false;
-                for frame in self.scopes.frames.iter_mut().rev() {
+                for frame in self.core.scopes.frames.iter_mut().rev() {
                     if let Some(idx) = frame.find_slot(sym)
                         && let crate::ScopeCell::Slot(ref mut slot) = frame.slots[idx]
                     {
@@ -159,20 +160,20 @@ impl ShellState {
                     }
                 }
                 if !found {
-                    self.scopes.frames[0].put_slot(crate::VarSlot::new(
+                    self.core.scopes.frames[0].put_slot(crate::VarSlot::new(
                         sym,
                         None,
                         crate::VarFlags::READONLY,
                     ));
                 }
             }
-            self.scopes.bump_epoch_pub();
+            self.core.scopes.bump_epoch_pub();
         }
     }
 
     /// Marks the session as a Bash login shell (`--login`, `-l`, `-bash`).
     pub fn set_bash_login(&mut self, on: bool) {
-        self.options.set_explicit(OptId::Login, on);
+        self.core.options.set_explicit(OptId::Login, on);
         let _ = self.set_bash_shopt("login_shell", on);
     }
 }

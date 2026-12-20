@@ -14,8 +14,8 @@ struct Screen {
 /// Lays out the menu of `items` as the dialect does.
 pub(super) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Vec<u8> {
     let dimension = |name: &[u8]| {
-        let sym = state.interner.lookup(name)?;
-        let slot = state.scopes.get(sym)?;
+        let sym = state.core.interner.lookup(name)?;
+        let slot = state.core.scopes.get(sym)?;
         let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
         let number = std::str::from_utf8(text.as_bytes()).ok()?.trim();
         number.parse().ok().filter(|&n| n > 0)
@@ -23,9 +23,9 @@ pub(super) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Ve
     let screen = Screen {
         columns: dimension(b"COLUMNS").unwrap_or(80),
         lines: dimension(b"LINES").unwrap_or(24),
-        utf8: state.options.get(OptId::Multibyte) && state.is_utf8_locale(),
+        utf8: state.core.options.get(OptId::Multibyte) && state.is_utf8_locale(),
     };
-    if state.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect == DialectId::Zsh {
         zsh_menu(&screen, items)
     } else {
         bash_menu(&screen, items)

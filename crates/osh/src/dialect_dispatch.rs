@@ -102,20 +102,21 @@ impl DialectHost {
     ) -> Result<ExitStatus, VmError> {
         let source_id = self.alloc_source_id();
         let mut cursor = SourceCursor::new(source_id, source);
-        let mut last_status = state.last_status;
+        let mut last_status = state.core.last_status;
         loop {
             let syntax_opts = state.syntax_view();
-            let frontend = AnyFrontend::for_dialect(state.options.dialect);
-            let parsed = if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
+            let frontend = AnyFrontend::for_dialect(state.core.options.dialect);
+            let parsed = if state.core.aliases.is_empty() && state.core.disabled_reswords.is_empty()
+            {
                 let view = SyntaxView::with_options(&syntax_opts);
-                let interner = Arc::make_mut(&mut state.interner);
+                let interner = Arc::make_mut(&mut state.core.interner);
                 frontend.parse_next_unit(&mut cursor, &view, interner)
             } else {
-                self.aliases.sync(&state.aliases, &state.interner);
+                self.aliases.sync(&state.core.aliases, &state.core.interner);
                 self.aliases
-                    .sync_disabled_reswords(&state.disabled_reswords);
+                    .sync_disabled_reswords(&state.core.disabled_reswords);
                 let view = SyntaxView::new(&syntax_opts, &self.aliases);
-                let interner = Arc::make_mut(&mut state.interner);
+                let interner = Arc::make_mut(&mut state.core.interner);
                 frontend.parse_next_unit(&mut cursor, &view, interner)
             };
             let unit = match parsed {
@@ -125,7 +126,7 @@ impl DialectHost {
             };
             let chunk = compile_hir(Arc::new(unit))?;
             last_status = vm.exec_chunk(state, world, builtins, self, chunk)?;
-            state.last_status = last_status;
+            state.core.last_status = last_status;
         }
         Ok(last_status)
     }
@@ -139,16 +140,16 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
         dialect: DialectId,
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
-        let prev_dialect = state.options.dialect;
+        let prev_dialect = state.core.options.dialect;
         if prev_dialect != dialect {
-            state.options.dialect = dialect;
+            state.core.options.dialect = dialect;
         }
         let mut vm = ShellVm::new_lazy_jit(false);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
         let mut builtins = BuiltinRegistry::new();
         let res = self.eval_incremental(state, world, &mut vm, &mut builtins, source);
-        if state.options.dialect != prev_dialect {
-            state.options.dialect = prev_dialect;
+        if state.core.options.dialect != prev_dialect {
+            state.core.options.dialect = prev_dialect;
         }
         res
     }
@@ -163,19 +164,19 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
     ) -> Result<ExitStatus, VmError> {
         let (bytes, _) =
             crate::session_host::read_file_with_meta_via_world(world, path.as_bytes())?;
-        let target_dialect = dialect.unwrap_or(state.options.dialect);
-        let prev_source = state.current_source_file.replace(path.clone());
-        let prev_lineno = state.current_lineno;
-        state.current_lineno = 1;
-        state.eval_context.push(SmallBytes::from("file"));
+        let target_dialect = dialect.unwrap_or(state.core.options.dialect);
+        let prev_source = state.core.current_source_file.replace(path.clone());
+        let prev_lineno = state.core.current_lineno;
+        state.core.current_lineno = 1;
+        state.core.eval_context.push(SmallBytes::from("file"));
         let prev_pos = if args.is_empty() {
             None
         } else {
-            let old = state.scopes.positional_params().to_vec();
-            state.scopes.set_positional_params(args.to_vec());
+            let old = state.core.scopes.positional_params().to_vec();
+            state.core.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
-        let saved_options = (state.options.dialect != target_dialect).then(|| {
+        let saved_options = (state.core.options.dialect != target_dialect).then(|| {
             let saved = state.save_options();
             state.switch_dialect_options(target_dialect);
             saved
@@ -184,11 +185,11 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
         if let Some(saved) = saved_options {
             state.restore_options(saved);
         }
-        state.eval_context.pop();
-        state.current_lineno = prev_lineno;
-        state.current_source_file = prev_source;
+        state.core.eval_context.pop();
+        state.core.current_lineno = prev_lineno;
+        state.core.current_source_file = prev_source;
         if let Some(old) = prev_pos {
-            state.scopes.set_positional_params(old);
+            state.core.scopes.set_positional_params(old);
         }
         res
     }

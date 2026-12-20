@@ -53,41 +53,42 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let code = match count_arg("exit", args, state, world, host)? {
-        CountArg::Absent => match state.trap_run.innermost() {
+        CountArg::Absent => match state.core.trap_run.innermost() {
             Some(trap) if trap.trigger == TrapTrigger::Exit => trap.status,
-            _ => state.last_status,
+            _ => state.core.last_status,
         },
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
         CountArg::Invalid => {
-            if state.options.dialect == DialectId::Bash
-                && !state.options.get(osh_core::OptId::PosixBuiltins)
-                && !state.options.get(osh_core::OptId::BashPosix)
+            if state.core.options.dialect == DialectId::Bash
+                && !state.core.options.get(osh_core::OptId::PosixBuiltins)
+                && !state.core.options.get(osh_core::OptId::BashPosix)
             {
-                state.last_status = ExitStatus::MISUSE;
+                state.core.last_status = ExitStatus::MISUSE;
                 return Ok(ExitStatus::MISUSE);
             }
             ExitStatus::MISUSE
         }
     };
-    if state.interactive
-        && state.subshell_depth == 0
+    if state.core.interactive
+        && state.core.subshell_depth == 0
         && !osh_vm::check_interactive_exit_jobs(state, world, true)
     {
         return Ok(ExitStatus::FAILURE);
     }
-    state.last_status = code;
-    if state.options.dialect == DialectId::Bash
-        && !state.trap_run.is_running(TrapTrigger::Exit)
+    state.core.last_status = code;
+    if state.core.options.dialect == DialectId::Bash
+        && !state.core.trap_run.is_running(TrapTrigger::Exit)
         && state.should_run_subshell_exit_trap()
-        && let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit)
+        && let Some(TrapAction::Run { source, dialect }) =
+            state.core.traps.remove(TrapTrigger::Exit)
     {
         let res = osh_vm::run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
-        let _ = state.traps.remove(TrapTrigger::Exit);
+        let _ = state.core.traps.remove(TrapTrigger::Exit);
         if let Err(VmError::Exit(ex) | VmError::Control(ControlFlow::Exit(ex))) = res {
-            state.last_status = ex;
+            state.core.last_status = ex;
             return Err(VmError::Exit(ex));
         }
-        state.last_status = code;
+        state.core.last_status = code;
     }
     Err(VmError::Exit(code))
 }
@@ -99,7 +100,7 @@ pub(crate) fn builtin_logout<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.options.get(osh_core::OptId::Login) {
+    if !state.core.options.get(osh_core::OptId::Login) {
         write_builtin_stderr(state, world, "logout", "not login shell: use `exit'");
         return Ok(ExitStatus::FAILURE);
     }
@@ -113,54 +114,55 @@ pub(crate) fn builtin_return<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.options.dialect == DialectId::Bash && args.len() > 1 {
+    if state.core.options.dialect == DialectId::Bash && args.len() > 1 {
         let _ = count_arg("return", args, state, world, host)?;
     }
+    let core = &state.core;
     let in_func_or_source =
-        state.in_function() || state.eval_context.iter().any(|c| c.as_bytes() == b"file");
-    if state.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+        state.in_function() || core.eval_context.iter().any(|c| c.as_bytes() == b"file");
+    if state.core.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
         write_builtin_stderr(
             state,
             world,
             "return",
             "can only `return' from a function or sourced script",
         );
-        state.last_status = ExitStatus(2);
-        if !state.interactive && state.options.get(osh_core::OptId::BashPosix) {
+        state.core.last_status = ExitStatus(2);
+        if !state.core.interactive && state.core.options.get(osh_core::OptId::BashPosix) {
             return Err(VmError::Exit(ExitStatus(2)));
         }
         return Ok(ExitStatus(2));
     }
     let code = match count_arg("return", args, state, world, host)? {
-        CountArg::Absent => match state.trap_run.innermost() {
+        CountArg::Absent => match state.core.trap_run.innermost() {
             // A `return` of the trap itself, not of a function that it calls.
             Some(trap)
                 if trap.trigger != TrapTrigger::Debug
-                    && trap.call_depth == state.call_trace.len() =>
+                    && trap.call_depth == state.core.call_trace.len() =>
             {
                 trap.status
             }
-            _ => state.last_status,
+            _ => state.core.last_status,
         },
-        CountArg::Number(n) if state.options.dialect == DialectId::Zsh => {
+        CountArg::Number(n) if state.core.options.dialect == DialectId::Zsh => {
             // The result of a function that `functions -M` made callable in arithmetic.
-            state.last_arith_val = (n, false, 0.0);
+            state.core.last_arith_val = (n, false, 0.0);
             ExitStatus(n as i32)
         }
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
         CountArg::Invalid => {
-            if !state.interactive
-                && (state.options.dialect == DialectId::Posix
-                    || (state.options.dialect == DialectId::Bash
-                        && state.options.get(osh_core::OptId::BashPosix)))
+            if !state.core.interactive
+                && (state.core.options.dialect == DialectId::Posix
+                    || (state.core.options.dialect == DialectId::Bash
+                        && state.core.options.get(osh_core::OptId::BashPosix)))
             {
-                state.last_status = ExitStatus::MISUSE;
+                state.core.last_status = ExitStatus::MISUSE;
                 return Err(VmError::Exit(ExitStatus::MISUSE));
             }
             ExitStatus::MISUSE
         }
     };
-    state.last_status = code;
+    state.core.last_status = code;
     Err(VmError::Control(ControlFlow::Return(code)))
 }
 
@@ -175,24 +177,24 @@ fn run_loop_flow<W: OsWorld>(
     let levels = match count_arg(cmd, args, state, world, host)? {
         CountArg::Absent => 1u32,
         CountArg::Number(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
-        CountArg::Number(n) if state.options.dialect == DialectId::Zsh => {
+        CountArg::Number(n) if state.core.options.dialect == DialectId::Zsh => {
             let msg = format!("argument is not positive: {n}");
             write_builtin_stderr(state, world, cmd, &msg);
-            state.last_status = ExitStatus::FAILURE;
+            state.core.last_status = ExitStatus::FAILURE;
             return Err(VmError::Exit(ExitStatus::FAILURE));
         }
         CountArg::Number(n) => {
             let msg = format!("{n}: loop count out of range");
             write_builtin_stderr(state, world, cmd, &msg);
-            state.last_status = ExitStatus::FAILURE;
+            state.core.last_status = ExitStatus::FAILURE;
             return Err(VmError::Control(ControlFlow::Break(u32::MAX)));
         }
-        CountArg::Invalid if state.interactive => {
+        CountArg::Invalid if state.core.interactive => {
             return Err(VmError::Aborted(ExitStatus::MISUSE));
         }
         CountArg::Invalid => return Err(VmError::Exit(ExitStatus::MISUSE)),
     };
-    state.last_status = ExitStatus::SUCCESS;
+    state.core.last_status = ExitStatus::SUCCESS;
     Err(VmError::Control(if is_break {
         ControlFlow::Break(levels)
     } else {
@@ -227,14 +229,14 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_zsh = state.options.dialect == DialectId::Zsh;
-    let is_bash = state.options.dialect == DialectId::Bash;
+    let is_zsh = state.core.options.dialect == DialectId::Zsh;
+    let is_bash = state.core.options.dialect == DialectId::Bash;
     let args = if is_bash {
         let mut fp = FlagParser::new(args).with_single_dash();
         if let Some((_, c)) = fp.next_flag() {
             let st = fp.bad_option(state, world, "eval", c);
-            state.last_status = st;
-            if !state.interactive && state.options.get(osh_core::OptId::BashPosix) {
+            state.core.last_status = st;
+            if !state.core.interactive && state.core.options.get(osh_core::OptId::BashPosix) {
                 return Err(VmError::Exit(st));
             }
             return Ok(st);
@@ -261,27 +263,27 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     if joined.iter().all(u8::is_ascii_whitespace) {
         return Ok(ExitStatus::SUCCESS);
     }
-    let dialect = state.options.dialect;
-    let prev_script_name = state.script_name.replace(SmallBytes::from("(eval)"));
-    let prev_lineno = state.current_lineno;
-    let eval_lineno = is_zsh && state.options.get(osh_core::OptId::EvalLineno);
+    let dialect = state.core.options.dialect;
+    let prev_script_name = state.core.script_name.replace(SmallBytes::from("(eval)"));
+    let prev_lineno = state.core.current_lineno;
+    let eval_lineno = is_zsh && state.core.options.get(osh_core::OptId::EvalLineno);
     let line_base = if is_zsh {
         0
     } else {
         prev_lineno.saturating_sub(1)
     };
-    let prev_line_base = std::mem::replace(&mut state.text_line_base, line_base);
+    let prev_line_base = std::mem::replace(&mut state.core.text_line_base, line_base);
     if eval_lineno {
         let caller = eval_caller_label(state);
-        state.call_trace.push(CallSite {
+        state.core.call_trace.push(CallSite {
             caller,
             line: prev_lineno,
             callee: None,
             file: None,
         });
-        state.current_lineno = 1;
+        state.core.current_lineno = 1;
     }
-    state.eval_context.push(SmallBytes::from("eval"));
+    state.core.eval_context.push(SmallBytes::from("eval"));
     let res = host.eval_bytes(state, world, dialect, &joined);
     let outcome = match res {
         Ok(status) => Ok(status),
@@ -309,39 +311,39 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         }
         Err(err) => Err(err),
     };
-    state.eval_context.pop();
-    state.text_line_base = prev_line_base;
+    state.core.eval_context.pop();
+    state.core.text_line_base = prev_line_base;
     if eval_lineno {
-        state.call_trace.pop();
+        state.core.call_trace.pop();
     }
-    state.current_lineno = prev_lineno;
-    state.script_name = prev_script_name;
+    state.core.current_lineno = prev_lineno;
+    state.core.script_name = prev_script_name;
     outcome
 }
 
 fn eval_caller_label(state: &ShellState) -> SmallBytes {
-    if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {
-        if last_ctx == b"eval" && state.options.get(osh_core::OptId::EvalLineno) {
+    if let Some(last_ctx) = state.core.eval_context.last().map(SmallBytes::as_bytes) {
+        if last_ctx == b"eval" && state.core.options.get(osh_core::OptId::EvalLineno) {
             return SmallBytes::from("(eval)");
         }
         if last_ctx == b"file"
-            && let Some(ref sf) = state.current_source_file
+            && let Some(ref sf) = state.core.current_source_file
         {
             return sf.clone();
         }
     }
-    if let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
+    let core = &state.core;
+    if let Some(fn_sym) = core.scopes.frames.iter().rev().find_map(|f| match f.kind {
         osh_state::ScopeKind::Function { name, .. } => {
-            ((name.0 as usize) < state.interner.len()).then_some(name)
+            ((name.0 as usize) < core.interner.len()).then_some(name)
         }
         _ => None,
     }) {
-        return state.interner.resolve_small(fn_sym).clone();
+        return core.interner.resolve_small(fn_sym).clone();
     }
-    state
-        .current_source_file
+    core.current_source_file
         .clone()
-        .or_else(|| (!state.arg0.is_empty()).then(|| state.arg0.clone()))
+        .or_else(|| (!core.arg0.is_empty()).then(|| core.arg0.clone()))
         .unwrap_or_else(|| SmallBytes::from("osh"))
 }
 
@@ -386,8 +388,8 @@ fn run_source<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_posix_mode = state.options.posix_builtins();
-    let posix_fatal = fatal_on_missing && !state.interactive && is_posix_mode;
+    let is_posix_mode = state.core.options.posix_builtins();
+    let posix_fatal = fatal_on_missing && !state.core.interactive && is_posix_mode;
     let mut arg_idx = 0usize;
     let mut explicit_dialect = None;
     let mut explicit_path: Option<SmallBytes> = None;
@@ -411,7 +413,7 @@ fn run_source<W: OsWorld>(
             arg_idx += 1;
             continue;
         }
-        if state.options.dialect == DialectId::Bash && b == b"-p" {
+        if state.core.options.dialect == DialectId::Bash && b == b"-p" {
             let Some(p) = args.get(arg_idx + 1) else {
                 write_builtin_stderr(state, world, cmd_name, "-p: option requires an argument");
                 return Ok(ExitStatus::MISUSE);
@@ -424,12 +426,12 @@ fn run_source<W: OsWorld>(
             arg_idx += 1;
             break;
         }
-        if state.options.dialect == DialectId::Bash && b.starts_with(b"-") && b.len() > 1 {
+        if state.core.options.dialect == DialectId::Bash && b.starts_with(b"-") && b.len() > 1 {
             let flag = b[1];
             let fp = FlagParser::new(&args[arg_idx..arg_idx + 1]);
             let st = fp.bad_option(state, world, cmd_name, flag);
             if posix_fatal {
-                state.last_status = st;
+                state.core.last_status = st;
                 return Err(VmError::Exit(st));
             }
             return Ok(st);
@@ -437,7 +439,7 @@ fn run_source<W: OsWorld>(
         break;
     }
     let Some(file) = args.get(arg_idx) else {
-        let st = if state.options.dialect == DialectId::Bash {
+        let st = if state.core.options.dialect == DialectId::Bash {
             write_builtin_stderr(state, world, cmd_name, "filename argument required");
             crate::usage::report_usage(cmd_name, state, world)
         } else {
@@ -445,13 +447,13 @@ fn run_source<W: OsWorld>(
             ExitStatus::FAILURE
         };
         if posix_fatal {
-            state.last_status = st;
+            state.core.last_status = st;
             return Err(VmError::Exit(st));
         }
         return Ok(st);
     };
-    if state.options.dialect == DialectId::Bash
-        && state.options.get(osh_core::OptId::Restricted)
+    if state.core.options.dialect == DialectId::Bash
+        && state.core.options.get(osh_core::OptId::Restricted)
         && file.as_bytes().contains(&b'/')
     {
         write_builtin_stderr(
@@ -470,7 +472,7 @@ fn run_source<W: OsWorld>(
         explicit_path.as_ref(),
         is_posix_mode,
     ) else {
-        let is_zsh = state.options.dialect == DialectId::Zsh;
+        let is_zsh = state.core.options.dialect == DialectId::Zsh;
         if is_zsh {
             let text = state.message(Message::System {
                 subject: &String::from_utf8_lossy(file.as_bytes()),
@@ -491,7 +493,7 @@ fn run_source<W: OsWorld>(
             write_shell_stderr(state, world, &text);
         }
         if posix_fatal {
-            state.last_status = ExitStatus::FAILURE;
+            state.core.last_status = ExitStatus::FAILURE;
             return Err(VmError::Exit(ExitStatus::FAILURE));
         }
         return Ok(if is_zsh {
@@ -500,7 +502,7 @@ fn run_source<W: OsWorld>(
             ExitStatus::FAILURE
         });
     };
-    let is_dir_source = state.options.dialect != DialectId::Zsh
+    let is_dir_source = state.core.options.dialect != DialectId::Zsh
         && NulFreeBytes::new(resolved.as_bytes())
             .ok()
             .and_then(|p| world.stat(&p).ok())
@@ -512,12 +514,12 @@ fn run_source<W: OsWorld>(
         );
         write_builtin_stderr(state, world, cmd_name, &msg);
         if posix_fatal {
-            state.last_status = ExitStatus::FAILURE;
+            state.core.last_status = ExitStatus::FAILURE;
             return Err(VmError::Exit(ExitStatus::FAILURE));
         }
         return Ok(ExitStatus::FAILURE);
     }
-    if state.options.dialect == DialectId::Bash
+    if state.core.options.dialect == DialectId::Bash
         && let Ok(nfb) = NulFreeBytes::new(resolved.as_bytes())
         && world.stat(&nfb).is_ok_and(|m| m.is_file)
         && let Ok(fd) = world.open_fd(&nfb, osh_sys::OpenFlags::READ_ONLY, 0)
@@ -534,7 +536,7 @@ fn run_source<W: OsWorld>(
                 &format!("{p}: cannot execute binary file"),
             );
             let st = ExitStatus(126);
-            state.last_status = st;
+            state.core.last_status = st;
             return Ok(st);
         }
     }
@@ -544,27 +546,28 @@ fn run_source<W: OsWorld>(
         .is_some_and(|m| m.size == 0);
     let script_args = &args[arg_idx + 1..];
     let saved_pos = if !script_args.is_empty() {
-        let prev = state.scopes.positional_params().to_vec();
-        state.scopes.set_positional_params(script_args.to_vec());
+        let scopes = &mut state.core.scopes;
+        let prev = scopes.positional_params().to_vec();
+        scopes.set_positional_params(script_args.to_vec());
         Some(prev)
     } else {
         None
     };
 
     if is_empty_source {
-        state.last_status = ExitStatus::SUCCESS;
+        state.core.last_status = ExitStatus::SUCCESS;
     }
     let res = host.source_file(state, world, &resolved, explicit_dialect, script_args);
     if let Some(prev) = saved_pos {
-        let after = state.scopes.positional_params();
+        let after = state.core.scopes.positional_params();
         if after == script_args || (after.len() < script_args.len() && script_args.ends_with(after))
         {
-            state.scopes.set_positional_params(prev);
+            state.core.scopes.set_positional_params(prev);
         }
     }
     match res {
         Err(VmError::Control(ControlFlow::Return(st))) => {
-            state.last_status = st;
+            state.core.last_status = st;
             Ok(st)
         }
         Err(VmError::SyntaxError(msg)) => {
@@ -573,7 +576,7 @@ fn run_source<W: OsWorld>(
             line.push(b'\n');
             let _ = write_all_fd(world, Fd::STDERR, &line);
             let st = ExitStatus(126);
-            state.last_status = st;
+            state.core.last_status = st;
             Ok(st)
         }
         other => other,
@@ -614,7 +617,7 @@ fn resolve_source_path<W: OsWorld>(
         }
         return None;
     }
-    let use_path = state.options.dialect != DialectId::Bash
+    let use_path = state.core.options.dialect != DialectId::Bash
         || state.get_bash_shopt("sourcepath").unwrap_or(true);
     if cwd_first && use_path && is_file(file) {
         return Some(SmallBytes::from_slice(file));
@@ -632,7 +635,7 @@ fn resolve_source_path<W: OsWorld>(
             }
         }
     }
-    let cwd_fallback = state.options.dialect != DialectId::Bash || !is_posix;
+    let cwd_fallback = state.core.options.dialect != DialectId::Bash || !is_posix;
     (!cwd_first && cwd_fallback && is_file(file)).then(|| SmallBytes::from_slice(file))
 }
 
@@ -663,7 +666,7 @@ pub(crate) fn builtin_let<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_zsh = state.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect == DialectId::Zsh;
     let exprs = match args {
         [first, rest @ ..] if !is_zsh && first.as_bytes() == b"--" => rest,
         _ => args,

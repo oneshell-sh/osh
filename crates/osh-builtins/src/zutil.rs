@@ -34,7 +34,7 @@ pub(crate) fn builtin_zstyle<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    state.modules.load("zsh/zutil");
+    state.session.modules.load("zsh/zutil");
     let Some(first) = args.first() else {
         return list_zstyles_pretty(state, world);
     };
@@ -84,20 +84,23 @@ fn define_zstyle<W: OsWorld>(
         values.push(SmallBytes::from_slice(ZSTYLE_EVAL_MARKER));
     }
     values.extend_from_slice(&args[2..]);
-    state.zstyles.set(pattern, style, values);
+    state.session.zstyles.set(pattern, style, values);
     Ok(ExitStatus::SUCCESS)
 }
 
 fn delete_zstyles(args: &[SmallBytes], state: &mut ShellState) {
     match args.len() {
-        0 => state.zstyles.clear(),
+        0 => state.session.zstyles.clear(),
         1 => {
-            let _ = state.zstyles.delete(Some(args[0].as_bytes()), None);
+            let _ = state.session.zstyles.delete(Some(args[0].as_bytes()), None);
         }
         _ => {
             let pat = args[0].as_bytes();
             for style in &args[1..] {
-                let _ = state.zstyles.delete(Some(pat), Some(style.as_bytes()));
+                let _ = state
+                    .session
+                    .zstyles
+                    .delete(Some(pat), Some(style.as_bytes()));
             }
         }
     }
@@ -108,7 +111,7 @@ fn list_zstyles_pretty<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut seen_styles: Vec<&[u8]> = Vec::new();
-    for rule in state.zstyles.list() {
+    for rule in state.session.zstyles.list() {
         let s = rule.style.as_bytes();
         if !seen_styles.contains(&s) {
             seen_styles.push(s);
@@ -119,7 +122,8 @@ fn list_zstyles_pretty<W: OsWorld>(
     for style in seen_styles {
         out.extend_from_slice(style);
         out.push(b'\n');
-        let mut rules: Vec<&osh_state::ZStyleRule> = state.zstyles.rules_for_style(style).collect();
+        let mut rules: Vec<&osh_state::ZStyleRule> =
+            state.session.zstyles.rules_for_style(style).collect();
         rules.sort_by(|a, b| {
             osh_state::ZStyleTable::pattern_weight(b.context_pattern.as_bytes()).cmp(
                 &osh_state::ZStyleTable::pattern_weight(a.context_pattern.as_bytes()),
@@ -155,6 +159,7 @@ fn list_zstyles_commands<W: OsWorld>(
     let style_filter = args.get(1).map(SmallBytes::as_bytes);
 
     let mut matched_rules: Vec<&osh_state::ZStyleRule> = state
+        .session
         .zstyles
         .list()
         .iter()
@@ -207,6 +212,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<Option<Vec<SmallBytes>>, VmError> {
     let raw: Option<Vec<SmallBytes>> = state
+        .session
         .zstyles
         .lookup_with(ctx, style, |pat, text| {
             compile_pattern_bytes(pat, ZUTIL_PATTERN_OPTS).is_match(text)
@@ -231,33 +237,40 @@ fn lookup_zstyle_resolved<W: OsWorld>(
     }
 
     let reply_sym = state.intern_str("reply");
-    let saved_reply = state.scopes.get(reply_sym).and_then(|s| s.value.clone());
-    let policy = state.options;
-    let _ = state.scopes.set_var(
+    let saved_reply = state
+        .core
+        .scopes
+        .get(reply_sym)
+        .and_then(|s| s.value.clone());
+    let policy = state.core.options;
+    let _ = state.core.scopes.set_var(
         reply_sym,
         Value::DenseArray(Vec::new()),
         AssignScope::Default,
         &policy,
     );
 
-    let dialect = state.options.dialect;
+    let dialect = state.core.options.dialect;
     let status = host.eval_bytes(state, world, dialect, &code)?;
     let evaluated = state
+        .core
         .scopes
         .get(reply_sym)
         .and_then(|s| s.value.as_ref())
         .map(Value::as_slice_elements)
         .unwrap_or_default();
 
-    let restore_policy = state.options;
+    let restore_policy = state.core.options;
     match saved_reply {
         Some(prev) => {
-            let _ = state
-                .scopes
-                .set_var(reply_sym, prev, AssignScope::Default, &restore_policy);
+            let _ =
+                state
+                    .core
+                    .scopes
+                    .set_var(reply_sym, prev, AssignScope::Default, &restore_policy);
         }
         None => {
-            let _ = state.scopes.unset_var(reply_sym);
+            let _ = state.core.scopes.unset_var(reply_sym);
         }
     }
 
@@ -277,8 +290,9 @@ enum LookupMode {
 
 fn set_zstyle_var(state: &mut ShellState, param: &[u8], val: Value) -> Result<(), VmError> {
     let sym = state.intern(param);
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(sym, val, AssignScope::Default, &policy)?;
     Ok(())
@@ -423,7 +437,7 @@ fn get_zstyle<W: OsWorld>(
     let result: Vec<SmallBytes> = match args.len() {
         1 => {
             let mut pats: Vec<SmallBytes> = Vec::new();
-            for rule in state.zstyles.list() {
+            for rule in state.session.zstyles.list() {
                 if !pats.contains(&rule.context_pattern) {
                     pats.push(rule.context_pattern.clone());
                 }
@@ -433,7 +447,7 @@ fn get_zstyle<W: OsWorld>(
         2 => {
             let want_pat = args[1].as_bytes();
             let mut styles: Vec<SmallBytes> = Vec::new();
-            for rule in state.zstyles.list() {
+            for rule in state.session.zstyles.list() {
                 if rule.context_pattern.as_bytes() == want_pat && !styles.contains(&rule.style) {
                     styles.push(rule.style.clone());
                 }
@@ -445,6 +459,7 @@ fn get_zstyle<W: OsWorld>(
             let want_pat = args[1].as_bytes();
             let want_style = args[2].as_bytes();
             state
+                .session
                 .zstyles
                 .list()
                 .iter()

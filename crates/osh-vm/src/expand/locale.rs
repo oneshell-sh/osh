@@ -100,7 +100,7 @@ fn multibyte_char_boundaries(loc: &osh_sys::CtypeLocale, bytes: &[u8]) -> Vec<us
 pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> StrIndexing {
-    if !ctx.state.options.get(OptId::Multibyte) {
+    if !ctx.state.core.options.get(OptId::Multibyte) {
         return StrIndexing::Bytes;
     }
     if ctx.state.is_utf8_locale() {
@@ -152,7 +152,7 @@ pub(crate) fn expand_unicode_escape<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     ch: char,
 ) -> Result<crate::expand::WordFragment, crate::error::VmError> {
-    if ctx.state.options.dialect == osh_core::DialectId::Zsh {
+    if ctx.state.core.options.dialect == osh_core::DialectId::Zsh {
         if !ctx.state.is_utf8_locale() {
             return Err(crate::error::VmError::Runtime(
                 "character not in range".to_owned(),
@@ -234,8 +234,8 @@ pub(crate) fn utf8_char_count(bytes: &[u8]) -> usize {
 }
 
 fn lookup_nonempty_locale_var(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
-    let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name)?;
+    let slot = state.core.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     let scalar = val.to_scalar_bytes(b' ');
     if scalar.is_empty() {

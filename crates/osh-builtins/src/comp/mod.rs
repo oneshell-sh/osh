@@ -50,7 +50,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     let is_list_only = matches!(norm_builtin, b"list-choices" | b"delete-char-or-list");
     let bashautolist = state.get_zsh_option("bashautolist").unwrap_or(false);
     let automenu = state.get_zsh_option("automenu").unwrap_or(true);
-    state.completion_mut().clear_auto_suffix();
+    state.ensure_completion_mut().clear_auto_suffix();
 
     let lbuf = read_comp_scalar(state, b"LBUFFER");
     let rbuf = read_comp_scalar(state, b"RBUFFER");
@@ -76,7 +76,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     let mut suppress_bash_relist = false;
     if !is_list_only {
         let next_menu_step = {
-            let rt = state.completion_mut();
+            let rt = state.ensure_completion_mut();
             if rt.menu.active
                 && !rt.menu.matches.is_empty()
                 && rt.menu.last_lbuffer == lbuf
@@ -118,9 +118,9 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     let analysis = analyze_completion_line(lbuf.as_bytes(), rbuf.as_bytes());
 
     // Initialize a fresh CompletionSession on `state`.
-    let had_old_list = state.completion.menu.list_shown;
+    let had_old_list = state.completion_ref().is_some_and(|c| c.menu.list_shown);
     {
-        let rt = state.completion_mut();
+        let rt = state.ensure_completion_mut();
         rt.session = CompletionSession {
             active: true,
             widget_builtin: SmallBytes::from_slice(norm_builtin),
@@ -158,7 +158,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     let to_end = !cs_to_end.is_empty();
 
     let (mut groups, group_order, word_start, word_end, quote_char, cline_unambig, cline_cur_byte) = {
-        let sess = &mut state.completion_mut().session;
+        let sess = &mut state.ensure_completion_mut().session;
         sess.active = false;
         (
             std::mem::take(&mut sess.groups),
@@ -206,7 +206,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
         new_rbuf.extend_from_slice(&inserted[cursor_rel..]);
         new_rbuf.extend_from_slice(&full_buf[we..]);
         write_zle_lr(state, &new_lbuf, &new_rbuf);
-        let rt = state.completion_mut();
+        let rt = state.ensure_completion_mut();
         rt.reset_menu();
         if added_space {
             rt.auto_suffix_len = 1;
@@ -269,7 +269,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
             new_rbuf.extend_from_slice(&full_buf[we..]);
             write_zle_lr(state, &new_lbuf, &new_rbuf);
             // Reset menu so the next `\t` re-completes from the extended buffer and lists choices!
-            state.completion_mut().reset_menu();
+            state.ensure_completion_mut().reset_menu();
         } else if entering_menu || want_menu {
             // Menu insertion (either immediate `compstate[insert]=menu` or 2nd/3rd Tab after listing):
             // insert match 0; suppress duplicate list when entering from an already-shown list.
@@ -293,7 +293,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 menu.last_rbuffer = new_rbuf.clone();
                 write_zle_lr(state, new_lbuf.as_bytes(), new_rbuf.as_bytes());
             }
-            state.completion_mut().menu = menu;
+            state.ensure_completion_mut().menu = menu;
             if want_list && !entering_menu {
                 emit_completion_list(&groups, state, world, host)?;
             }
@@ -335,7 +335,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 last_lbuffer: cur_lbuf,
                 last_rbuffer: cur_rbuf,
             };
-            state.completion_mut().menu = menu;
+            state.ensure_completion_mut().menu = menu;
             if show_now {
                 emit_completion_list(&groups, state, world, host)?;
             }
@@ -343,7 +343,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     } else if cs_old_list.as_bytes() == b"keep" {
         // `_oldlist` requested keeping the previous list/menu across Tab presses.
         let kept_step = if entering_menu || want_menu {
-            let rt = state.completion_mut();
+            let rt = state.ensure_completion_mut();
             if rt.menu.active && !rt.menu.matches.is_empty() {
                 rt.menu.current_index = Some(0);
                 rt.menu.bash_pending = false;
@@ -363,16 +363,19 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
         if let Some((nl, nr)) = kept_step {
             write_zle_lr(state, nl.as_bytes(), nr.as_bytes());
         } else if want_list && !suppress_bash_relist {
-            let prev_groups = state.completion.menu.last_groups.clone();
+            let prev_groups = state
+                .completion_ref()
+                .map(|c| c.menu.last_groups.clone())
+                .unwrap_or_default();
             if !prev_groups.is_empty() {
                 emit_completion_list(&prev_groups, state, world, host)?;
             }
         }
     } else if has_messages {
         emit_completion_list(&groups, state, world, host)?;
-        state.completion_mut().reset_menu();
+        state.ensure_completion_mut().reset_menu();
     } else {
-        state.completion_mut().reset_menu();
+        state.ensure_completion_mut().reset_menu();
     }
 
     restore_completion_params(state, saved_vars);
@@ -389,10 +392,11 @@ fn seed_completion_params(
     let mut saved = Vec::new();
     let mut save_and_set = |state: &mut ShellState, name: &[u8], val: Value| {
         let sym = state.intern(name);
-        let prev = state.scopes.get(sym).and_then(|s| s.value.clone());
+        let prev = state.core.scopes.get(sym).and_then(|s| s.value.clone());
         saved.push((sym, prev));
-        let policy = state.options;
+        let policy = state.core.options;
         let _ = state
+            .core
             .scopes
             .set_var(sym, val, AssignScope::Default, &policy);
     };
@@ -492,16 +496,17 @@ fn restore_completion_params(
     state: &mut ShellState,
     saved: Vec<(osh_core::Symbol, Option<Value>)>,
 ) {
-    let policy = state.options;
+    let policy = state.core.options;
     for (sym, prev) in saved {
         match prev {
             Some(val) => {
                 let _ = state
+                    .core
                     .scopes
                     .set_var(sym, val, AssignScope::Default, &policy);
             }
             None => {
-                let _ = state.scopes.unset_var(sym);
+                let _ = state.core.scopes.unset_var(sym);
             }
         }
     }
@@ -511,7 +516,7 @@ fn restore_completion_params(
 /// `$compstate[unambiguous_cursor]`, and `$compstate[insert_positions]` after any `compadd` call.
 pub(crate) fn sync_compstate_metrics(state: &mut ShellState) {
     let (nmatches, list_lines, unambig, unambig_cur, insert_pos) = {
-        let rt = &state.completion;
+        let rt = state.ensure_completion_mut();
         let n = rt.session.total_matches();
         let ll = rt.session.estimated_list_lines();
         if let Some(ref cu) = rt.session.cline_unambig {
@@ -555,22 +560,24 @@ pub(crate) fn sync_compstate_metrics(state: &mut ShellState) {
 
 pub(crate) fn set_compstate_entry(state: &mut ShellState, key: &[u8], value: SmallBytes) {
     let sym = state.intern(b"compstate");
-    let mut map = match state.scopes.get(sym).and_then(|s| s.value.clone()) {
+    let mut map = match state.core.scopes.get(sym).and_then(|s| s.value.clone()) {
         Some(Value::AssocArray(m)) => m,
         _ => Arc::default(),
     };
     Arc::make_mut(&mut map).insert(SmallBytes::from_slice(key), value);
-    let policy = state.options;
+    let policy = state.core.options;
     let _ = state
+        .core
         .scopes
         .set_var(sym, Value::AssocArray(map), AssignScope::Default, &policy);
 }
 
 pub(crate) fn read_compstate_entry(state: &ShellState, key: &[u8]) -> SmallBytes {
-    let Some(sym) = state.interner.lookup(b"compstate") else {
+    let Some(sym) = state.core.interner.lookup(b"compstate") else {
         return SmallBytes::empty();
     };
-    let Some(Value::AssocArray(map)) = state.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
+    let Some(Value::AssocArray(map)) = state.core.scopes.get(sym).and_then(|s| s.value.as_ref())
+    else {
         return SmallBytes::empty();
     };
     map.get(&SmallBytes::from_slice(key))
@@ -580,9 +587,10 @@ pub(crate) fn read_compstate_entry(state: &ShellState, key: &[u8]) -> SmallBytes
 
 pub(crate) fn read_comp_scalar(state: &ShellState, name: &[u8]) -> SmallBytes {
     state
+        .core
         .interner
         .lookup(name)
-        .and_then(|sym| state.scopes.get(sym))
+        .and_then(|sym| state.core.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
         .unwrap_or_default()
@@ -590,18 +598,19 @@ pub(crate) fn read_comp_scalar(state: &ShellState, name: &[u8]) -> SmallBytes {
 
 pub(crate) fn read_comp_int(state: &ShellState, name: &[u8]) -> i64 {
     state
+        .core
         .interner
         .lookup(name)
-        .and_then(|sym| state.scopes.get(sym))
+        .and_then(|sym| state.core.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map_or(0, Value::to_int)
 }
 
 pub(crate) fn read_comp_array(state: &ShellState, name: &[u8]) -> Vec<SmallBytes> {
-    let Some(sym) = state.interner.lookup(name) else {
+    let Some(sym) = state.core.interner.lookup(name) else {
         return Vec::new();
     };
-    let Some(val) = state.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
+    let Some(val) = state.core.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
         return Vec::new();
     };
     val.as_slice_elements()
@@ -609,24 +618,27 @@ pub(crate) fn read_comp_array(state: &ShellState, name: &[u8]) -> Vec<SmallBytes
 
 pub(crate) fn set_comp_scalar(state: &mut ShellState, name: &[u8], val: SmallBytes) {
     let sym = state.intern(name);
-    let policy = state.options;
+    let policy = state.core.options;
     let _ = state
+        .core
         .scopes
         .set_var(sym, Value::Scalar(val), AssignScope::Default, &policy);
 }
 
 pub(crate) fn set_comp_int(state: &mut ShellState, name: &[u8], val: i64) {
     let sym = state.intern(name);
-    let policy = state.options;
+    let policy = state.core.options;
     let _ = state
+        .core
         .scopes
         .set_var(sym, Value::Integer(val), AssignScope::Default, &policy);
 }
 
 pub(crate) fn set_comp_array(state: &mut ShellState, name: &[u8], elems: Vec<SmallBytes>) {
     let sym = state.intern(name);
-    let policy = state.options;
+    let policy = state.core.options;
     let _ = state
+        .core
         .scopes
         .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy);
 }

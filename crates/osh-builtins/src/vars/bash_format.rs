@@ -19,11 +19,12 @@ pub(super) fn declare_nameref_arg(
         let target = state.intern(name);
         let sub = SmallBytes::from_slice(subscript);
         state
+            .core
             .scopes
             .declare_nameref_sub(sym, target, Some(sub), flags);
     } else {
         let target = state.intern(target_b);
-        state.scopes.declare_nameref(sym, target, flags);
+        state.core.scopes.declare_nameref(sym, target, flags);
     }
 }
 
@@ -135,7 +136,7 @@ pub(super) fn format_bash_declare_p_slot_buckets(
 pub(super) fn format_bash_declare_p_nameref(
     state: &ShellState,
     name: &[u8],
-    target: Symbol,
+    target: Option<Symbol>,
     subscript: Option<&SmallBytes>,
     flags: VarFlags,
     out: &mut Vec<u8>,
@@ -163,8 +164,8 @@ pub(super) fn format_bash_declare_p_nameref(
     }
     out.push(b' ');
     out.extend_from_slice(name);
-    if !state.scopes.is_empty_nameref_target(target)
-        && let Some(target_bytes) = state.interner.try_resolve(target)
+    if let Some(target) = target
+        && let Some(target_bytes) = state.core.interner.try_resolve(target)
     {
         let mut full = target_bytes.to_vec();
         if let Some(sub) = subscript {

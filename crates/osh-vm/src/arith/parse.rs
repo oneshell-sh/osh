@@ -30,7 +30,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     depth: u8,
 ) -> Result<ArithVal, VmError> {
-    if ctx.state.options.dialect != DialectId::Zsh {
+    if ctx.state.core.options.dialect != DialectId::Zsh {
         return crate::arith::str_eval::eval_sh_value(ctx, raw);
     }
     let trimmed = raw.trim_ascii();
@@ -38,11 +38,11 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Int(0));
     }
     if trimmed == b"?" {
-        return Ok(ArithVal::Int(i64::from(ctx.state.last_status.0)));
+        return Ok(ArithVal::Int(i64::from(ctx.state.core.last_status.0)));
     }
     let allow_inf_nan = !is_posix_sh_arith(ctx.state);
     if let Some(num) = parse_zsh_number_opts(trimmed, allow_inf_nan) {
-        return Ok(if ctx.state.options.get(osh_core::OptId::ForceFloat) {
+        return Ok(if ctx.state.core.options.get(osh_core::OptId::ForceFloat) {
             ArithVal::Float(num.to_float())
         } else {
             num
@@ -55,7 +55,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some((fn_name, arg_slice)) = split_math_call(trimmed)
     {
         if fn_name == b"rand48" {
-            if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
+            if !ctx.state.session.modules.is_loaded(b"zsh/mathfunc") {
                 return Err(VmError::Arith("unknown function: rand48".to_owned()));
             }
             return crate::arith::eval_rand48(ctx, arg_slice);
@@ -70,7 +70,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         return eval_math_func_with_raw(fn_name, &evaluated_args, Some(arg_slice));
     }
     if depth < MAX_ARITH_DEREF_DEPTH && is_valid_ident(trimmed) {
-        if let Some(sym) = ctx.state.interner.lookup(trimmed) {
+        if let Some(sym) = ctx.state.core.interner.lookup(trimmed) {
             return read_var_arith(ctx, sym, depth + 1);
         }
         return Ok(ArithVal::Int(0));
@@ -102,11 +102,11 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
 #[must_use]
 pub(super) fn is_posix_sh_arith(state: &osh_state::ShellState) -> bool {
     (matches!(
-        state.options.dialect,
+        state.core.options.dialect,
         osh_core::DialectId::Posix | osh_core::DialectId::Bash
-    ) || (state.options.word_split_default()
+    ) || (state.core.options.word_split_default()
         && state.get_zsh_option("shoptionletters") == Some(true)))
-        && !state.options.get(osh_core::OptId::KshGlob)
+        && !state.core.options.get(osh_core::OptId::KshGlob)
 }
 
 /// Returns `true` when `sym` is a reserved Zsh `inf`/`nan` floating-point keyword in the active
@@ -114,7 +114,7 @@ pub(super) fn is_posix_sh_arith(state: &osh_state::ShellState) -> bool {
 #[must_use]
 pub(super) fn is_zsh_inf_or_nan_ident(state: &osh_state::ShellState, sym: Symbol) -> bool {
     !is_posix_sh_arith(state)
-        && state.interner.try_resolve(sym).is_some_and(|name| {
+        && state.core.interner.try_resolve(sym).is_some_and(|name| {
             name.eq_ignore_ascii_case(b"inf") || name.eq_ignore_ascii_case(b"nan")
         })
 }
@@ -209,7 +209,7 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     depth: u8,
 ) -> Result<ArithVal, VmError> {
-    if let Some(name) = ctx.state.interner.try_resolve(sym) {
+    if let Some(name) = ctx.state.core.interner.try_resolve(sym) {
         if !is_posix_sh_arith(ctx.state) {
             if name.eq_ignore_ascii_case(b"inf") {
                 return Ok(ArithVal::Float(f64::INFINITY));
@@ -229,6 +229,7 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let slot = ctx
         .state
+        .core
         .scopes
         .try_get(sym)?
         .map(|s| (s.flags, s.value.as_ref().map(scalar_operand)));
@@ -252,7 +253,7 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     if flags.contains(VarFlags::FLOAT) {
         let base = val.to_float();
         if !flags.intersects(VarFlags::LOCAL | VarFlags::HIDE_SPECIAL)
-            && ctx.state.interner.try_resolve(sym) == Some(b"SECONDS")
+            && ctx.state.core.interner.try_resolve(sym) == Some(b"SECONDS")
         {
             return Ok(ArithVal::Float(base + ctx.state.elapsed_seconds_f64()));
         }
@@ -272,8 +273,8 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     depth: u8,
 ) -> Result<Option<ArithVal>, VmError> {
-    if ctx.state.options.dialect != DialectId::Zsh {
-        let name = ctx.state.interner.resolve_small(sym).clone();
+    if ctx.state.core.options.dialect != DialectId::Zsh {
+        let name = ctx.state.core.interner.resolve_small(sym).clone();
         return match resolve_bash_param(ctx, name.as_bytes()) {
             ParamVal::Scalar(text) => coerce_scalar_to_arith(ctx, text.as_bytes(), depth).map(Some),
             ParamVal::Array(elements) => elements
@@ -283,20 +284,20 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => Ok(None),
         };
     }
-    let Some(name) = ctx.state.interner.try_resolve(sym) else {
+    let Some(name) = ctx.state.core.interner.try_resolve(sym) else {
         return Ok(None);
     };
     Ok(Some(ArithVal::Int(match name {
         b"OPTIND" => 1,
         b"SECONDS" => ctx.state.elapsed_seconds_f64() as i64,
-        b"RANDOM" => i64::from(ctx.vm.next_random()),
-        b"ZSH_SUBSHELL" => i64::from(ctx.state.subshell_depth),
+        b"RANDOM" => i64::from(ctx.state.core.rng.next_zsh_random()),
+        b"ZSH_SUBSHELL" => i64::from(ctx.state.core.subshell_depth),
         b"UID" => i64::from(ctx.world.uid()),
         b"EUID" => i64::from(ctx.world.euid()),
         b"GID" => i64::from(ctx.world.gid()),
         b"EGID" => i64::from(ctx.world.egid()),
         b"PPID" => i64::from(ctx.world.ppid().0),
-        b"LINENO" => i64::from(ctx.state.current_lineno),
+        b"LINENO" => i64::from(ctx.state.core.current_lineno),
         b"EPOCHSECONDS" => ctx.world.realtime_now().0,
         b"EPOCHREALTIME" => {
             let (sec, nsec) = ctx.world.realtime_now();
@@ -312,14 +313,15 @@ pub(super) fn check_nounset(
     sym: Symbol,
     element: Option<&SubscriptLoc>,
 ) -> Result<(), VmError> {
-    if !state.options.nounset() {
+    if !state.core.options.nounset() {
         return Ok(());
     }
     let mut label = state
+        .core
         .interner
         .try_resolve(sym)
         .map(|name| String::from_utf8_lossy(name).into_owned());
-    if state.options.dialect == DialectId::Zsh
+    if state.core.options.dialect == DialectId::Zsh
         && let Some(name) = &mut label
     {
         match element {
@@ -336,7 +338,7 @@ pub(super) fn check_nounset(
 
 /// Reports a variable that was declared without a value, which only Zsh gives one.
 pub(super) fn check_declared_only(state: &ShellState, sym: Symbol) -> Result<(), VmError> {
-    if state.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect == DialectId::Zsh {
         return Ok(());
     }
     check_nounset(state, sym, None)
@@ -357,7 +359,7 @@ pub(super) fn read_char_code_var<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> i64 {
-    let Some(slot) = ctx.state.scopes.get(sym) else {
+    let Some(slot) = ctx.state.core.scopes.get(sym) else {
         return 0;
     };
     let Some(ref val) = slot.value else {
@@ -381,7 +383,7 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     next_byte: Option<u8>,
 ) -> Result<i64, VmError> {
-    if !ctx.state.options.get(osh_core::OptId::Multibyte) {
+    if !ctx.state.core.options.get(osh_core::OptId::Multibyte) {
         if raw.len() == 1 {
             return Ok(i64::from(raw[0]));
         }
@@ -409,14 +411,14 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ArithVal,
     format: Option<&ArithNumberFormat>,
 ) -> Result<ArithVal, VmError> {
-    if ctx.state.options.dialect == osh_core::DialectId::Bash
-        && let Some((_, _, nr_target, None, nr_flags)) =
-            ctx.state.scopes.lookup_nameref_cell(target)
-        && ctx.state.scopes.is_empty_nameref_target(nr_target)
+    if ctx.state.core.options.dialect == osh_core::DialectId::Bash
+        && let Some((_, _, None, None, nr_flags)) =
+            ctx.state.core.scopes.lookup_nameref_cell(target)
     {
         if nr_flags.contains(osh_state::VarFlags::READONLY) {
             let vname = ctx
                 .state
+                .core
                 .interner
                 .try_resolve(target)
                 .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -459,6 +461,7 @@ pub(crate) fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     match expr {
         ArithExpr::Var(sym) => Ok(ctx
             .state
+            .core
             .interner
             .try_resolve(sym)
             .map(SmallBytes::from_slice)

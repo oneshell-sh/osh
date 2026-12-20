@@ -38,10 +38,10 @@ pub(super) fn is_assoc_var<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     name: &[u8],
 ) -> bool {
-    let Some(sym) = ctx.state.interner.lookup(name) else {
+    let Some(sym) = ctx.state.core.interner.lookup(name) else {
         return false;
     };
-    ctx.state.scopes.get(sym).is_some_and(|s| {
+    ctx.state.core.scopes.get(sym).is_some_and(|s| {
         matches!(s.value, Some(Value::AssocArray(_)))
             || s.flags.contains(osh_state::VarFlags::ASSOC)
     })
@@ -62,9 +62,9 @@ pub(super) fn expand_and_eval_bash_arith_word<W: OsWorld, B: BuiltinDispatcher<W
     flatten_parts(&word.parts, &mut flat);
 
     let raw_src = unit.written_text(word_id);
-    let key_base = ctx.state.scopes.bash_arith_keys.len();
+    let key_base = ctx.state.session.bash_arith_keys.len();
     let res = expand_and_eval_inner_with_display(ctx, unit, &flat, raw_src, key_base);
-    ctx.state.scopes.bash_arith_keys.truncate(key_base);
+    ctx.state.session.bash_arith_keys.truncate(key_base);
     res
 }
 
@@ -158,8 +158,8 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
                             idx,
                             byte_off + 1,
                         )? {
-                            let key_idx = ctx.state.scopes.bash_arith_keys.len();
-                            ctx.state.scopes.bash_arith_keys.push(key);
+                            let key_idx = ctx.state.session.bash_arith_keys.len();
+                            ctx.state.session.bash_arith_keys.push(key);
                             out.extend_from_slice(format!("[__oshk_{key_idx}]").as_bytes());
                             idx = next_idx;
                             byte_off = next_off;
@@ -230,9 +230,9 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    let display = if ctx.state.scopes.bash_arith_keys.len() > key_base {
+    let display = if ctx.state.session.bash_arith_keys.len() > key_base {
         let mut s = String::from_utf8_lossy(&out).into_owned();
-        for (offset, key) in ctx.state.scopes.bash_arith_keys[key_base..]
+        for (offset, key) in ctx.state.session.bash_arith_keys[key_base..]
             .iter()
             .enumerate()
         {
@@ -568,16 +568,16 @@ pub(super) fn resolve_placeholder_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     expr: &ArithExpr,
 ) -> Option<SmallBytes> {
-    if ctx.state.scopes.bash_arith_keys.is_empty() {
+    if ctx.state.session.bash_arith_keys.is_empty() {
         return None;
     }
     let ArithExpr::Var(sym) = expr else {
         return None;
     };
-    let name = ctx.state.interner.try_resolve(*sym)?;
+    let name = ctx.state.core.interner.try_resolve(*sym)?;
     let idx_bytes = name.strip_prefix(b"__oshk_")?;
     let idx = std::str::from_utf8(idx_bytes).ok()?.parse::<usize>().ok()?;
-    ctx.state.scopes.bash_arith_keys.get(idx).cloned()
+    ctx.state.session.bash_arith_keys.get(idx).cloned()
 }
 
 pub(super) use crate::arith::bash_dynamic_str::preprocess_bash_arith_str;

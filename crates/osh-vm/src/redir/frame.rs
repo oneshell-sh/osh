@@ -90,7 +90,7 @@ impl SavedFdFrame {
 
     pub(super) fn record_was_closed(&mut self, state: &mut ShellState, target: Fd) {
         if !self.entries.iter().any(|e| e.target == target) {
-            state.private_fds.reserve_target(target);
+            state.core.private_fds.reserve_target(target);
             self.entries.push(SavedFdEntry {
                 target,
                 original: OriginalBinding::Closed,
@@ -127,7 +127,7 @@ impl SavedFdFrame {
             return Ok(());
         }
         relocate_private_fd(state, world, target)?;
-        state.private_fds.reserve_target(target);
+        state.core.private_fds.reserve_target(target);
         let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
         let original = match dup_protected_slot(state, world, target, min_fd, Some(target)) {
             Ok(hi) => {
@@ -135,12 +135,15 @@ impl SavedFdFrame {
                     Ok(flag) => flag,
                     Err(err) => {
                         let _ = world.close_fd(hi);
-                        state.private_fds.release_target(target);
+                        state.core.private_fds.release_target(target);
                         return Err(VmError::Sys(err));
                     }
                 };
-                let handle = state.private_fds.register(PrivateFdKind::SavedBackup, hi);
-                let saved_proc_sub = state.private_fds.take_proc_sub_by_fd(target);
+                let handle = state
+                    .core
+                    .private_fds
+                    .register(PrivateFdKind::SavedBackup, hi);
+                let saved_proc_sub = state.core.private_fds.take_proc_sub_by_fd(target);
                 OriginalBinding::Open {
                     handle,
                     orig_cloexec,
@@ -149,7 +152,7 @@ impl SavedFdFrame {
             }
             Err(VmError::Sys(err)) if is_ebadf(err) => OriginalBinding::Closed,
             Err(err) => {
-                state.private_fds.release_target(target);
+                state.core.private_fds.release_target(target);
                 return Err(err);
             }
         };
@@ -187,7 +190,7 @@ impl SavedFdFrame {
                     orig_cloexec,
                     saved_proc_sub,
                 } => {
-                    state.private_fds.unregister(&handle);
+                    state.core.private_fds.unregister(&handle);
                     if let Some(hi) = handle.take() {
                         if hi == entry.target {
                             if let Err(err) = world.set_cloexec(hi, orig_cloexec)
@@ -210,21 +213,21 @@ impl SavedFdFrame {
                         }
                     }
                     if let Some(ps) = saved_proc_sub {
-                        state.private_fds.restore_proc_sub(ps);
+                        state.core.private_fds.restore_proc_sub(ps);
                     }
                 }
                 OriginalBinding::Closed => {
                     // Because `entry.target` was reserved for the entire frame, no private FD
                     // can occupy it here; closing directly requires zero allocation.
                     debug_assert!(
-                        !state.private_fds.contains_fd(entry.target),
+                        !state.core.private_fds.contains_fd(entry.target),
                         "reserved restore target FD {} unexpectedly held by private FD",
                         entry.target.as_raw()
                     );
                     let _ = world.close_fd(entry.target);
                 }
             }
-            state.private_fds.release_target(entry.target);
+            state.core.private_fds.release_target(entry.target);
         }
         let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();
         for &(id, _) in &proc_subs {
@@ -265,14 +268,14 @@ impl SavedFdFrame {
         let entries: SmallVec<[SavedFdEntry; 4]> = self.entries.drain(..).collect();
         for entry in entries {
             if let OriginalBinding::Open { handle, .. } = entry.original {
-                state.private_fds.unregister(&handle);
+                state.core.private_fds.unregister(&handle);
                 if let Some(hi) = handle.take() {
                     let _ = world.close_fd(hi);
                 }
             }
             // Any `saved_proc_sub` parked inside `entry.original` was permanently displaced by this
             // `exec` commit and is intentionally dropped here without touching outer frames' backups.
-            state.private_fds.release_target(entry.target);
+            state.core.private_fds.release_target(entry.target);
         }
         let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();
         for &(id, _) in &proc_subs {

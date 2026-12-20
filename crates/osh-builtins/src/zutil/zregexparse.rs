@@ -452,7 +452,7 @@ pub(crate) fn builtin_zregexparse<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    state.modules.load("zsh/zutil");
+    state.session.modules.load("zsh/zutil");
 
     let mut comp_mode = false;
     let mut fp = FlagParser::new(args);
@@ -641,7 +641,7 @@ fn eval_action<W: OsWorld>(
     if code.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
-    let dialect = state.options.dialect;
+    let dialect = state.core.options.dialect;
     host.eval_bytes(state, world, dialect, code)
 }
 
@@ -652,16 +652,16 @@ fn set_pos_vars(
     p1: usize,
     p2: usize,
 ) -> Result<(), VmError> {
-    let policy = state.options;
+    let policy = state.core.options;
     let s1 = state.intern(var1);
     let s2 = state.intern(var2);
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         s1,
         Value::Scalar(SmallBytes::from(p1.to_string())),
         AssignScope::Default,
         &policy,
     )?;
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         s2,
         Value::Scalar(SmallBytes::from(p2.to_string())),
         AssignScope::Default,
@@ -671,24 +671,24 @@ fn set_pos_vars(
 }
 
 fn set_match_vars(state: &mut ShellState, matched: &[u8]) -> Result<(), VmError> {
-    let policy = state.options;
+    let policy = state.core.options;
     let char_len = std::str::from_utf8(matched).map_or(matched.len(), |s| s.chars().count());
     let match_sym = state.intern_str("match");
     let mbegin_sym = state.intern_str("mbegin");
     let mend_sym = state.intern_str("mend");
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         match_sym,
         Value::DenseArray(vec![SmallBytes::from_slice(matched)]),
         AssignScope::Default,
         &policy,
     )?;
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         mbegin_sym,
         Value::DenseArray(vec![SmallBytes::from("1")]),
         AssignScope::Default,
         &policy,
     )?;
-    state.scopes.set_var(
+    state.core.scopes.set_var(
         mend_sym,
         Value::DenseArray(vec![SmallBytes::from(char_len.to_string())]),
         AssignScope::Default,

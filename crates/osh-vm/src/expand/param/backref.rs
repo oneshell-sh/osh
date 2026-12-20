@@ -34,7 +34,7 @@ fn write_match_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
     set_m: bool,
     utf8: bool,
 ) -> Result<(), VmError> {
-    let policy = ctx.state.options;
+    let policy = ctx.state.core.options;
     if set_m && let Some(m0) = caps.get(0) {
         let s_byte = offset_base + m0.start();
         let e_byte = offset_base + m0.end();
@@ -43,19 +43,19 @@ fn write_match_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
         let sym_m = ctx.state.intern_str("MATCH");
         let sym_mb = ctx.state.intern_str("MBEGIN");
         let sym_me = ctx.state.intern_str("MEND");
-        ctx.state.scopes.set_var(
+        ctx.state.core.scopes.set_var(
             sym_m,
             Value::Scalar(SmallBytes::from_slice(m0.as_bytes())),
             AssignScope::Default,
             &policy,
         )?;
-        ctx.state.scopes.set_var(
+        ctx.state.core.scopes.set_var(
             sym_mb,
             Value::Scalar(SmallBytes::from(start_1.to_string())),
             AssignScope::Default,
             &policy,
         )?;
-        ctx.state.scopes.set_var(
+        ctx.state.core.scopes.set_var(
             sym_me,
             Value::Scalar(SmallBytes::from(end_1.to_string())),
             AssignScope::Default,
@@ -85,19 +85,19 @@ fn write_match_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
         let sym_match = ctx.state.intern_str("match");
         let sym_mbegin = ctx.state.intern_str("mbegin");
         let sym_mend = ctx.state.intern_str("mend");
-        ctx.state.scopes.set_var(
+        ctx.state.core.scopes.set_var(
             sym_match,
             Value::DenseArray(match_arr),
             AssignScope::Default,
             &policy,
         )?;
-        ctx.state.scopes.set_var(
+        ctx.state.core.scopes.set_var(
             sym_mbegin,
             Value::DenseArray(mbegin_arr),
             AssignScope::Default,
             &policy,
         )?;
-        ctx.state.scopes.set_var(
+        ctx.state.core.scopes.set_var(
             sym_mend,
             Value::DenseArray(mend_arr),
             AssignScope::Default,

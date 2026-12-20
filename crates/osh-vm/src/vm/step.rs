@@ -1,5 +1,6 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
+mod anon;
 mod decl;
 mod exec_builtin;
 pub(crate) mod keyword;
@@ -24,10 +25,10 @@ use crate::vm::debug_trap::announce_children;
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
+use crate::vm::step::anon::exec_call_anon;
 use crate::vm::step::exec_builtin::try_exec_special_simple_cmd;
 use crate::vm::step::special::{
-    exec_call_anon, exec_def_func, run_arith_cmd, run_for_clause, step_for_in_next,
-    step_select_next,
+    exec_def_func, run_arith_cmd, run_for_clause, step_for_in_next, step_select_next,
 };
 use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
@@ -57,11 +58,11 @@ impl ShellVm {
             match op {
                 Op::Nop => Ok(ControlFlow::Normal),
                 Op::SetStatus(st) => {
-                    state.last_status = st;
+                    state.core.last_status = st;
                     Ok(ControlFlow::Normal)
                 }
                 Op::PushRedirs { idx, fail_target } => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let redirs = &chunk.redir_lists[idx as usize];
                     self.push_proc_sub_scope_for_redirs(state, unit, redirs);
                     let res = {
@@ -78,7 +79,7 @@ impl ShellVm {
                             );
                             self.cleanup_proc_subs(state, world, (psubs, temps));
                             ferr?;
-                            state.last_status = ExitStatus::FAILURE;
+                            state.core.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
                             return check_err_action(self, state, world, host);
                         }
@@ -98,7 +99,7 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecSimple(stmt_id) => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
                         record_simple_pipestatus(state, unit, stmt_id);
@@ -133,25 +134,26 @@ impl ShellVm {
                             let limit = effective_funcnest(self, state);
                             if depth >= limit {
                                 if has_temp_env {
-                                    let _ = state.scopes.pop_frame();
+                                    let _ = state.core.scopes.pop_frame();
                                 }
                                 let _ = saved_redirs.restore(state, world);
                                 self.cleanup_temp_files(state, world, temp_files);
                                 let name_s = state
+                                    .core
                                     .interner
                                     .try_resolve(func_name)
                                     .map_or("osh".into(), |b| String::from_utf8_lossy(b));
                                 crate::vm::diag::write_funcnest_exceeded(
                                     state, world, &name_s, limit,
                                 );
-                                state.last_status = ExitStatus::FAILURE;
+                                state.core.last_status = ExitStatus::FAILURE;
                                 return Ok(ControlFlow::Normal);
                             }
                             let compiled = match self.get_or_compile_function(&entry) {
                                 Ok(c) => c,
                                 Err(err) => {
                                     if has_temp_env {
-                                        let _ = state.scopes.pop_frame();
+                                        let _ = state.core.scopes.pop_frame();
                                     }
                                     let _ = saved_redirs.restore(state, world);
                                     self.cleanup_temp_files(state, world, temp_files);
@@ -161,28 +163,29 @@ impl ShellVm {
                             let fn_chunk =
                                 crate::vm::xtrace::adjust_braceless_fn_chunk(compiled, entry.root);
                             if is_empty_stmt(&fn_chunk.unit, entry.root) {
-                                state.last_status = ExitStatus::SUCCESS;
+                                state.core.last_status = ExitStatus::SUCCESS;
                             }
                             let prev_xt = (
-                                state.options.get(osh_core::OptId::Xtrace),
-                                state.xtrace_local,
+                                state.core.options.get(osh_core::OptId::Xtrace),
+                                state.core.xtrace_local,
                             );
                             let saved_xtrace = if (entry.traced || prev_xt.1)
                                 && func_dialect == osh_core::DialectId::Zsh
                             {
                                 let _ = state.set_zsh_option("xtrace", entry.traced);
-                                state.xtrace_local = entry.traced && entry.trace_local;
+                                state.core.xtrace_local = entry.traced && entry.trace_local;
                                 Some(prev_xt)
                             } else {
                                 None
                             };
                             (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
                             let fn_last_arg = args.last().cloned().or_else(|| {
-                                ((func_name.0 as usize) < state.interner.len())
-                                    .then(|| state.interner.resolve_small(func_name).clone())
+                                ((func_name.0 as usize) < state.core.interner.len())
+                                    .then(|| state.core.interner.resolve_small(func_name).clone())
                             });
                             crate::vm::sticky::push_call_site(state, Some(func_name));
                             state
+                                .core
                                 .eval_context
                                 .push(osh_core::SmallBytes::from("shfunc"));
                             state.push_function_frame(func_name, func_dialect, args);
@@ -199,16 +202,19 @@ impl ShellVm {
                             let saved_source_file = entry
                                 .source_file
                                 .clone()
-                                .map(|sf| state.current_source_file.replace(sf));
+                                .map(|sf| state.core.current_source_file.replace(sf));
                             let mut cf =
                                 CallFrame::new_function(fn_chunk, *saved_redirs, has_temp_env);
                             cf.caller_temp_files = temp_files;
-                            (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
-                                (saved_xtrace, Some(state.current_lineno), saved_source_file);
+                            (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) = (
+                                saved_xtrace,
+                                Some(state.core.current_lineno),
+                                saved_source_file,
+                            );
                             (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
                                 (fn_last_arg, saved_sticky, saved_optind);
-                            if state.options.dialect == osh_core::DialectId::Bash
-                                && !state.traps.is_empty()
+                            if state.core.options.dialect == osh_core::DialectId::Bash
+                                && !state.core.traps.is_empty()
                             {
                                 cf.uninherited_traps = state.take_uninherited_traps(entry.traced);
                             }
@@ -219,14 +225,14 @@ impl ShellVm {
                     }
                 }
                 Op::ExecDecl(stmt_id) => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     decl::exec_decl_cmd(&mut ctx, unit, stmt_id)?;
                     state.record_single_pipestatus();
                     check_err_action(self, state, world, host)
                 }
                 Op::ExecPipeline(stmt_id) => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     announce_children(&mut ctx, unit, stmt_id, false)?;
                     let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
@@ -237,7 +243,7 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecSubshell(body) => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     let _ = exec_subshell(&mut ctx, unit, body)?;
                     state.record_single_pipestatus();
@@ -255,10 +261,10 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecArithCmd(arith_id) => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     run_arith_cmd(&mut ctx, unit, arith_id)?;
-                    if state.options.dialect == osh_core::DialectId::Bash {
+                    if state.core.options.dialect == osh_core::DialectId::Bash {
                         state.record_single_pipestatus();
                     }
                     check_err_action(self, state, world, host)
@@ -274,10 +280,10 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecCondCmd(cond_id) => {
-                    state.zerr_already_fired = false;
+                    state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
-                    if state.options.dialect == osh_core::DialectId::Bash {
+                    state.core.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
+                    if state.core.options.dialect == osh_core::DialectId::Bash {
                         state.record_single_pipestatus();
                     }
                     check_err_action(self, state, world, host)
@@ -288,7 +294,7 @@ impl ShellVm {
                 }
                 Op::CallAnonFunc(stmt_id) => {
                     (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
-                    let (caller_lineno, pre_len) = (state.current_lineno, frames.len());
+                    let (caller_lineno, pre_len) = (state.core.current_lineno, frames.len());
                     exec_call_anon(self, frames, unit, stmt_id, state, world, builtins, host)?;
                     crate::vm::xtrace::patch_anon_frame_lines(
                         self,
@@ -305,29 +311,29 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::JumpIfZero(target) => {
-                    if state.last_status.is_success() {
+                    if state.core.last_status.is_success() {
                         frames.last_mut().expect("active frame").pc = target as usize;
                     }
                     Ok(ControlFlow::Normal)
                 }
                 Op::JumpIfNonZero(target) => {
-                    if !state.last_status.is_success() {
+                    if !state.core.last_status.is_success() {
                         frames.last_mut().expect("active frame").pc = target as usize;
                     }
                     Ok(ControlFlow::Normal)
                 }
                 Op::NegateStatus => {
-                    state.last_status = negate_status(state.last_status);
+                    state.core.last_status = negate_status(state.core.last_status);
                     Ok(ControlFlow::Normal)
                 }
                 Op::SuppressErrEnter => {
-                    state.noerrexit = state.noerrexit.saturating_add(1);
-                    state.noerrreturn = state.noerrreturn.saturating_add(1);
+                    state.core.noerrexit = state.core.noerrexit.saturating_add(1);
+                    state.core.noerrreturn = state.core.noerrreturn.saturating_add(1);
                     Ok(ControlFlow::Normal)
                 }
                 Op::SuppressErrLeave => {
-                    state.noerrexit = state.noerrexit.saturating_sub(1);
-                    state.noerrreturn = state.noerrreturn.saturating_sub(1);
+                    state.core.noerrexit = state.core.noerrexit.saturating_sub(1);
+                    state.core.noerrreturn = state.core.noerrreturn.saturating_sub(1);
                     Ok(ControlFlow::Normal)
                 }
                 Op::LoopEnter {
@@ -382,7 +388,7 @@ impl ShellVm {
                         _ => (None, false, false),
                     };
                     let expanded = match items_opt {
-                        None => state.scopes.positional_params().to_vec(),
+                        None => state.core.scopes.positional_params().to_vec(),
                         Some(words) => {
                             let mut out = Vec::with_capacity(words.len());
                             let mut ctx = ExecCtx::new(state, world, builtins, host, self);
@@ -393,7 +399,7 @@ impl ShellVm {
                         }
                     };
                     if empty_body {
-                        state.last_status = ExitStatus::SUCCESS;
+                        state.core.last_status = ExitStatus::SUCCESS;
                     }
                     let frame = frames.last_mut().expect("active frame");
                     let iter = if is_select {
@@ -483,7 +489,7 @@ impl ShellVm {
                     if let Some(done) = frames.last_mut().expect("active frame").case_stack.pop()
                         && !done.matched
                     {
-                        state.last_status = ExitStatus::SUCCESS;
+                        state.core.last_status = ExitStatus::SUCCESS;
                     }
                     Ok(ControlFlow::Normal)
                 }
@@ -491,7 +497,7 @@ impl ShellVm {
                     always_pc,
                     after_pc,
                 } => {
-                    let saved_status = state.last_status;
+                    let saved_status = state.core.last_status;
                     set_try_block_error(state, 0)?;
                     let frame = frames.last_mut().expect("active frame");
                     frame.always_stack.push(PendingAlways {
@@ -512,13 +518,13 @@ impl ShellVm {
                         if read_try_block_error(state) != Some(0) {
                             return Err(err);
                         }
-                        state.last_status = ExitStatus::FAILURE;
+                        state.core.last_status = ExitStatus::FAILURE;
                         frame.pc = pending.after_pc as usize;
                         return Ok(ControlFlow::Normal);
                     }
                     match pending.flow {
                         ControlFlow::Normal => {
-                            state.last_status = pending.saved_status;
+                            state.core.last_status = pending.saved_status;
                             frame.pc = pending.after_pc as usize;
                             Ok(ControlFlow::Normal)
                         }
@@ -549,7 +555,7 @@ impl ShellVm {
             }
         })();
         if let Some(prev) = saved_cmdstack {
-            state.prompt_cmdstack = prev;
+            state.core.prompt_cmdstack = prev;
         }
         res
     }
@@ -582,7 +588,7 @@ impl ShellVm {
             .and_then(|f| f.case_stack.last())
             .map(|c| c.scrutinee.clone())
             .unwrap_or_default();
-        let opts = PatternOpts::of(&state.syntax_view(), state.options.glob_nocase());
+        let opts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
         let mut matched = false;
         {
             let mut ctx = ExecCtx::new(state, world, builtins, host, self);
@@ -614,6 +620,7 @@ impl ShellVm {
 
 pub(super) fn current_function_depth(state: &ShellState) -> usize {
     state
+        .core
         .scopes
         .frames
         .iter()
@@ -622,9 +629,9 @@ pub(super) fn current_function_depth(state: &ShellState) -> usize {
 }
 
 pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
-    let min_nest = i64::from(state.options.dialect == osh_core::DialectId::Bash);
-    vm.lookup_funcnest_sym(&state.interner)
-        .and_then(|s| state.scopes.get(s))
+    let min_nest = i64::from(state.core.options.dialect == osh_core::DialectId::Bash);
+    vm.lookup_funcnest_sym(&state.core.interner)
+        .and_then(|s| state.core.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .and_then(|v| {
             std::str::from_utf8(v.to_scalar_bytes(b' ').as_bytes())
@@ -632,7 +639,7 @@ pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize 
                 .and_then(|s| s.trim().parse::<i64>().ok())
         })
         .filter(|&n| n >= min_nest)
-        .map_or(state.max_call_depth as usize, |n| n as usize)
+        .map_or(state.core.max_call_depth as usize, |n| n as usize)
 }
 
 fn is_empty_stmt(unit: &osh_hir::HirUnit, id: osh_hir::StmtId) -> bool {
@@ -677,8 +684,8 @@ impl ShellVm {
                 prefix.extend_from_slice(text.as_bytes());
                 prefix.push(b'\n');
                 let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
-                state.last_status = ExitStatus::FAILURE;
-                return if in_eval || state.interactive {
+                state.core.last_status = ExitStatus::FAILURE;
+                return if in_eval || state.core.interactive {
                     Ok(())
                 } else {
                     Err(VmError::Aborted(ExitStatus::FAILURE))
@@ -701,7 +708,7 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
                 && let osh_hir::ParamOp::BadSubst(ref msg) = p.op
             {
                 write_diag_stderr(state, world, None, msg.as_bytes());
-                state.last_status = ExitStatus::FAILURE;
+                state.core.last_status = ExitStatus::FAILURE;
                 return;
             }
         }
@@ -711,7 +718,7 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
 /// Records the status of a simple command in `$pipestatus`. Zsh leaves out plain assignments.
 fn record_simple_pipestatus(state: &mut ShellState, unit: &HirUnit, stmt_id: StmtId) {
     let only_assigns = matches!(unit.stmt(stmt_id), Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty());
-    if !only_assigns || state.options.dialect == osh_core::DialectId::Bash {
+    if !only_assigns || state.core.options.dialect == osh_core::DialectId::Bash {
         state.record_single_pipestatus();
     }
 }

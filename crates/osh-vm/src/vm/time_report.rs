@@ -58,8 +58,8 @@ impl Stopwatch {
             real: self.wall.elapsed(),
             cpu: ctx.world.cpu_times() - self.cpu,
         };
-        let mut out = if ctx.state.options.dialect == DialectId::Zsh {
-            let command = format_zsh_stmt(unit, stmt, &ctx.state.interner);
+        let mut out = if ctx.state.core.options.dialect == DialectId::Zsh {
+            let command = format_zsh_stmt(unit, stmt, &ctx.state.core.interner);
             let format = format_parameter(ctx.state, b"TIMEFMT");
             let format = format.as_ref().map_or(ZSH_FORMAT, SmallBytes::as_bytes);
             zsh_report(format, &spent, &command)
@@ -93,8 +93,8 @@ impl Stopwatch {
 }
 
 fn format_parameter(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
-    let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym)?;
+    let sym = state.core.interner.lookup(name)?;
+    let slot = state.core.scopes.get(sym)?;
     Some(slot.value.as_ref()?.to_scalar_bytes(b' '))
 }
 
@@ -155,10 +155,9 @@ pub(super) fn is_zsh_job<W: OsWorld, B: BuiltinDispatcher<W>>(
         return false;
     };
     let state = &ctx.state;
-    let is_function = state
-        .interner
-        .lookup(name)
-        .is_some_and(|sym| state.functions.contains(sym) || state.autoloads.contains(sym));
+    let is_function = state.core.interner.lookup(name).is_some_and(|sym| {
+        state.core.functions.contains(sym) || state.session.autoloads.contains(sym)
+    });
     !is_function && !ctx.builtins.is_builtin(name, DialectId::Zsh)
 }
 

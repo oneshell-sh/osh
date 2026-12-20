@@ -177,7 +177,7 @@ fn cond_exact_nt_ot_ef_owner_and_tty() {
 #[test]
 fn arg0_assignment_and_prompt_expansion_flag() {
     let mut state = ShellState::new(DialectId::Zsh, false);
-    state.zsh_argzero = SmallBytes::from("/usr/bin/zsh");
+    state.core.zsh_argzero = SmallBytes::from("/usr/bin/zsh");
     let sym_0 = state.intern_str("0");
 
     let mut unit = HirUnit::new(DialectId::Zsh);
@@ -210,7 +210,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
     let mut vm = ShellVm::new(None);
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
         .unwrap();
-    assert_eq!(state.arg0.as_bytes(), b"/plugins/myplugin.zsh");
+    assert_eq!(state.core.arg0.as_bytes(), b"/plugins/myplugin.zsh");
 
     // Verify both `$0` and `${(%):-%N}` return updated `state.arg0`.
     let empty_sym = state.intern(b"");
@@ -240,10 +240,11 @@ fn arg0_assignment_and_prompt_expansion_flag() {
         "/plugins/myplugin.zsh myplugin.zsh"
     );
 
-    let policy = state.options;
+    let policy = state.core.options;
     let sym_home = state.intern_str("HOME");
     let sym_user = state.intern_str("USER");
     state
+        .core
         .scopes
         .set_var(
             sym_home,
@@ -253,6 +254,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
         )
         .unwrap();
     state
+        .core
         .scopes
         .set_var(
             sym_user,
@@ -261,12 +263,13 @@ fn arg0_assignment_and_prompt_expansion_flag() {
             &policy,
         )
         .unwrap();
-    state.current_source_file = Some(SmallBytes::from("/etc/zshrc"));
-    state.current_lineno = 42;
-    state.last_status = ExitStatus::SUCCESS;
+    state.core.current_source_file = Some(SmallBytes::from("/etc/zshrc"));
+    state.core.current_lineno = 42;
+    state.core.last_status = ExitStatus::SUCCESS;
 
     let sym_term = state.intern_str("TERM");
     state
+        .core
         .scopes
         .set_var(
             sym_term,
@@ -285,8 +288,9 @@ fn arg0_assignment_and_prompt_expansion_flag() {
         b"alice@devbox (devbox.example.com) ~/proj proj /home/alice/proj /etc/zshrc:42 0 % % hi ok"
     );
 
-    state.interactive = true;
+    state.core.interactive = true;
     state
+        .core
         .scopes
         .set_var(
             sym_term,
@@ -295,7 +299,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
             &policy,
         )
         .unwrap();
-    state.last_status = ExitStatus(1);
+    state.core.last_status = ExitStatus(1);
     world.set_ids(0, 0, 0, 0);
     let ansi = expand_prompt(b"%B%F{red}err%f%b %# %(?.ok.fail)", &state, &world);
     assert_eq!(ansi.as_bytes(), b"\x1b[1m\x1b[31merr\x1b[39m\x1b[0m # fail");
@@ -471,9 +475,9 @@ fn autoload_uz_loads_from_mock_fpath_and_invokes_with_args() {
     }
 
     let mut state = ShellState::new(DialectId::Zsh, false);
-    state.fpath.push(SmallBytes::from("/mock/fpath"));
+    state.core.fpath.push(SmallBytes::from("/mock/fpath"));
     let sym_greet = state.intern_str("greet_fn");
-    state.autoloads.register(
+    state.session.autoloads.register(
         sym_greet,
         AutoloadSpec {
             unaliased: true,
@@ -499,10 +503,11 @@ fn autoload_uz_loads_from_mock_fpath_and_invokes_with_args() {
         ExitStatus::SUCCESS
     );
     assert_eq!(host.eval_calls, 1);
-    assert!(!state.autoloads.contains(sym_greet));
+    assert!(!state.session.autoloads.contains(sym_greet));
     assert_eq!(world.stdout_bytes(), b"hello world greet_fn\n");
     assert_eq!(
         state
+            .core
             .functions
             .get(sym_greet)
             .and_then(|e| e.source_file.as_ref())
@@ -590,12 +595,14 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_x = state.intern_str("x");
     let sym_out = state.intern_str("out");
-    let policy = state.options;
+    let policy = state.core.options;
     state
+        .core
         .scopes
         .set_var(sym_x, Value::Integer(25), AssignScope::Default, &policy)
         .unwrap();
     state
+        .core
         .scopes
         .declare_local(sym_out, None, VarFlags::empty())
         .unwrap();
@@ -631,7 +638,10 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
         let mut vm = ShellVm::new(None);
         vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
             .unwrap();
-        assert_eq!(state.scopes.get(sym_out).unwrap().value, Some(expected));
+        assert_eq!(
+            state.core.scopes.get(sym_out).unwrap().value,
+            Some(expected)
+        );
     }
 }
 
@@ -639,6 +649,7 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
 fn numeric_positional_assignments_update_positional_params_not_scopes() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     state
+        .core
         .scopes
         .set_positional_params(vec![SmallBytes::from("orig")]);
     let sym_0 = state.intern_str("0");
@@ -693,16 +704,16 @@ fn numeric_positional_assignments_update_positional_params_not_scopes() {
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
         .unwrap();
 
-    assert_eq!(state.arg0.as_bytes(), b"/new/arg0.zsh");
+    assert_eq!(state.core.arg0.as_bytes(), b"/new/arg0.zsh");
     assert_eq!(
-        state.scopes.positional_params(),
+        state.core.scopes.positional_params(),
         &[
             SmallBytes::from("alpha"),
             SmallBytes::from("_tail"),
             SmallBytes::from("gamma"),
         ]
     );
-    assert!(state.scopes.get(sym_0).is_none());
-    assert!(state.scopes.get(sym_1).is_none());
-    assert!(state.scopes.get(sym_3).is_none());
+    assert!(state.core.scopes.get(sym_0).is_none());
+    assert!(state.core.scopes.get(sym_1).is_none());
+    assert!(state.core.scopes.get(sym_3).is_none());
 }

@@ -140,7 +140,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     scope: AssignScope,
     env_prefix: bool,
 ) -> Result<(), VmError> {
-    if env_prefix && ctx.state.options.dialect == DialectId::Bash {
+    if env_prefix && ctx.state.core.options.dialect == DialectId::Bash {
         let vname = resolve_var_name_lossy(ctx, var);
         let msg = format!(
             "`{vname}[{}]': not a valid identifier",
@@ -150,9 +150,10 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     }
     if !env_prefix
-        && ctx.state.options.dialect == DialectId::Bash
+        && ctx.state.core.options.dialect == DialectId::Bash
         && ctx
             .state
+            .core
             .interner
             .try_resolve(var)
             .is_some_and(crate::vm::assign::bash_special::is_bash_noassign_var)
@@ -193,7 +194,7 @@ pub(super) fn convert_for<W: OsWorld, B: BuiltinDispatcher<W>>(
     text: SmallBytes,
 ) -> Result<(SmallBytes, StoreAttr), VmError> {
     let flags = StoreAttr::flags_of(ctx.state, var);
-    let attr = StoreAttr::of_elements(flags, ctx.state.options.dialect);
+    let attr = StoreAttr::of_elements(flags, ctx.state.core.options.dialect);
     let text = attr.element(text, |raw| coerce_scalar_to_arith(ctx, raw, 0))?;
     Ok((text, attr))
 }
@@ -212,11 +213,10 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
         append,
     } = write;
     let existing_kind = {
-        let existing_slot = ctx.state.scopes.try_get(var)?;
+        let existing_slot = ctx.state.core.scopes.try_get(var)?;
         if existing_slot.is_none() {
-            if !env_prefix && ctx.state.options.dialect == DialectId::Bash {
-                if let Some((_, _, target, None, _)) = ctx.state.scopes.lookup_nameref_cell(var)
-                    && ctx.state.scopes.is_empty_nameref_target(target)
+            if !env_prefix && ctx.state.core.options.dialect == DialectId::Bash {
+                if let Some((_, _, None, None, _)) = ctx.state.core.scopes.lookup_nameref_cell(var)
                 {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -226,7 +226,9 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                     );
                     return Ok(());
                 }
-                if let Ok(Some((target, sub))) = ctx.state.scopes.resolve_nameref_subscript(var) {
+                if let Ok(Some((target, sub))) =
+                    ctx.state.core.scopes.resolve_nameref_subscript(var)
+                {
                     let tname = resolve_var_name_lossy(ctx, target);
                     let msg = format!(
                         "`{tname}[{}]': not a valid identifier",
@@ -237,25 +239,26 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
             if !env_prefix
-                && ctx.state.options.dialect == osh_core::DialectId::Zsh
-                && ctx.state.interner.try_resolve(var) == Some(b"argv")
+                && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && ctx.state.core.interner.try_resolve(var) == Some(b"argv")
             {
                 let key = index.index_text(ctx, unit)?;
-                let mut params = ctx.state.scopes.positional_params().to_vec();
+                let mut params = ctx.state.core.scopes.positional_params().to_vec();
                 let plan =
                     resolve_dense_subscript_plan(ctx, None, &params, key.as_bytes(), append)?;
                 apply_dense_subscript_plan(
                     &mut params,
-                    ctx.state.options.array_base(),
+                    ctx.state.core.options.array_base(),
                     plan,
                     rhs,
                     append,
                 );
-                ctx.state.scopes.set_positional_params(params);
+                ctx.state.core.scopes.set_positional_params(params);
                 return Ok(());
             }
             if let Some(alias_kind) = ctx
                 .state
+                .core
                 .interner
                 .try_resolve(var)
                 .and_then(alias_table_kind)
@@ -273,8 +276,8 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.options.dialect == DialectId::Bash
-                && ctx.state.interner.try_resolve(var) == Some(b"BASH_ALIASES")
+                && ctx.state.core.options.dialect == DialectId::Bash
+                && ctx.state.core.interner.try_resolve(var) == Some(b"BASH_ALIASES")
             {
                 let key = index.assoc_key(ctx, unit)?;
                 let key_bytes = key.as_bytes();
@@ -295,6 +298,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let next_val = if append {
                     let existing = ctx
                         .state
+                        .core
                         .aliases
                         .get_normal(ksym)
                         .cloned()
@@ -307,12 +311,12 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.options.dialect == DialectId::Bash
-                && ctx.state.interner.try_resolve(var) == Some(b"DIRSTACK")
+                && ctx.state.core.options.dialect == DialectId::Bash
+                && ctx.state.core.interner.try_resolve(var) == Some(b"DIRSTACK")
             {
                 let key = index.index_text(ctx, unit)?;
                 let raw_idx = coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
-                let stack_len = ctx.state.dir_stack.len();
+                let stack_len = ctx.state.session.dir_stack.len();
                 let total_len = stack_len + 1;
                 let eff_idx = if raw_idx < 0 {
                     total_len as i64 + raw_idx
@@ -332,17 +336,20 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if idx_usize >= 1 && idx_usize <= stack_len {
                     let pos = stack_len - idx_usize;
                     let next_val = if append {
-                        concat_bytes(ctx.state.dir_stack[pos].as_bytes(), rhs_scalar.as_bytes())
+                        concat_bytes(
+                            ctx.state.session.dir_stack[pos].as_bytes(),
+                            rhs_scalar.as_bytes(),
+                        )
                     } else {
                         rhs_scalar
                     };
-                    ctx.state.dir_stack[pos] = next_val;
+                    ctx.state.session.dir_stack[pos] = next_val;
                 }
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.options.dialect == DialectId::Bash
-                && ctx.state.interner.try_resolve(var) == Some(b"BASH_CMDS")
+                && ctx.state.core.options.dialect == DialectId::Bash
+                && ctx.state.core.interner.try_resolve(var) == Some(b"BASH_CMDS")
             {
                 let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
@@ -354,8 +361,8 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 );
                 return Ok(());
             }
-            if ctx.state.options.dialect == osh_core::DialectId::Zsh
-                && ctx.state.interner.try_resolve(var) == Some(b"functions")
+            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && ctx.state.core.interner.try_resolve(var) == Some(b"functions")
             {
                 let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
@@ -365,8 +372,8 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.options.dialect == osh_core::DialectId::Zsh
-                && ctx.state.interner.try_resolve(var) == Some(b"options")
+                && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && ctx.state.core.interner.try_resolve(var) == Some(b"options")
             {
                 let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
@@ -374,7 +381,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
         }
-        let is_bash = ctx.state.options.dialect == DialectId::Bash;
+        let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
         match existing_slot.and_then(|s| s.value.as_ref()) {
             Some(Value::AssocArray(_)) => SubscriptTargetKind::Assoc,
             Some(Value::SparseArray(_)) => SubscriptTargetKind::Sparse,
@@ -397,7 +404,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
-    let strip_nuls = ctx.state.options.nul_in_scalar() == NulPolicy::StripSilent;
+    let strip_nuls = ctx.state.core.options.nul_in_scalar() == NulPolicy::StripSilent;
     match existing_kind {
         SubscriptTargetKind::Assoc | SubscriptTargetKind::NewAssoc => apply_assoc_subscript(
             ctx,
@@ -456,6 +463,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             let key = index.index_text(ctx, unit)?;
             let cur = ctx
                 .state
+                .core
                 .scopes
                 .try_get(var)?
                 .and_then(|s| s.value.as_ref())
@@ -473,8 +481,9 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             )?;
             let container = Value::Scalar(updated);
             ctx.state
+                .core
                 .scopes
-                .set_var(var, container, scope, &ctx.state.options)
+                .set_var(var, container, scope, &ctx.state.core.options)
                 .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
             Ok(())
         }
@@ -498,9 +507,9 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     strip_nuls: bool,
 ) -> Result<(), VmError> {
     let key = index.assoc_key(ctx, unit)?;
-    if key.is_empty() && ctx.state.options.dialect == DialectId::Bash {
+    if key.is_empty() && ctx.state.core.options.dialect == DialectId::Bash {
         let source = index.source(ctx.state, unit);
-        let name = ctx.state.interner.resolve_small(var).as_bytes();
+        let name = ctx.state.core.interner.resolve_small(var).as_bytes();
         return Err(name_element(
             StateError::BadSubscript,
             name,
@@ -525,7 +534,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (mut val, attr) = convert_for(ctx, var, rhs.into_scalar())?;
     let mut append = append;
     if append && attr.is_numeric() {
-        let slot = ctx.state.scopes.try_get(var)?;
+        let slot = ctx.state.core.scopes.try_get(var)?;
         let old = slot
             .and_then(|slot| slot.value.as_ref())
             .and_then(|map| map.get_assoc(key.as_bytes()));
@@ -539,8 +548,9 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if try_in_place {
         let outcome = ctx
             .state
+            .core
             .scopes
-            .mutate_var_in_place(var, scope, ctx.state.options.allexport(), |val| {
+            .mutate_var_in_place(var, scope, ctx.state.core.options.allexport(), |val| {
                 let Value::AssocArray(map) = val else {
                     return false;
                 };
@@ -564,18 +574,19 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let k = key_opt.unwrap_or_default();
     let v = val_opt.unwrap_or_default();
-    let slot = ctx.state.scopes.try_get(var)?;
+    let slot = ctx.state.core.scopes.try_get(var)?;
     let mut map = slot
         .and_then(|s| s.value.as_ref())
         .map_or_else(FxHashMap::default, Value::to_assoc);
     insert_assoc_entry(&mut map, k, v, append, attr);
     ctx.state
+        .core
         .scopes
         .set_var(
             var,
             Value::AssocArray(Arc::new(map)),
             scope,
-            &ctx.state.options,
+            &ctx.state.core.options,
         )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(())
@@ -635,13 +646,14 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !try_in_place && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, var, "array");
     }
-    let base = ctx.state.options.array_base();
+    let base = ctx.state.core.options.array_base();
     let mut rhs_opt = Some(rhs);
     if try_in_place {
         let outcome = ctx
             .state
+            .core
             .scopes
-            .mutate_var_in_place(var, scope, ctx.state.options.allexport(), |val| {
+            .mutate_var_in_place(var, scope, ctx.state.core.options.allexport(), |val| {
                 let Value::DenseArray(elems) = val else {
                     return false;
                 };
@@ -655,14 +667,18 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         if outcome == InPlaceOutcome::Mutated {
-            if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
-                ctx.state.path_cache.clear();
+            if matches!(
+                ctx.state.core.interner.try_resolve(var),
+                Some(b"path" | b"PATH")
+            ) {
+                ctx.state.core.path_table.clear();
             }
             return Ok(());
         }
     }
     let mut elems = match ctx
         .state
+        .core
         .scopes
         .try_get(var)?
         .and_then(|s| s.value.as_ref())
@@ -674,11 +690,20 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         apply_dense_subscript_plan(&mut elems, base, plan, r, append);
     }
     ctx.state
+        .core
         .scopes
-        .set_var(var, Value::DenseArray(elems), scope, &ctx.state.options)
+        .set_var(
+            var,
+            Value::DenseArray(elems),
+            scope,
+            &ctx.state.core.options,
+        )
         .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
-    if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
-        ctx.state.path_cache.clear();
+    if matches!(
+        ctx.state.core.interner.try_resolve(var),
+        Some(b"path" | b"PATH")
+    ) {
+        ctx.state.core.path_table.clear();
     }
     Ok(())
 }

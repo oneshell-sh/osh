@@ -24,7 +24,7 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
     name: &[u8],
     val: &Value,
 ) {
-    if state.options.dialect != DialectId::Bash || name != b"BASH_XTRACEFD" {
+    if state.core.options.dialect != DialectId::Bash || name != b"BASH_XTRACEFD" {
         return;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -49,8 +49,8 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
 /// Turns on `set -o ignoreeof` when `IGNOREEOF` is assigned in Bash.
 pub(super) fn sync_bash_ignoreeof(state: &mut ShellState, sym: Symbol, env_prefix: bool) {
     if !env_prefix
-        && state.options.dialect == DialectId::Bash
-        && state.interner.try_resolve(sym) == Some(b"IGNOREEOF")
+        && state.core.options.dialect == DialectId::Bash
+        && state.core.interner.try_resolve(sym) == Some(b"IGNOREEOF")
     {
         state.set_bash_option("ignoreeof", true);
     }
@@ -65,9 +65,10 @@ fn resolve_path_for_bash_cmds<W: OsWorld>(
         return None;
     }
     let path_val = state
+        .core
         .interner
         .lookup(b"PATH")
-        .and_then(|s| state.scopes.get(s))
+        .and_then(|s| state.core.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_scalar_bytes(b':'))
         .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
@@ -106,16 +107,17 @@ pub(super) fn assign_bash_cmds_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     let next_val = if append {
         let mut buf = ctx
             .state
-            .path_cache
+            .core
+            .path_table
             .get(&ksym)
-            .map(|p| p.as_bytes().to_vec())
+            .map(|p| p.path.as_bytes().to_vec())
             .unwrap_or_default();
         buf.extend_from_slice(rhs);
         SmallBytes::from(buf)
     } else {
         SmallBytes::from_slice(rhs)
     };
-    if ctx.state.options.get(osh_core::OptId::Restricted) {
+    if ctx.state.core.options.get(osh_core::OptId::Restricted) {
         let bytes = next_val.as_bytes();
         if bytes.contains(&b'/') {
             let msg = format!("{}: restricted", String::from_utf8_lossy(bytes));
@@ -123,8 +125,10 @@ pub(super) fn assign_bash_cmds_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
             return;
         }
         if let Some(resolved) = resolve_path_for_bash_cmds(ctx.state, ctx.world, bytes) {
-            ctx.state.path_cache.insert(ksym, resolved);
-            ctx.state.path_hits.insert(ksym, 0);
+            ctx.state
+                .core
+                .path_table
+                .insert(ksym, osh_state::PathEntry::new(resolved));
         } else {
             let msg = format!("{}: not found", String::from_utf8_lossy(bytes));
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
@@ -132,7 +136,10 @@ pub(super) fn assign_bash_cmds_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
         return;
     }
     if let Ok(nfb) = NulFreeBytes::new(next_val.as_bytes().to_vec()) {
-        ctx.state.path_cache.insert(ksym, nfb);
+        ctx.state
+            .core
+            .path_table
+            .insert(ksym, osh_state::PathEntry::new(nfb));
     }
 }
 
@@ -140,10 +147,10 @@ pub(super) fn assign_bash_cmds_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn seed_bash_random(state: &mut ShellState, raw: &[u8]) {
     let trimmed = raw.trim_ascii();
     if let Some(n) = crate::arith::signed_int_constant(trimmed) {
-        state.scopes.bash_rng.seed(n as u32);
+        state.core.rng.bash.seed(n as u32);
     } else if let Ok(s) = std::str::from_utf8(trimmed)
         && let Ok(n) = s.parse::<i64>()
     {
-        state.scopes.bash_rng.seed(n as u32);
+        state.core.rng.bash.seed(n as u32);
     }
 }

@@ -480,12 +480,18 @@ fn real_histfile_sync_trace_conforms_to_tla_spec() {
     s2.hist_on_startup();
 
     // 2. Session 2 executes a local command and appends cleanly (`PostCommandAppendSyncOk`).
-    s2.state.history.push(0, SmallBytes::from("echo s2_cmd"));
+    s2.state
+        .session
+        .history
+        .push(0, SmallBytes::from("echo s2_cmd"));
     steps.lock().expect("steps").push(RawStep::LocalCmd(1));
     s2.hist_on_post_command();
 
     // 3. Session 1 executes a local command while pre-append read fails (`PostCommandAppendFailedSync`).
-    s1.state.history.push(0, SmallBytes::from("echo s1_cmd"));
+    s1.state
+        .session
+        .history
+        .push(0, SmallBytes::from("echo s1_cmd"));
     steps.lock().expect("steps").push(RawStep::LocalCmd(0));
     w1.arm_read_fault(b"/shared.hist", 0, 1);
     s1.hist_on_post_command();
@@ -494,6 +500,7 @@ fn real_histfile_sync_trace_conforms_to_tla_spec() {
     s1.hist_on_pre_prompt();
     let s1_cmds: Vec<_> = s1
         .state
+        .session
         .history
         .entries()
         .iter()

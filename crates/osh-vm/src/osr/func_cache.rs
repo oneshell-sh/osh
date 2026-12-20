@@ -107,9 +107,9 @@ impl EntryGuardCache {
         state: &ShellState,
     ) -> Option<Self> {
         let footprint = &layout.footprint;
-        let needs_ascii = footprint.has_bytes_len && state.options.get(OptId::Multibyte);
+        let needs_ascii = footprint.has_bytes_len && state.core.options.get(OptId::Multibyte);
         let literals_ascii_ok = !needs_ascii || literals.iter().all(|t| t.as_bytes().is_ascii());
-        let allow_nul = state.options.nul_in_scalar() == NulPolicy::Allow;
+        let allow_nul = state.core.options.nul_in_scalar() == NulPolicy::Allow;
 
         let mut int_slots = SmallVec::with_capacity(footprint.int_vars.len());
         for var in &footprint.int_vars {
@@ -121,7 +121,7 @@ impl EntryGuardCache {
             let is_ambiguous = var.uses.written_as_arith && var.uses.written_as_scalar;
             let missing_ok = (!var.uses.str_read || int_text_is_exact(None, var.uses.str_entry))
                 && !((takes_new_base || is_ambiguous) && creates_number(state, None))
-                && (!state.options.nounset() || !var.uses.read_before_write);
+                && (!state.core.options.nounset() || !var.uses.read_before_write);
             int_slots.push(cache_global_slot(
                 state,
                 sym,
@@ -137,7 +137,7 @@ impl EntryGuardCache {
                 bytes_slots.push(CachedGlobalSlot::NON_GLOBAL);
                 continue;
             };
-            let missing_ok = !(state.options.nounset() && var.read_before_write);
+            let missing_ok = !(state.core.options.nounset() && var.read_before_write);
             bytes_slots.push(cache_global_slot(
                 state,
                 sym,
@@ -154,7 +154,7 @@ impl EntryGuardCache {
 
         Some(Self {
             key,
-            max_call_depth: state.max_call_depth,
+            max_call_depth: state.core.max_call_depth,
             funcnest: resolve_funcnest_cache(state),
             check_ifs: footprint.unquoted_args == Some(true),
             needs_ascii,
@@ -172,13 +172,14 @@ impl EntryGuardCache {
         layout: &SlotLayout,
         argc: usize,
     ) -> CachedLoadStatus {
-        if self.max_call_depth != state.max_call_depth {
+        if self.max_call_depth != state.core.max_call_depth {
             return CachedLoadStatus::Stale;
         }
         let required_depth = 1usize.saturating_add(usize::from(layout.max_inline_depth));
-        let depth_next = (state.scopes.func_frame_depth() as usize).saturating_add(required_depth);
+        let depth_next =
+            (state.core.scopes.func_frame_depth() as usize).saturating_add(required_depth);
         match &self.funcnest {
-            FuncnestCache::Unset if depth_next > state.max_call_depth as usize => {
+            FuncnestCache::Unset if depth_next > state.core.max_call_depth as usize => {
                 return CachedLoadStatus::ValueRejected;
             }
             FuncnestCache::Slot {
@@ -187,7 +188,7 @@ impl EntryGuardCache {
                 expected_flags,
                 limit,
             } => {
-                let Some(slot) = get_slot(&state.scopes, *loc) else {
+                let Some(slot) = get_slot(&state.core.scopes, *loc) else {
                     return CachedLoadStatus::Stale;
                 };
                 if slot.flags != *expected_flags || !funcnest_val_matches(slot, expected_val) {
@@ -202,7 +203,7 @@ impl EntryGuardCache {
             }
             FuncnestCache::Unset | FuncnestCache::Dynamic => {}
         }
-        if state.options.nounset() && argc < layout.footprint.max_pos_arg {
+        if state.core.options.nounset() && argc < layout.footprint.max_pos_arg {
             return CachedLoadStatus::ValueRejected;
         }
         if self.check_ifs && !unquoted_args_allow_osr(layout.footprint.unquoted_args, state) {
@@ -296,7 +297,7 @@ pub(super) fn load_frame_cached<'a>(
     }
 
     for (var, meta) in footprint.array_vars.iter().zip(&cache.array_slots) {
-        let Some(slot) = get_slot(&state.scopes, meta.loc) else {
+        let Some(slot) = get_slot(&state.core.scopes, meta.loc) else {
             return CachedLoadStatus::Stale;
         };
         if slot.flags != meta.expected_flags || slot.tied_peer.is_some() != meta.is_tied {
@@ -309,7 +310,7 @@ pub(super) fn load_frame_cached<'a>(
     }
 
     for (var, meta) in footprint.assoc_vars.iter().zip(&cache.assoc_slots) {
-        let Some(slot) = get_slot(&state.scopes, meta.loc) else {
+        let Some(slot) = get_slot(&state.core.scopes, meta.loc) else {
             return CachedLoadStatus::Stale;
         };
         if slot.flags != meta.expected_flags || slot.tied_peer.is_some() != meta.is_tied {
@@ -324,7 +325,7 @@ pub(super) fn load_frame_cached<'a>(
         frame.assoc_locs.push(meta.loc);
     }
 
-    frame.set(layout.control.epoch, state.scopes.scope_epoch() as i64);
+    frame.set(layout.control.epoch, state.core.scopes.scope_epoch() as i64);
     frame.set(layout.control.status, i64::from(status.0));
     CachedLoadStatus::Loaded
 }
@@ -360,7 +361,7 @@ pub(super) fn store_frame_cached(
         {
             if meta.direct_store_ok
                 && let Some(loc) = meta.loc
-                && let Some(slot) = get_slot_mut(&mut state.scopes, loc)
+                && let Some(slot) = get_slot_mut(&mut state.core.scopes, loc)
                 && slot.flags == meta.expected_flags
                 && slot.tied_peer.is_none()
                 && matches!(slot.value, None | Some(Value::Scalar(_)))
@@ -372,8 +373,9 @@ pub(super) fn store_frame_cached(
             }
             let text = Value::Scalar(std::mem::take(&mut frame.bytes_vars[var.init_bytes_idx]));
             state
+                .core
                 .scopes
-                .set_var(sym, text, AssignScope::Default, &state.options)?;
+                .set_var(sym, text, AssignScope::Default, &state.core.options)?;
         }
     }
     Ok(())
