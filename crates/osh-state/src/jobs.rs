@@ -23,6 +23,7 @@ pub struct JobEntry {
     pub state: JobState,
     pub term_signal: Option<Signal>,
     pub background: bool,
+    pub job_control: bool,
     pub notified: bool,
 }
 
@@ -93,10 +94,18 @@ impl JobTable {
                 state: JobState::Running,
                 term_signal: None,
                 background,
+                job_control: true,
                 notified: false,
             },
         );
         id
+    }
+
+    /// Records whether job `id` was started with job control (`set -m` / `MONITOR`) enabled.
+    pub fn set_job_control(&mut self, id: JobId, job_control: bool) {
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            entry.job_control = job_control;
+        }
     }
 
     /// Marks the current jobs as a read-only parent snapshot upon entering a forked subshell.

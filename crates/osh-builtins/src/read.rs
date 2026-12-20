@@ -31,7 +31,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut no_assign = false;
     let mut in_fd = Fd::STDIN;
     let mut timeout_ms: Option<i32> = None;
-    let utf8 = is_utf8_locale(state);
+    let mut utf8_cached: Option<bool> = None;
+    let mut is_utf8 = |st: &ShellState| *utf8_cached.get_or_insert_with(|| is_utf8_locale(st));
     let bash = state.policy.dialect == DialectId::Bash;
     let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
@@ -93,7 +94,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 };
             }
             b'd' => match fp.take_arg_or_err(state, world, "read", b'd') {
-                Ok(dbytes) => delim = first_delim_unit(dbytes, utf8),
+                Ok(dbytes) => {
+                    let utf8 = dbytes.iter().any(|&b| b >= 0x80) && is_utf8(state);
+                    delim = first_delim_unit(dbytes, utf8);
+                }
                 Err(st) => return Ok(st),
             },
             b'u' => match fp.take_fd(state, world, "read", b'u') {
@@ -144,6 +148,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     }
 
     if yes_no_mode {
+        let utf8 = is_utf8(state);
         let (buf, hit_eof) = match read_one_char(world, in_fd, utf8) {
             Ok(pair) => pair,
             Err(err) => return Ok(read_failed(state, world, in_fd, err)),
@@ -173,7 +178,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         });
     }
 
-    let ifs = validate_ifs(state, world, multibyte, utf8);
+    let ifs = validate_ifs(state, world, multibyte, &mut is_utf8);
 
     let (line, hit_eof) = if from_buffer_stack {
         match state.buffer_stack.pop() {
@@ -182,7 +187,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
     } else {
         let input = match read_chars {
-            Some(count) => read_n_chars(world, in_fd, count, utf8),
+            Some(count) => read_n_chars(world, in_fd, count, is_utf8(state)),
             None => read_until_delim(world, in_fd, delim.as_bytes(), raw),
         };
         match input {
@@ -192,6 +197,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     };
 
     if array_mode {
+        let utf8 = is_utf8(state);
         let target = single_var.unwrap_or(b"reply");
         if !no_assign && !is_valid_ident(target) {
             write_builtin_stderr(state, world, "read", "invalid identifier");
@@ -252,6 +258,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         let trimmed = if ifs.is_empty() {
             SmallBytes::from(line)
         } else if bash {
+            let utf8 = is_utf8(state);
             let mut parts = split_ifs_n(&line, &ifs, 1, utf8, true);
             parts.pop().unwrap_or_default()
         } else {
@@ -267,6 +274,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
     } else {
         let total_vars = 1 + extra_vars.len();
+        let utf8 = is_utf8(state);
         let parts = split_ifs_n(&line, &ifs, total_vars, utf8, bash);
         if echo_output {
             let mut out = Vec::new();
@@ -335,16 +343,16 @@ fn validate_ifs<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     multibyte: bool,
-    utf8: bool,
+    is_utf8: &mut impl FnMut(&ShellState) -> bool,
 ) -> SmallBytes {
     let ifs = get_ifs(state);
-    if !multibyte {
+    if !multibyte || ifs.is_empty() || ifs.as_bytes().is_ascii() {
         return ifs;
     }
-    let invalid = if utf8 {
+    let invalid = if is_utf8(state) {
         std::str::from_utf8(ifs.as_bytes()).is_err()
     } else {
-        ifs.as_bytes().iter().any(|&b| b >= 0x80)
+        true
     };
     if invalid {
         write_builtin_stderr(

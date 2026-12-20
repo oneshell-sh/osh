@@ -274,6 +274,7 @@ pub struct ShellVm {
     pub(crate) pipe_multio_out: bool,
     pub tail_exit_eligible: bool,
     pub(crate) in_tail_exec: bool,
+    pub(crate) direct_exec_in_child: bool,
     pub(crate) sym_underscore: Option<Symbol>,
     sym_cache: [SymCacheSlot; 4],
     /// `(unit, end_offset, line)` of the last line lookup. The weak handle keeps the address from
@@ -331,6 +332,7 @@ impl ShellVm {
             pipe_multio_out: false,
             tail_exit_eligible: false,
             in_tail_exec: false,
+            direct_exec_in_child: false,
             sym_underscore: None,
             sym_cache: [None; 4],
             last_line_scan: None,

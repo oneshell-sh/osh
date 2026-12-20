@@ -71,15 +71,12 @@ impl OsWorld for UnixWorld {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // SAFETY: `fds` is a valid writable 2-element `c_int` array.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(SysError::last_os_error("pipe"));
             }
             for &raw_fd in &fds {
-                // SAFETY: `raw_fd` was just returned by `pipe` and is open.
                 if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
                     let err = SysError::last_os_error("fcntl(FD_CLOEXEC)");
-                    // SAFETY: Both descriptors were created by `pipe` above.
                     unsafe {
                         let _ = libc::close(fds[0]);
                         let _ = libc::close(fds[1]);
@@ -284,6 +281,15 @@ impl OsWorld for UnixWorld {
     ) -> Result<Pid, SysError> {
         self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+    }
+
+    fn exec_replace_with_envp(
+        &mut self,
+        spec: &SpawnSpec,
+        envp: &[NulFreeBytes],
+    ) -> Result<(), SysError> {
+        self.read_bufs.unix_flush_all();
+        spawn::exec_replace_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
@@ -543,22 +549,18 @@ impl OsWorld for UnixWorld {
         // SAFETY: `getppid` is always safe and infallible on POSIX.
         Pid(unsafe { libc::getppid() })
     }
-
     fn uid(&self) -> u32 {
         // SAFETY: `getuid` is always safe and infallible on POSIX.
         unsafe { libc::getuid() }
     }
-
     fn euid(&self) -> u32 {
         // SAFETY: `geteuid` is always safe and infallible on POSIX.
         unsafe { libc::geteuid() }
     }
-
     fn gid(&self) -> u32 {
         // SAFETY: `getgid` is always safe and infallible on POSIX.
         unsafe { libc::getgid() }
     }
-
     fn egid(&self) -> u32 {
         // SAFETY: `getegid` is always safe and infallible on POSIX.
         unsafe { libc::getegid() }
@@ -587,31 +589,24 @@ impl OsWorld for UnixWorld {
     fn hostname(&self) -> SmallBytes {
         tty::hostname()
     }
-
     fn realtime_now(&self) -> (i64, u32) {
         tty::realtime_now()
     }
-
     fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
         tty::setpgid(pid, pgid)
     }
-
     fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
         tty::tcgetpgrp(fd)
     }
-
     fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
         tty::tcsetpgrp(fd, pgid)
     }
-
     fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
         tty::term_size(fd)
     }
-
     fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
         tty::raw_mode_enter(fd)
     }
-
     fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
         tty::raw_mode_restore(fd, saved)
     }

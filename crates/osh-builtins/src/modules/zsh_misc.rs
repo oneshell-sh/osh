@@ -456,6 +456,21 @@ fn resume_bg_job<W: OsWorld>(
         write_builtin_stderr(state, world, "bg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
+    if state.policy.dialect == osh_core::DialectId::Bash {
+        if !state.hot_opt(osh_state::HotOptions::MONITOR) {
+            write_builtin_stderr(state, world, "bg", "no job control");
+            return Ok(ExitStatus::FAILURE);
+        }
+        if !entry.job_control {
+            write_builtin_stderr(
+                state,
+                world,
+                "bg",
+                &format!("job {}: started without job control", id.0),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
     let _ = world.send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
     state.jobs.update_state(id, JobState::Running);
     emit_job_continued(state, id, entry.command.as_bytes(), world);
@@ -477,6 +492,21 @@ pub(crate) fn builtin_fg<W: OsWorld>(
         write_builtin_stderr(state, world, "fg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
+    if state.policy.dialect == osh_core::DialectId::Bash {
+        if !state.hot_opt(osh_state::HotOptions::MONITOR) {
+            write_builtin_stderr(state, world, "fg", "no job control");
+            return Ok(ExitStatus::FAILURE);
+        }
+        if !entry.job_control {
+            write_builtin_stderr(
+                state,
+                world,
+                "fg",
+                &format!("job {}: started without job control", id.0),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
 
     emit_job_continued(state, id, entry.command.as_bytes(), world);
 

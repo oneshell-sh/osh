@@ -349,6 +349,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.vm.tail_exit_eligible = inherited_tail;
             ctx.vm.in_tail_exec = false;
+            ctx.vm.direct_exec_in_child = false;
             let res = ctx.exec_substatement_in_current_shell(unit, body);
             finish_child_and_exit(ctx, res, true, true);
         }
@@ -490,6 +491,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.reset_subshell_exit_traps();
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
+            ctx.vm.direct_exec_in_child = false;
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             bind_child_pipe_end(ctx.world, wfd, rfd, Fd::STDOUT);
             let run_res = match reparse_src {
@@ -566,6 +568,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                 crate::vm::fd_ops::ForkChildPolicy::PROC_SUBST,
             );
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
+            ctx.vm.direct_exec_in_child = false;
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             bind_child_pipe_end(ctx.world, child_end, exposed, dst);
             let level = if read_from { "outsubst" } else { "insubst" };

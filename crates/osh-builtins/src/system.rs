@@ -6,6 +6,7 @@ mod hash_cmd;
 mod jobs;
 mod kill;
 mod lookup;
+mod wait;
 
 pub(crate) use autoload_cmd::builtin_autoload;
 pub(crate) use hash_cmd::{builtin_hash, builtin_rehash, builtin_unhash};

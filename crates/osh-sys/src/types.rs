@@ -448,22 +448,17 @@ impl Sub for CpuTimes {
 pub trait OsWorld {
     /// Creates an anonymous pipe with `FD_CLOEXEC` set on both ends: `(read_fd, write_fd)`.
     fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError>;
-
     /// Duplicates `fd` onto the lowest unused descriptor `>= min_fd` with `FD_CLOEXEC`.
     fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError>;
-
     /// Opens `path` with the given flags and creation mode.
     fn open_fd(&mut self, path: &NulFreeBytes, flags: OpenFlags, mode: u32)
     -> Result<Fd, SysError>;
-
     /// Opens directory `path` as an `O_CLOEXEC` directory descriptor positioned above stdio.
     fn open_dir_fd(&mut self, path: &NulFreeBytes) -> Result<Fd, SysError> {
         let _ = path;
         Err(SysError::new(libc::ENOSYS, "open_dir_fd"))
     }
-
-    /// Opens `name` relative to directory descriptor `dirfd` with `O_CLOEXEC`
-    /// (and `O_NOFOLLOW` when `flags.excl` is set).
+    /// Opens `name` relative to `dirfd` with `O_CLOEXEC` (and `O_NOFOLLOW` when `flags.excl`).
     fn open_fd_at(
         &mut self,
         dirfd: Fd,
@@ -474,31 +469,25 @@ pub trait OsWorld {
         let _ = (dirfd, name, flags, mode);
         Err(SysError::new(libc::ENOSYS, "openat"))
     }
-
     /// Unlinks child entry `name` relative to directory descriptor `dirfd`.
     fn unlink_at(&mut self, dirfd: Fd, name: &NulFreeBytes) -> Result<(), SysError> {
         let _ = (dirfd, name);
         Err(SysError::new(libc::ENOSYS, "unlinkat"))
     }
-
     /// Duplicates `from` onto `to`, atomically closing `to` first if open.
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError>;
-
     /// Closes `fd`.
     fn close_fd(&mut self, fd: Fd) -> Result<(), SysError>;
-
     /// Sets or clears the `FD_CLOEXEC` flag on `fd`.
     fn set_cloexec(&mut self, fd: Fd, cloexec: bool) -> Result<(), SysError> {
         let _ = (fd, cloexec);
         Ok(())
     }
-
     /// Queries whether `FD_CLOEXEC` is currently set on `fd`.
     fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
         let _ = fd;
         Ok(false)
     }
-
     /// Reads up to `buf.len()` bytes from `fd`. Returns `0` on EOF.
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
     /// Adjusts `fd`'s offset by `offset` (`SEEK_CUR`), or `Err(ESPIPE)` if non-seekable.
@@ -519,8 +508,7 @@ pub trait OsWorld {
     /// Writes up to `buf.len()` bytes to `fd`.
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
 
-    /// Returns `true` when `spawn_external*` validates executable paths directly in the kernel
-    /// (so callers may defer `stat` to the error path for slash-qualified programs).
+    /// Returns `true` when `spawn_external*` validates paths directly in the kernel.
     #[inline]
     fn spawn_validates_program(&self) -> bool {
         false
@@ -529,8 +517,7 @@ pub trait OsWorld {
     /// Spawns an external executable according to `spec`.
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
 
-    /// Spawns an external executable using a caller-borrowed `envp` slice (ignoring `spec.envp`),
-    /// avoiding per-spawn `Vec<NulFreeBytes>` cloning when the caller caches exported pairs.
+    /// Spawns an external executable using a borrowed `envp` slice (ignoring `spec.envp`).
     fn spawn_external_with_envp(
         &mut self,
         spec: &SpawnSpec,
@@ -539,6 +526,15 @@ pub trait OsWorld {
         let mut owned = spec.clone();
         owned.envp = envp.to_vec();
         self.spawn_external(&owned)
+    }
+
+    /// Replaces the current process image with `spec` using `envp` (returns only on error).
+    fn exec_replace_with_envp(
+        &mut self,
+        _spec: &SpawnSpec,
+        _envp: &[NulFreeBytes],
+    ) -> Result<(), SysError> {
+        Err(SysError::new(libc::ENOSYS, "execve"))
     }
 
     /// Forks a single-threaded subshell child.
@@ -559,12 +555,10 @@ pub trait OsWorld {
     /// Atomically drains and returns all caught pending signals.
     fn take_pending_signals(&mut self) -> SignalSet;
 
-    /// Atomically drains and returns only caught pending signals present in `mask`,
-    /// leaving all other pending signal bits intact for later consumers.
+    /// Drains only caught pending signals in `mask`, leaving all others intact.
     fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
 
-    /// Returns a borrowed reference to the `AtomicU64` pending-signal bitmask for safe Forge JIT
-    /// volatile safepoint loads (`MemFlags::VOLATILE`).
+    /// Returns a borrowed reference to the pending-signal bitmask for JIT volatile loads.
     fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64;
 
     /// Returns a stable pointer to the `u64` pending-signal bitmask for Forge JIT

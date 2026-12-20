@@ -171,6 +171,33 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         Vec::new(),
         fg.as_ref().map(FgJobControl::next_spawn_pgid),
     );
+    let direct_exec = std::mem::take(&mut ctx.vm.direct_exec_in_child);
+    if direct_exec
+        && ctx.state.subshell_depth > 0
+        && ctx.state.traps.get(osh_state::TrapTrigger::Exit).is_none()
+        && ctx.state.traps.get(osh_state::TrapTrigger::Err).is_none()
+        && spec.fd_actions.is_empty()
+        && spec.pgid.is_none()
+    {
+        match ctx.world.exec_replace_with_envp(&spec, envp) {
+            Ok(()) => unreachable!("execve only returns on error"),
+            Err(err) if crate::redir::is_enosys(err) => {}
+            Err(err) => {
+                if err.is_not_found()
+                    && ctx.state.policy.dialect == DialectId::Zsh
+                    && is_exec_file(ctx.world, &spec.program)
+                    && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
+                        ctx,
+                        &spec,
+                        fg.as_ref().map(FgJobControl::next_spawn_pgid),
+                    )
+                {
+                    let _ = ctx.world.exec_replace_with_envp(&new_spec, envp);
+                }
+                return Ok(report_launch_failure(ctx, cmd, &spec.program, err));
+            }
+        }
+    }
 
     match ctx.world.spawn_external_with_envp(&spec, envp) {
         Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv),

@@ -496,82 +496,7 @@ fn spawn_via_fork_exec(
             libc::_exit(127);
         }
 
-        let mut remaining = reset_mask;
-        while remaining != 0 {
-            let sig = remaining.trailing_zeros() as libc::c_int;
-            remaining &= remaining - 1;
-            let mut sa = MaybeUninit::<libc::sigaction>::zeroed();
-            let ptr = sa.as_mut_ptr();
-            if libc::sigemptyset(&raw mut (*ptr).sa_mask) == 0 {
-                let mut sa = sa.assume_init();
-                sa.sa_flags = 0;
-                sa.sa_sigaction = libc::SIG_DFL;
-                let _ = libc::sigaction(sig, &raw const sa, ptr::null_mut());
-            }
-        }
-
-        if let Some(cwd) = cwd_ptr
-            && libc::chdir(cwd) != 0
-        {
-            libc::_exit(127);
-        }
-
-        for action in &actions {
-            match *action {
-                PreparedFdAction::Open {
-                    fd,
-                    path,
-                    oflags,
-                    mode,
-                } => {
-                    let opened = loop {
-                        let res = libc::open(path, oflags, mode);
-                        if res >= 0 {
-                            break res;
-                        }
-                        if *crate::signal::errno_ptr() != libc::EINTR {
-                            libc::_exit(1);
-                        }
-                    };
-                    if opened != fd {
-                        loop {
-                            if libc::dup2(opened, fd) >= 0 {
-                                break;
-                            }
-                            if *crate::signal::errno_ptr() != libc::EINTR {
-                                libc::_exit(1);
-                            }
-                        }
-                        let _ = libc::close(opened);
-                    }
-                }
-                PreparedFdAction::Dup2 { from, to } => {
-                    if from == to {
-                        let cur = libc::fcntl(to, libc::F_GETFD);
-                        if cur < 0 {
-                            libc::_exit(1);
-                        }
-                        if (cur & libc::FD_CLOEXEC) != 0
-                            && libc::fcntl(to, libc::F_SETFD, cur & !libc::FD_CLOEXEC) < 0
-                        {
-                            libc::_exit(1);
-                        }
-                    } else {
-                        loop {
-                            if libc::dup2(from, to) >= 0 {
-                                break;
-                            }
-                            if *crate::signal::errno_ptr() != libc::EINTR {
-                                libc::_exit(1);
-                            }
-                        }
-                    }
-                }
-                PreparedFdAction::Close(fd) => {
-                    let _ = libc::close(fd);
-                }
-            }
-        }
+        apply_exec_prep(reset_mask, cwd_ptr, &actions, true);
 
         libc::execve(
             program_ptr,
@@ -589,6 +514,169 @@ fn spawn_via_fork_exec(
             libc::_exit(126);
         }
         libc::_exit(127);
+    }
+}
+
+/// Replaces the current process image with `spec` using `envp` (returns only on error).
+pub(super) fn exec_replace_with_envp(
+    spec: &SpawnSpec,
+    envp: &[NulFreeBytes],
+    argv_ptrs: &mut Vec<*mut libc::c_char>,
+    envp_ptrs: &mut Vec<*mut libc::c_char>,
+) -> Result<(), SysError> {
+    let program_ptr = spec.program.as_c_str().as_ptr();
+    fill_cstr_ptrs_mut(argv_ptrs, &spec.argv, Some(&spec.program));
+    fill_cstr_ptrs_mut(envp_ptrs, envp, None);
+    let shell_argv = script_shell_argv(spec.program.as_c_str(), argv_ptrs);
+    let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
+    let reset_mask = spec.reset_signals.as_raw();
+    let actions: Vec<PreparedFdAction> = spec
+        .fd_actions
+        .iter()
+        .map(|a| match a {
+            FdAction::Open {
+                fd,
+                path,
+                flags,
+                mode,
+            } => PreparedFdAction::Open {
+                fd: fd.as_raw(),
+                path: path.as_c_str().as_ptr(),
+                oflags: flags.to_libc_flags(),
+                mode: *mode as libc::c_uint,
+            },
+            FdAction::Dup2 { from, to } => PreparedFdAction::Dup2 {
+                from: from.as_raw(),
+                to: to.as_raw(),
+            },
+            FdAction::Close(fd) => PreparedFdAction::Close(fd.as_raw()),
+        })
+        .collect();
+
+    // SAFETY: All pointer arrays remain valid until `execve` replaces the process image.
+    unsafe {
+        if !apply_exec_prep(reset_mask, cwd_ptr, &actions, false) {
+            return Err(SysError::last_os_error("exec_prep"));
+        }
+        libc::execve(
+            program_ptr,
+            argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+        );
+        let mut err = SysError::last_os_error("execve");
+        if err.errno() == libc::ENOEXEC && is_shell_text(spec.program.as_c_str()) {
+            libc::execve(
+                SCRIPT_SHELL.as_ptr(),
+                shell_argv.as_ptr().cast::<*const libc::c_char>(),
+                envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            );
+            err = SysError::last_os_error("execve");
+        }
+        Err(err)
+    }
+}
+
+/// Applies signal resets, `chdir`, and FD actions prior to `execve`.
+unsafe fn apply_exec_prep(
+    mut reset_mask: u64,
+    cwd_ptr: Option<*const libc::c_char>,
+    actions: &[PreparedFdAction],
+    exit_on_err: bool,
+) -> bool {
+    // SAFETY: Caller guarantees `cwd_ptr` and `actions` pointers are valid NUL-terminated C strings.
+    unsafe {
+        while reset_mask != 0 {
+            let sig = reset_mask.trailing_zeros() as libc::c_int;
+            reset_mask &= reset_mask - 1;
+            let mut sa = MaybeUninit::<libc::sigaction>::zeroed();
+            let ptr = sa.as_mut_ptr();
+            if libc::sigemptyset(&raw mut (*ptr).sa_mask) == 0 {
+                let mut sa = sa.assume_init();
+                sa.sa_flags = 0;
+                sa.sa_sigaction = libc::SIG_DFL;
+                let _ = libc::sigaction(sig, &raw const sa, ptr::null_mut());
+            }
+        }
+        if let Some(cwd) = cwd_ptr
+            && libc::chdir(cwd) != 0
+        {
+            if exit_on_err {
+                libc::_exit(127);
+            }
+            return false;
+        }
+        for action in actions {
+            match *action {
+                PreparedFdAction::Open {
+                    fd,
+                    path,
+                    oflags,
+                    mode,
+                } => {
+                    let opened = loop {
+                        let res = libc::open(path, oflags, mode);
+                        if res >= 0 {
+                            break res;
+                        }
+                        if *crate::signal::errno_ptr() != libc::EINTR {
+                            if exit_on_err {
+                                libc::_exit(1);
+                            }
+                            return false;
+                        }
+                    };
+                    if opened != fd {
+                        loop {
+                            if libc::dup2(opened, fd) >= 0 {
+                                break;
+                            }
+                            if *crate::signal::errno_ptr() != libc::EINTR {
+                                if exit_on_err {
+                                    libc::_exit(1);
+                                }
+                                return false;
+                            }
+                        }
+                        let _ = libc::close(opened);
+                    }
+                }
+                PreparedFdAction::Dup2 { from, to } => {
+                    if from == to {
+                        let cur = libc::fcntl(to, libc::F_GETFD);
+                        if cur < 0 {
+                            if exit_on_err {
+                                libc::_exit(1);
+                            }
+                            return false;
+                        }
+                        if (cur & libc::FD_CLOEXEC) != 0
+                            && libc::fcntl(to, libc::F_SETFD, cur & !libc::FD_CLOEXEC) < 0
+                        {
+                            if exit_on_err {
+                                libc::_exit(1);
+                            }
+                            return false;
+                        }
+                    } else {
+                        loop {
+                            if libc::dup2(from, to) >= 0 {
+                                break;
+                            }
+                            if *crate::signal::errno_ptr() != libc::EINTR {
+                                if exit_on_err {
+                                    libc::_exit(1);
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                }
+                PreparedFdAction::Close(fd) => {
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+        true
     }
 }
 

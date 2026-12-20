@@ -164,7 +164,11 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.state.reset_subshell_exit_traps();
             enter_child(ctx.state, unit, stmt);
+            if matches!(unit.stmt(stmt), Some((Stmt::Simple(_), _))) {
+                ctx.vm.direct_exec_in_child = true;
+            }
             let res = ctx.exec_substatement_in_current_shell(unit, stmt);
+            ctx.vm.direct_exec_in_child = false;
             finish_child_and_exit(ctx, res, true, true);
         }
         Ok(ForkOutcome::Parent { child }) => {
@@ -183,6 +187,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
                     cwd,
                     track_current,
                 );
+                ctx.state.jobs.set_job_control(id, monitor);
                 if should_emit_bg_launch_notice(ctx.state, monitor) {
                     emit_bg_launch_notice(ctx.world, id.0, &[child]);
                 }
@@ -277,6 +282,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             cwd,
             track_current,
         );
+        ctx.state.jobs.set_job_control(id, monitor);
         if should_emit_bg_launch_notice(ctx.state, monitor) {
             emit_bg_launch_notice(ctx.world, id.0, &child_pids);
         }

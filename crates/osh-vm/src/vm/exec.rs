@@ -164,6 +164,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     // do not inherit them; restore right before applying this command's own redirections.
     let stage_pipe_in = std::mem::replace(&mut ctx.vm.pipe_multio_in, false);
     let stage_pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
+    let direct_exec = std::mem::take(&mut ctx.vm.direct_exec_in_child);
 
     if !cmd.args.is_empty() || !cmd.redirs.is_empty() {
         // handled below
@@ -287,11 +288,15 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let traced = !std::mem::take(&mut ctx.state.suppress_next_xtrace)
         && crate::vm::xtrace::is_xtrace_active(ctx.state);
     let assigns_first = dialect != DialectId::Zsh && !cmd.assigns.is_empty();
+    let keep_pushed = !is_posix_special && !traced && (!assigns_first || cmd.redirs.is_empty());
+    let mut has_env = false;
     let mut env = None;
     if assigns_first {
-        match eval_prefix_assigns(ctx, unit, &cmd.assigns, is_posix_special)? {
-            Err(AssignsAborted) => return Ok(SimpleOutcome::Done(ExitStatus::FAILURE)),
-            Ok(frame) => env = frame,
+        match eval_prefix_assigns(ctx, unit, &cmd.assigns, is_posix_special, keep_pushed)? {
+            PrefixEnv::Aborted => return Ok(SimpleOutcome::Done(ExitStatus::FAILURE)),
+            PrefixEnv::KeptPushed => has_env = true,
+            PrefixEnv::Detached(frame) => env = Some(frame),
+            PrefixEnv::None => {}
         }
     }
     if traced && (assigns_first || cmd.assigns.is_empty()) {
@@ -300,9 +305,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let saved_redirs = match apply_redirs(ctx, unit, &cmd.redirs) {
         Ok(s) => s,
         Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+            pop_temp_env(ctx, has_env);
             return Err(err);
         }
         Err(err) => {
+            pop_temp_env(ctx, has_env);
             crate::vm::diag::write_diag_stderr(
                 ctx.state,
                 ctx.world,
@@ -322,14 +329,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !cmd.assigns.is_empty() && !assigns_first {
         // The trace goes where stderr went before the redirections.
         let outer_sink = trace_outside_redirs(ctx.state, &saved_redirs);
-        let applied = eval_prefix_assigns(ctx, unit, &cmd.assigns, is_posix_special);
-        if traced && matches!(applied, Ok(Ok(_))) {
+        let applied = eval_prefix_assigns(ctx, unit, &cmd.assigns, is_posix_special, keep_pushed);
+        if traced && !matches!(applied, Ok(PrefixEnv::Aborted) | Err(_)) {
             crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
         }
         ctx.state.xtrace_fd = outer_sink;
         match applied {
-            Ok(Ok(frame)) => env = frame,
-            Ok(Err(AssignsAborted)) => {
+            Ok(PrefixEnv::KeptPushed) => has_env = true,
+            Ok(PrefixEnv::Detached(frame)) => env = Some(frame),
+            Ok(PrefixEnv::None) => {}
+            Ok(PrefixEnv::Aborted) => {
                 let _ = saved_redirs.restore(ctx.state, ctx.world);
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
@@ -339,54 +348,72 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-    let has_env = env.is_some();
     if let Some(frame) = env {
-        ctx.state.scopes.push_frame(frame);
+        ctx.state.scopes.push_frame(*frame);
+        has_env = true;
     }
     let target = CommandTarget {
         function: func_target,
         login_dash,
         has_env,
+        direct_exec,
     };
     let outcome = dispatch_command(ctx, unit, cmd, argv, target, saved_redirs);
-    if has_env
-        && !matches!(outcome, Ok(SimpleOutcome::PushFunctionCall { .. }))
-        && let Some(frame) = ctx.state.scopes.pop_frame()
-    {
-        ctx.state.scopes.recycle_frame(frame);
-    }
+    pop_temp_env(
+        ctx,
+        has_env && !matches!(outcome, Ok(SimpleOutcome::PushFunctionCall { .. })),
+    );
     outcome
 }
 
-/// An assignment in front of a command failed, so the command does not run.
-struct AssignsAborted;
+/// Outcome of evaluating prefix assignments before a command.
+enum PrefixEnv {
+    None,
+    KeptPushed,
+    Detached(Box<ScopeFrame>),
+    Aborted,
+}
 
-/// Evaluates the assignments in front of a command. Returns the frame with the variables, unless
-/// they outlive the command. Their values are not visible until the frame is pushed.
+#[inline]
+fn pop_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &mut ExecCtx<'_, W, B>, active: bool) {
+    if active && let Some(frame) = ctx.state.scopes.pop_frame() {
+        ctx.state.scopes.recycle_frame(frame);
+    }
+}
+
+/// Evaluates prefix assignments. When `keep_pushed` is true (no tracing/reordering hazard),
+/// leaves the recycled `TempEnv` frame directly on `ctx.state.scopes` to skip pop+repush.
+#[inline(never)]
 fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     assigns: &[osh_hir::Assignment],
     outlive_command: bool,
-) -> Result<Result<Option<ScopeFrame>, AssignsAborted>, VmError> {
+    keep_pushed: bool,
+) -> Result<PrefixEnv, VmError> {
     if !outlive_command {
         let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
         ctx.state.scopes.push_frame(frame);
     }
     let outcome = apply_assignments(ctx, unit, assigns, !outlive_command);
+    if !outlive_command && keep_pushed && matches!(outcome, Ok(AssignOutcome::Ok)) {
+        return Ok(PrefixEnv::KeptPushed);
+    }
     let frame = if outlive_command {
         None
     } else {
         ctx.state.scopes.pop_frame()
     };
     match outcome {
-        Ok(AssignOutcome::Ok) => Ok(Ok(frame)),
+        Ok(AssignOutcome::Ok) => {
+            Ok(frame.map_or(PrefixEnv::None, |f| PrefixEnv::Detached(Box::new(f))))
+        }
         Ok(_) => {
             if let Some(f) = frame {
                 ctx.state.scopes.recycle_frame(f);
             }
             ctx.state.last_status = ExitStatus::FAILURE;
-            Ok(Err(AssignsAborted))
+            Ok(PrefixEnv::Aborted)
         }
         Err(err) => {
             if let Some(f) = frame {
@@ -417,6 +444,8 @@ struct CommandTarget {
     login_dash: bool,
     /// Whether the variables of the command are on top of the scope stack.
     has_env: bool,
+    /// Whether this simple command may replace a background child process via `execve`.
+    direct_exec: bool,
 }
 
 /// Runs a function, a builtin or a program whose redirections are in place.
@@ -536,7 +565,11 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // 6. External command dispatch via cached PATH lookup + `OsWorld::spawn_external`.
+    let no_pending_sub_cleanup = ctx.vm.proc_sub_scopes.last().is_none_or(Vec::is_empty)
+        && ctx.vm.temp_file_scopes.last().is_none_or(Vec::is_empty);
+    ctx.vm.direct_exec_in_child = target.direct_exec && no_pending_sub_cleanup;
     let spawn_res = spawn_external_command(ctx, &argv, target.login_dash);
+    ctx.vm.direct_exec_in_child = false;
     let restore_res = saved_redirs.restore(ctx.state, ctx.world);
     let status = spawn_res?;
     restore_res?;

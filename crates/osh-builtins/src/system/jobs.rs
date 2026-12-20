@@ -7,7 +7,7 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::signals::signal_name;
-use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
+use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `jobs [-lprs] [job ...]`
 pub(crate) fn builtin_jobs<W: OsWorld>(
@@ -127,7 +127,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
-fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+pub(super) fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W) {
     if state.jobs.is_inherited_snapshot() {
         return;
     }
@@ -284,20 +284,71 @@ fn resolve_wait_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
     }
 }
 
-/// `wait [pid | %job ...]`
+/// `wait [-nf] [-p varname] [pid | %job ...]`
 pub(crate) fn builtin_wait<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let args = if args.first().is_some_and(|a| a.as_bytes() == b"--") {
+    let mut wait_any = false;
+    let mut force_term = false;
+    let mut pid_var: Option<SmallBytes> = None;
+    let is_bash = state.policy.dialect == DialectId::Bash;
+    let args: &[SmallBytes] = if is_bash {
+        let mut fp = FlagParser::new(args);
+        while let Some((_, c)) = fp.next_flag() {
+            match c {
+                b'n' => wait_any = true,
+                b'f' => force_term = true,
+                b'p' => match fp.take_arg_or_err(state, world, "wait", b'p') {
+                    Ok(name) => pid_var = Some(SmallBytes::from_slice(name)),
+                    Err(st) => return Ok(st),
+                },
+                _ => return Ok(fp.bad_option(state, world, "wait", c)),
+            }
+        }
+        fp.rest()
+    } else if args.first().is_some_and(|a| a.as_bytes() == b"--") {
         &args[1..]
     } else {
         args
     };
+
+    if let Some(ref var) = pid_var {
+        let raw = var.as_bytes();
+        if !is_valid_ident(raw) {
+            let msg = format!("`{}': not a valid identifier", String::from_utf8_lossy(raw));
+            write_builtin_stderr(state, world, "wait", &msg);
+            return Ok(ExitStatus::MISUSE);
+        }
+        let sym = state.intern(raw);
+        if state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .is_some_and(|s| s.flags.contains(osh_state::VarFlags::READONLY))
+        {
+            let msg = format!("{}: readonly variable", String::from_utf8_lossy(raw));
+            write_builtin_stderr(state, world, "wait", &msg);
+            return Ok(ExitStatus::FAILURE);
+        }
+        let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
+    }
+
     let mut chld_fired = 0usize;
     let mut completed = 0usize;
+    if wait_any {
+        return super::wait::wait_any_job(
+            args,
+            force_term,
+            pid_var.as_ref(),
+            &mut chld_fired,
+            state,
+            world,
+            host,
+        );
+    }
+
     if args.is_empty() {
         let pids: Vec<(JobId, Vec<Pid>)> = state
             .jobs
@@ -305,10 +356,12 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .filter(|(_, e)| matches!(e.state, JobState::Running))
             .map(|(&id, e)| (id, e.pids.clone()))
             .collect();
+        let mut last_pid: Option<Pid> = None;
         for (id, jpids) in pids {
             let mut last = ExitStatus::SUCCESS;
             for pid in jpids {
-                match wait_one(state, world, host, pid, &mut chld_fired)? {
+                last_pid = Some(pid);
+                match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                     WaitOutcome::Exited(st) => {
                         completed += 1;
                         last = st;
@@ -319,6 +372,9 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             }
             state.jobs.update_state(id, JobState::Done(last));
         }
+        if let (Some(var), Some(pid)) = (pid_var.as_ref(), last_pid) {
+            super::wait::assign_wait_pid_var(state, var.as_bytes(), pid)?;
+        }
         finish_wait_chld(completed, chld_fired, state, world, host)?;
         osh_vm::notify_done_jobs(state, world);
         let _ = state.jobs.reap_done();
@@ -327,6 +383,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
 
     let posix_builtins = state.extra_option("posixbuiltins", false);
     let mut last_status = ExitStatus::SUCCESS;
+    let mut last_waited_pid: Option<Pid> = None;
     for arg in args {
         let raw = arg.as_bytes();
         if raw.starts_with(b"%") {
@@ -345,12 +402,13 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 last_status = ExitStatus::NOT_FOUND;
                 continue;
             };
+            last_waited_pid = entry.pids.last().copied();
             last_status = match entry.state {
                 JobState::Done(st) => st,
                 _ => {
                     let mut st_out = last_status;
                     for pid in entry.pids {
-                        match wait_one(state, world, host, pid, &mut chld_fired)? {
+                        match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                             WaitOutcome::Exited(st) => {
                                 completed += 1;
                                 st_out = st;
@@ -366,6 +424,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             state.jobs.remove(id);
         } else if let Some(pid_num) = parse_int_arg(raw).and_then(|n| i32::try_from(n).ok()) {
             let pid = Pid(pid_num);
+            last_waited_pid = Some(pid);
             if let Some((id, JobState::Done(st))) = state
                 .jobs
                 .find_by_pid(pid)
@@ -375,7 +434,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
                 continue;
             }
-            match wait_one(state, world, host, pid, &mut chld_fired)? {
+            match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                 WaitOutcome::Exited(st) => {
                     completed += 1;
                     last_status = st;
@@ -407,11 +466,14 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     }
+    if let (Some(var), Some(pid)) = (pid_var.as_ref(), last_waited_pid) {
+        super::wait::assign_wait_pid_var(state, var.as_bytes(), pid)?;
+    }
     finish_wait_chld(completed, chld_fired, state, world, host)?;
     Ok(last_status)
 }
 
-fn finish_wait_chld<W: OsWorld>(
+pub(super) fn finish_wait_chld<W: OsWorld>(
     completed: usize,
     mut chld_fired: usize,
     state: &mut ShellState,
@@ -483,7 +545,7 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
     Ok(false)
 }
 
-fn poll_wait_interrupt<W: OsWorld>(
+pub(super) fn poll_wait_interrupt<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -510,17 +572,23 @@ fn wait_one<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
     pid: Pid,
+    force_term: bool,
     chld_fired: &mut usize,
 ) -> Result<WaitOutcome, VmError> {
+    let opts = WaitOpts {
+        nohang: false,
+        untraced: !force_term,
+    };
     loop {
         if let Some(st) = poll_wait_interrupt(state, world, host, chld_fired)? {
             return Ok(WaitOutcome::Interrupted(st));
         }
-        match world.wait_pid(pid, WaitOpts::default()) {
+        match world.wait_pid(pid, opts) {
             Ok(WaitStatus::Exited(st)) => return Ok(WaitOutcome::Exited(st)),
             Ok(WaitStatus::Signaled(sig)) => {
                 return Ok(WaitOutcome::Exited(ExitStatus::from_signal(sig)));
             }
+            Ok(WaitStatus::Stopped(_)) if force_term => continue,
             Ok(WaitStatus::Stopped(sig)) => {
                 return Ok(WaitOutcome::Exited(ExitStatus::from_signal(sig)));
             }
