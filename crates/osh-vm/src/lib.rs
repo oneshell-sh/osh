@@ -69,7 +69,7 @@ pub use expand::{
     Segment, WordFragment, expand_prompt, expand_prompt_with_host, expand_word_fields,
     expand_word_pattern, expand_word_scalar,
 };
-pub use osr::OSR_THRESHOLD;
+pub use osr::{JitDisableReason, OSR_THRESHOLD, SharedJitRuntime};
 pub use redir::{SavedFdFrame, apply_redirs};
 pub use store_attr::{StoreAttr, element_text, store_text};
 pub use traits::{

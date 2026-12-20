@@ -188,7 +188,27 @@ pub enum JitCompileError {
         errno: i32,
     },
     LayoutOverflow(&'static str),
+    CodeTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    BudgetExhausted {
+        mapped: usize,
+        budget: usize,
+    },
     UnsupportedTarget(&'static str),
+}
+
+impl JitCompileError {
+    /// Returns `true` when the OS denied executable memory mapping (`EACCES` or `EPERM`).
+    #[must_use]
+    pub const fn is_exec_mem_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::MmapFailed { errno } | Self::MprotectFailed { errno }
+                if *errno == libc::EACCES || *errno == libc::EPERM
+        )
+    }
 }
 
 impl From<MirVerifyError> for JitCompileError {
@@ -225,6 +245,15 @@ impl fmt::Display for JitCompileError {
                 )
             }
             Self::LayoutOverflow(msg) => write!(f, "jit slab layout overflow: {msg}"),
+            Self::CodeTooLarge { bytes, limit } => {
+                write!(f, "jit code size {bytes} exceeds limit {limit}")
+            }
+            Self::BudgetExhausted { mapped, budget } => {
+                write!(
+                    f,
+                    "jit code budget exhausted (mapped={mapped}, budget={budget})"
+                )
+            }
             Self::UnsupportedTarget(msg) => write!(f, "unsupported jit target: {msg}"),
         }
     }
@@ -373,4 +402,20 @@ pub trait JitBackend: Send + Sync {
         mir: &MirFunction,
         opt_tier: JitOptTier,
     ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError>;
+
+    /// Returns total bytes currently mapped for executable code by this backend.
+    fn mapped_bytes(&self) -> usize {
+        0
+    }
+
+    /// Returns the configured executable code byte budget for this backend.
+    fn code_budget_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Updates the executable code byte budget for this backend.
+    fn set_code_budget_bytes(&mut self, _bytes: usize) {}
+
+    /// Drops any active unsealed/bump-allocation chunk so released handles can `munmap`.
+    fn release_active_chunk(&mut self) {}
 }

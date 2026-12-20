@@ -4,8 +4,8 @@
 //! `#![forbid(unsafe_code)]`.
 
 mod arrays;
-mod buf;
 mod helpers;
+mod scratch;
 #[cfg(test)]
 mod tests;
 
@@ -21,8 +21,8 @@ use crate::abi::{CompiledJitEntry, JitExecCtx, JitExitCode};
 use crate::osr_rt::arrays::ArrayUndo;
 pub(crate) use crate::osr_rt::arrays::NOT_CANONICAL_INT;
 pub use crate::osr_rt::arrays::OsrArray;
-use crate::osr_rt::buf::{SmallBytesBuf, StackOrVec};
 pub use crate::osr_rt::helpers::default_runtime_helpers;
+pub use crate::osr_rt::scratch::{OsrScratch, invoke_osr_ext_with_scratch};
 
 /// Number of scratch slots reserved for transient `ArrayGet` / `AssocGet` expression results.
 const SCRATCH_CAP: usize = 32;
@@ -242,13 +242,15 @@ pub(super) struct OsrBridge<'a> {
     pub(super) strip_nuls: bool,
     pub(super) literals: &'a [SmallBytes],
     pub(super) init_bytes: &'a [SmallBytes],
+    pub(super) borrowed_init_bytes: &'a [Option<&'a SmallBytes>],
     pub(super) arrays: &'a [&'a [SmallBytes]],
     pub(super) owned_arrays: &'a mut [Option<OsrArray>],
     /// Element writes since the last `ArrayCommit`, oldest first.
-    pub(super) array_undo: Vec<ArrayUndo>,
+    pub(super) array_undo: &'a mut Vec<ArrayUndo>,
     pub(super) assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
     pub(super) origins: &'a mut [SliceOrigin],
     pub(super) owned_slots: &'a mut [SmallBytes],
+    pub(super) owned_dirty: Option<&'a mut Vec<u32>>,
     pub(super) slot_to_pool_base: &'a [u32],
     pub(super) scratch_base: usize,
     pub(super) scratch_cap: usize,
@@ -273,6 +275,12 @@ impl OsrBridge<'_> {
             self.origins[dst_idx] = SliceOrigin::Empty;
             return false;
         };
+        if self.owned_slots[dst_idx].is_empty()
+            && !val.is_empty()
+            && let Some(dirty) = self.owned_dirty.as_deref_mut()
+        {
+            dirty.push(dst_idx as u32);
+        }
         self.owned_slots[dst_idx] = val;
         let b = self.owned_slots[dst_idx].as_bytes();
         // SAFETY: `dst_idx < self.slices_len` verified above; `owned_slots` is
@@ -373,8 +381,7 @@ impl OsrBridge<'_> {
         }
         if tag == FAST_SLICE_TAG_INIT_VAR {
             return self
-                .init_bytes
-                .get(payload)
+                .init_byte_at(payload)
                 .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs));
         }
         match self.origins[idx] {
@@ -389,8 +396,7 @@ impl OsrBridge<'_> {
                 .get(li as usize)
                 .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs)),
             SliceOrigin::InitVar(vi) => self
-                .init_bytes
-                .get(vi as usize)
+                .init_byte_at(vi as usize)
                 .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs)),
             SliceOrigin::Array { arr_idx, elem_idx } => self
                 .arrays
@@ -398,6 +404,14 @@ impl OsrBridge<'_> {
                 .and_then(|arr| arr.get(elem_idx as usize))
                 .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs)),
         }
+    }
+
+    #[inline]
+    fn init_byte_at(&self, idx: usize) -> Option<&SmallBytes> {
+        self.borrowed_init_bytes
+            .get(idx)
+            .and_then(|o| *o)
+            .or_else(|| self.init_bytes.get(idx))
     }
 }
 
@@ -431,172 +445,8 @@ pub const fn is_fast_trim_pattern(pat: &CompiledPattern) -> bool {
 /// Validates slice capacities, local-slot bounds, and initial byte-slice handles before calling
 /// into native code; returns [`JitExitCode::DeoptRuntimeError`] if any invariant fails.
 pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>) -> OsrOutcome {
-    if env.local_slots.len() < entry.required_local_slots()
-        || env.literals.len() < entry.required_literals()
-        || env.patterns.len() < entry.required_patterns()
-        || env.bytes_vars.len() != env.bytes_var_local_slots.len()
-    {
-        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-    }
-
-    let lit_len = env.literals.len();
-    let var_len = env.bytes_vars.len();
-    let pat_len = env.patterns.len();
-
-    let Some(total_slices) = lit_len
-        .checked_add(var_len)
-        .and_then(|n| n.checked_add(pat_len.checked_mul(2)?))
-        .and_then(|n| n.checked_add(var_len.checked_mul(VAR_POOL_WIDTH)?))
-        .and_then(|n| n.checked_add(SCRATCH_CAP + 1))
-    else {
-        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-    };
-    if u32::try_from(total_slices).is_err()
-        || u32::try_from(env.arrays.len()).is_err()
-        || lit_len > FAST_SLICE_PAYLOAD_MASK as usize
-        || var_len > FAST_SLICE_PAYLOAD_MASK as usize
-    {
-        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-    }
-    for &arr in env.arrays {
-        if u32::try_from(arr.len()).is_err() {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        }
-    }
-    let pat_base = lit_len + var_len;
-    let pool_base = pat_base + pat_len * 2;
-    let scratch_base = pool_base + var_len * VAR_POOL_WIDTH;
-    let empty_slot_idx = scratch_base + SCRATCH_CAP;
-
-    if !validate_bytes_handles(env.local_slots, env.bytes_var_local_slots, total_slices)
-        || !validate_bytes_handles(env.local_slots, entry.bytes_local_slots(), total_slices)
-    {
-        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-    }
-
-    const STACK_SLICES: usize = 64;
-    let mut fast_slices =
-        StackOrVec::<FastSlice, STACK_SLICES>::filled(FastSlice::EMPTY, total_slices);
-    let mut origins =
-        StackOrVec::<SliceOrigin, STACK_SLICES>::filled(SliceOrigin::Empty, total_slices);
-    let mut owned_slots = if env.assoc_maps.is_empty()
-        && env.owned_arrays.is_empty()
-        && !entry.produces_owned_bytes()
-    {
-        SmallBytesBuf::<STACK_SLICES>::empty()
-    } else {
-        SmallBytesBuf::<STACK_SLICES>::filled_empty(total_slices)
-    };
-
-    if !fill_tagged_slices(
-        &mut fast_slices[..lit_len],
-        &mut origins[..lit_len],
-        env.literals,
-        FAST_SLICE_TAG_LITERAL,
-        SliceOrigin::Literal,
-    ) || !fill_tagged_slices(
-        &mut fast_slices[lit_len..lit_len + var_len],
-        &mut origins[lit_len..lit_len + var_len],
-        env.bytes_vars,
-        FAST_SLICE_TAG_INIT_VAR,
-        SliceOrigin::InitVar,
-    ) {
-        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-    }
-
-    let empty_pat = FastPatEntry {
-        lit_ptr: ptr::dangling(),
-        lit_len: 0,
-        slot_a: 0,
-        slot_b: 0,
-        toggle: 0,
-    };
-    let mut fast_pats = StackOrVec::<FastPatEntry, 8>::from_iter_exact(
-        env.patterns.iter().enumerate().map(|(idx, pat)| {
-            let slot_a = pat_base + idx * 2;
-            FastPatEntry::from_pattern(&pat.pattern, slot_a, slot_a + 1)
-        }),
-        empty_pat,
-    );
-
-    let mut slot_to_pool_base = if var_len == 0 {
-        StackOrVec::<u32, 32>::filled(u32::MAX, 0)
-    } else {
-        let mut tbl = StackOrVec::<u32, 32>::filled(u32::MAX, env.local_slots.len());
-        for (v, &lslot) in env.bytes_var_local_slots.iter().enumerate() {
-            tbl[lslot as usize] = (pool_base + v * VAR_POOL_WIDTH) as u32;
-        }
-        tbl
-    };
-
-    let exit;
-    let deopt_id;
-    let last_status;
-    let mut materialized = SmallBytesBuf::<16>::filled_empty(var_len);
-    {
-        let init_bytes: &[SmallBytes] = env.bytes_vars;
-        let mut bridge = OsrBridge {
-            slices_ptr: fast_slices.as_mut_ptr(),
-            slices_len: total_slices,
-            fast_pats_ptr: fast_pats.as_mut_ptr(),
-            fast_pats_len: pat_len,
-            patterns: env.patterns,
-            glob_matcher: env.glob_matcher,
-            nocase: env.nocase,
-            strip_nuls: env.strip_nuls,
-            literals: env.literals,
-            init_bytes,
-            arrays: env.arrays,
-            owned_arrays: env.owned_arrays,
-            array_undo: Vec::new(),
-            assoc_maps: env.assoc_maps,
-            origins: &mut origins,
-            owned_slots: owned_slots.as_mut_slice(),
-            slot_to_pool_base: &mut slot_to_pool_base,
-            scratch_base,
-            scratch_cap: SCRATCH_CAP,
-            scratch_cursor: 0,
-            empty_slot_idx,
-        };
-
-        let mut ctx = JitExecCtx {
-            state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
-            world_ptr: ptr::null_mut(),
-            pending_signals_ptr: env.pending_signals.as_ptr().cast_const(),
-            scope_epoch_ptr: ptr::from_ref(env.scope_epoch),
-            local_slots_ptr: env.local_slots.as_mut_ptr(),
-            deopt_id: 0,
-            last_status: 0,
-        };
-
-        // SAFETY: Validated `local_slots.len() >= entry.required_local_slots()`,
-        // `literals.len() >= entry.required_literals()`, `patterns.len() >= entry.required_patterns()`,
-        // all bytes local-slot handles `< total_slices`, `scope_epoch` is a live `&u64`,
-        // `pending_signals` is a live `&AtomicU64`, and `bridge` lives for the call duration.
-        exit = unsafe { entry.invoke(&mut ctx) };
-        deopt_id = ctx.deopt_id;
-        last_status = ctx.last_status;
-        if exit != JitExitCode::Completed {
-            bridge.roll_back_array_writes();
-        }
-
-        let mat_slice = materialized.as_mut_slice();
-        for (v, dst) in mat_slice.iter_mut().enumerate() {
-            let lslot = env.bytes_var_local_slots[v] as usize;
-            let handle = env.local_slots[lslot] as usize;
-            *dst = bridge.materialize_slice(handle);
-        }
-    }
-
-    for (v, sb) in materialized.as_mut_slice().iter_mut().enumerate() {
-        env.bytes_vars[v] = std::mem::take(sb);
-    }
-
-    OsrOutcome {
-        exit,
-        deopt_id,
-        last_status,
-    }
+    let mut scratch = OsrScratch::default();
+    invoke_osr_ext_with_scratch(entry, env, &[], &mut scratch)
 }
 
 /// Legacy OSR entry wrapper over flat `bytes_slots` + `patterns` slices.
@@ -662,6 +512,7 @@ pub fn invoke_osr(
     let deopt_id;
     let last_status;
     let mut materialized: Vec<(usize, SmallBytes)> = Vec::with_capacity(patterns.len() * 2);
+    let mut array_undo = Vec::new();
     {
         let init_bytes: &[SmallBytes] = bytes_slots;
         let mut empty_assocs: [Box<FxHashMap<SmallBytes, SmallBytes>>; 0] = [];
@@ -676,12 +527,14 @@ pub fn invoke_osr(
             strip_nuls: false,
             literals: &[],
             init_bytes,
+            borrowed_init_bytes: &[],
             arrays: &[],
             owned_arrays: &mut [],
-            array_undo: Vec::new(),
+            array_undo: &mut array_undo,
             assoc_maps: &mut empty_assocs,
             origins: &mut origins,
             owned_slots: &mut owned_slots,
+            owned_dirty: None,
             slot_to_pool_base: &[],
             scratch_base: bytes_len,
             scratch_cap: SCRATCH_CAP,

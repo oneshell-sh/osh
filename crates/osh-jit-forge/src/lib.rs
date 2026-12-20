@@ -52,6 +52,7 @@
 //! ```
 
 pub mod abi;
+pub mod arena;
 pub mod backend;
 mod div_magic;
 pub mod lower;
@@ -71,11 +72,15 @@ pub use abi::{
     RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL,
     RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
+pub use arena::{
+    ArenaObserver, ArenaTraceEvent, DEFAULT_JIT_CODE_BUDGET_BYTES, MAX_JIT_CODE_BYTES,
+};
 pub use backend::ForgeJitBackend;
 pub use lower::lower_mir_to_forge;
 pub use osr_rt::{
-    OsrArray, OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv, default_runtime_helpers,
-    invoke_osr, invoke_osr_ext, is_fast_trim_pattern,
+    OsrArray, OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv, OsrScratch,
+    default_runtime_helpers, invoke_osr, invoke_osr_ext, invoke_osr_ext_with_scratch,
+    is_fast_trim_pattern,
 };
 pub use slab::JitSlab;
 
@@ -100,13 +105,11 @@ mod tests {
     fn test_span() -> Span {
         Span::new(SourceId(0), 0, 1)
     }
-
     fn build_counting_loop(limit: i64) -> MirFunction {
         let mut interner = Interner::new();
         let fn_name = interner.intern_str("count_10k");
         let sym_out = interner.intern_str("out");
         let span = test_span();
-
         let mut b = MirBuilder::new(Some(fn_name), DialectId::Zsh);
         let slot_out = b.add_local(LocalSlotMeta {
             name: sym_out,
@@ -704,12 +707,9 @@ mod tests {
         let a = b.load_local_int(s_a, span);
         let bv = b.load_local_int(s_b, span);
         let c64 = b.const_int(64, span);
-        let r_and = b.ibit_and(a, bv, span);
-        let r_or = b.ibit_or(a, bv, span);
-        let r_xor = b.ibit_xor(a, bv, span);
-        let r_shl = b.ishl(a, bv, span);
-        let r_shr = b.ishr(a, bv, span);
-        let r_shl_c = b.ishl(a, c64, span);
+        let (r_and, r_or) = (b.ibit_and(a, bv, span), b.ibit_or(a, bv, span));
+        let (r_xor, r_shl) = (b.ibit_xor(a, bv, span), b.ishl(a, bv, span));
+        let (r_shr, r_shl_c) = (b.ishr(a, bv, span), b.ishl(a, c64, span));
         b.store_local_int(s_and, r_and, span);
         b.store_local_int(s_or, r_or, span);
         b.store_local_int(s_xor, r_xor, span);

@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, ExitStatus, NulPolicy, SmallBytes};
+use osh_core::{ArrayBase, NulPolicy, SmallBytes};
 use osh_jit_forge::{
     CompiledJitEntry, JitOptTier, OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv,
-    invoke_osr_ext, is_fast_trim_pattern,
+    OsrScratch, invoke_osr_ext_with_scratch, is_fast_trim_pattern,
 };
 use osh_mir::{MirFuncId, MirFunction, optimize_mir};
 use osh_pattern::{
@@ -18,8 +18,15 @@ use smallvec::SmallVec;
 
 use crate::osr::array_access::{restore_owned_arrays, take_owned_arrays};
 use crate::osr::layout::SlotLayout;
+use crate::osr::runtime::WeakJitSlot;
 use crate::osr::state_bridge::{NativeFrame, ScopeLoc};
 use crate::vm::ShellVm;
+
+/// Maximum MIR basic blocks accepted for Tier-2 JIT compilation.
+pub(crate) const MAX_JIT_MIR_BLOCKS: usize = 512;
+
+/// Maximum total MIR instructions accepted for Tier-2 JIT compilation.
+pub(crate) const MAX_JIT_MIR_INSTS: usize = 4096;
 
 /// Options that native code is specialized for.
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -45,6 +52,7 @@ pub(super) struct NativeCode {
     entry: Arc<dyn CompiledJitEntry>,
     pub(super) settings: CodeSettings,
     literals: Vec<SmallBytes>,
+    bytes_var_local_slots: Box<[u16]>,
     patterns: Vec<OsrPatternSlot>,
     match_patterns: Vec<Option<Pattern>>,
 }
@@ -57,8 +65,16 @@ impl NativeCode {
         layout: &SlotLayout,
         settings: CodeSettings,
         tier: JitOptTier,
+        slot: WeakJitSlot,
     ) -> Option<Self> {
         let _stats = optimize_mir(&mut mir);
+        if mir.blocks.len() > MAX_JIT_MIR_BLOCKS {
+            return None;
+        }
+        let total_insts: usize = mir.blocks.iter().map(|b| b.insts.len()).sum();
+        if total_insts > MAX_JIT_MIR_INSTS {
+            return None;
+        }
 
         if !layout.trim_pat_indices.is_empty() && settings.pattern_opts.nocase {
             return None;
@@ -84,9 +100,8 @@ impl NativeCode {
         }
 
         let entry = vm
-            .ensure_jit_backend()?
-            .compile_function(id, &mir, tier)
-            .ok()?;
+            .jit_runtime
+            .compile_with_budget_retry(id, &mir, tier, Some(slot))?;
         let base = mir.literals.len() + layout.footprint.bytes_vars.len();
         let patterns = std::mem::take(&mut mir.patterns)
             .into_iter()
@@ -97,10 +112,17 @@ impl NativeCode {
                 slot_b: base + idx * 2 + 1,
             })
             .collect();
+        let bytes_var_local_slots: Box<[u16]> = layout
+            .footprint
+            .bytes_vars
+            .iter()
+            .map(|v| v.slot.0)
+            .collect();
         Some(Self {
             entry,
             settings,
             literals: mir.literals,
+            bytes_var_local_slots,
             patterns,
             match_patterns,
         })
@@ -112,15 +134,42 @@ impl NativeCode {
         &self.literals
     }
 
-    /// Loads the slots; see [`NativeFrame::load`].
-    pub(super) fn load(
+    /// Runs native code that does not touch dense or associative arrays, borrowing read-only
+    /// `SmallBytes` directly from `state` and `args` without cloning.
+    pub(super) fn run_no_containers<W: OsWorld>(
         &self,
         layout: &SlotLayout,
-        args: &[SmallBytes],
-        status: ExitStatus,
+        frame: &mut NativeFrame,
+        borrowed_bytes: &[Option<&SmallBytes>],
+        scratch: &mut OsrScratch,
         state: &ShellState,
-    ) -> Option<NativeFrame> {
-        NativeFrame::load(layout, &self.literals, args, status, state)
+        world: &W,
+    ) -> OsrOutcome {
+        let matcher = |idx: usize, bytes: &[u8]| -> bool {
+            self.match_patterns
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|pat| pat.is_match(bytes))
+        };
+        let glob_matcher: Option<OsrGlobMatcher<'_>> =
+            (!layout.match_pat_raws.is_empty()).then_some(&matcher);
+        let scope_epoch = state.scopes.scope_epoch();
+        let mut env = OsrRuntimeEnv {
+            local_slots: &mut frame.local_slots,
+            literals: &self.literals,
+            bytes_vars: &mut frame.bytes_vars,
+            bytes_var_local_slots: &self.bytes_var_local_slots,
+            patterns: &self.patterns,
+            glob_matcher,
+            nocase: self.settings.pattern_opts.nocase,
+            strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
+            arrays: &[],
+            owned_arrays: &mut [],
+            assoc_maps: &mut [],
+            pending_signals: world.pending_signals_atomic(),
+            scope_epoch: &scope_epoch,
+        };
+        invoke_osr_ext_with_scratch(&*self.entry, &mut env, borrowed_bytes, scratch)
     }
 
     /// Runs the code. `items` are the words of a `for x in ...` loop, which follow the arrays.
@@ -129,6 +178,7 @@ impl NativeCode {
         layout: &SlotLayout,
         frame: &mut NativeFrame,
         items: Option<&[SmallBytes]>,
+        scratch: &mut OsrScratch,
         state: &mut ShellState,
         world: &W,
     ) -> OsrOutcome {
@@ -148,8 +198,6 @@ impl NativeCode {
             }
             arrays.extend(items);
 
-            let bytes_var_local_slots: SmallVec<[u16; 16]> =
-                footprint.bytes_vars.iter().map(|v| v.slot.0).collect();
             let matcher = |idx: usize, bytes: &[u8]| -> bool {
                 self.match_patterns
                     .get(idx)
@@ -163,7 +211,7 @@ impl NativeCode {
                 local_slots: &mut frame.local_slots,
                 literals: &self.literals,
                 bytes_vars: &mut frame.bytes_vars,
-                bytes_var_local_slots: &bytes_var_local_slots,
+                bytes_var_local_slots: &self.bytes_var_local_slots,
                 patterns: &self.patterns,
                 glob_matcher,
                 nocase: self.settings.pattern_opts.nocase,
@@ -174,7 +222,7 @@ impl NativeCode {
                 pending_signals: world.pending_signals_atomic(),
                 scope_epoch: &scope_epoch,
             };
-            invoke_osr_ext(&*self.entry, &mut env)
+            invoke_osr_ext_with_scratch(&*self.entry, &mut env, &[], scratch)
         };
 
         restore_owned_arrays(owned_arrays, &frame.array_locs, &mut state.scopes);

@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_codegen::{CompiledFunction, Reloc, RelocKind, RelocTarget};
 use forge_ir::ModuleDecls;
@@ -13,14 +15,14 @@ pub(crate) const BYTES_PER_RELOC_BUDGET: usize = 32;
 pub(crate) const SLAB_TAIL_SLACK: usize = 64;
 
 /// RAII guard that unmaps an in-progress RW mapping if relocation or `mprotect` fails.
-struct MmapGuard {
+pub(crate) struct MmapGuard {
     ptr: *mut c_void,
     len: usize,
     armed: bool,
 }
 
 impl MmapGuard {
-    fn new(ptr: *mut c_void, len: usize) -> Self {
+    pub(crate) fn new(ptr: *mut c_void, len: usize) -> Self {
         Self {
             ptr,
             len,
@@ -28,7 +30,7 @@ impl MmapGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -65,6 +67,7 @@ pub struct JitSlab {
     len: usize,
     code_bytes: usize,
     meta: JitSlabMeta,
+    tracked_mapped: Option<Arc<AtomicUsize>>,
 }
 
 // SAFETY: After `JitSlab::load` succeeds, the mapped region is `PROT_READ | PROT_EXEC`
@@ -93,6 +96,9 @@ impl Drop for JitSlab {
         // and are unmapped exactly once when `self` is dropped.
         unsafe {
             libc::munmap(self.ptr.cast::<c_void>(), self.len);
+        }
+        if let Some(mapped) = &self.tracked_mapped {
+            mapped.fetch_sub(self.len, Ordering::Release);
         }
     }
 }
@@ -133,26 +139,50 @@ impl CompiledJitEntry for JitSlab {
     }
 }
 
+pub(crate) fn slab_total_size(
+    compiled: &CompiledFunction,
+    page_size: usize,
+) -> Result<usize, JitCompileError> {
+    let aligned_code = align_up(compiled.code.len(), 16)?;
+    let extra = compiled
+        .relocs
+        .len()
+        .checked_mul(BYTES_PER_RELOC_BUDGET)
+        .and_then(|n| n.checked_add(SLAB_TAIL_SLACK))
+        .ok_or(JitCompileError::LayoutOverflow("relocation table size"))?;
+    let raw_total = aligned_code
+        .checked_add(extra)
+        .ok_or(JitCompileError::LayoutOverflow("total slab size"))?;
+    align_up(raw_total, page_size)
+}
+
 impl JitSlab {
-    /// Copies `compiled` machine code into an anonymous page-aligned slab, patches all
-    /// symbolic relocations against `helpers`, and flips memory protection to RX (W^X).
+    /// Copies `compiled` machine code into an anonymous page-aligned slab, patches
+    /// relocations against `helpers`, and flips memory protection to RX (W^X).
     ///
     /// # Safety
-    ///
-    /// `compiled` must contain valid host-ISA machine code lowered from a verified
-    /// [`osh_mir::MirFunction`] with C-ABI entry signature `extern "C" fn(*mut JitExecCtx) -> i32`
-    /// whose slot, literal, and pattern accesses are bounded by `meta`, and every helper address
-    /// resolved from `helpers` must match the ABI signature expected by `decls`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JitCompileError`] on empty code, layout overflow, unresolved symbols,
-    /// unsupported or out-of-range relocations, or `mmap`/`mprotect` failures.
+    /// Same entry-signature and helper-ABI contract as [`CompiledJitEntry::invoke`].
+    #[allow(dead_code, reason = "kept for standalone slab construction and tests")]
     pub(crate) unsafe fn load(
         compiled: &CompiledFunction,
         decls: &ModuleDecls,
         helpers: &RuntimeHelpers,
         meta: JitSlabMeta,
+    ) -> Result<Self, JitCompileError> {
+        // SAFETY: Forwarded directly to `load_tracked` with identical contract.
+        unsafe { Self::load_tracked(compiled, decls, helpers, meta, None) }
+    }
+
+    /// Like [`Self::load`], optionally subtracting `total` from `tracked_mapped` on `Drop`.
+    ///
+    /// # Safety
+    /// Same safety contract as [`Self::load`]; caller pre-reserves [`slab_total_size`] bytes.
+    pub(crate) unsafe fn load_tracked(
+        compiled: &CompiledFunction,
+        decls: &ModuleDecls,
+        helpers: &RuntimeHelpers,
+        meta: JitSlabMeta,
+        tracked_mapped: Option<Arc<AtomicUsize>>,
     ) -> Result<Self, JitCompileError> {
         let code_len = compiled.code.len();
         if code_len == 0 {
@@ -163,16 +193,7 @@ impl JitSlab {
 
         let page_size = host_page_size();
         let aligned_code = align_up(code_len, 16)?;
-        let extra = compiled
-            .relocs
-            .len()
-            .checked_mul(BYTES_PER_RELOC_BUDGET)
-            .and_then(|n| n.checked_add(SLAB_TAIL_SLACK))
-            .ok_or(JitCompileError::LayoutOverflow("relocation table size"))?;
-        let raw_total = aligned_code
-            .checked_add(extra)
-            .ok_or(JitCompileError::LayoutOverflow("total slab size"))?;
-        let total = align_up(raw_total, page_size)?;
+        let total = slab_total_size(compiled, page_size)?;
 
         // SAFETY: Anonymous private RW mapping with page-aligned non-zero `total` length.
         let mem = unsafe {
@@ -198,14 +219,7 @@ impl JitSlab {
             ptr::copy_nonoverlapping(compiled.code.as_ptr(), base, code_len);
         }
 
-        let mut patcher = SlabPatcher {
-            base,
-            code_len,
-            total,
-            cursor: aligned_code,
-            got_map: FxHashMap::default(),
-            stub_map: FxHashMap::default(),
-        };
+        let mut patcher = SlabPatcher::new(base, 0, code_len, total, aligned_code, None);
         for rel in &compiled.relocs {
             patcher.apply_reloc(rel, decls, helpers)?;
         }
@@ -226,21 +240,53 @@ impl JitSlab {
             len: total,
             code_bytes: code_len,
             meta,
+            tracked_mapped,
         })
     }
 }
 
-struct SlabPatcher {
+pub(crate) type SharedRelocTables<'a> = (&'a FxHashMap<usize, usize>, &'a FxHashMap<usize, usize>);
+
+pub(crate) struct SlabPatcher<'a> {
     base: *mut u8,
+    code_start: usize,
     code_len: usize,
     total: usize,
     cursor: usize,
     got_map: FxHashMap<usize, usize>,
     stub_map: FxHashMap<usize, usize>,
+    shared_got: Option<&'a FxHashMap<usize, usize>>,
+    shared_stub: Option<&'a FxHashMap<usize, usize>>,
 }
 
-impl SlabPatcher {
-    fn apply_reloc(
+impl<'a> SlabPatcher<'a> {
+    pub(crate) fn new(
+        base: *mut u8,
+        code_start: usize,
+        code_len: usize,
+        total: usize,
+        cursor: usize,
+        shared: Option<SharedRelocTables<'a>>,
+    ) -> Self {
+        let (shared_got, shared_stub) = shared.map_or((None, None), |(g, s)| (Some(g), Some(s)));
+        Self {
+            base,
+            code_start,
+            code_len,
+            total,
+            cursor,
+            got_map: FxHashMap::default(),
+            stub_map: FxHashMap::default(),
+            shared_got,
+            shared_stub,
+        }
+    }
+
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub(crate) fn apply_reloc(
         &mut self,
         rel: &Reloc,
         decls: &ModuleDecls,
@@ -248,7 +294,9 @@ impl SlabPatcher {
     ) -> Result<(), JitCompileError> {
         let target_addr = resolve_reloc_target(rel.target, decls, helpers)?;
         let target_with_addend = apply_addend(target_addr, rel.addend)?;
+        let allow_shared = rel.addend == 0;
         let patch_off = rel.offset as usize;
+        let abs_off = self.abs_patch_off(patch_off)?;
 
         match rel.kind {
             RelocKind::X86GotPcRel32 => {
@@ -256,28 +304,28 @@ impl SlabPatcher {
                 let next_pc = patch_addr
                     .checked_add(4)
                     .ok_or(JitCompileError::LayoutOverflow("relocation next pc"))?;
-                let got_off = self.intern_got_slot(target_with_addend)?;
+                let got_off = self.intern_got_slot(target_with_addend, allow_shared)?;
                 let got_addr = self
                     .base
                     .addr()
                     .checked_add(got_off)
                     .ok_or(JitCompileError::LayoutOverflow("GOT slot address"))?;
                 let disp = pc_rel_disp32(got_addr, next_pc, "X86GotPcRel32")?;
-                self.write_i32(patch_off, disp);
+                self.write_i32(abs_off, disp);
             }
             RelocKind::X86CallPc32 => {
                 let patch_addr = self.checked_patch_addr(patch_off, 4, "X86CallPc32")?;
                 let next_pc = patch_addr
                     .checked_add(4)
                     .ok_or(JitCompileError::LayoutOverflow("relocation next pc"))?;
-                let stub_off = self.intern_x86_veneer(target_with_addend)?;
+                let stub_off = self.intern_x86_veneer(target_with_addend, allow_shared)?;
                 let stub_addr = self
                     .base
                     .addr()
                     .checked_add(stub_off)
                     .ok_or(JitCompileError::LayoutOverflow("veneer stub address"))?;
                 let disp = pc_rel_disp32(stub_addr, next_pc, "X86CallPc32")?;
-                self.write_i32(patch_off, disp);
+                self.write_i32(abs_off, disp);
             }
             RelocKind::X86PcRel32 => {
                 let patch_addr = self.checked_patch_addr(patch_off, 4, "X86PcRel32")?;
@@ -285,23 +333,23 @@ impl SlabPatcher {
                     .checked_add(4)
                     .ok_or(JitCompileError::LayoutOverflow("relocation next pc"))?;
                 let disp = pc_rel_disp32(target_with_addend, next_pc, "X86PcRel32")?;
-                self.write_i32(patch_off, disp);
+                self.write_i32(abs_off, disp);
             }
             RelocKind::Abs64 => {
                 self.check_patch_bounds(patch_off, 8, "Abs64")?;
-                self.write_u64(patch_off, target_with_addend as u64);
+                self.write_u64(abs_off, target_with_addend as u64);
             }
             #[cfg(target_arch = "aarch64")]
             RelocKind::Arm64Call26 => {
-                self.patch_arm64_call26(patch_off, target_with_addend)?;
+                self.patch_arm64_call26(patch_off, target_with_addend, allow_shared)?;
             }
             #[cfg(target_arch = "aarch64")]
             RelocKind::Arm64GotPage21 => {
-                self.patch_arm64_got_page21(patch_off, target_with_addend)?;
+                self.patch_arm64_got_page21(patch_off, target_with_addend, allow_shared)?;
             }
             #[cfg(target_arch = "aarch64")]
             RelocKind::Arm64GotPageOff12 => {
-                self.patch_arm64_got_page_off12(patch_off, target_with_addend)?;
+                self.patch_arm64_got_page_off12(patch_off, target_with_addend, allow_shared)?;
             }
             other => {
                 return Err(JitCompileError::Relocation {
@@ -313,6 +361,12 @@ impl SlabPatcher {
         Ok(())
     }
 
+    fn abs_patch_off(&self, patch_off: usize) -> Result<usize, JitCompileError> {
+        self.code_start
+            .checked_add(patch_off)
+            .ok_or(JitCompileError::LayoutOverflow("relocation patch offset"))
+    }
+
     fn checked_patch_addr(
         &self,
         patch_off: usize,
@@ -320,9 +374,10 @@ impl SlabPatcher {
         kind: &'static str,
     ) -> Result<usize, JitCompileError> {
         self.check_patch_bounds(patch_off, width, kind)?;
+        let abs_off = self.abs_patch_off(patch_off)?;
         self.base
             .addr()
-            .checked_add(patch_off)
+            .checked_add(abs_off)
             .ok_or(JitCompileError::LayoutOverflow("relocation patch address"))
     }
 
@@ -361,8 +416,25 @@ impl SlabPatcher {
         Ok(off)
     }
 
-    fn intern_got_slot(&mut self, target: usize) -> Result<usize, JitCompileError> {
-        if let Some(&off) = self.got_map.get(&target) {
+    fn lookup_cached(
+        target: usize,
+        allow_shared: bool,
+        shared: Option<&FxHashMap<usize, usize>>,
+        local: &FxHashMap<usize, usize>,
+    ) -> Option<usize> {
+        if allow_shared && let Some(&off) = shared.and_then(|m| m.get(&target)) {
+            return Some(off);
+        }
+        local.get(&target).copied()
+    }
+
+    fn intern_got_slot(
+        &mut self,
+        target: usize,
+        allow_shared: bool,
+    ) -> Result<usize, JitCompileError> {
+        if let Some(off) = Self::lookup_cached(target, allow_shared, self.shared_got, &self.got_map)
+        {
             return Ok(off);
         }
         let off = self.alloc_tail(8, 8)?;
@@ -371,38 +443,39 @@ impl SlabPatcher {
         Ok(off)
     }
 
-    fn intern_x86_veneer(&mut self, target: usize) -> Result<usize, JitCompileError> {
-        if let Some(&off) = self.stub_map.get(&target) {
+    fn intern_x86_veneer(
+        &mut self,
+        target: usize,
+        allow_shared: bool,
+    ) -> Result<usize, JitCompileError> {
+        if let Some(off) =
+            Self::lookup_cached(target, allow_shared, self.shared_stub, &self.stub_map)
+        {
             return Ok(off);
         }
         // 14-byte indirect jump veneer: `jmp qword ptr [rip + 0]; .quad target`
         let off = self.alloc_tail(8, 14)?;
-        // SAFETY: `alloc_tail` verified `off + 14 <= self.total` inside the writable RW slab.
-        unsafe {
-            let p = self.base.add(off);
-            *p = 0xFF;
-            *p.add(1) = 0x25;
-            p.add(2).cast::<u32>().write_unaligned(0);
-            p.add(6).cast::<u64>().write_unaligned(target as u64);
-        }
+        // SAFETY: `alloc_tail` verified `off + 14 <= self.total` inside the writable RW region.
+        unsafe { write_x86_veneer(self.base, off, target) };
         self.stub_map.insert(target, off);
         Ok(off)
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn intern_arm64_veneer(&mut self, target: usize) -> Result<usize, JitCompileError> {
-        if let Some(&off) = self.stub_map.get(&target) {
+    fn intern_arm64_veneer(
+        &mut self,
+        target: usize,
+        allow_shared: bool,
+    ) -> Result<usize, JitCompileError> {
+        if let Some(off) =
+            Self::lookup_cached(target, allow_shared, self.shared_stub, &self.stub_map)
+        {
             return Ok(off);
         }
         // 16-byte AArch64 veneer: `ldr x16, #8; br x16; .quad target`
         let off = self.alloc_tail(8, 16)?;
-        // SAFETY: `alloc_tail` verified `off + 16 <= self.total` inside the writable RW slab.
-        unsafe {
-            let p = self.base.add(off);
-            p.cast::<u32>().write_unaligned(0x5800_0050);
-            p.add(4).cast::<u32>().write_unaligned(0xD61F_0200);
-            p.add(8).cast::<u64>().write_unaligned(target as u64);
-        }
+        // SAFETY: `alloc_tail` verified `off + 16 <= self.total` inside the writable RW region.
+        unsafe { write_arm64_veneer(self.base, off, target) };
         self.stub_map.insert(target, off);
         Ok(off)
     }
@@ -412,9 +485,11 @@ impl SlabPatcher {
         &mut self,
         patch_off: usize,
         target: usize,
+        allow_shared: bool,
     ) -> Result<(), JitCompileError> {
         let patch_addr = self.checked_patch_addr(patch_off, 4, "Arm64Call26")?;
-        let stub_off = self.intern_arm64_veneer(target)?;
+        let abs_off = self.abs_patch_off(patch_off)?;
+        let stub_off = self.intern_arm64_veneer(target, allow_shared)?;
         let stub_addr = self
             .base
             .addr()
@@ -427,9 +502,9 @@ impl SlabPatcher {
                 detail: format!("branch delta {delta} out of imm26 range"),
             });
         }
-        let insn = self.read_u32(patch_off);
+        let insn = self.read_u32(abs_off);
         let patched = (insn & 0xFC00_0000) | ((delta as u32) & 0x03FF_FFFF);
-        self.write_u32(patch_off, patched);
+        self.write_u32(abs_off, patched);
         Ok(())
     }
 
@@ -438,9 +513,11 @@ impl SlabPatcher {
         &mut self,
         patch_off: usize,
         target: usize,
+        allow_shared: bool,
     ) -> Result<(), JitCompileError> {
         let patch_addr = self.checked_patch_addr(patch_off, 4, "Arm64GotPage21")?;
-        let got_off = self.intern_got_slot(target)?;
+        let abs_off = self.abs_patch_off(patch_off)?;
+        let got_off = self.intern_got_slot(target, allow_shared)?;
         let got_addr = self
             .base
             .addr()
@@ -456,9 +533,9 @@ impl SlabPatcher {
         let imm = page_delta as u32;
         let immlo = (imm & 0x3) << 29;
         let immhi = ((imm >> 2) & 0x7FFFF) << 5;
-        let insn = self.read_u32(patch_off);
+        let insn = self.read_u32(abs_off);
         let patched = (insn & !((0x3 << 29) | (0x7FFFF << 5))) | immlo | immhi;
-        self.write_u32(patch_off, patched);
+        self.write_u32(abs_off, patched);
         Ok(())
     }
 
@@ -467,18 +544,20 @@ impl SlabPatcher {
         &mut self,
         patch_off: usize,
         target: usize,
+        allow_shared: bool,
     ) -> Result<(), JitCompileError> {
         self.check_patch_bounds(patch_off, 4, "Arm64GotPageOff12")?;
-        let got_off = self.intern_got_slot(target)?;
+        let abs_off = self.abs_patch_off(patch_off)?;
+        let got_off = self.intern_got_slot(target, allow_shared)?;
         let got_addr = self
             .base
             .addr()
             .checked_add(got_off)
             .ok_or(JitCompileError::LayoutOverflow("GOT slot address"))?;
         let scaled = ((got_addr & 0xFFF) >> 3) as u32;
-        let insn = self.read_u32(patch_off);
+        let insn = self.read_u32(abs_off);
         let patched = (insn & !(0xFFF << 10)) | ((scaled & 0xFFF) << 10);
-        self.write_u32(patch_off, patched);
+        self.write_u32(abs_off, patched);
         Ok(())
     }
 
@@ -511,7 +590,39 @@ impl SlabPatcher {
     }
 }
 
-fn resolve_reloc_target(
+/// Writes a 14-byte x86-64 indirect jump veneer (`jmp qword ptr [rip + 0]; .quad target`).
+///
+/// # Safety
+///
+/// `base + off` must be valid for 14 writable bytes.
+pub(crate) unsafe fn write_x86_veneer(base: *mut u8, off: usize, target: usize) {
+    // SAFETY: Caller guarantees `base + off..base + off + 14` is writable.
+    unsafe {
+        let p = base.add(off);
+        *p = 0xFF;
+        *p.add(1) = 0x25;
+        p.add(2).cast::<u32>().write_unaligned(0);
+        p.add(6).cast::<u64>().write_unaligned(target as u64);
+    }
+}
+
+/// Writes a 16-byte AArch64 indirect jump veneer (`ldr x16, #8; br x16; .quad target`).
+///
+/// # Safety
+///
+/// `base + off` must be valid for 16 writable bytes.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn write_arm64_veneer(base: *mut u8, off: usize, target: usize) {
+    // SAFETY: Caller guarantees `base + off..base + off + 16` is writable.
+    unsafe {
+        let p = base.add(off);
+        p.cast::<u32>().write_unaligned(0x5800_0050);
+        p.add(4).cast::<u32>().write_unaligned(0xD61F_0200);
+        p.add(8).cast::<u64>().write_unaligned(target as u64);
+    }
+}
+
+pub(crate) fn resolve_reloc_target(
     target: RelocTarget,
     decls: &ModuleDecls,
     helpers: &RuntimeHelpers,
@@ -564,7 +675,7 @@ pub(crate) fn pc_rel_disp32(
     })
 }
 
-fn host_page_size() -> usize {
+pub(crate) fn host_page_size() -> usize {
     // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and read-only.
     let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if raw > 0 {
@@ -576,23 +687,34 @@ fn host_page_size() -> usize {
     4096
 }
 
-fn last_os_errno() -> i32 {
+pub(crate) fn last_os_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-#[cfg(target_arch = "aarch64")]
-fn flush_icache(base: *mut u8, len: usize) {
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_icache(base: *mut u8, len: usize) {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut c_void, len: usize);
+    }
+    // SAFETY: `base..base + len` is a valid mapped region owned by this slab/chunk.
+    unsafe {
+        sys_icache_invalidate(base.cast::<c_void>(), len);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+pub(crate) fn flush_icache(base: *mut u8, len: usize) {
     unsafe extern "C" {
         fn __clear_cache(beg: *mut c_void, end: *mut c_void);
     }
-    // SAFETY: `base..base + len` is a valid mapped region owned by this slab.
+    // SAFETY: `base..base + len` is a valid mapped region owned by this slab/chunk.
     unsafe {
         __clear_cache(base.cast::<c_void>(), base.add(len).cast::<c_void>());
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn flush_icache(_base: *mut u8, _len: usize) {}
+#[cfg(not(any(target_arch = "aarch64", target_os = "macos")))]
+pub(crate) fn flush_icache(_base: *mut u8, _len: usize) {}
 
 #[cfg(test)]
 mod tests {
@@ -613,14 +735,7 @@ mod tests {
         assert!(pc_rel_disp32(usize::MAX, 0, "test").is_err());
 
         let mut buf = [0u8; 64];
-        let patcher = SlabPatcher {
-            base: buf.as_mut_ptr(),
-            code_len: 16,
-            total: 64,
-            cursor: 16,
-            got_map: FxHashMap::default(),
-            stub_map: FxHashMap::default(),
-        };
+        let patcher = SlabPatcher::new(buf.as_mut_ptr(), 0, 16, 64, 16, None);
         assert!(patcher.checked_patch_addr(12, 4, "X86PcRel32").is_ok());
         assert!(patcher.checked_patch_addr(13, 4, "X86PcRel32").is_err());
         assert!(

@@ -95,8 +95,8 @@ pub use shell_state::{
 };
 pub use tables::{
     AliasChangeKind, AliasTable, EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState,
-    JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
-    ZshHookKind, ZshHookTable,
+    JobTable, ModuleRegistry, ModuleState, OpaqueJitValue, StickyEmulation, TrapAction, TrapTable,
+    TrapTrigger, ZshHookKind, ZshHookTable,
 };
 pub use trap_run::{RunningTrap, TrapRun};
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};

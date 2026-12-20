@@ -1,14 +1,16 @@
 //! Runs hot shell functions natively as a whole, using structural protector epochs and
 //! cached `ScopeLoc` entries for O(1) entry/exit overhead.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 
-use osh_core::{ExitStatus, NulPolicy, ScopeLookupMode, SmallBytes};
+use arc_swap::ArcSwapOption;
+
+use osh_core::{ExitStatus, NulPolicy, SmallBytes};
 use osh_hir::AssignScope;
 use osh_jit_forge::{JitExitCode, JitOptTier};
 use osh_mir::MirFuncId;
-use osh_state::{FunctionEntry, HotOptions, JitProtectorKey, ShellState, Value, VarFlags, VarSlot};
+use osh_state::{FunctionEntry, HotOptions, JitProtectorKey, ShellState, Value};
 use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
@@ -27,14 +29,14 @@ use crate::osr::int_text::int_text_is_exact;
 use crate::osr::layout::SlotLayout;
 use crate::osr::native::{CodeSettings, NativeCode};
 use crate::osr::plan::{BytesOrigin, IntOrigin};
+use crate::osr::runtime::{FuncJitSlot, WeakJitSlot, read_func_slot};
 use crate::osr::state_bridge::{
     CachedContainerSlot, CachedGlobalSlot, CachedLoadStatus, FAST_STORE_REJECT_BYTES,
-    FAST_STORE_REJECT_INT, NativeFrame, ScopeLoc, SlotLookup, assoc_slot_is_plain,
-    cache_global_slot, collect_container_slots, funcnest_allows_call, get_slot, get_slot_mut,
-    load_bytes_cached, load_int_cached, load_int_positional, parse_funcnest_slot,
-    resolve_slot_state, settings_allow_native, state_allows_layout, store_int_direct,
+    FAST_STORE_REJECT_INT, FuncnestCache, NativeFrame, assoc_slot_is_plain, borrow_bytes_cached,
+    cache_global_slot, collect_container_slots, funcnest_allows_call, funcnest_val_matches,
+    get_slot, get_slot_mut, load_bytes_cached, load_int_cached, load_int_positional,
+    resolve_funcnest_cache, settings_allow_native, state_allows_layout, store_int_direct,
 };
-use crate::osr::{FUNC_CACHE_LOOP_ID, OsrCacheEntry};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::{ExecCtx, ShellVm};
 
@@ -50,28 +52,9 @@ const fn func_opt_tier() -> JitOptTier {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
-enum FuncnestRawVal {
-    None,
-    Integer(i64),
-    Scalar(SmallBytes),
-}
-
+/// Validated guard metadata and direct [`ScopeLoc`] indices cached on a compiled entry.
 #[derive(Clone, Debug)]
-enum FuncnestCache {
-    Unset,
-    Slot {
-        loc: ScopeLoc,
-        expected_val: FuncnestRawVal,
-        expected_flags: VarFlags,
-        limit: usize,
-    },
-    Dynamic,
-}
-
-/// Validated guard metadata and direct [`ScopeLoc`] indices cached on a compiled function.
-#[derive(Clone, Debug)]
-struct EntryGuardCache {
+pub(super) struct EntryGuardCache {
     key: JitProtectorKey,
     max_call_depth: u32,
     funcnest: FuncnestCache,
@@ -89,7 +72,7 @@ struct EntryGuardCache {
 pub(crate) struct CompiledJitFunc {
     code: NativeCode,
     pub(super) layout: SlotLayout,
-    guard_cache: Mutex<Option<EntryGuardCache>>,
+    guard_cache: ArcSwapOption<EntryGuardCache>,
     fruitless_entries: AtomicU32,
     feedback_tried: AtomicBool,
     pub(super) feedback: BailoutFeedback,
@@ -105,7 +88,7 @@ pub(crate) fn try_fast_func_dispatch<W: OsWorld, B: BuiltinDispatcher<W>>(
     clean_call: bool,
 ) -> Result<Option<ExitStatus>, VmError> {
     let call_count = entry.record_call();
-    if !clean_call || !ctx.vm.jit_enabled || call_count < FUNC_JIT_THRESHOLD {
+    if !clean_call || !ctx.vm.jit_runtime.is_enabled() || call_count < FUNC_JIT_THRESHOLD {
         return Ok(None);
     }
     let res = ctx
@@ -118,13 +101,11 @@ pub(crate) fn try_fast_func_dispatch<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 impl ShellVm {
-    /// Returns the number of cached native Whole-Function Forge JIT entries compiled in this VM.
+    /// Returns the number of live native Whole-Function Forge JIT entries in this VM's runtime.
+    #[inline]
     #[must_use]
     pub fn func_jit_compiled_count(&self) -> usize {
-        self.osr_cache
-            .values()
-            .filter(|e| matches!(e, OsrCacheEntry::CompiledFunc(_)))
-            .count()
+        self.jit_runtime.func_jit_compiled_count()
     }
 
     /// Attempts to execute `entry` natively via Whole-Function Tier-2 Forge JIT.
@@ -135,7 +116,7 @@ impl ShellVm {
         state: &mut ShellState,
         world: &W,
     ) -> Result<Option<ExitStatus>, VmError> {
-        if !self.jit_enabled
+        if !self.jit_runtime.is_enabled()
             || entry.traced
             || entry.trace_local
             || entry.sticky_emulation.is_some()
@@ -148,22 +129,103 @@ impl ShellVm {
         }
 
         let settings = CodeSettings::of(state);
-        let key = (entry.id, FUNC_CACHE_LOOP_ID);
         let mut frame = self
             .native_frame_scratch
             .take()
             .unwrap_or_else(NativeFrame::new_empty);
-        let mut recompiled = false;
-        let (compiled, protector) = loop {
-            let cached = match self.osr_cache.get(&key) {
-                Some(OsrCacheEntry::Ineligible | OsrCacheEntry::Compiled(_)) => {
+        let protector = state.jit_protector_key();
+
+        // Zero-refcount fast path: borrow slot & guard cache without Arc::clone on hot hits.
+        let fast_hit = {
+            let slot_guard = entry.jit_slot.load();
+            match slot_guard.as_deref().and_then(read_func_slot) {
+                Some(FuncJitSlot::Ineligible) => {
                     self.native_frame_scratch = Some(frame);
                     return Ok(None);
                 }
-                Some(OsrCacheEntry::CompiledFunc(cached)) if cached.code.settings == settings => {
+                Some(FuncJitSlot::Compiled(compiled)) if compiled.code.settings == settings => {
+                    let layout = &compiled.layout;
+                    if layout.footprint.array_vars.is_empty()
+                        && layout.footprint.assoc_vars.is_empty()
+                    {
+                        let guard_ref = compiled.guard_cache.load();
+                        if let Some(cache) = guard_ref.as_deref()
+                            && cache.key == protector
+                            && cache.check_entry(state, layout, args.len())
+                                == CachedLoadStatus::Loaded
+                        {
+                            let mut borrowed: SmallVec<[Option<&SmallBytes>; 16]> =
+                                SmallVec::with_capacity(layout.footprint.bytes_vars.len());
+                            let load_st = load_frame_cached(
+                                &mut frame,
+                                layout,
+                                compiled.code.literals(),
+                                cache,
+                                args,
+                                state.last_status,
+                                state,
+                                Some(&mut borrowed),
+                            );
+                            if load_st == CachedLoadStatus::Loaded {
+                                let outcome = compiled.code.run_no_containers(
+                                    layout,
+                                    &mut frame,
+                                    &borrowed,
+                                    &mut self.osr_scratch,
+                                    state,
+                                    world,
+                                );
+                                drop(borrowed);
+                                if outcome.exit == JitExitCode::Completed && frame.body_ran(layout)
+                                {
+                                    compiled.fruitless_entries.store(0, Ordering::Relaxed);
+                                    let store_res =
+                                        store_frame_cached(&mut frame, layout, Some(cache), state);
+                                    let status = frame.status(layout);
+                                    self.native_frame_scratch = Some(frame);
+                                    store_res?;
+                                    (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
+                                    return Ok(Some(status));
+                                }
+                                Some(outcome)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Some(FuncJitSlot::Compiled(_)) | None => None,
+            }
+        };
+        if let Some(outcome) = fast_hit {
+            self.native_frame_scratch = Some(frame);
+            if let Some(FuncJitSlot::Compiled(compiled)) = entry
+                .jit_slot
+                .load_full()
+                .as_deref()
+                .and_then(read_func_slot)
+            {
+                self.record_func_deopt(entry, state, settings, compiled, outcome);
+            }
+            return Ok(None);
+        }
+
+        let mut recompiled = false;
+        let (compiled, protector) = loop {
+            let slot_val = entry.jit_slot.load_full();
+            let cached = match slot_val.as_deref().and_then(read_func_slot) {
+                Some(FuncJitSlot::Ineligible) => {
+                    self.native_frame_scratch = Some(frame);
+                    return Ok(None);
+                }
+                Some(FuncJitSlot::Compiled(cached)) if cached.code.settings == settings => {
                     Some(Arc::clone(cached))
                 }
-                Some(OsrCacheEntry::CompiledFunc(_)) | None => None,
+                Some(FuncJitSlot::Compiled(_)) | None => None,
             };
             let compiled = match cached {
                 Some(compiled) => compiled,
@@ -172,36 +234,42 @@ impl ShellVm {
                         self.native_frame_scratch = Some(frame);
                         return Ok(None);
                     }
+                    let slot_weak = WeakJitSlot::Func(Arc::downgrade(&entry.jit_slot));
                     let Some(compiled) = self.compile_jit_function(
                         entry,
                         state,
                         settings,
                         BailoutFeedback::default(),
                         1,
+                        slot_weak,
                     ) else {
-                        self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                        self.jit_runtime
+                            .store_func_slot(&entry.jit_slot, FuncJitSlot::Ineligible);
                         self.native_frame_scratch = Some(frame);
                         return Ok(None);
                     };
                     let compiled = Arc::new(compiled);
-                    self.osr_cache
-                        .insert(key, OsrCacheEntry::CompiledFunc(Arc::clone(&compiled)));
+                    self.jit_runtime.store_func_slot(
+                        &entry.jit_slot,
+                        FuncJitSlot::Compiled(Arc::clone(&compiled)),
+                    );
                     compiled
                 }
             };
-            let protector = state.jit_protector_key();
             match load_with_guard_cache(
-                &compiled,
+                &compiled.guard_cache,
+                &compiled.code,
                 &compiled.layout,
                 protector,
                 &mut frame,
                 args,
+                state.last_status,
                 state,
             ) {
                 CachedLoadStatus::Loaded => break (compiled, protector),
                 CachedLoadStatus::Stale if !recompiled => {
                     recompiled = true;
-                    self.osr_cache.remove(&key);
+                    self.jit_runtime.clear_func_slot(&entry.jit_slot);
                 }
                 CachedLoadStatus::ValueRejected | CachedLoadStatus::Stale => {
                     self.native_frame_scratch = Some(frame);
@@ -211,16 +279,19 @@ impl ShellVm {
         };
         let layout = &compiled.layout;
 
-        let outcome = compiled.code.run(layout, &mut frame, None, state, world);
+        let outcome = compiled.code.run(
+            layout,
+            &mut frame,
+            None,
+            &mut self.osr_scratch,
+            state,
+            world,
+        );
         if outcome.exit == JitExitCode::Completed && frame.body_ran(layout) {
             compiled.fruitless_entries.store(0, Ordering::Relaxed);
-            let store_res = match compiled.guard_cache.lock() {
-                Ok(guard) => {
-                    let valid = guard.as_ref().filter(|c| c.key == protector);
-                    store_frame_cached(&frame, layout, valid, state)
-                }
-                Err(_) => frame.store(layout, state),
-            };
+            let guard = compiled.guard_cache.load();
+            let valid = guard.as_deref().filter(|c| c.key == protector);
+            let store_res = store_frame_cached(&mut frame, layout, valid, state);
             let status = frame.status(layout);
             self.native_frame_scratch = Some(frame);
             store_res?;
@@ -229,6 +300,18 @@ impl ShellVm {
         }
 
         self.native_frame_scratch = Some(frame);
+        self.record_func_deopt(entry, state, settings, &compiled, outcome);
+        Ok(None)
+    }
+
+    fn record_func_deopt(
+        &mut self,
+        entry: &FunctionEntry,
+        state: &ShellState,
+        settings: CodeSettings,
+        compiled: &CompiledJitFunc,
+        outcome: osh_jit_forge::OsrOutcome,
+    ) {
         let is_speculative_deopt = matches!(
             (outcome.exit, outcome.deopt_id),
             (JitExitCode::DeoptScopeEpochChanged, DEOPT_FALLBACK_ID)
@@ -246,19 +329,20 @@ impl ShellVm {
                     entry,
                     state,
                     settings,
-                    &compiled,
+                    compiled,
                     outcome.exit,
                     outcome.deopt_id,
                 ) {
-                    self.osr_cache.insert(key, recompiled);
+                    self.jit_runtime
+                        .store_func_slot(&entry.jit_slot, recompiled);
                 }
             } else if (compiled.feedback.deopted_once && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
                 || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
             {
-                self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                self.jit_runtime
+                    .store_func_slot(&entry.jit_slot, FuncJitSlot::Ineligible);
             }
         }
-        Ok(None)
     }
 
     pub(super) fn handle_func_bailout(
@@ -268,21 +352,21 @@ impl ShellVm {
         settings: CodeSettings,
         compiled: &CompiledJitFunc,
         exit: JitExitCode,
-        deopt_id: u32,
-    ) -> Option<OsrCacheEntry> {
+        _deopt_id: u32,
+    ) -> Option<FuncJitSlot> {
         if compiled.feedback.deopted_once {
             return None;
         }
         let mut next_feedback = compiled.feedback.clone();
         let has_inlining = !compiled.layout.inlined_funcs.is_empty();
-        let changed = next_feedback.record_bailout(exit, deopt_id, has_inlining, false, None);
-        if !changed {
+        if !next_feedback.record_bailout(exit, has_inlining) {
             return None;
         }
         next_feedback.mark_recompiled();
         let next_count = compiled.compile_count.saturating_add(1);
-        self.compile_jit_function(entry, state, settings, next_feedback, next_count)
-            .map(|recompiled| OsrCacheEntry::CompiledFunc(Arc::new(recompiled)))
+        let slot_weak = WeakJitSlot::Func(Arc::downgrade(&entry.jit_slot));
+        self.compile_jit_function(entry, state, settings, next_feedback, next_count, slot_weak)
+            .map(|recompiled| FuncJitSlot::Compiled(Arc::new(recompiled)))
     }
 
     pub(super) fn compile_jit_function(
@@ -292,6 +376,7 @@ impl ShellVm {
         settings: CodeSettings,
         feedback: BailoutFeedback,
         compile_count: u32,
+        slot: WeakJitSlot,
     ) -> Option<CompiledJitFunc> {
         let hir = entry.try_hir().ok()?;
         let plan = analyze_function(hir, entry.root, entry.id, state, &feedback)?;
@@ -302,9 +387,9 @@ impl ShellVm {
         let id = MirFuncId(entry.id as u32);
         let feedback_tried = AtomicBool::new(feedback.deopted_once);
         Some(CompiledJitFunc {
-            code: NativeCode::compile(self, id, mir, &layout, settings, func_opt_tier())?,
+            code: NativeCode::compile(self, id, mir, &layout, settings, func_opt_tier(), slot)?,
             layout,
-            guard_cache: Mutex::new(None),
+            guard_cache: ArcSwapOption::empty(),
             fruitless_entries: AtomicU32::new(0),
             feedback_tried,
             feedback,
@@ -313,26 +398,30 @@ impl ShellVm {
     }
 }
 
-fn load_with_guard_cache(
-    compiled: &CompiledJitFunc,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared lock-free guard-cache loader for both functions and OSR loops"
+)]
+pub(super) fn load_with_guard_cache(
+    guard_slot: &ArcSwapOption<EntryGuardCache>,
+    code: &NativeCode,
     layout: &SlotLayout,
     protector: JitProtectorKey,
     frame: &mut NativeFrame,
     args: &[SmallBytes],
+    status: ExitStatus,
     state: &ShellState,
 ) -> CachedLoadStatus {
-    let Ok(mut guard) = compiled.guard_cache.lock() else {
-        return CachedLoadStatus::ValueRejected;
-    };
-    let literals = compiled.code.literals();
-    if let Some(cache) = guard.as_ref()
+    let literals = code.literals();
+    if let Some(cache) = guard_slot.load_full()
         && cache.key == protector
     {
         match cache.check_entry(state, layout, args.len()) {
             CachedLoadStatus::Loaded => {
-                let status = load_frame_cached(frame, layout, literals, cache, args, state);
-                if status != CachedLoadStatus::Stale {
-                    return status;
+                let st =
+                    load_frame_cached(frame, layout, literals, &cache, args, status, state, None);
+                if st != CachedLoadStatus::Stale {
+                    return st;
                 }
             }
             CachedLoadStatus::ValueRejected => return CachedLoadStatus::ValueRejected,
@@ -340,7 +429,7 @@ fn load_with_guard_cache(
         }
     }
 
-    *guard = None;
+    guard_slot.store(None);
     let required_depth = 1usize.saturating_add(usize::from(layout.max_inline_depth));
     if !layout.inlined_funcs.is_empty() && !inlined_funcs_ids_match(&layout.inlined_funcs, state) {
         return CachedLoadStatus::Stale;
@@ -356,11 +445,11 @@ fn load_with_guard_cache(
     let Some(cache) = EntryGuardCache::build(protector, layout, literals, state) else {
         return CachedLoadStatus::ValueRejected;
     };
-    let status = load_frame_cached(frame, layout, literals, &cache, args, state);
-    if status != CachedLoadStatus::Stale {
-        *guard = Some(cache);
+    let st = load_frame_cached(frame, layout, literals, &cache, args, status, state, None);
+    if st != CachedLoadStatus::Stale {
+        guard_slot.store(Some(Arc::new(cache)));
     }
-    status
+    st
 }
 
 impl EntryGuardCache {
@@ -479,49 +568,19 @@ impl EntryGuardCache {
     }
 }
 
-fn funcnest_val_matches(slot: &VarSlot, expected: &FuncnestRawVal) -> bool {
-    match (&slot.value, expected) {
-        (None, FuncnestRawVal::None) => true,
-        (Some(Value::Integer(a)), FuncnestRawVal::Integer(b)) => a == b,
-        (Some(Value::Scalar(a)), FuncnestRawVal::Scalar(b)) => a == b,
-        _ => false,
-    }
-}
-
-fn resolve_funcnest_cache(state: &ShellState, mode: ScopeLookupMode) -> FuncnestCache {
-    let Some(sym) = state.interner.lookup(b"FUNCNEST") else {
-        return FuncnestCache::Unset;
-    };
-    match resolve_slot_state(&state.scopes, sym, mode) {
-        SlotLookup::Missing => FuncnestCache::Unset,
-        SlotLookup::Found(loc, slot) => {
-            let expected_val = match &slot.value {
-                None => Some(FuncnestRawVal::None),
-                Some(Value::Integer(n)) => Some(FuncnestRawVal::Integer(*n)),
-                Some(Value::Scalar(b)) => Some(FuncnestRawVal::Scalar(b.clone())),
-                Some(_) => None,
-            };
-            match expected_val {
-                Some(expected_val) => FuncnestCache::Slot {
-                    loc,
-                    expected_val,
-                    expected_flags: slot.flags,
-                    limit: parse_funcnest_slot(slot, state.max_call_depth),
-                },
-                None => FuncnestCache::Dynamic,
-            }
-        }
-        SlotLookup::Dynamic => FuncnestCache::Dynamic,
-    }
-}
-
-fn load_frame_cached(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared frame loader optionally borrows read-only SmallBytes without cloning"
+)]
+fn load_frame_cached<'a>(
     frame: &mut NativeFrame,
     layout: &SlotLayout,
     literals: &[SmallBytes],
     cache: &EntryGuardCache,
-    args: &[SmallBytes],
-    state: &ShellState,
+    args: &'a [SmallBytes],
+    status: ExitStatus,
+    state: &'a ShellState,
+    mut borrowed: Option<&mut SmallVec<[Option<&'a SmallBytes>; 16]>>,
 ) -> CachedLoadStatus {
     if !cache.literals_ascii_ok {
         return CachedLoadStatus::ValueRejected;
@@ -550,21 +609,45 @@ fn load_frame_cached(
     }
 
     for (var, meta) in footprint.bytes_vars.iter().zip(&cache.bytes_slots) {
-        let text = match var.origin {
-            BytesOrigin::Global(_) => match load_bytes_cached(var, *meta, state) {
-                Ok(t) => t,
-                Err(st) => return st,
-            },
-            BytesOrigin::Local(_) | BytesOrigin::Lent(_) => SmallBytes::empty(),
-            BytesOrigin::Positional(pos) => args
-                .get(pos as usize - 1)
-                .cloned()
-                .unwrap_or_else(SmallBytes::empty),
-        };
-        if !is_allowed(&text) {
-            return CachedLoadStatus::ValueRejected;
+        if let Some(borrowed_vec) = borrowed.as_deref_mut() {
+            let borrowed_opt = match var.origin {
+                BytesOrigin::Global(_) => match borrow_bytes_cached(var, *meta, state) {
+                    Ok(opt) => opt,
+                    Err(st) => return st,
+                },
+                BytesOrigin::Local(_) | BytesOrigin::Lent(_) => None,
+                BytesOrigin::Positional(pos) => args.get(pos as usize - 1),
+            };
+            if let Some(sb) = borrowed_opt
+                && !is_allowed(sb)
+            {
+                return CachedLoadStatus::ValueRejected;
+            }
+            if !var.written {
+                borrowed_vec.push(borrowed_opt);
+            } else {
+                borrowed_vec.push(None);
+                if let Some(sb) = borrowed_opt {
+                    frame.bytes_vars[var.init_bytes_idx] = sb.clone();
+                }
+            }
+        } else {
+            let text = match var.origin {
+                BytesOrigin::Global(_) => match load_bytes_cached(var, *meta, state) {
+                    Ok(t) => t,
+                    Err(st) => return st,
+                },
+                BytesOrigin::Local(_) | BytesOrigin::Lent(_) => SmallBytes::empty(),
+                BytesOrigin::Positional(pos) => args
+                    .get(pos as usize - 1)
+                    .cloned()
+                    .unwrap_or_else(SmallBytes::empty),
+            };
+            if !is_allowed(&text) {
+                return CachedLoadStatus::ValueRejected;
+            }
+            frame.bytes_vars[var.init_bytes_idx] = text;
         }
-        frame.bytes_vars[var.init_bytes_idx] = text;
         frame.local_slots[var.slot.index()] = (literals.len() + var.init_bytes_idx) as u64;
     }
 
@@ -598,12 +681,12 @@ fn load_frame_cached(
     }
 
     frame.set(layout.control.epoch, state.scopes.scope_epoch() as i64);
-    frame.set(layout.control.status, i64::from(state.last_status.0));
+    frame.set(layout.control.status, i64::from(status.0));
     CachedLoadStatus::Loaded
 }
 
 fn store_frame_cached(
-    frame: &NativeFrame,
+    frame: &mut NativeFrame,
     layout: &SlotLayout,
     cache: Option<&EntryGuardCache>,
     state: &mut ShellState,
@@ -638,10 +721,12 @@ fn store_frame_cached(
                 && slot.tied_peer.is_none()
                 && matches!(slot.value, None | Some(Value::Scalar(_)))
             {
-                slot.value = Some(Value::Scalar(frame.bytes_vars[var.init_bytes_idx].clone()));
+                slot.value = Some(Value::Scalar(std::mem::take(
+                    &mut frame.bytes_vars[var.init_bytes_idx],
+                )));
                 continue;
             }
-            let text = Value::Scalar(frame.bytes_vars[var.init_bytes_idx].clone());
+            let text = Value::Scalar(std::mem::take(&mut frame.bytes_vars[var.init_bytes_idx]));
             state
                 .scopes
                 .set_var(sym, text, AssignScope::Default, &state.policy)?;
