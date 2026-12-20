@@ -224,7 +224,7 @@ fn expand_cross_quote_rec(raw: &[u8], depth: usize) -> Option<Vec<Vec<u8>>> {
     None
 }
 
-fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
     let parts = Scanner::BASH.split_top_level(inner, b',');
     if parts.len() > 1 {
         return Some(parts.into_iter().map(<[u8]>::to_vec).collect());
@@ -241,10 +241,11 @@ fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
                 return None;
             }
             let step = step.unsigned_abs();
-            let count = start.abs_diff(end) / step + 1;
-            if count > 4096 {
+            let steps = start.abs_diff(end) / step;
+            if steps >= 4096 {
                 return None;
             }
+            let count = steps + 1;
             let mut out = Vec::with_capacity(count as usize);
             let mut cur = start;
             loop {
@@ -277,18 +278,19 @@ fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
             Some(out)
         }
         BraceExpr::CharSeq { start, end, step } => {
-            let step = step.unwrap_or(1).max(1) as u32;
-            let (a, b) = (start as u32, end as u32);
+            let step = step.map_or(1, i64::unsigned_abs).max(1);
+            let (a, b) = (u64::from(start as u32), u64::from(end as u32));
             let mut out = Vec::new();
             let mut cur = a;
             loop {
-                let ch = char::from_u32(cur)?;
+                let code = u32::try_from(cur).ok()?;
+                let ch = char::from_u32(code)?;
                 out.push(vec![ch as u8]);
                 if a <= b {
-                    if cur + step > b {
-                        break;
+                    match cur.checked_add(step) {
+                        Some(next) if next <= b => cur = next,
+                        _ => break,
                     }
-                    cur += step;
                 } else if cur < step || cur - step < b {
                     break;
                 } else {

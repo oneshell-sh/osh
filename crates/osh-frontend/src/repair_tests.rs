@@ -5,7 +5,10 @@ use crate::context::{Diagnostic, SyntaxView};
 use crate::cursor::{SourceCursor, SourceText};
 use crate::input::ShellInput;
 use crate::scan::{HereDocScan, MultibyteEncoding, Scanner};
-use crate::word::{WordCtx, WordSyntax, parse_dquoted_param_subword, try_expand_cross_quote_brace};
+use crate::word::{
+    WordCtx, WordSyntax, expand_bash_brace_items, parse_dquoted_param_subword,
+    try_expand_cross_quote_brace,
+};
 
 struct BashWordSyntax;
 
@@ -57,6 +60,30 @@ fn cross_quote_brace_expansion_handles_i64_min_step() {
     let raw = br#""${a}"{1..2..-9223372036854775808}"#;
     let expanded = try_expand_cross_quote_brace(raw).expect("brace sequence should expand");
     assert_eq!(expanded, vec![br#""${a}"1"#.to_vec()]);
+}
+
+#[test]
+fn cross_quote_brace_expansion_rejects_full_i64_range_without_overflow() {
+    assert_eq!(
+        expand_bash_brace_items(b"-9223372036854775808..9223372036854775807..1"),
+        None
+    );
+    assert_eq!(
+        expand_bash_brace_items(b"9223372036854775807..-9223372036854775808..1"),
+        None
+    );
+    assert_eq!(
+        try_expand_cross_quote_brace(br#""${a}"{-9223372036854775808..9223372036854775807..1}"#),
+        None
+    );
+    assert_eq!(
+        try_expand_cross_quote_brace(br#""${a}"{9223372036854775807..-9223372036854775808..1}"#),
+        None
+    );
+    assert_eq!(
+        try_expand_cross_quote_brace(br#""${a}"{a..z..4294967296}"#),
+        Some(vec![br#""${a}"a"#.to_vec()])
+    );
 }
 
 #[test]

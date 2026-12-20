@@ -28,7 +28,7 @@ pub use ansi_c::unquote_heredoc_delimiter;
 use builder::WordBuilder;
 pub use dollar::{parse_backtick_part, parse_dollar_part, special_param};
 #[cfg(test)]
-pub(crate) use glob::try_expand_cross_quote_brace;
+pub(crate) use glob::{expand_bash_brace_items, try_expand_cross_quote_brace};
 pub use param::{
     alloc_pattern_subword, alloc_subword, bad_subst_param, is_param_start,
     parse_dquoted_param_subword, parse_param_name, parse_param_op,
