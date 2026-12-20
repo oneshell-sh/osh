@@ -1,7 +1,7 @@
 //! Runs hot shell functions natively as a whole, using structural protector epochs and
 //! cached `ScopeLoc` entries for O(1) entry/exit overhead.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use osh_core::{ExitStatus, NulPolicy, ScopeLookupMode, SmallBytes};
@@ -16,6 +16,9 @@ use crate::arith::store::creates_number;
 use crate::error::VmError;
 use crate::osr::analyze::analyze_function;
 use crate::osr::array_access::array_slot_allows_osr;
+use crate::osr::feedback::{
+    BailoutFeedback, MAX_FRUITLESS_BEFORE_BLACKLIST, MAX_FRUITLESS_BEFORE_RETRY,
+};
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, build_func_mir};
 use crate::osr::inline_args::unquoted_args_allow_osr;
 use crate::osr::inline_call::{inlined_funcs_allow_osr, inlined_funcs_ids_match};
@@ -37,9 +40,6 @@ use crate::vm::{ExecCtx, ShellVm};
 
 /// Number of calls before attempting lazy Whole-Function Tier-2 Forge JIT compilation.
 pub(crate) const FUNC_JIT_THRESHOLD: u32 = 16;
-
-/// Consecutive speculative fallback deopts before marking a function ineligible.
-const MAX_DEOPT_STREAK: u32 = 64;
 
 #[inline]
 const fn func_opt_tier() -> JitOptTier {
@@ -88,9 +88,12 @@ struct EntryGuardCache {
 #[derive(Debug)]
 pub(crate) struct CompiledJitFunc {
     code: NativeCode,
-    layout: SlotLayout,
+    pub(super) layout: SlotLayout,
     guard_cache: Mutex<Option<EntryGuardCache>>,
-    deopt_streak: AtomicU32,
+    fruitless_entries: AtomicU32,
+    feedback_tried: AtomicBool,
+    pub(super) feedback: BailoutFeedback,
+    pub(super) compile_count: u32,
 }
 
 /// Fast-path entry hook called from `exec_simple_cmd`: records the call and runs the
@@ -169,7 +172,13 @@ impl ShellVm {
                         self.native_frame_scratch = Some(frame);
                         return Ok(None);
                     }
-                    let Some(compiled) = self.compile_jit_function(entry, state, settings) else {
+                    let Some(compiled) = self.compile_jit_function(
+                        entry,
+                        state,
+                        settings,
+                        BailoutFeedback::default(),
+                        1,
+                    ) else {
                         self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
                         self.native_frame_scratch = Some(frame);
                         return Ok(None);
@@ -204,7 +213,7 @@ impl ShellVm {
 
         let outcome = compiled.code.run(layout, &mut frame, None, state, world);
         if outcome.exit == JitExitCode::Completed && frame.body_ran(layout) {
-            compiled.deopt_streak.store(0, Ordering::Relaxed);
+            compiled.fruitless_entries.store(0, Ordering::Relaxed);
             let store_res = match compiled.guard_cache.lock() {
                 Ok(guard) => {
                     let valid = guard.as_ref().filter(|c| c.key == protector);
@@ -220,33 +229,86 @@ impl ShellVm {
         }
 
         self.native_frame_scratch = Some(frame);
-        if outcome.exit == JitExitCode::DeoptScopeEpochChanged
-            && outcome.deopt_id == DEOPT_FALLBACK_ID
-            && compiled.deopt_streak.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_DEOPT_STREAK
-        {
-            self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+        let is_speculative_deopt = matches!(
+            (outcome.exit, outcome.deopt_id),
+            (JitExitCode::DeoptScopeEpochChanged, DEOPT_FALLBACK_ID)
+                | (
+                    JitExitCode::DeoptTypeMismatch | JitExitCode::DeoptIntOverflow,
+                    _
+                )
+        );
+        if is_speculative_deopt {
+            let fruitless = compiled.fruitless_entries.fetch_add(1, Ordering::Relaxed) + 1;
+            if fruitless >= MAX_FRUITLESS_BEFORE_RETRY
+                && !compiled.feedback_tried.swap(true, Ordering::Relaxed)
+            {
+                if let Some(recompiled) = self.handle_func_bailout(
+                    entry,
+                    state,
+                    settings,
+                    &compiled,
+                    outcome.exit,
+                    outcome.deopt_id,
+                ) {
+                    self.osr_cache.insert(key, recompiled);
+                }
+            } else if (compiled.feedback.deopted_once && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
+                || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
+            {
+                self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+            }
         }
         Ok(None)
     }
 
-    fn compile_jit_function(
+    pub(super) fn handle_func_bailout(
         &mut self,
         entry: &FunctionEntry,
         state: &ShellState,
         settings: CodeSettings,
+        compiled: &CompiledJitFunc,
+        exit: JitExitCode,
+        deopt_id: u32,
+    ) -> Option<OsrCacheEntry> {
+        if compiled.feedback.deopted_once {
+            return None;
+        }
+        let mut next_feedback = compiled.feedback.clone();
+        let has_inlining = !compiled.layout.inlined_funcs.is_empty();
+        let changed = next_feedback.record_bailout(exit, deopt_id, has_inlining, false, None);
+        if !changed {
+            return None;
+        }
+        next_feedback.mark_recompiled();
+        let next_count = compiled.compile_count.saturating_add(1);
+        self.compile_jit_function(entry, state, settings, next_feedback, next_count)
+            .map(|recompiled| OsrCacheEntry::CompiledFunc(Arc::new(recompiled)))
+    }
+
+    pub(super) fn compile_jit_function(
+        &mut self,
+        entry: &FunctionEntry,
+        state: &ShellState,
+        settings: CodeSettings,
+        feedback: BailoutFeedback,
+        compile_count: u32,
     ) -> Option<CompiledJitFunc> {
         let hir = entry.try_hir().ok()?;
-        let plan = analyze_function(hir, entry.root, entry.id, state)?;
+        let plan = analyze_function(hir, entry.root, entry.id, state, &feedback)?;
         let (mir, mut layout) =
             build_func_mir(hir, &plan, entry.name, hir.dialect, settings.array_base)?;
         layout.inlined_funcs = plan.inlined_funcs;
         layout.max_inline_depth = plan.max_inline_depth;
         let id = MirFuncId(entry.id as u32);
+        let feedback_tried = AtomicBool::new(feedback.deopted_once);
         Some(CompiledJitFunc {
             code: NativeCode::compile(self, id, mir, &layout, settings, func_opt_tier())?,
             layout,
             guard_cache: Mutex::new(None),
-            deopt_streak: AtomicU32::new(0),
+            fruitless_entries: AtomicU32::new(0),
+            feedback_tried,
+            feedback,
+            compile_count,
         })
     }
 }

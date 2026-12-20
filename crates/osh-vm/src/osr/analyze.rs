@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::is_lazy_special_name;
 use crate::osr::def_writes::{DefWrites, loop_def_writes, stmt_def_writes};
+use crate::osr::feedback::BailoutFeedback;
 use crate::osr::plan::{
     ArithExists, ArrayVar, AssocVar, BytesOrigin, BytesVar, Footprint, FuncPlan, IntOrigin, IntVar,
     LoopKind, LoopPlan, NativeStmt,
@@ -31,6 +32,7 @@ pub(super) struct Analyzer<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) state: &'a ShellState,
     pub(super) target: Target,
+    pub(super) feedback: &'a BailoutFeedback,
     pub(super) hints: VarHints,
     pub(super) local_syms: FxHashSet<Symbol>,
     pub(super) int_index: FxHashMap<Symbol, usize>,
@@ -63,6 +65,7 @@ impl<'a> Analyzer<'a> {
         unit: &'a HirUnit,
         state: &'a ShellState,
         target: Target,
+        feedback: &'a BailoutFeedback,
         hints: VarHints,
         inline_depth: u8,
         active_callees: SmallVec<[u64; 4]>,
@@ -71,6 +74,7 @@ impl<'a> Analyzer<'a> {
             unit,
             state,
             target,
+            feedback,
             hints,
             local_syms: FxHashSet::default(),
             int_index: FxHashMap::default(),
@@ -130,6 +134,7 @@ impl<'a> Analyzer<'a> {
 
     fn can_be_int(&self, sym: Symbol) -> bool {
         !self.is_forbidden_sym(sym)
+            && !self.feedback.is_avoid_int(sym)
             && !self.is_bytes_sym(sym)
             && !self.array_index.contains_key(&sym)
             && !self.assoc_index.contains_key(&sym)
@@ -363,17 +368,26 @@ pub(super) fn analyze_loop(
     unit: &HirUnit,
     stmt_id: StmtId,
     state: &ShellState,
+    feedback: &BailoutFeedback,
 ) -> Option<LoopPlan> {
     let (stmt, span) = unit.stmt(stmt_id)?;
     let Stmt::Loop(lp) = stmt else {
         return None;
     };
-    let hints = VarHints::of(unit, state, stmt_id);
+    let hints = VarHints::of(unit, state, stmt_id, feedback);
     if hints.ints.iter().any(|s| hints.bytes.contains(s)) {
         return None;
     }
 
-    let mut analyzer = Analyzer::new(unit, state, Target::Loop, hints, 0, SmallVec::new());
+    let mut analyzer = Analyzer::new(
+        unit,
+        state,
+        Target::Loop,
+        feedback,
+        hints,
+        0,
+        SmallVec::new(),
+    );
     let (mut kind, body_id) = match lp {
         LoopStmt::While { cond, body, redirs } if redirs.is_empty() => {
             (LoopKind::While(analyzer.analyze_cond_stmt(*cond)?), *body)
@@ -441,11 +455,12 @@ pub(super) fn analyze_function(
     root: StmtId,
     entry_id: u64,
     state: &ShellState,
+    feedback: &BailoutFeedback,
 ) -> Option<FuncPlan> {
     let empty = FxHashSet::default();
     let mut active_callees = SmallVec::new();
     active_callees.push(entry_id);
-    analyze_function_with_int_hints(unit, root, state, &empty, 0, &active_callees)
+    analyze_function_with_int_hints(unit, root, state, feedback, &empty, 0, &active_callees)
 }
 
 /// Analyzes the body `root` of a shell function, inheriting non-conflicting global integer hints
@@ -454,18 +469,16 @@ pub(super) fn analyze_function_with_int_hints(
     unit: &HirUnit,
     root: StmtId,
     state: &ShellState,
+    feedback: &BailoutFeedback,
     outer_ints: &FxHashSet<Symbol>,
     inline_depth: u8,
     active_callees: &SmallVec<[u64; 4]>,
 ) -> Option<FuncPlan> {
     let (_, span) = unit.stmt(root)?;
-    let mut hints = VarHints::of(unit, state, root);
-    hints.ints.extend(
-        outer_ints
-            .iter()
-            .copied()
-            .filter(|s| !hints.bytes.contains(s) && !hints.locals.contains(s)),
-    );
+    let mut hints = VarHints::of(unit, state, root, feedback);
+    hints.ints.extend(outer_ints.iter().copied().filter(|s| {
+        !feedback.is_avoid_int(*s) && !hints.bytes.contains(s) && !hints.locals.contains(s)
+    }));
     // Variables used both ways stay integers; their text is derived with `IntToStr`.
     let ints = &hints.ints;
     hints.bytes.retain(|s| !ints.contains(s));
@@ -474,6 +487,7 @@ pub(super) fn analyze_function_with_int_hints(
         unit,
         state,
         Target::Function,
+        feedback,
         hints,
         inline_depth,
         active_callees.clone(),

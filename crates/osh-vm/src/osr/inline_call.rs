@@ -26,7 +26,7 @@ pub(super) fn try_analyze_inline_call(
     name: &[u8],
     call_args: &[WordId],
 ) -> Option<NativeStmt> {
-    if analyzer.inline_depth >= MAX_INLINE_DEPTH {
+    if analyzer.feedback.no_inlining || analyzer.inline_depth >= MAX_INLINE_DEPTH {
         return None;
     }
     let func_sym = analyzer.state.interner.lookup(name)?;
@@ -57,6 +57,7 @@ pub(super) fn try_analyze_inline_call(
         callee_hir,
         entry.root,
         analyzer.state,
+        analyzer.feedback,
         &outer_ints,
         analyzer.inline_depth + 1,
         &next_active,

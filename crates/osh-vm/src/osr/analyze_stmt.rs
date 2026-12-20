@@ -282,7 +282,9 @@ impl Analyzer<'_> {
                 integer,
                 operands,
             } if self.is_function() => self.analyze_local_decl(builtin, operands, integer),
-            SimpleForm::Call { name, args } if self.inline_depth < MAX_INLINE_DEPTH => {
+            SimpleForm::Call { name, args }
+                if !self.feedback.no_inlining && self.inline_depth < MAX_INLINE_DEPTH =>
+            {
                 try_analyze_inline_call(self, name.as_bytes(), args)
             }
             _ => None,
