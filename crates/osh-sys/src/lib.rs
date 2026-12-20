@@ -33,7 +33,7 @@ pub use types::{
     CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
     SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
-pub use unix::{UnixWorld, os_environ_count, visit_os_environ};
+pub use unix::{UnixWorld, os_environ_count, stack_bounds, visit_os_environ};
 #[cfg(unix)]
 pub use util::{absolutize_path, write_all_fd};
 

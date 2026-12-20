@@ -55,6 +55,8 @@ pub(crate) struct SessionHost {
     pub(crate) hist_tracker: HistFileTracker,
     pub(crate) interactive_hist_enabled: bool,
     pub(crate) eval_depth: u32,
+    /// The lowest address that the stack may reach before another `eval` fails.
+    pub(crate) eval_stack_floor: usize,
     /// A syntax error ended a script that Bash reads from its standard input.
     pub(crate) stdin_rejected: bool,
 }
