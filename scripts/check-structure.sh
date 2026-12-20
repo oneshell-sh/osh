@@ -6,10 +6,8 @@ MAX_LOC="${OSH_MAX_LOC:-750}"
 status=0
 
 # 1. Verify zero `unsafe` tokens outside the two audited unsafe boundary crates (`osh-sys`, `osh-jit-forge`).
-if rg -n '\bunsafe\b' "$ROOT/crates" \
-    --glob '*.rs' \
-    --glob '!**/osh-sys/**' \
-    --glob '!**/osh-jit-forge/**'; then
+if find "$ROOT/crates" -name '*.rs' ! -path '*/osh-sys/*' ! -path '*/osh-jit-forge/*' -print0 \
+    | xargs -0 grep -En '\bunsafe\b'; then
     echo "FAIL: unsafe code found outside osh-sys and osh-jit-forge" >&2
     status=1
 fi
@@ -19,7 +17,7 @@ while IFS= read -r lib_rs; do
     case "$lib_rs" in
         */osh-sys/src/lib.rs|*/osh-jit-forge/src/lib.rs) continue ;;
     esac
-    if ! rg -q '^#!\[forbid\(unsafe_code\)\]' "$lib_rs"; then
+    if ! grep -qE '^#!\[forbid\(unsafe_code\)\]' "$lib_rs"; then
         echo "FAIL: missing #![forbid(unsafe_code)] in $lib_rs" >&2
         status=1
     fi
