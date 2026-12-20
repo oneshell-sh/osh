@@ -250,7 +250,10 @@ pub(super) struct OsrBridge<'a> {
     pub(super) array_undo: &'a mut Vec<ArrayUndo>,
     pub(super) assoc_maps: &'a mut [Arc<FxHashMap<SmallBytes, SmallBytes>>],
     pub(super) origins: &'a mut [SliceOrigin],
-    pub(super) owned_slots: &'a mut [SmallBytes],
+    /// Raw pointer to fixed-length `owned_slots` storage; accessed strictly per element so
+    /// inline `FastSlice.ptr` borrows into sibling slots stay valid under Stacked/Tree Borrows.
+    pub(super) owned_slots_ptr: *mut SmallBytes,
+    pub(super) owned_slots_len: usize,
     pub(super) owned_dirty: Option<&'a mut Vec<u32>>,
     pub(super) slot_to_pool_base: &'a [u32],
     pub(super) scratch_base: usize,
@@ -261,9 +264,17 @@ pub(super) struct OsrBridge<'a> {
 
 impl OsrBridge<'_> {
     #[inline]
+    pub(super) fn owned_slot_ref(&self, idx: usize) -> Option<&SmallBytes> {
+        (idx < self.owned_slots_len)
+            // SAFETY: `idx < self.owned_slots_len`; caller keeps `owned_slots` alive for `'a`
+            // without creating whole-slice `&mut [SmallBytes]` references during the call.
+            .then(|| unsafe { &*self.owned_slots_ptr.add(idx) })
+    }
+
+    #[inline]
     pub(super) fn write_owned(&mut self, dst_idx: usize, val: SmallBytes) -> bool {
         if dst_idx >= self.slices_len
-            || dst_idx >= self.owned_slots.len()
+            || dst_idx >= self.owned_slots_len
             || dst_idx >= self.origins.len()
         {
             return false;
@@ -276,19 +287,28 @@ impl OsrBridge<'_> {
             self.origins[dst_idx] = SliceOrigin::Empty;
             return false;
         };
-        if self.owned_slots[dst_idx].is_empty()
-            && !val.is_empty()
+        let is_non_empty = !val.is_empty();
+        // SAFETY: `dst_idx < self.owned_slots_len` and `dst_idx < self.slices_len` verified above.
+        // We mutate strictly through `owned_slots_ptr.add(dst_idx)` (never forming `&mut [SmallBytes]`)
+        // and derive `FastSlice.ptr` from a shared ref off the raw pointer so inline borrows in
+        // sibling slots remain valid under both Stacked Borrows and Tree Borrows.
+        let (was_empty, ptr) = unsafe {
+            let slot_ptr = self.owned_slots_ptr.add(dst_idx);
+            let was_empty = (*slot_ptr).is_empty();
+            *slot_ptr = val;
+            (was_empty, (*slot_ptr).as_bytes().as_ptr())
+        };
+        if was_empty
+            && is_non_empty
             && let Some(dirty) = self.owned_dirty.as_deref_mut()
         {
             dirty.push(dst_idx as u32);
         }
-        self.owned_slots[dst_idx] = val;
-        let b = self.owned_slots[dst_idx].as_bytes();
-        // SAFETY: `dst_idx < self.slices_len` verified above; `owned_slots` is
-        // fixed-length and never reallocated during `entry.invoke`, so `b.as_ptr()` stays pinned.
+        // SAFETY: `dst_idx < self.slices_len` verified above; `owned_slots` is fixed-length and
+        // never reallocated during `entry.invoke`, so `ptr` stays pinned.
         unsafe {
             *self.slices_ptr.add(dst_idx) = FastSlice {
-                ptr: b.as_ptr(),
+                ptr,
                 len,
                 _pad: FAST_SLICE_TAG_OWNED,
             };
@@ -324,7 +344,10 @@ impl OsrBridge<'_> {
             let Some(end) = start.checked_add(new_len) else {
                 return;
             };
-            let Some(sliced) = self.owned_slots[src_idx].try_slice(start..end) else {
+            let Some(sliced) = self
+                .owned_slot_ref(src_idx)
+                .and_then(|s| s.try_slice(start..end))
+            else {
                 return;
             };
             let _ = self.write_owned(dst_idx, sliced);
@@ -388,8 +411,7 @@ impl OsrBridge<'_> {
         match self.origins[idx] {
             SliceOrigin::Empty => SmallBytes::empty(),
             SliceOrigin::Owned => self
-                .owned_slots
-                .get(idx)
+                .owned_slot_ref(idx)
                 .cloned()
                 .unwrap_or_else(SmallBytes::empty),
             SliceOrigin::Literal(li) => self
@@ -487,6 +509,7 @@ pub fn invoke_osr(
     let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
     let mut origins = vec![SliceOrigin::Empty; total_slices];
     let mut owned_slots = vec![SmallBytes::empty(); total_slices];
+    let (owned_slots_ptr, owned_slots_len) = (owned_slots.as_mut_ptr(), owned_slots.len());
 
     if !fill_tagged_slices(
         &mut fast_slices[..bytes_len],
@@ -534,7 +557,8 @@ pub fn invoke_osr(
             array_undo: &mut array_undo,
             assoc_maps: &mut empty_assocs,
             origins: &mut origins,
-            owned_slots: &mut owned_slots,
+            owned_slots_ptr,
+            owned_slots_len,
             owned_dirty: None,
             slot_to_pool_base: &[],
             scratch_base: bytes_len,

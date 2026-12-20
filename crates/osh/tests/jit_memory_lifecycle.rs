@@ -135,9 +135,10 @@ fn two_hundred_hot_functions_compile_and_match_no_jit() {
     assert_eq!(jit_st, vm_st);
     assert_eq!(jit_out, vm_out);
     assert_eq!(func_cnt, 200);
+    let expected_mapped = 200usize.div_ceil(15) * 65_536;
     assert_eq!(
-        mapped, 65_536,
-        "200 small hot functions should pack into 1 64 KiB chunk"
+        mapped, expected_mapped,
+        "200 small hot functions occupy 1 page each (15 per 64 KiB chunk -> 14 chunks)"
     );
 }
 

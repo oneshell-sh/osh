@@ -172,10 +172,10 @@ pub fn invoke_osr_ext_with_scratch(
     let last_status;
     {
         let init_bytes: &[SmallBytes] = env.bytes_vars;
-        let owned_slice: &mut [SmallBytes] = if needs_owned {
-            &mut scratch.owned_slots[..total_slices]
+        let (owned_slots_ptr, owned_slots_len) = if needs_owned {
+            (scratch.owned_slots.as_mut_ptr(), total_slices)
         } else {
-            &mut []
+            (ptr::null_mut(), 0)
         };
         let mut bridge = OsrBridge {
             slices_ptr: scratch.fast_slices.as_mut_ptr(),
@@ -194,7 +194,8 @@ pub fn invoke_osr_ext_with_scratch(
             array_undo: &mut scratch.array_undo,
             assoc_maps: env.assoc_maps,
             origins: &mut scratch.origins[..total_slices],
-            owned_slots: owned_slice,
+            owned_slots_ptr,
+            owned_slots_len,
             owned_dirty: Some(&mut scratch.owned_dirty),
             slot_to_pool_base: &scratch.slot_to_pool_base,
             scratch_base,

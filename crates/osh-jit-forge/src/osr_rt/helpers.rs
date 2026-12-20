@@ -322,7 +322,9 @@ pub(super) extern "C" fn osh_rt_bytes_copy(
         }
     }
     if is_slot_owned(bridge, src_idx) {
-        let cloned = bridge.owned_slots[src_idx].clone();
+        let Some(cloned) = bridge.owned_slot_ref(src_idx).cloned() else {
+            return bridge.empty_slot_idx as i64;
+        };
         if !bridge.write_owned(dst_idx, cloned) {
             return bridge.empty_slot_idx as i64;
         }
