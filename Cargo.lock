@@ -559,7 +559,6 @@ dependencies = [
  "bitflags",
  "osh-core",
  "osh-hir",
- "osh-mir",
  "rustc-hash",
 ]
 

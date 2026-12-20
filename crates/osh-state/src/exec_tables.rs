@@ -6,7 +6,6 @@ use arc_swap::ArcSwapOption;
 
 use osh_core::{DialectId, SmallBytes, Span, Symbol};
 use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
-use osh_mir::MirFunction;
 use rustc_hash::FxHashMap;
 
 pub use crate::jobs::{JobEntry, JobState, JobTable};
@@ -83,7 +82,6 @@ pub struct FunctionEntry {
     pub root: StmtId,
     /// Optional 1-based function header line in `hir().source` for function-relative `LINENO`.
     pub func_line_base: Option<u32>,
-    pub mir: Option<Arc<MirFunction>>,
     pub call_count: AtomicU32,
     /// Lock-free Tier-2 whole-function JIT slot bound to this entry's lifetime.
     pub jit_slot: Arc<ArcSwapOption<OpaqueJitValue>>,
@@ -107,7 +105,6 @@ impl Clone for FunctionEntry {
             body: self.body.clone(),
             root: self.root,
             func_line_base: self.func_line_base,
-            mir: self.mir.clone(),
             call_count: AtomicU32::new(self.call_count.load(Ordering::Relaxed)),
             jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at: self.defined_at,
@@ -143,7 +140,6 @@ impl FunctionEntry {
             body: FuncBody::Loaded(hir),
             root,
             func_line_base,
-            mir: None,
             call_count: AtomicU32::new(0),
             jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at,
@@ -339,7 +335,6 @@ impl FuncTable {
             body: FuncBody::Lazy(archive),
             root,
             func_line_base,
-            mir: None,
             call_count: AtomicU32::new(0),
             jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at,
