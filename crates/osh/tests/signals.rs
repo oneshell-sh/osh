@@ -72,6 +72,7 @@ fn zsh() {
             ("kill -n xx 999999", "invalid signal number: xx\n1"),
             ("kill %", "no current job\n1"),
             ("kill 1x", "illegal pid: 1x\n1"),
+            #[cfg(target_os = "linux")]
             ("kill -l 29", "POLL\n0"),
         ],
     );
@@ -90,6 +91,7 @@ fn bash() {
             ),
             ("kill 999999", "kill: (999999) - No such process\n1"),
             ("kill 1x", "kill: `1x': not a pid or valid job spec\n1"),
+            #[cfg(target_os = "linux")]
             ("kill -l 29", "IO\n0"),
             (
                 "trap 'echo a' TERM EXIT; trap; trap - EXIT",

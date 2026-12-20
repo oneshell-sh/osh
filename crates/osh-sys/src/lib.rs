@@ -225,7 +225,7 @@ mod tests {
             program: nfb("/bin/pwd"),
             argv: vec![nfb("/bin/pwd")],
             envp: Vec::new(),
-            cwd: Some(nfb("/tmp")),
+            cwd: Some(nfb("/usr")),
             fd_actions: vec![
                 FdAction::Dup2 {
                     from: wfd,
@@ -246,7 +246,7 @@ mod tests {
             .wait_pid(pid, WaitOpts::default())
             .expect("wait /bin/pwd");
         assert_eq!(status, WaitStatus::Exited(ExitStatus::SUCCESS));
-        assert_eq!(out, b"/tmp\n");
+        assert_eq!(out, b"/usr\n");
     }
 
     #[cfg(unix)]

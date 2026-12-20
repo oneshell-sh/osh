@@ -493,6 +493,8 @@ fn gap_zsh_langinfo_module() {
     );
 }
 
+/// Zsh knows the second names only on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn diff_trap_functions_and_trap_share_the_names_of_a_signal() {
     assert_single_parity(

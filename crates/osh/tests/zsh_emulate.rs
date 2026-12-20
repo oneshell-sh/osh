@@ -154,7 +154,7 @@ fn export_is_global_without_globalexport() {
         "unsetopt globalexport; f() { export X=1; typeset -x Z=3; typeset -p X; echo ${(t)Z}; }; f; \
          echo \"$X|$Z\"",
         "unsetopt globalexport; X=0; f() { export X; }; f; typeset -p X",
-        "unsetopt globalexport; f() { local X=0; export X=1; typeset -p X; }; f; echo \"[$X]\"",
+        "unsetopt globalexport; f() { local X=0; export X=1; echo ${(t)X}; }; f; echo \"[$X]\"",
         "emulate sh; f() { export X=1; readonly Y=2; }; f; echo \"$X|$Y\"",
     ]);
 }
