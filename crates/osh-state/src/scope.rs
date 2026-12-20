@@ -36,6 +36,8 @@ pub enum StateError {
     BadSubscript,
     /// Unknown Zsh option name passed to `setopt` / `unsetopt`.
     UnknownOption { name: String },
+    /// The option cannot take this value in the running shell.
+    FixedOption { name: &'static str },
 }
 
 impl fmt::Display for StateError {
@@ -58,6 +60,7 @@ impl fmt::Display for StateError {
             Self::SubscriptTooLarge { index } => write!(f, "array subscript too large: {index}"),
             Self::BadSubscript => f.write_str("bad array subscript"),
             Self::UnknownOption { name } => write!(f, "unknown shell option: {name}"),
+            Self::FixedOption { name } => write!(f, "can't change option: {name}"),
         }
     }
 }
@@ -78,7 +81,9 @@ impl StateError {
             Self::InvalidTiedPair { scalar, array } => {
                 format!("cannot tie variable {} to {}", sym(*scalar), sym(*array))
             }
-            Self::SubscriptTooLarge { .. } | Self::BadSubscript => self.to_string(),
+            Self::SubscriptTooLarge { .. } | Self::BadSubscript | Self::FixedOption { .. } => {
+                self.to_string()
+            }
             Self::UnknownOption { name } => format!("unknown shell option: {name}"),
         }
     }

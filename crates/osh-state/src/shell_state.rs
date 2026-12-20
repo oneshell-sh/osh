@@ -10,13 +10,14 @@ use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::comp_state::CompletionRuntime;
+use crate::emulation::{EmulationMode, StickyEmulation};
 use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
-    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
-    TrapTrigger, ZshHookTable,
+    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
+    ZshHookTable,
 };
 use crate::value::Value;
 use crate::zpty::ZptyEntry;
@@ -113,6 +114,7 @@ pub struct ShellState {
     /// Options that a command set and that have no bit in [`HotOptions`].
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
+    pub emulation: EmulationMode,
     /// Which bits of `hot_opts` a command set, as opposed to the defaults of the dialect.
     pub(crate) explicit_hot_opts: HotOptions,
     pub xtrace_local: bool,
@@ -223,6 +225,7 @@ impl ShellState {
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
             explicit_hot_opts: HotOptions::empty(),
+            emulation: EmulationMode::for_dialect(dialect),
             xtrace_local: false,
             xtrace_fd: TraceSink::CurrentStderr,
             no_exec: false,
@@ -388,16 +391,6 @@ impl ShellState {
     #[must_use]
     pub const fn hot_opt_any(&self, mask: HotOptions) -> bool {
         self.hot_opts.intersects(mask)
-    }
-
-    /// Clears extended option overrides and resets `hot_opts` to active dialect defaults.
-    pub fn reset_extra_options(&mut self) {
-        if !self.extra_options.is_empty() {
-            Arc::make_mut(&mut self.extra_options).clear();
-        }
-        self.explicit_hot_opts = HotOptions::empty();
-        self.prompt_subst = false;
-        self.sync_hot_options();
     }
 
     /// Resets the bits of `hot_opts` that no command set to the defaults of the active policy.

@@ -13,7 +13,7 @@ pub struct AutoloadSpec {
     pub silent: bool,
     pub explicit_path: Option<SmallBytes>,
     pub resolve_default_fpath: bool,
-    pub sticky_emulation: Option<Box<crate::tables::StickyEmulation>>,
+    pub sticky_emulation: Option<Box<crate::StickyEmulation>>,
 }
 
 /// User-defined Zsh math function registered via `functions -M [-s] name [min [max [shellfunc]]]`.
@@ -54,7 +54,7 @@ impl AutoloadTable {
     pub fn set_sticky_emulation(
         &mut self,
         name: Symbol,
-        sticky: Option<Box<crate::tables::StickyEmulation>>,
+        sticky: Option<Box<crate::StickyEmulation>>,
     ) {
         if let Some(spec) = self.entries.get_mut(&name) {
             spec.sticky_emulation = sticky;

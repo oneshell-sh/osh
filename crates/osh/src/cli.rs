@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
 use osh_core::{DialectId, SmallBytes};
+use osh_state::EmulationMode;
 
 /// Primary execution mode selected by CLI arguments.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -26,7 +27,7 @@ pub struct CliConfig {
     pub mode: RunMode,
     pub dialect: DialectId,
     pub dialect_explicit: bool,
-    pub emulate: Option<&'static str>,
+    pub emulate: Option<EmulationMode>,
     pub no_rcs: bool,
     pub interactive: bool,
     /// Explicit `-i` (`Some(true)`) or `+i` (`Some(false)`) passed on the command line.
@@ -103,7 +104,7 @@ where
     let mut login = raw_arg0.as_bytes().starts_with(b"-");
     let mut dialect = dialect_from_argv0(raw_arg0.as_bytes())?;
     let mut dialect_explicit = false;
-    let mut emulate: Option<&'static str> = None;
+    let mut emulate: Option<EmulationMode> = None;
     let base_name = raw_arg0
         .as_bytes()
         .rsplit(|&b| b == b'/')
@@ -181,9 +182,10 @@ where
                     exit_code: 1,
                 });
             };
-            let mode = parse_emulate_arg(val.as_bytes());
+            let name = val.as_bytes();
+            let mode = EmulationMode::from_shell_name(name.strip_prefix(b"-").unwrap_or(name));
             emulate = Some(mode);
-            sh_letters = matches!(mode, "sh" | "ksh");
+            sh_letters = matches!(mode, EmulationMode::Sh | EmulationMode::Ksh);
             idx += 1;
             continue;
         }
@@ -380,16 +382,6 @@ where
         named_opts,
         bash_shopts,
     })
-}
-
-fn parse_emulate_arg(raw: &[u8]) -> &'static str {
-    let trimmed = raw.strip_prefix(b"-").unwrap_or(raw);
-    match trimmed.first().copied() {
-        Some(b'k') => "ksh",
-        Some(b's' | b'b') => "sh",
-        Some(b'c') => "csh",
-        _ => "zsh",
-    }
 }
 
 /// `osh` has no Fish parser, and reading Fish code as Zsh would give wrong results.

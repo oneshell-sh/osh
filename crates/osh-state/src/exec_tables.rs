@@ -8,41 +8,11 @@ use osh_core::{DialectId, SmallBytes, Span, Symbol};
 use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
 use rustc_hash::FxHashMap;
 
+use crate::emulation::StickyEmulation;
 pub use crate::jobs::{JobEntry, JobState, JobTable};
 use crate::module_features::{
     ModuleFeatureKind, ModuleFeatureRegistry, module_for_builtin, module_for_param,
 };
-
-/// Emulation mode targeted by Zsh `emulate` and sticky function emulation (`emulate <mode> -c`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum EmulationMode {
-    Zsh,
-    Sh,
-    Ksh,
-    Csh,
-}
-
-impl EmulationMode {
-    /// Returns the underlying parser/runtime [`DialectId`] for this emulation mode.
-    #[inline]
-    #[must_use]
-    pub const fn dialect(self) -> DialectId {
-        match self {
-            Self::Zsh | Self::Csh => DialectId::Zsh,
-            Self::Sh | Self::Ksh => DialectId::Posix,
-        }
-    }
-}
-
-/// Sticky emulation profile attached to functions defined inside `emulate <mode> [-R] [-o opt] -c`.
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
-pub struct StickyEmulation {
-    pub mode: EmulationMode,
-    pub dialect: DialectId,
-    pub reset_all: bool,
-    /// Canonicalized explicit `-o`/`+o` option overrides (sorted for exact equality checks).
-    pub option_overrides: Vec<(SmallBytes, bool)>,
-}
 
 /// Backing HIR storage for a [`FunctionEntry`]: eagerly loaded or lazily deserialized on first use.
 #[derive(Clone, Debug)]

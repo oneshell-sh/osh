@@ -5,6 +5,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, SemanticsPolicy, SmallBytes, SyntaxOptions};
 use rustc_hash::FxHashMap;
 
+use crate::emulation::EmulationMode;
 use crate::hot_options::HotOptions;
 use crate::shell_state::{ShellState, empty_extra_options};
 
@@ -21,6 +22,7 @@ pub struct OptionSnapshot {
     extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     prompt_subst: bool,
     no_exec: bool,
+    emulation: EmulationMode,
 }
 
 impl OptionSnapshot {
@@ -43,6 +45,7 @@ impl ShellState {
             extra_options: Arc::clone(&self.extra_options),
             prompt_subst: self.prompt_subst,
             no_exec: self.no_exec,
+            emulation: self.emulation,
         }
     }
 
@@ -56,6 +59,7 @@ impl ShellState {
             extra_options,
             prompt_subst,
             no_exec,
+            emulation,
         } = saved;
         self.policy = policy;
         self.syntax = syntax;
@@ -64,6 +68,7 @@ impl ShellState {
         self.extra_options = extra_options;
         self.prompt_subst = prompt_subst;
         self.no_exec = no_exec;
+        self.emulation = emulation;
         self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
     }
 
@@ -75,6 +80,7 @@ impl ShellState {
         self.syntax = SyntaxOptions::for_dialect(target, self.interactive);
         self.hot_opts = HotOptions::for_dialect(target, self.interactive) | restricted;
         self.explicit_hot_opts = restricted;
+        self.emulation = EmulationMode::for_dialect(target);
         self.prompt_subst = false;
         self.scopes.allexport = false;
         if !self.extra_options.is_empty() {

@@ -47,7 +47,6 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         .sticky_emulation
         .as_deref()
         .cloned()
-        .or_else(|| ctx.vm.autoload_sticky.remove(&sym))
         .or_else(|| ctx.state.active_sticky.as_deref().cloned());
     let saved_sticky = sticky_for_load
         .as_ref()

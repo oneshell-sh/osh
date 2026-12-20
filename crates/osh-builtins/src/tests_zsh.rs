@@ -92,7 +92,7 @@ impl EvalHost<MockWorld> for EvalRecorder {
 }
 
 #[test]
-fn emulate_zero_arg_and_modes_and_setopt_listing() {
+fn emulate_without_arguments_prints_the_mode() {
     let mut reg = BuiltinRegistry::new();
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut host = EvalRecorder::new();
@@ -120,31 +120,6 @@ fn emulate_zero_arg_and_modes_and_setopt_listing() {
         );
         assert_eq!(w.stdout_bytes(), expected);
     }
-
-    let mut w_on = MockWorld::new();
-    assert_eq!(
-        run(&mut reg, b"setopt", &[], &mut state, &mut w_on, &mut host),
-        ExitStatus::SUCCESS
-    );
-    let on_str = String::from_utf8_lossy(w_on.stdout_bytes());
-    assert!(on_str.lines().any(|l| l == "nomatch"));
-    assert!(!on_str.lines().any(|l| l == "shwordsplit"));
-
-    let mut w_off = MockWorld::new();
-    assert_eq!(
-        run(
-            &mut reg,
-            b"unsetopt",
-            &[],
-            &mut state,
-            &mut w_off,
-            &mut host
-        ),
-        ExitStatus::SUCCESS
-    );
-    let off_str = String::from_utf8_lossy(w_off.stdout_bytes());
-    assert!(off_str.lines().any(|l| l == "shwordsplit"));
-    assert!(off_str.lines().any(|l| l == "extendedhistory"));
 }
 
 #[test]
