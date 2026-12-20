@@ -171,7 +171,6 @@ jobs:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
       CARGO_TERM_COLOR: always
-      ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.2-ztst
     steps:
       - uses: actions/checkout@v4
       - name: Install control zsh and UTF-8 locale
@@ -190,4 +189,6 @@ jobs:
       - name: Build osh binary
         run: cargo build --bin osh --locked
       - name: Run upstream Zsh 5.9.2 .ztst differential suite (100% gate)
+        env:
+          ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.2-ztst
         run: bash scripts/check-ztst.sh --osh target/debug/osh --zsh /usr/bin/zsh --ztst-dir "$ZTST_CACHE_DIR" --baseline scripts/ztst-baseline.json
