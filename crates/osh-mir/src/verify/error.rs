@@ -33,6 +33,12 @@ pub enum MirVerifyError {
         def_block: MirBlockId,
         val: MirVal,
     },
+    DeoptDominanceViolation {
+        block: MirBlockId,
+        deopt: DeoptPointId,
+        def_block: MirBlockId,
+        val: MirVal,
+    },
     BlockParamTypeMismatch {
         block: MirBlockId,
         val: MirVal,
@@ -129,6 +135,15 @@ impl fmt::Display for MirVerifyError {
             } => write!(
                 f,
                 "use of {val} in {use_block} is not dominated by its definition in {def_block}"
+            ),
+            Self::DeoptDominanceViolation {
+                block,
+                deopt,
+                def_block,
+                val,
+            } => write!(
+                f,
+                "live mapping {val} for {deopt} in {block} is not dominated by its definition in {def_block}"
             ),
             Self::BlockParamTypeMismatch {
                 block,

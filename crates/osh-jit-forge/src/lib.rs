@@ -75,6 +75,9 @@ pub use osr_rt::{
 pub use slab::JitSlab;
 
 #[cfg(all(test, not(miri)))]
+mod determinism_tests;
+
+#[cfg(all(test, not(miri)))]
 mod tests {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, Ordering};

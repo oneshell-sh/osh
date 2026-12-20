@@ -9,6 +9,8 @@ pub mod loop_opt;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tv;
 
 use crate::ir::MirFunction;
 use crate::types::MirBlockId;
@@ -80,20 +82,40 @@ pub fn optimize_mir(func: &mut MirFunction) -> OptStats {
     if func.blocks.is_empty() {
         return stats;
     }
+    debug_verify(func, "specialize_patterns");
 
     stats.merge(const_fold::run(func));
+    debug_verify(func, "const_fold");
 
     let (hoisted, eliminated) = loop_opt::hoist_and_dedup_epoch_guards(func);
     stats.guards_hoisted += hoisted;
     stats.guards_eliminated += eliminated;
+    debug_verify(func, "hoist_and_dedup_epoch_guards");
+
     stats.locals_promoted += loop_opt::update_local_slot_escapes(func);
+    debug_verify(func, "update_local_slot_escapes");
 
     if eliminated > 0 {
         stats.insts_eliminated += const_fold::eliminate_dead_code(func);
+        debug_verify(func, "post_hoist_dce");
     }
 
     stats
 }
+
+#[cfg(any(debug_assertions, test))]
+fn debug_verify(func: &MirFunction, pass: &str) {
+    let result = crate::verify_mir(func);
+    if cfg!(test) {
+        assert!(result.is_ok(), "verify_mir failed after {pass}: {result:?}");
+    } else {
+        debug_assert!(result.is_ok(), "verify_mir failed after {pass}: {result:?}");
+    }
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+#[inline]
+fn debug_verify(_func: &MirFunction, _pass: &str) {}
 
 /// Computes Reverse Post-Order over blocks reachable from `MirBlockId(0)`.
 pub(crate) fn compute_rpo(func: &MirFunction) -> Vec<MirBlockId> {
