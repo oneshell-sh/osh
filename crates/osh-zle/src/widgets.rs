@@ -245,7 +245,7 @@ impl ZleEditor {
             b"backward-kill-line" => {
                 self.buffer.backward_kill_line();
             }
-            b"kill-whole-line" => {
+            b"kill-whole-line" | b"kill-buffer" => {
                 self.buffer.kill_whole_line();
             }
             b"yank" => {

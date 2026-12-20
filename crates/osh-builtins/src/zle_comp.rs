@@ -170,7 +170,8 @@ fn zle_invoke_widget<W: OsWorld>(
 
 /// Runs built-in widget `name` on the editor that is executing the current user widget.
 fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
-    if name == b"kill-whole-line"
+    let base = name.strip_prefix(b".").unwrap_or(name);
+    if matches!(base, b"kill-whole-line" | b"kill-buffer")
         && let Some(comp) = state.comp.as_deref_mut()
     {
         comp.reset_menu();

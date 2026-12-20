@@ -94,9 +94,9 @@ fn expand_prompt_into(
                 }
             }
             b'n' => out.extend_from_slice(resolve_prompt_user(state, world).as_bytes()),
-            b'M' => out.extend_from_slice(world.hostname().as_bytes()),
+            b'M' => out.extend_from_slice(resolve_prompt_host(state, world).as_bytes()),
             b'm' => {
-                let host = world.hostname();
+                let host = resolve_prompt_host(state, world);
                 let count = num.unwrap_or(1);
                 append_host_components(host.as_bytes(), count, out);
             }
@@ -569,6 +569,19 @@ fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
         }
     }
     resolve_uid_username(world.euid())
+}
+
+fn resolve_prompt_host(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
+    if let Some(sym) = state.interner.lookup(b"HOST")
+        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        let s = val.to_scalar_bytes(b' ');
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    world.hostname()
 }
 
 fn resolve_shlvl(state: &ShellState) -> i32 {

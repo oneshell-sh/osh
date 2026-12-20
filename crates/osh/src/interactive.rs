@@ -61,31 +61,51 @@ impl<W: OsWorld> ShellSession<W> {
             self.host
                 .hist_tracker
                 .on_pre_prompt(&mut self.state, &mut self.world);
-            {
+            let precmd_exit = {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
                 zle_host.run_hook_list(&mut self.state, &mut self.world, b"precmd", &[]);
+                zle_host.exit_requested()
+            };
+            if let Some(status) = precmd_exit {
+                self.request_exit(status);
+                return status;
             }
 
-            let read_result = {
+            let (read_result, read_exit) = {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
-                editor.read_line(&mut self.state, &mut self.world, &mut zle_host)
+                let res = editor.read_line(&mut self.state, &mut self.world, &mut zle_host);
+                (res, zle_host.exit_requested())
             };
+            if let Some(status) = read_exit {
+                self.request_exit(status);
+                return status;
+            }
 
             match read_result {
                 ReadLineResult::Line(line) => {
                     let trimmed = line.as_bytes().trim_ascii();
                     if !trimmed.is_empty() {
                         let preexec_args = [line.clone(), line.clone(), line.clone()];
-                        let mut zle_host =
-                            SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
-                        zle_host.run_hook_list(
-                            &mut self.state,
-                            &mut self.world,
-                            b"preexec",
-                            &preexec_args,
-                        );
+                        let preexec_exit = {
+                            let mut zle_host = SessionZleHost::new(
+                                &mut self.vm,
+                                &mut self.builtins,
+                                &mut self.host,
+                            );
+                            zle_host.run_hook_list(
+                                &mut self.state,
+                                &mut self.world,
+                                b"preexec",
+                                &preexec_args,
+                            );
+                            zle_host.exit_requested()
+                        };
+                        if let Some(status) = preexec_exit {
+                            self.request_exit(status);
+                            return status;
+                        }
 
                         let _ = self.eval_source(line.as_bytes());
                         self.state.jobs.finish_command_turn();

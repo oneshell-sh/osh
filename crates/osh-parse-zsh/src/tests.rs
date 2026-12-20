@@ -373,6 +373,24 @@ fn parses_pipelines_redirs_assignments_and_multi_name_funcdef() {
         u_redir.redir(cmd.redirs[1]).unwrap().0.fd,
         RedirFd::Explicit(Fd::STDERR)
     );
+    let (u_sp, i_sp) = parse_one(b"exec {_fd} </dev/null");
+    let Stmt::Simple(sp_cmd) = &u_sp.stmt(u_sp.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert_eq!(sp_cmd.redirs.len(), 1);
+    assert_eq!(
+        u_sp.redir(sp_cmd.redirs[0]).unwrap().0.fd,
+        RedirFd::VarAlloc(i_sp.lookup(b"_fd").unwrap())
+    );
+    let (u_sp2, i_sp2) = parse_one(b"echo {a} >/dev/null");
+    let Stmt::Simple(sp2_cmd) = &u_sp2.stmt(u_sp2.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert_eq!(sp2_cmd.redirs.len(), 1);
+    assert_eq!(
+        u_sp2.redir(sp2_cmd.redirs[0]).unwrap().0.fd,
+        RedirFd::VarAlloc(i_sp2.lookup(b"a").unwrap())
+    );
 
     let (u_fn, _) = parse_one(b"f g () { echo $0; }");
     let Stmt::FuncDef { names, .. } = &u_fn.stmt(u_fn.root).unwrap().0 else {

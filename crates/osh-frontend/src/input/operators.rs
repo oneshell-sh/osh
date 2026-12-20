@@ -176,22 +176,29 @@ impl<'view> ShellInput<'_, 'view, '_> {
             })
             .collect();
         let len = text.len() + 2 * usize::from(in_braces);
-        if text.is_empty()
-            || (in_braces && self.peek_raw_n(len - 1) != Some(b'}'))
-            || !matches!(self.peek_raw_n(len), Some(b'<' | b'>'))
-            || self.is_process_subst_at(len)
-            || self.is_numeric_range_at(len)
+        if text.is_empty() || (in_braces && self.peek_raw_n(len - 1) != Some(b'}')) {
+            return None;
+        }
+        let mut op_pos = len;
+        if in_braces && self.is_zsh() {
+            while matches!(self.peek_raw_n(op_pos), Some(b' ' | b'\t')) {
+                op_pos += 1;
+            }
+        }
+        if !matches!(self.peek_raw_n(op_pos), Some(b'<' | b'>'))
+            || self.is_process_subst_at(op_pos)
+            || self.is_numeric_range_at(op_pos)
         {
             return None;
         }
         if !in_braces {
             let fd = std::str::from_utf8(&text).ok()?.parse().ok()?;
-            return Some((RedirPrefix::Fd(Fd::new(fd).ok()?), len));
+            return Some((RedirPrefix::Fd(Fd::new(fd).ok()?), op_pos));
         }
         // In Zsh `{1}<&-` closes the file descriptor that is in `$1`.
         let is_name =
             is_valid_ident(&text) || (self.is_zsh() && text.iter().all(u8::is_ascii_digit));
-        is_name.then(|| (RedirPrefix::Var(SmallBytes::from(text)), len))
+        is_name.then(|| (RedirPrefix::Var(SmallBytes::from(text)), op_pos))
     }
 
     /// Returns `true` if a redirection follows the blanks here.

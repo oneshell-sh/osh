@@ -299,6 +299,42 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
 }
 
 #[test]
+fn zle_dot_kill_buffer_clears_active_buffer() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    assert!(
+        state.widgets.get(b"kill-buffer").is_some(),
+        "kill-buffer must be registered as a standard ZLE widget"
+    );
+    state
+        .widgets
+        .define_user("zle-line-pre-redraw", "kill_once_fn");
+
+    let killed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let killed_cb = std::rc::Rc::clone(&killed);
+    let mut world = mock_tty(b"abc\r");
+    let mut host = OpsHost {
+        on_widget: Some(Box::new(move |state, _world, fn_name, _args| {
+            if fn_name == b"kill_once_fn" && !killed_cb.get() {
+                let (buf, _) = state.resolve_zle_line();
+                if buf == "abc" {
+                    killed_cb.set(true);
+                    let engine = state.zle_engine.clone().expect("zle engine lent");
+                    let st = engine.lock().unwrap().run_widget(b".kill-buffer", state);
+                    assert_eq!(st, Some(osh_core::ExitStatus::SUCCESS));
+                }
+            }
+            0
+        })),
+        ..OpsHost::default()
+    };
+
+    let mut editor = ZleEditor::new();
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert!(killed.get());
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("")));
+}
+
+#[test]
 fn zle_consumes_sigwinch_while_preserving_non_zle_pending_signals() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     let mut world = mock_tty(b"hello\r");

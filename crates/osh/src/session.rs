@@ -122,6 +122,13 @@ impl<W: OsWorld> ShellSession<W> {
         self.exit_requested
     }
 
+    /// Marks the session as exiting with `status` (e.g. when `exit` runs inside a ZLE hook).
+    #[inline]
+    pub(crate) fn request_exit(&mut self, status: ExitStatus) {
+        self.exit_requested = true;
+        self.state.last_status = status;
+    }
+
     /// Enables or disables optional Tier-2 JIT compilation (`--no-jit`).
     #[inline]
     pub fn set_jit_enabled(&mut self, enabled: bool) {

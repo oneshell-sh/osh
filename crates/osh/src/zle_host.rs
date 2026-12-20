@@ -23,6 +23,7 @@ pub(crate) struct SessionZleHost<'a> {
     vm: &'a mut ShellVm,
     builtins: &'a mut BuiltinRegistry,
     host: &'a mut SessionHost,
+    exit_requested: Option<ExitStatus>,
 }
 
 impl<'a> SessionZleHost<'a> {
@@ -32,7 +33,17 @@ impl<'a> SessionZleHost<'a> {
         builtins: &'a mut BuiltinRegistry,
         host: &'a mut SessionHost,
     ) -> Self {
-        Self { vm, builtins, host }
+        Self {
+            vm,
+            builtins,
+            host,
+            exit_requested: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn exit_requested(&self) -> Option<ExitStatus> {
+        self.exit_requested
     }
 
     /// Invokes a shell function (or autoloadable function) directly via a 1-statement HIR unit,
@@ -54,6 +65,11 @@ impl<'a> SessionZleHost<'a> {
             .exec_hir_arc(state, world, self.builtins, self.host, Arc::new(unit))
         {
             Ok(status) | Err(VmError::Control(ControlFlow::Return(status))) => status.code(),
+            Err(VmError::Exit(status)) => {
+                state.last_status = status;
+                self.exit_requested = Some(status);
+                status.code()
+            }
             Err(_) => 1,
         }
     }
@@ -87,6 +103,9 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         let targets = collect_hook_targets(state, hook_name);
         for target in targets {
             let _ = self.invoke_shell_function(state, world, target.as_bytes(), args);
+            if self.exit_requested.is_some() {
+                return;
+            }
         }
         state.last_status = saved_status;
     }
@@ -125,7 +144,9 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
             let args = [fd_arg];
             self.invoke_shell_function(state, world, target.as_bytes(), &args)
         };
-        state.last_status = saved_status;
+        if self.exit_requested.is_none() {
+            state.last_status = saved_status;
+        }
         ExitStatus(code)
     }
 

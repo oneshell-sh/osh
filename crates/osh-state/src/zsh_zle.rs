@@ -39,6 +39,7 @@ const STANDARD_ZLE_WIDGETS: &[&str] = &[
     "history-incremental-search-forward",
     "history-search-backward",
     "history-search-forward",
+    "kill-buffer",
     "kill-line",
     "kill-whole-line",
     "kill-word",
