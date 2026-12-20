@@ -48,6 +48,13 @@ pub(crate) fn builtin_command<W: OsWorld>(
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
+    if use_default_path
+        && state.policy.dialect == DialectId::Bash
+        && state.hot_opt(osh_state::HotOptions::RESTRICTED)
+    {
+        write_builtin_stderr(state, world, "command", "-p: restricted");
+        return Ok(ExitStatus::FAILURE);
+    }
 
     let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 

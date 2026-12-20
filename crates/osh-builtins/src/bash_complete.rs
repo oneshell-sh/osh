@@ -67,6 +67,11 @@ pub(crate) fn builtin_complete<W: OsWorld>(
                     Ok(a) => a,
                     Err(st) => return Ok(st),
                 };
+                if !crate::bash_ext::is_valid_compgen_action(action) {
+                    let msg = format!("{}: invalid action name", String::from_utf8_lossy(action));
+                    write_builtin_stderr(state, world, "complete", &msg);
+                    return Ok(ExitStatus::MISUSE);
+                }
                 spec.actions.push(SmallBytes::from_slice(action));
                 has_spec_item = true;
             }
@@ -245,7 +250,7 @@ pub(crate) fn builtin_compopt<W: OsWorld>(
     Ok(status)
 }
 
-fn validate_compopt<W: OsWorld>(
+pub(crate) fn validate_compopt<W: OsWorld>(
     builtin: &str,
     opt: &[u8],
     state: &ShellState,

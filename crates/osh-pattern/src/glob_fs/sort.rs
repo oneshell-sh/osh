@@ -44,7 +44,7 @@ pub(super) fn sort_and_dedup(
                 .into_iter()
                 .map(|m| {
                     let t = lstat_trimmed(world, m.as_bytes()).map_or((0, 0), |meta| match key {
-                        b'a' => (meta.atime_sec, 0),
+                        b'a' => (meta.atime_sec, meta.atime_nsec),
                         b'c' => (meta.ctime_sec, 0),
                         _ => (meta.mtime_sec, meta.mtime_nsec),
                     });
@@ -96,7 +96,7 @@ pub(super) fn sort_bash_glob(
                 .into_iter()
                 .map(|m| {
                     let t = lstat_trimmed(world, m.as_bytes()).map_or((0, 0), |meta| match key {
-                        b'a' => (meta.atime_sec, 0),
+                        b'a' => (meta.atime_sec, meta.atime_nsec),
                         b'c' => (meta.ctime_sec, 0),
                         _ => (meta.mtime_sec, meta.mtime_nsec),
                     });

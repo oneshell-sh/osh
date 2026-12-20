@@ -219,8 +219,23 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         cmd.args.as_slice()
     };
+    let kw_mode = dialect == DialectId::Bash && ctx.state.extra_option("keyword", false);
+    let mut kw_words: Vec<osh_hir::WordId> = Vec::new();
     let mut argv = std::mem::take(&mut ctx.vm.argv_scratch);
-    if let Err(err) = expand_command_argv_into(ctx, unit, expand_slice, &mut argv) {
+    let expand_res = if kw_mode {
+        let mut cmd_words = Vec::with_capacity(expand_slice.len());
+        for &wid in expand_slice {
+            if crate::vm::step::keyword::is_bash_keyword_assign(unit, wid) {
+                kw_words.push(wid);
+            } else {
+                cmd_words.push(wid);
+            }
+        }
+        expand_command_argv_into(ctx, unit, &cmd_words, &mut argv)
+    } else {
+        expand_command_argv_into(ctx, unit, expand_slice, &mut argv)
+    };
+    if let Err(err) = expand_res {
         recycle_argv(ctx.vm, argv);
         return Err(err);
     }
@@ -240,17 +255,31 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(err);
             }
             Err(err) => {
-                crate::vm::diag::write_diag_stderr(
+                crate::vm::diag::write_redir_error(
+                    ctx.vm,
                     ctx.state,
                     ctx.world,
-                    None,
-                    err.to_string().as_bytes(),
+                    unit,
+                    &cmd.redirs,
+                    &err,
                 );
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
         };
-        let assign_res = apply_assignments(ctx, unit, &cmd.assigns, false);
+        let assign_res = if kw_words.is_empty() {
+            apply_assignments(ctx, unit, &cmd.assigns, false)
+        } else if crate::vm::step::keyword::apply_command_and_keyword_assigns(
+            ctx,
+            unit,
+            &cmd.assigns,
+            &kw_words,
+            false,
+        )? {
+            Ok(AssignOutcome::Ok)
+        } else {
+            Ok(AssignOutcome::AbortCommand)
+        };
         if matches!(assign_res, Ok(AssignOutcome::Ok)) {
             crate::vm::xtrace::end_assigns(ctx, &cmd.assigns);
         }
@@ -282,6 +311,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         && (dialect == DialectId::Posix
             || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
             || (dialect == DialectId::Bash && ctx.state.extra_option("posix", false)));
+    let outlive_assigns =
+        is_posix_special || crate::vm::step::keyword::bash_assigns_outlive(&argv, dialect);
     let cmd_sym = (!is_posix_special)
         .then(|| ctx.state.interner.lookup(argv[0].as_bytes()))
         .flatten();
@@ -319,16 +350,33 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.vm.pipe_multio_out = stage_pipe_out;
     let traced = !std::mem::take(&mut ctx.state.suppress_next_xtrace)
         && crate::vm::xtrace::is_xtrace_active(ctx.state);
-    let assigns_first = dialect != DialectId::Zsh && !cmd.assigns.is_empty();
-    let keep_pushed = !is_posix_special && !traced && (!assigns_first || cmd.redirs.is_empty());
+    let assigns_first =
+        dialect != DialectId::Zsh && (!cmd.assigns.is_empty() || !kw_words.is_empty());
+    let keep_pushed = !outlive_assigns
+        && kw_words.is_empty()
+        && !traced
+        && (!assigns_first || cmd.redirs.is_empty());
     let mut has_env = false;
     let mut env = None;
     if assigns_first {
-        match eval_prefix_assigns(ctx, unit, &cmd.assigns, is_posix_special, keep_pushed)? {
-            PrefixEnv::Aborted => return Ok(SimpleOutcome::Done(ExitStatus::FAILURE)),
-            PrefixEnv::KeptPushed => has_env = true,
-            PrefixEnv::Detached(frame) => env = Some(frame),
-            PrefixEnv::None => {}
+        if kw_words.is_empty() {
+            match eval_prefix_assigns(ctx, unit, &cmd.assigns, outlive_assigns, keep_pushed)? {
+                PrefixEnv::Aborted => return Ok(SimpleOutcome::Done(ExitStatus::FAILURE)),
+                PrefixEnv::KeptPushed => has_env = true,
+                PrefixEnv::Detached(frame) => env = Some(frame),
+                PrefixEnv::None => {}
+            }
+        } else if !crate::vm::step::keyword::apply_command_and_keyword_assigns(
+            ctx,
+            unit,
+            &cmd.assigns,
+            &kw_words,
+            !outlive_assigns,
+        )? {
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+        } else if !outlive_assigns {
+            has_env = true;
         }
     }
     if traced && (assigns_first || cmd.assigns.is_empty()) {
@@ -345,11 +393,13 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err) => {
                 pop_temp_env(ctx, has_env);
-                crate::vm::diag::write_diag_stderr(
+                crate::vm::diag::write_redir_error(
+                    ctx.vm,
                     ctx.state,
                     ctx.world,
-                    None,
-                    err.to_string().as_bytes(),
+                    unit,
+                    &cmd.redirs,
+                    &err,
                 );
                 ctx.state.last_status = ExitStatus::FAILURE;
                 if is_posix_special
@@ -672,7 +722,14 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SimpleOutcome::Done(status));
     }
 
-    // 6. External command dispatch via cached PATH lookup + `OsWorld::spawn_external`.
+    // 6. Bash jobspec command (`%1`, `%%`, etc.) -> dispatch to `fg`.
+    if dialect == DialectId::Bash && argv[0].as_bytes().starts_with(b"%") {
+        return Ok(SimpleOutcome::Done(
+            crate::vm::step::keyword::exec_bash_jobspec(ctx, &argv[0], saved_redirs)?,
+        ));
+    }
+
+    // 7. External command dispatch via cached PATH lookup + `OsWorld::spawn_external`.
     let no_pending_sub_cleanup = ctx.vm.proc_sub_scopes.last().is_none_or(Vec::is_empty)
         && ctx.vm.temp_file_scopes.last().is_none_or(Vec::is_empty);
     ctx.vm.direct_exec_in_child = target.direct_exec && no_pending_sub_cleanup;

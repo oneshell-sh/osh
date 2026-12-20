@@ -254,12 +254,132 @@ impl<W: OsWorld> ShellSession<W> {
         self.handle_eval_result(res)
     }
 
+    /// Imports an exported Bash function (`BASH_FUNC_<name>%%='() { ... }'`), rejecting
+    /// malformed syntax, trailing commands, or trailing redirections (CVE-2014-6271/6278/7169).
+    pub fn import_bash_func(&mut self, raw_name: &[u8], body: &[u8]) {
+        if raw_name.is_empty()
+            || raw_name.iter().any(|&b| {
+                b == 0
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'#' | b'=' | b'$' | b'(' | b')' | b'/' | b';')
+            })
+        {
+            return;
+        }
+        let trimmed = body.trim_ascii_start();
+        if !trimmed.starts_with(b"()") {
+            return;
+        }
+        let after_parens = trimmed[2..].trim_ascii_start();
+        if !after_parens.starts_with(b"{") {
+            return;
+        }
+        let mut src = Vec::with_capacity(raw_name.len() + 1 + trimmed.len());
+        src.extend_from_slice(raw_name);
+        src.push(b' ');
+        src.extend_from_slice(trimmed);
+        let source_id = self.host.alloc_source_id();
+        let mut cursor = osh_frontend::SourceCursor::new(source_id, &src);
+        let view = osh_frontend::SyntaxView::with_options(&self.state.syntax);
+        let frontend = AnyFrontend::for_dialect(DialectId::Bash);
+        let parsed = {
+            let interner = std::sync::Arc::make_mut(&mut self.state.interner);
+            <AnyFrontend as osh_frontend::DialectFrontend>::parse_next_unit(
+                &frontend,
+                &mut cursor,
+                &view,
+                interner,
+            )
+        };
+        let Ok(Some(unit)) = parsed else {
+            return;
+        };
+        if !cursor.remaining().iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let Some((osh_hir::Stmt::FuncDef { names, body, attrs }, span)) = unit.stmt(unit.root)
+        else {
+            return;
+        };
+        if names.len() != 1 || attrs.has_trailing_redirs {
+            return;
+        }
+        let body_id = *body;
+        let span = *span;
+        let sym = self.state.intern(raw_name);
+        std::sync::Arc::make_mut(&mut self.state.functions).define_with_root(
+            sym,
+            DialectId::Bash,
+            std::sync::Arc::new(unit),
+            body_id,
+            None,
+            span,
+            None,
+        );
+    }
+
+    /// Pretty-prints a Bash script file without executing it (`--pretty-print`).
+    pub fn pretty_print_file(&mut self, path: &[u8]) -> ExitStatus {
+        let Ok((bytes, _)) = read_file_with_meta_via_world(&mut self.world, path) else {
+            return ExitStatus::NOT_FOUND;
+        };
+        let source_id = self.host.alloc_source_id();
+        let mut cursor = osh_frontend::SourceCursor::new(source_id, &bytes);
+        let mut out = Vec::new();
+        let mut first = true;
+        let frontend = AnyFrontend::for_dialect(DialectId::Bash);
+        loop {
+            let view = osh_frontend::SyntaxView::with_options(&self.state.syntax);
+            let parsed = {
+                let interner = std::sync::Arc::make_mut(&mut self.state.interner);
+                <AnyFrontend as osh_frontend::DialectFrontend>::parse_next_unit(
+                    &frontend,
+                    &mut cursor,
+                    &view,
+                    interner,
+                )
+            };
+            match parsed {
+                Ok(Some(unit)) => {
+                    let formatted = osh_hir::bash_text::format_bash_command(
+                        &unit,
+                        osh_hir::bash_text::CommandPart::Whole(unit.root),
+                        &self.state.interner,
+                    );
+                    if !first {
+                        out.extend_from_slice(b"\n\n");
+                    }
+                    first = false;
+                    out.extend_from_slice(&formatted);
+                }
+                Ok(None) => break,
+                Err(_) => return ExitStatus::MISUSE,
+            }
+        }
+        if !out.is_empty() {
+            out.extend_from_slice(b"\n\n");
+            let _ = osh_sys::write_all_fd(&mut self.world, Fd::STDOUT, &out);
+        }
+        ExitStatus::SUCCESS
+    }
+
     /// Reads and executes a script file via [`OsWorld`], honoring Zsh `PATH_SCRIPT`.
     pub fn run_file(&mut self, path: &[u8]) -> ExitStatus {
+        let is_bash = self.state.policy.dialect == DialectId::Bash;
+        if is_bash
+            && let Ok(nfb) = osh_core::NulFreeBytes::new(path)
+            && self.world.stat(&nfb).is_ok_and(|m| m.is_dir)
+        {
+            let p = String::from_utf8_lossy(path);
+            let msg = format!("{p}: {p}: Is a directory\n");
+            write_stderr_all(&mut self.world, msg.as_bytes());
+            self.state.last_status = ExitStatus::NOT_EXECUTABLE;
+            return ExitStatus::NOT_EXECUTABLE;
+        }
         let loaded = match read_file_with_meta_via_world(&mut self.world, path) {
             Ok(ok) => Ok((path.to_vec(), ok.0, ok.1)),
             Err(err) => {
-                if self.state.get_zsh_option("pathscript") == Some(true)
+                if (is_bash || self.state.get_zsh_option("pathscript") == Some(true))
                     && !path.is_empty()
                     && !path.contains(&b'/')
                 {
@@ -271,6 +391,14 @@ impl<W: OsWorld> ShellSession<W> {
         };
         match loaded {
             Ok((resolved_path, bytes, meta)) => {
+                if is_bash && bytes.contains(&0) {
+                    let p = String::from_utf8_lossy(&resolved_path);
+                    let name = String::from_utf8_lossy(path);
+                    let msg = format!("{name}: {p}: cannot execute binary file\n");
+                    write_stderr_all(&mut self.world, msg.as_bytes());
+                    self.state.last_status = ExitStatus::NOT_EXECUTABLE;
+                    return ExitStatus::NOT_EXECUTABLE;
+                }
                 let path_sb = SmallBytes::from_slice(&resolved_path);
                 let prev_source = self.state.current_source_file.replace(path_sb.clone());
                 let prev_script_name = self.state.script_name.replace(path_sb);

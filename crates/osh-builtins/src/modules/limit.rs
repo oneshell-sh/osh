@@ -72,25 +72,40 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
     }
 
     if let Some(arg) = fp.rest().first() {
-        if resource == b'n' {
-            let raw = arg.as_bytes();
-            let parsed = std::str::from_utf8(raw)
+        let raw = arg.as_bytes();
+        let is_word = raw == b"unlimited" || raw == b"soft" || raw == b"hard";
+        let is_digits = !raw.is_empty() && raw.iter().all(u8::is_ascii_digit);
+        let parsed = if is_digits {
+            std::str::from_utf8(raw)
                 .ok()
-                .and_then(|s| s.parse::<u64>().ok());
-            if let Some(limit) = parsed {
-                if let Err(err) = world.set_nofile_limit(limit, hard_only || !soft_only) {
-                    write_builtin_stderr(state, world, "ulimit", &err.to_string());
-                    return Ok(ExitStatus::FAILURE);
-                }
-            } else if raw != b"unlimited" && raw != b"soft" && raw != b"hard" {
-                write_builtin_stderr(
-                    state,
-                    world,
-                    "ulimit",
-                    &format!("{}: invalid number", String::from_utf8_lossy(raw)),
-                );
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        };
+        if !is_word && parsed.is_none() {
+            write_builtin_stderr(
+                state,
+                world,
+                "ulimit",
+                &format!("{}: invalid number", String::from_utf8_lossy(raw)),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        if resource == b'n' {
+            if let Some(limit) = parsed
+                && let Err(err) = world.set_nofile_limit(limit, hard_only || !soft_only)
+            {
+                write_builtin_stderr(state, world, "ulimit", &err.to_string());
                 return Ok(ExitStatus::FAILURE);
             }
+        } else if resource == b'u' && parsed.is_some_and(|v| v >= i32::MAX as u64) {
+            write_builtin_stderr(
+                state,
+                world,
+                "ulimit",
+                "max user processes: cannot modify limit: Operation not permitted",
+            );
+            return Ok(ExitStatus::FAILURE);
         }
         return Ok(ExitStatus::SUCCESS);
     }

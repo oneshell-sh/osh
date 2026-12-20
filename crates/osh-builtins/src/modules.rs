@@ -2,6 +2,9 @@
 //! `zsh/files`) plus remaining Zsh 5.9.2 builtins (`fc`, `history`, `functions`, `disable`,
 //! `enable`, `getopts`, `ulimit`, `times`, `disown`, `bg`, `fg`, `vared`).
 
+mod bash_fc;
+mod bash_history;
+mod bash_jobs;
 mod datetime;
 mod files;
 mod getopts;
@@ -14,6 +17,11 @@ mod terminfo;
 mod zpty;
 mod zsh_misc;
 
+pub use bash_history::{
+    bash_histchars, load_bash_histfile_bytes, record_bash_history_entry,
+    register_bash_hist_expander, save_bash_histfile_on_exit,
+};
+pub(crate) use bash_jobs::builtin_suspend;
 pub(crate) use datetime::builtin_strftime;
 pub(crate) use files::{
     builtin_zf_chmod, builtin_zf_ln, builtin_zf_mkdir, builtin_zf_mv, builtin_zf_rm,

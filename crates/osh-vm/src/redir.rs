@@ -1,15 +1,20 @@
 //! I/O redirection applicator with CLOEXEC FD restoration, heredocs, and Zsh `MULTIOS`.
 
+mod bash;
 mod frame;
 mod multios;
 
 use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError, write_all_fd};
 use std::io;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_state::{Message, Value, VarFlags};
 
+use self::bash::{
+    bad_fd_error, bash_redir_label, expand_redir_word, map_var_alloc_dup_error, on_fd_closed,
+    report_var_alloc_assign_err,
+};
 pub use self::frame::SavedFdFrame;
 use self::frame::install_opened_fd;
 use crate::error::VmError;
@@ -85,7 +90,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
     if let RedirFd::VarAlloc(sym) = redir.fd {
-        return apply_var_alloc_redir(ctx, unit, sym, &redir.kind);
+        return apply_var_alloc_redir(ctx, unit, sym, &redir.kind, frame);
     }
 
     let target_fd = match redir.fd {
@@ -110,22 +115,29 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         RedirKind::Close => {
             frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
             match ctx.world.close_fd(target_fd) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    on_fd_closed(ctx.state, target_fd);
+                    Ok(())
+                }
                 Err(err) if is_ebadf(err) => Ok(()),
                 Err(err) => Err(VmError::Sys(err)),
             }
         }
         RedirKind::Dup { target, move_fd } => {
-            let expanded = expand_word_scalar(ctx, unit, *target)?;
+            let expanded = expand_redir_word(ctx, unit, *target, false, *move_fd)?;
             let raw = expanded.as_bytes();
+            let is_bash = ctx.state.policy.dialect == DialectId::Bash;
             if raw == b"-" {
                 frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                 match ctx.world.close_fd(target_fd) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        on_fd_closed(ctx.state, target_fd);
+                        Ok(())
+                    }
                     Err(err) if is_ebadf(err) => Ok(()),
                     Err(err) => Err(VmError::Sys(err)),
                 }
-            } else if raw == b"p" || raw == b"p-" {
+            } else if !is_bash && (raw == b"p" || raw == b"p-") {
                 let close_coproc = *move_fd || raw == b"p-";
                 let handle = match ctx.state.coproc_fds.as_ref() {
                     Some((read_h, write_h)) => {
@@ -177,16 +189,15 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 };
                 if let Some(src_fd) = parse_fd_bytes(num_bytes) {
                     if !check_user_fd(ctx.state, src_fd) {
-                        return Err(VmError::Runtime(format!(
-                            "{}: bad file descriptor",
-                            src_fd.as_raw()
-                        )));
+                        let label = bash_redir_label(ctx.state, unit, *target, raw);
+                        return Err(bad_fd_error(ctx.state, label));
                     }
                     let min_fd =
                         Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
                     let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
                         if is_ebadf(err) {
-                            VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
+                            let label = bash_redir_label(ctx.state, unit, *target, raw);
+                            bad_fd_error(ctx.state, label)
                         } else {
                             VmError::Sys(err)
                         }
@@ -199,8 +210,14 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     install_opened_fd(ctx.state, ctx.world, frame, dup_copy, target_fd)?;
                     if is_move {
                         let _ = ctx.world.close_fd(src_fd);
+                        on_fd_closed(ctx.state, src_fd);
                     }
                     Ok(())
+                } else if is_bash && (target_fd != Fd::STDOUT || *move_fd || trailing_close) {
+                    Err(VmError::Runtime(format!(
+                        "{}: ambiguous redirect",
+                        String::from_utf8_lossy(raw)
+                    )))
                 } else {
                     ensure_target_relocatable(ctx.state, Fd::STDERR)?;
                     let opened = open_file_for_mode(ctx, raw, OpenMode::Write)?;
@@ -214,7 +231,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             target,
         } => {
             ensure_target_relocatable(ctx.state, Fd::STDERR)?;
-            let expanded = expand_word_scalar(ctx, unit, *target)?;
+            let expanded = expand_redir_word(ctx, unit, *target, true, false)?;
             let mode = match (*append, *clobber) {
                 (true, true) => OpenMode::AppendClobber,
                 (true, false) => OpenMode::Append,
@@ -267,17 +284,21 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     sym: osh_core::Symbol,
     kind: &RedirKind,
+    frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
     let var_name = String::from_utf8_lossy(ctx.state.interner.resolve(sym)).into_owned();
     let dup_expanded = match kind {
-        RedirKind::Dup { target, .. } => Some(expand_word_scalar(ctx, unit, *target)?),
+        RedirKind::Dup { target, move_fd } => {
+            Some(expand_redir_word(ctx, unit, *target, false, *move_fd)?)
+        }
         _ => None,
     };
     let is_close = matches!(kind, RedirKind::Close)
         || dup_expanded.as_ref().is_some_and(|s| s.as_bytes() == b"-");
     let (param_readonly, param_value) = fd_param_value(ctx.state, sym);
     if is_close {
-        if param_readonly {
+        if !is_bash && param_readonly {
             return Err(VmError::Runtime(format!(
                 "can't close file descriptor from readonly parameter {var_name}"
             )));
@@ -287,6 +308,9 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             .and_then(|v| parse_fd_bytes(v.as_bytes()))
         {
             if !check_user_fd(ctx.state, fd) {
+                if is_bash {
+                    return Ok(());
+                }
                 return Err(VmError::Runtime(format!(
                     "failed to close file descriptor {}: bad file descriptor",
                     fd.as_raw()
@@ -294,6 +318,10 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             if let Err(err) = ctx.world.close_fd(fd) {
                 if is_ebadf(err) {
+                    if is_bash {
+                        on_fd_closed(ctx.state, fd);
+                        return Ok(());
+                    }
                     return Err(VmError::Runtime(format!(
                         "failed to close file descriptor {}: bad file descriptor",
                         fd.as_raw()
@@ -301,19 +329,24 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 return Err(VmError::Sys(err));
             }
+            on_fd_closed(ctx.state, fd);
             let _ = ctx.state.private_fds.take_proc_sub_by_fd(fd);
             return Ok(());
+        }
+        if is_bash {
+            return Err(VmError::Runtime(format!("{var_name}: ambiguous redirect")));
         }
         return Err(VmError::Runtime(format!(
             "cannot close file descriptor from parameter {var_name}"
         )));
     }
-    if param_readonly {
+    if !is_bash && param_readonly {
         return Err(VmError::Runtime(format!(
             "can't allocate file descriptor to readonly parameter {var_name}"
         )));
     }
-    if !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER)
+    if !is_bash
+        && !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER)
         && let Some(existing_fd) = param_value
             .as_ref()
             .and_then(|v| parse_fd_bytes(v.as_bytes()))
@@ -328,7 +361,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
     let mut close_move_src: Option<Fd> = None;
     let hi_fd = match kind {
-        RedirKind::Dup { move_fd, .. } => {
+        RedirKind::Dup { target, move_fd } => {
             let raw = dup_expanded
                 .as_ref()
                 .map_or(b"".as_slice(), osh_core::SmallBytes::as_bytes);
@@ -337,24 +370,30 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 None => (raw, false),
             };
             let src_fd = parse_fd_bytes(num_bytes).ok_or_else(|| {
-                VmError::Runtime(format!(
-                    "bad file descriptor: {}",
-                    String::from_utf8_lossy(raw)
-                ))
+                if is_bash {
+                    VmError::Runtime(format!(
+                        "{}: ambiguous redirect",
+                        String::from_utf8_lossy(raw)
+                    ))
+                } else {
+                    VmError::Runtime(format!(
+                        "bad file descriptor: {}",
+                        String::from_utf8_lossy(raw)
+                    ))
+                }
             })?;
             if !check_user_fd(ctx.state, src_fd) {
-                return Err(VmError::Runtime(format!(
-                    "{}: bad file descriptor",
-                    src_fd.as_raw()
-                )));
+                let label = bash_redir_label(ctx.state, unit, *target, raw);
+                return Err(bad_fd_error(ctx.state, label));
             }
             let hi =
                 dup_high_unreserved(ctx.state, ctx.world, src_fd, min_fd, None).map_err(|err| {
                     match err {
                         VmError::Sys(se) if is_ebadf(se) => {
-                            VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
+                            let label = bash_redir_label(ctx.state, unit, *target, raw);
+                            bad_fd_error(ctx.state, label)
                         }
-                        other => other,
+                        other => map_var_alloc_dup_error(ctx, unit, kind, other),
                     }
                 })?;
             if (*move_fd || trailing_close) && src_fd != hi {
@@ -374,7 +413,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                     Err(err) => {
                         let _ = ctx.world.close_fd(opened);
-                        return Err(err);
+                        return Err(map_var_alloc_dup_error(ctx, unit, kind, err));
                     }
                 }
             }
@@ -397,7 +436,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 AssignScope::Default,
                 &policy,
             )
-            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))
+            .map_err(|e| report_var_alloc_assign_err(ctx.state, ctx.world, &var_name, &e))
     };
     if let Err(e) = assigned {
         let _ = ctx.world.close_fd(hi_fd);
@@ -405,6 +444,10 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if let Some(src_fd) = close_move_src {
         let _ = ctx.world.close_fd(src_fd);
+        on_fd_closed(ctx.state, src_fd);
+    }
+    if is_bash && ctx.state.get_bash_shopt("varredir_close").unwrap_or(false) {
+        frame.push_var_alloc_fd(hi_fd);
     }
     Ok(())
 }
@@ -451,20 +494,25 @@ pub(super) fn open_redir_source_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<Fd, VmError> {
     match kind {
         RedirKind::File { mode, target } => {
-            let expanded = expand_word_scalar(ctx, unit, *target)?;
+            let expanded = expand_redir_word(ctx, unit, *target, true, false)?;
             open_file_for_mode(ctx, expanded.as_bytes(), *mode)
         }
         RedirKind::HereDoc {
             strip_tabs, body, ..
         } => {
-            let raw = match body {
-                HereDocBody::Literal(bytes) => bytes.clone(),
-                HereDocBody::Expanded(word_id) => expand_word_scalar(ctx, unit, *word_id)?,
-            };
-            let payload = if *strip_tabs {
-                strip_leading_tabs(raw.as_bytes())
-            } else {
-                raw.as_bytes().to_vec()
+            let payload = match body {
+                HereDocBody::Literal(bytes) => {
+                    if *strip_tabs {
+                        strip_leading_tabs(bytes.as_bytes())
+                    } else {
+                        bytes.as_bytes().to_vec()
+                    }
+                }
+                // Leading tabs on `<<-` heredoc lines are already stripped at read time;
+                // stripping after expansion would corrupt tabs produced by substitutions.
+                HereDocBody::Expanded(word_id) => {
+                    expand_word_scalar(ctx, unit, *word_id)?.as_bytes().to_vec()
+                }
             };
             open_pipe_with_payload(ctx.state, ctx.world, &payload)
         }

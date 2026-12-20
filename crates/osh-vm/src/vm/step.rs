@@ -1,6 +1,8 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
 mod decl;
+mod exec_builtin;
+pub(crate) mod keyword;
 mod nullcmd;
 pub(crate) mod special;
 
@@ -23,9 +25,10 @@ use crate::vm::debug_trap::announce_children;
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
+use crate::vm::step::exec_builtin::try_exec_special_simple_cmd;
 use crate::vm::step::special::{
     exec_call_anon, exec_def_func, run_arith_cmd, run_for_clause, step_for_in_next,
-    step_select_next, try_exec_special_simple_cmd,
+    step_select_next,
 };
 use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
@@ -77,7 +80,9 @@ impl ShellVm {
                         }
                         Err(err) => {
                             self.cleanup_proc_subs(state, world, (psubs, temps));
-                            write_diag_stderr(state, world, None, err.to_string().as_bytes());
+                            crate::vm::diag::write_redir_error(
+                                self, state, world, unit, redirs, &err,
+                            );
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
                             return check_err_action(state, world, host);
@@ -119,7 +124,19 @@ impl ShellVm {
                         record_simple_pipestatus(state, unit, stmt_id);
                         return check_err_action(state, world, host);
                     }
-                    match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
+                    let outcome = match exec_simple_cmd(&mut ctx, unit, stmt_id) {
+                        Ok(o) => o,
+                        Err(VmError::Control(flow)) => {
+                            if let Some(handled) =
+                                nullcmd::maybe_handle_orphan_loop_flow(frames, state, world, flow)
+                            {
+                                return Ok(handled);
+                            }
+                            return Err(VmError::Control(flow));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    match outcome {
                         SimpleOutcome::Done(_st) => {
                             record_simple_pipestatus(state, unit, stmt_id);
                             check_err_action(state, world, host)
@@ -724,10 +741,7 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
 
 /// Records the status of a simple command in `$pipestatus`. Zsh leaves out plain assignments.
 fn record_simple_pipestatus(state: &mut ShellState, unit: &HirUnit, stmt_id: StmtId) {
-    let only_assigns = matches!(
-        unit.stmt(stmt_id),
-        Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty()
-    );
+    let only_assigns = matches!(unit.stmt(stmt_id), Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty());
     if !only_assigns || state.policy.dialect == osh_core::DialectId::Bash {
         state.record_single_pipestatus();
     }

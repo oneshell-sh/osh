@@ -6,6 +6,7 @@
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
 mod alias_snapshot;
+mod bash_script_hist;
 pub mod bc_cache;
 pub mod cli;
 pub mod dialect_dispatch;
@@ -15,6 +16,7 @@ pub mod interactive;
 mod parse_diag;
 pub mod session;
 mod session_host;
+mod session_host_batch;
 mod session_host_eval;
 mod stdin_loop;
 mod zle_host;

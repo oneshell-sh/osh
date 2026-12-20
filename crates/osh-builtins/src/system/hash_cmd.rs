@@ -224,12 +224,20 @@ fn builtin_hash_bash<W: OsWorld>(
             if let Some(sym) = state.interner.lookup(name)
                 && let Some(path) = state.path_cache.get(&sym)
             {
-                if rest.len() > 1 {
+                if list_reusable {
+                    out.extend_from_slice(b"builtin hash -p ");
+                    out.extend_from_slice(path.as_bytes());
+                    out.push(b' ');
                     out.extend_from_slice(name);
-                    out.push(b'\t');
+                    out.push(b'\n');
+                } else {
+                    if rest.len() > 1 {
+                        out.extend_from_slice(name);
+                        out.push(b'\t');
+                    }
+                    out.extend_from_slice(path.as_bytes());
+                    out.push(b'\n');
                 }
-                out.extend_from_slice(path.as_bytes());
-                out.push(b'\n');
             } else {
                 write_builtin_stderr(
                     state,
@@ -240,7 +248,27 @@ fn builtin_hash_bash<W: OsWorld>(
                 status = ExitStatus::FAILURE;
             }
         } else if let Some(ref p) = custom_path {
+            if state.hot_opt(osh_state::HotOptions::RESTRICTED) && p.as_bytes().contains(&b'/') {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "hash",
+                    &format!("{}: restricted", String::from_utf8_lossy(p.as_bytes())),
+                );
+                status = ExitStatus::FAILURE;
+                continue;
+            }
             if let Ok(nfb) = NulFreeBytes::new(p.as_bytes()) {
+                if world.stat(&nfb).is_ok_and(|m| m.is_dir) {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "hash",
+                        &format!("{}: Is a directory", String::from_utf8_lossy(p.as_bytes())),
+                    );
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
                 let sym = state.intern(name);
                 state.path_cache.insert(sym, nfb);
                 state.path_hits.insert(sym, 0);

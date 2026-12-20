@@ -20,15 +20,18 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
     let mut show_dirs = false;
     let mut running_only = false;
     let mut stopped_only = false;
+    let mut changed_only = false;
+    let is_bash = state.policy.dialect == DialectId::Bash;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'p' => pids_only = true,
             b'l' => long_fmt = true,
+            b'n' if is_bash => changed_only = true,
             b'r' => running_only = true,
             b's' => stopped_only = true,
-            b'd' => show_dirs = true,
-            b'Z' => {}
+            b'd' if !is_bash => show_dirs = true,
+            b'Z' if !is_bash => {}
             _ => return Ok(fp.bad_option(state, world, "jobs", c)),
         }
     }
@@ -40,12 +43,13 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
         let mut ids = Vec::with_capacity(rest.len());
         for spec in rest {
             let Some(id) = resolve_jobs_spec(state, spec.as_bytes()) else {
-                write_builtin_stderr(
-                    state,
-                    world,
-                    "jobs",
-                    &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
-                );
+                let raw = String::from_utf8_lossy(spec.as_bytes());
+                let msg = if is_bash {
+                    format!("{raw}: no such job")
+                } else {
+                    format!("no such job: {raw}")
+                };
+                write_builtin_stderr(state, world, "jobs", &msg);
                 return Ok(ExitStatus::FAILURE);
             };
             ids.push(id);
@@ -57,11 +61,14 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
 
     let mut out = Vec::new();
     let mut shown_done = Vec::new();
-    let silent_done = !state.interactive && state.extra_option("notify", true);
+    let silent_done = !is_bash && !state.interactive && state.extra_option("notify", true);
     for (&id, entry) in state.jobs.iter() {
         if let Some(ref wanted) = filter_ids
             && !wanted.contains(&id)
         {
+            continue;
+        }
+        if changed_only && entry.notified {
             continue;
         }
         if running_only && !stopped_only && !matches!(entry.state, JobState::Running) {
@@ -87,21 +94,30 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
         } else {
             ' '
         };
-        let state_str = osh_vm::format_job_state_label(entry);
-        let show_pid = long_fmt || pids_only;
-        let line = if show_pid {
-            format!(
-                "[{}]  {marker} {} {state_str}  {}\n",
-                id.0,
-                entry.pgid.0,
-                String::from_utf8_lossy(entry.command.as_bytes())
-            )
+        let cmd = String::from_utf8_lossy(entry.command.as_bytes());
+        let line = if is_bash {
+            let state_str = super::wait::format_bash_job_state(entry);
+            let suffix = if matches!(entry.state, JobState::Running) {
+                " &"
+            } else {
+                ""
+            };
+            if long_fmt {
+                format!(
+                    "[{}]{marker} {:<5} {:<27}{cmd}{suffix}\n",
+                    id.0, entry.pgid.0, state_str
+                )
+            } else {
+                format!("[{}]{marker}  {:<27}{cmd}{suffix}\n", id.0, state_str)
+            }
         } else {
-            format!(
-                "[{}]  {marker} {state_str}  {}\n",
-                id.0,
-                String::from_utf8_lossy(entry.command.as_bytes())
-            )
+            let state_str = osh_vm::format_job_state_label(entry);
+            let show_pid = long_fmt || pids_only;
+            if show_pid {
+                format!("[{}]  {marker} {} {state_str}  {cmd}\n", id.0, entry.pgid.0)
+            } else {
+                format!("[{}]  {marker} {state_str}  {cmd}\n", id.0)
+            }
         };
         out.extend_from_slice(line.as_bytes());
         if show_dirs {
@@ -165,7 +181,14 @@ pub(super) fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W)
             }
         }
         if let Some(sig) = stopped_sig {
+            let was_stopped = state
+                .jobs
+                .get(id)
+                .is_some_and(|e| matches!(e.state, JobState::Stopped(_)));
             state.jobs.update_state(id, JobState::Stopped(sig));
+            if !was_stopped && state.policy.dialect == DialectId::Bash {
+                state.jobs.promote_to_current(id);
+            }
         } else if !any_live
             && saw_done
             && let Some(st) = done_status
@@ -224,7 +247,7 @@ fn is_active_job(state: &ShellState, id: JobId) -> bool {
 }
 
 fn resolve_wait_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
-    if state.interactive {
+    if state.interactive || state.policy.dialect == DialectId::Bash {
         return resolve_jobs_spec(state, raw);
     }
     let s = String::from_utf8_lossy(raw);
@@ -325,7 +348,10 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .get(sym, state.policy.scope_mode)
             .is_some_and(|s| s.flags.contains(osh_state::VarFlags::READONLY))
         {
-            let msg = format!("{}: readonly variable", String::from_utf8_lossy(raw));
+            let msg = format!(
+                "{}: cannot unset: readonly variable",
+                String::from_utf8_lossy(raw)
+            );
             write_builtin_stderr(state, world, "wait", &msg);
             return Ok(ExitStatus::FAILURE);
         }
@@ -362,6 +388,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                     WaitOutcome::Exited(st) => {
                         completed += 1;
                         last = st;
+                        super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
                     }
                     WaitOutcome::NotChild => last = ExitStatus::NOT_FOUND,
                     WaitOutcome::Interrupted(st) => return Ok(st),
@@ -404,11 +431,12 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 JobState::Done(st) => st,
                 _ => {
                     let mut st_out = last_status;
-                    for pid in entry.pids {
+                    for &pid in &entry.pids {
                         match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                             WaitOutcome::Exited(st) => {
                                 completed += 1;
                                 st_out = st;
+                                super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
                             }
                             WaitOutcome::NotChild => st_out = ExitStatus::NOT_FOUND,
                             WaitOutcome::Interrupted(st) => return Ok(st),
@@ -417,9 +445,15 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                     st_out
                 }
             };
+            for &pid in &entry.pids {
+                super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
+            }
             state.jobs.update_state(id, JobState::Done(last_status));
             state.jobs.remove(id);
-        } else if let Some(pid_num) = parse_int_arg(raw).and_then(|n| i32::try_from(n).ok()) {
+        } else if let Some(pid_num) = parse_int_arg(raw)
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&n| !is_bash || n >= 0)
+        {
             let pid = Pid(pid_num);
             last_waited_pid = Some(pid);
             if let Some((id, JobState::Done(st))) = state
@@ -428,6 +462,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 .map(|entry| (entry.id, entry.state))
             {
                 last_status = st;
+                super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
                 state.jobs.remove(id);
                 continue;
             }
@@ -439,6 +474,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 WaitOutcome::Exited(st) => {
                     completed += 1;
                     last_status = st;
+                    super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
                 }
                 WaitOutcome::Interrupted(st) => return Ok(st),
                 WaitOutcome::NotChild => {
@@ -458,12 +494,15 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
             }
         } else {
-            write_builtin_stderr(
-                state,
-                world,
-                "wait",
-                &format!("invalid pid: {}", String::from_utf8_lossy(raw)),
-            );
+            let msg = if is_bash {
+                format!(
+                    "`{}': not a pid or valid job spec",
+                    String::from_utf8_lossy(raw)
+                )
+            } else {
+                format!("invalid pid: {}", String::from_utf8_lossy(raw))
+            };
+            write_builtin_stderr(state, world, "wait", &msg);
             return Ok(ExitStatus::FAILURE);
         }
     }

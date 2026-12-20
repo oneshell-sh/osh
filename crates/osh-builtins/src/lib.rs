@@ -40,6 +40,7 @@ pub mod bash;
 mod bash_complete;
 mod bash_enable;
 mod bash_ext;
+mod bash_help;
 mod bash_lookup;
 mod bash_trap;
 mod comp;
@@ -51,6 +52,7 @@ pub mod modules;
 mod printf;
 #[path = "modules/private.rs"]
 mod private;
+mod read_stream;
 pub mod registry;
 mod signals;
 pub mod system;

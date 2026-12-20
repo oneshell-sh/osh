@@ -1,7 +1,8 @@
 //! Interactive foreground job-control coordinator (`FgJobControl`) and asynchronous
 //! background job / multi-stage pipeline launcher (`exec_async`).
 
-use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{HotOptions, JobEntry, JobState, ShellState};
 use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, write_all_fd};
@@ -140,7 +141,15 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
     disown: bool,
 ) -> Result<ExitStatus, VmError> {
     let monitor = ctx.state.hot_opt(HotOptions::MONITOR);
-    let cmd_text = SmallBytes::from(format_zsh_stmt(unit, stmt, &ctx.state.interner));
+    let cmd_text = if ctx.state.policy.dialect == DialectId::Bash {
+        SmallBytes::from(format_bash_command(
+            unit,
+            CommandPart::Whole(stmt),
+            &ctx.state.interner,
+        ))
+    } else {
+        SmallBytes::from(format_zsh_stmt(unit, stmt, &ctx.state.interner))
+    };
 
     if let Some((
         Stmt::Pipeline {
@@ -299,7 +308,11 @@ fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
-    monitor && state.subshell_depth == 0
+    if state.policy.dialect == DialectId::Bash {
+        state.interactive && monitor && state.subshell_depth == 0
+    } else {
+        monitor && state.subshell_depth == 0
+    }
 }
 
 fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {

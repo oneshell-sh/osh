@@ -37,9 +37,13 @@ impl<W: OsWorld> ShellSession<W> {
                 let _ =
                     osh_vm::check_interactive_exit_jobs(&mut self.state, &mut self.world, false);
             }
-            self.host
-                .hist_tracker
-                .on_exit(&mut self.state, &mut self.world);
+            if self.state.policy.dialect == osh_core::DialectId::Bash {
+                osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
+            } else {
+                self.host
+                    .hist_tracker
+                    .on_exit(&mut self.state, &mut self.world);
+            }
         }
         if pushed_toplevel {
             self.state.eval_context.pop();
@@ -65,15 +69,25 @@ impl<W: OsWorld> ShellSession<W> {
                 self.write_stdin_prompt(pending.is_empty());
             }
 
+            let echo_bash_stdin = self.state.policy.dialect == osh_core::DialectId::Bash
+                && self.state.interactive
+                && !self.world.isatty(Fd::STDIN);
             line.clear();
             match read_stdin_line(&mut self.state, &mut self.world, &mut line) {
                 Ok(0) => {
                     if !pending.is_empty() {
                         let _ = self.exec_stdin_unit(&pending);
                     }
+                    if echo_bash_stdin {
+                        write_stderr_all(&mut self.world, b"exit\n");
+                    }
                     break;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    if echo_bash_stdin {
+                        write_stderr_all(&mut self.world, &line);
+                    }
+                }
                 Err(err) if self.state.interactive && err.errno() == 5 => {
                     if !pending.is_empty() {
                         let _ = self.exec_stdin_unit(&pending);
@@ -146,15 +160,46 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn exec_stdin_unit(&mut self, source: &[u8]) -> ExitStatus {
-        let (effective_src, did_expand) = if self.state.interactive
-            && self.state.get_zsh_option("banghist") != Some(false)
-        {
+        let is_bash = self.state.policy.dialect == osh_core::DialectId::Bash;
+        let (effective_src, did_expand, print_only) = if is_bash {
+            if self.state.interactive && self.state.get_bash_option("histexpand") == Some(true) {
+                let cwd = self.world.getcwd().map_or_else(
+                    |_| std::path::PathBuf::from("/"),
+                    |c| {
+                        std::path::PathBuf::from(String::from_utf8_lossy(c.as_bytes()).into_owned())
+                    },
+                );
+                let hc = osh_builtins::modules::bash_histchars(&self.state);
+                let posix = self.state.get_bash_option("posix") == Some(true);
+                match osh_zle::history_expand::expand_bash_history_line_with_opts_mut(
+                    source,
+                    &mut self.state.history,
+                    &cwd,
+                    hc,
+                    posix,
+                ) {
+                    Ok(outcome) => (
+                        outcome.line.as_bytes().to_vec(),
+                        outcome.expanded,
+                        outcome.print_only,
+                    ),
+                    Err(err) => {
+                        let line = format!("{}: {}\n", self.prog_basename(), err.message);
+                        write_stderr_all(&mut self.world, line.as_bytes());
+                        self.state.last_status = ExitStatus::FAILURE;
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            } else {
+                (source.to_vec(), false, false)
+            }
+        } else if self.state.interactive && self.state.get_zsh_option("banghist") != Some(false) {
             let cwd = self.world.getcwd().map_or_else(
                 |_| std::path::PathBuf::from("/"),
                 |c| std::path::PathBuf::from(String::from_utf8_lossy(c.as_bytes()).into_owned()),
             );
             match osh_zle::expand_history_line_mut(source, &mut self.state.history, &cwd) {
-                Ok(outcome) => (outcome.line.as_bytes().to_vec(), outcome.expanded),
+                Ok(outcome) => (outcome.line.as_bytes().to_vec(), outcome.expanded, false),
                 Err(err) => {
                     let line = format!("{}: {}\n", self.prog_basename(), err.message);
                     write_stderr_all(&mut self.world, line.as_bytes());
@@ -163,13 +208,22 @@ impl<W: OsWorld> ShellSession<W> {
                 }
             }
         } else {
-            (source.to_vec(), false)
+            (source.to_vec(), false, false)
         };
         if did_expand {
             write_stderr_all(&mut self.world, &effective_src);
             if !effective_src.ends_with(b"\n") {
                 write_stderr_all(&mut self.world, b"\n");
             }
+        }
+        if print_only {
+            if self.state.get_bash_option("history") == Some(true) {
+                let trimmed = trim_trailing_eol(&effective_src);
+                let ts = self.world.realtime_now().0;
+                osh_builtins::modules::record_bash_history_entry(trimmed, ts, &mut self.state);
+            }
+            self.state.last_status = ExitStatus::SUCCESS;
+            return ExitStatus::SUCCESS;
         }
         let res = self.host.eval_incremental_with_origin(
             &mut self.state,
@@ -184,11 +238,18 @@ impl<W: OsWorld> ShellSession<W> {
         let status = self.handle_eval_result(res);
         if self.state.interactive {
             let trimmed = trim_trailing_eol(&effective_src);
-            let ignore_space = self.state.get_zsh_option("histignorespace") == Some(true)
-                && trimmed.starts_with(b" ");
-            if !trimmed.is_empty() && !ignore_space {
-                let ts = self.world.realtime_now().0;
-                self.state.history.push(ts, SmallBytes::from_slice(trimmed));
+            if is_bash {
+                if self.state.get_bash_option("history") == Some(true) {
+                    let ts = self.world.realtime_now().0;
+                    osh_builtins::modules::record_bash_history_entry(trimmed, ts, &mut self.state);
+                }
+            } else {
+                let ignore_space = self.state.get_zsh_option("histignorespace") == Some(true)
+                    && trimmed.starts_with(b" ");
+                if !trimmed.is_empty() && !ignore_space {
+                    let ts = self.world.realtime_now().0;
+                    self.state.history.push(ts, SmallBytes::from_slice(trimmed));
+                }
             }
         }
         if !self.should_exit()

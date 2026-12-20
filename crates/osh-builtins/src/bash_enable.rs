@@ -88,7 +88,7 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
 
     if rest.is_empty() {
         let mut names: Vec<Vec<u8>> = BuiltinRegistry::builtin_names_for_dialect(DialectId::Bash)
-            .filter(|name| !special_only || BuiltinRegistry::is_special(name))
+            .filter(|name| !special_only || BuiltinRegistry::is_special(name) || *name == b"times")
             .map(|name| name.to_vec())
             .collect();
         if !special_only {
@@ -185,31 +185,19 @@ pub fn bash_strmatch(pattern: &[u8], string: &[u8], flags: i32) -> i32 {
         pattern
     };
 
-    let seg_matches = |p_seg: &[u8], s_seg: &[u8]| -> bool {
-        if period && s_seg.starts_with(b".") && !p_seg.starts_with(b".") {
-            return false;
-        }
-        osh_pattern::compile_pattern_bytes(p_seg, opts)
-            .with_multibyte(true)
-            .is_match(s_seg)
+    let compile_flags = osh_pattern::PatternCompileFlags {
+        pathname,
+        ..osh_pattern::PatternCompileFlags::default()
     };
-
-    let matched = if pathname {
-        let mut p_segs = pat.split(|&b| b == b'/');
-        let mut s_segs = string.split(|&b| b == b'/');
-        loop {
-            match (p_segs.next(), s_segs.next()) {
-                (Some(ps), Some(ss)) => {
-                    if !seg_matches(ps, ss) {
-                        break false;
-                    }
-                }
-                (None, None) => break true,
-                _ => break false,
-            }
-        }
-    } else {
-        seg_matches(pat, string)
-    };
+    let matched = osh_pattern::compile_pattern_bytes_full(
+        pat,
+        opts,
+        osh_pattern::PatternEnv::default(),
+        compile_flags,
+    )
+    .with_multibyte(true)
+    .with_pathname(pathname)
+    .with_period(period)
+    .is_match(string);
     i32::from(!matched)
 }

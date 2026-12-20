@@ -102,11 +102,13 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => {
             ctx.vm
                 .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-            crate::vm::diag::write_diag_stderr(
+            crate::vm::diag::write_redir_error(
+                ctx.vm,
                 ctx.state,
                 ctx.world,
-                None,
-                err.to_string().as_bytes(),
+                unit,
+                &cmd.redirs,
+                &err,
             );
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(());

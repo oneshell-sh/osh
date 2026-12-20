@@ -121,7 +121,17 @@ impl LaunchError {
                 reason: &error.reason(),
             }),
         };
-        write_diag_stderr(state, world, prefix, text.as_bytes());
+        if !is_zsh && matches!(self, Self::BadInterpreter(_)) {
+            let label = state.sh_diag_label();
+            let mut line = Vec::with_capacity(label.len() + 2 + text.len() + 1);
+            line.extend_from_slice(label);
+            line.extend_from_slice(b": ");
+            line.extend_from_slice(text.as_bytes());
+            line.push(b'\n');
+            let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &line);
+        } else {
+            write_diag_stderr(state, world, prefix, text.as_bytes());
+        }
         self.status(dialect)
     }
 }

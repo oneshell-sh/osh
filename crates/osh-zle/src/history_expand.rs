@@ -7,7 +7,7 @@ use std::path::Path;
 use osh_core::SmallBytes;
 use osh_state::HistoryStore;
 
-use crate::history_mods::apply_modifier;
+use crate::history_mods::{apply_modifier, split_history_words};
 
 /// Result of expanding interactive history designators in a command line.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -54,22 +54,95 @@ pub fn expand_history_line(
 /// # Errors
 ///
 /// Returns [`HistoryExpandError`] when a referenced event, word, or modifier fails.
+/// Result of expanding Bash history designators (`!!`, `!n`, `!str`, `!?str?`, `^old^new^`, `:p`, `:q`, `:x`).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct BashHistoryExpandOutcome {
+    pub line: SmallBytes,
+    pub expanded: bool,
+    pub print_only: bool,
+}
+
 pub fn expand_history_line_mut(
     line: &[u8],
     history: &mut HistoryStore,
     cwd: &Path,
 ) -> Result<HistoryExpandOutcome, HistoryExpandError> {
-    if !line.contains(&b'!') {
-        return Ok(HistoryExpandOutcome {
+    let r = expand_history_core(line, history, cwd, [b'!', 0, 0], false, false)?;
+    Ok(HistoryExpandOutcome {
+        line: r.line,
+        expanded: r.expanded,
+    })
+}
+
+/// Expands Bash `set -H` history designators on `line`, honoring `histchars` (`!^#`),
+/// `${!...}`, `[!...]`, single quotes, `\!`, `!?str?` with `:%`, `:p`, `:q`, and `:x`.
+///
+/// # Errors
+///
+/// Returns [`HistoryExpandError`] when a referenced event, word, or modifier fails.
+pub fn expand_bash_history_line_mut(
+    line: &[u8],
+    history: &mut HistoryStore,
+    cwd: &Path,
+    histchars: [u8; 3],
+) -> Result<BashHistoryExpandOutcome, HistoryExpandError> {
+    expand_history_core(line, history, cwd, histchars, true, false)
+}
+
+/// Same as [`expand_bash_history_line_mut`], also respecting Bash POSIX double-quote
+/// history inhibition when `posix` is enabled.
+///
+/// # Errors
+///
+/// Returns [`HistoryExpandError`] when a referenced event, word, or modifier fails.
+pub fn expand_bash_history_line_with_opts_mut(
+    line: &[u8],
+    history: &mut HistoryStore,
+    cwd: &Path,
+    histchars: [u8; 3],
+    posix: bool,
+) -> Result<BashHistoryExpandOutcome, HistoryExpandError> {
+    expand_history_core(line, history, cwd, histchars, true, posix)
+}
+
+fn expand_history_core(
+    line: &[u8],
+    history: &mut HistoryStore,
+    cwd: &Path,
+    histchars: [u8; 3],
+    bash: bool,
+    posix: bool,
+) -> Result<BashHistoryExpandOutcome, HistoryExpandError> {
+    let expand_ch = histchars[0];
+    let subst_ch = histchars[1];
+    let comment_ch = histchars[2];
+    if expand_ch == 0 {
+        return Ok(BashHistoryExpandOutcome {
             line: SmallBytes::from_slice(line),
             expanded: false,
+            print_only: false,
+        });
+    }
+
+    if bash && subst_ch != 0 && line.starts_with(&[subst_ch]) {
+        return expand_bash_quick_subst(line, history, cwd, histchars, posix);
+    }
+
+    if !line.contains(&expand_ch) {
+        return Ok(BashHistoryExpandOutcome {
+            line: SmallBytes::from_slice(line),
+            expanded: false,
+            print_only: false,
         });
     }
 
     let mut out = Vec::with_capacity(line.len() + 16);
     let mut expanded = false;
+    let mut print_only = false;
     let mut in_single = false;
     let mut in_double = false;
+    let mut paren_stack: Vec<(bool, bool)> = Vec::new();
+    let mut last_search: Option<Vec<u8>> = None;
     let mut i = 0usize;
 
     while i < line.len() {
@@ -84,13 +157,28 @@ pub fn expand_history_line_mut(
             continue;
         }
 
+        if bash && posix && in_double {
+            if b == b'\\' && i + 1 < line.len() {
+                out.push(b'\\');
+                out.push(line[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.push(b);
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
         if b == b'\\' {
             if let Some(&next) = line.get(i + 1) {
-                if next == b'!' {
-                    if !in_double {
+                if next == expand_ch {
+                    if bash || !in_double {
                         out.push(b'\\');
                     }
-                    out.push(b'!');
+                    out.push(expand_ch);
                 } else {
                     out.push(b'\\');
                     out.push(next);
@@ -117,20 +205,57 @@ pub fn expand_history_line_mut(
             continue;
         }
 
-        if b == b'!' {
+        if bash {
+            if b == b'$' && line.get(i + 1) == Some(&b'(') && line.get(i + 2) != Some(&b'(') {
+                paren_stack.push((true, in_double));
+                in_double = false;
+                out.extend_from_slice(b"$(");
+                i += 2;
+                continue;
+            }
+            if !in_double {
+                if b == b'(' {
+                    paren_stack.push((false, false));
+                } else if b == b')'
+                    && let Some((true, saved)) = paren_stack.pop()
+                {
+                    in_double = saved;
+                }
+            }
+        }
+
+        if bash
+            && comment_ch != 0
+            && !in_double
+            && b == comment_ch
+            && (out.is_empty()
+                || out.last().is_some_and(|&p| {
+                    p.is_ascii_whitespace() || matches!(p, b';' | b'|' | b'&' | b'(')
+                }))
+        {
+            out.extend_from_slice(&line[i..]);
+            break;
+        }
+
+        if b == expand_ch {
             let Some(&next) = line.get(i + 1) else {
-                out.push(b'!');
+                out.push(expand_ch);
                 i += 1;
                 continue;
             };
-            if is_non_expanding_follower(next, in_double) {
-                out.push(b'!');
+            let prev = out.last().copied();
+            if is_non_expanding_follower(next, in_double)
+                || (bash && (out.ends_with(b"${") || prev == Some(b'[')))
+            {
+                out.push(expand_ch);
                 i += 1;
                 continue;
             }
-            let (replacement, consumed) = expand_designator(&line[i..], history, cwd)?;
+            let (replacement, consumed, is_p) =
+                expand_designator(&line[i..], &out, history, cwd, bash, &mut last_search)?;
             out.extend_from_slice(&replacement);
             expanded = true;
+            print_only |= is_p;
             i += consumed;
             continue;
         }
@@ -139,9 +264,61 @@ pub fn expand_history_line_mut(
         i += 1;
     }
 
-    Ok(HistoryExpandOutcome {
+    Ok(BashHistoryExpandOutcome {
         line: SmallBytes::from(out),
         expanded,
+        print_only,
+    })
+}
+
+fn expand_bash_quick_subst(
+    line: &[u8],
+    history: &mut HistoryStore,
+    cwd: &Path,
+    histchars: [u8; 3],
+    posix: bool,
+) -> Result<BashHistoryExpandOutcome, HistoryExpandError> {
+    let subst_ch = histchars[1];
+    let Some(last) = history.entries().last() else {
+        return Err(HistoryExpandError {
+            message: format!(
+                "{}: event not found",
+                String::from_utf8_lossy(line.trim_ascii_end())
+            ),
+        });
+    };
+    let read_part = |mut idx: usize| -> (Vec<u8>, usize) {
+        let mut pat = Vec::new();
+        while idx < line.len() && line[idx] != subst_ch && line[idx] != b'\n' {
+            if line[idx] == b'\\' && line.get(idx + 1) == Some(&subst_ch) {
+                pat.push(subst_ch);
+                idx += 2;
+            } else {
+                pat.push(line[idx]);
+                idx += 1;
+            }
+        }
+        if line.get(idx) == Some(&subst_ch) {
+            idx += 1;
+        }
+        (pat, idx)
+    };
+    let (old_pat, next_i) = read_part(1);
+    let (new_pat, i) = read_part(next_i);
+    let mut words = vec![last.command.as_bytes().trim_ascii().to_vec()];
+    let mut synth = vec![b':', b's', b'/'];
+    synth.extend_from_slice(&old_pat);
+    synth.push(b'/');
+    synth.extend_from_slice(&new_pat);
+    synth.push(b'/');
+    let _ = apply_modifier(history, cwd, &mut words, &synth, 1)?;
+    let mut joined = words.into_iter().next().unwrap_or_default();
+    let rest = expand_history_core(&line[i..], history, cwd, histchars, true, posix)?;
+    joined.extend_from_slice(rest.line.as_bytes());
+    Ok(BashHistoryExpandOutcome {
+        line: SmallBytes::from(joined),
+        expanded: true,
+        print_only: rest.print_only,
     })
 }
 
@@ -155,97 +332,196 @@ const fn is_non_expanding_follower(next: u8, in_double: bool) -> bool {
 
 fn expand_designator(
     slice: &[u8],
+    so_far: &[u8],
     history: &mut HistoryStore,
     cwd: &Path,
-) -> Result<(Vec<u8>, usize), HistoryExpandError> {
-    debug_assert_eq!(slice.first(), Some(&b'!'));
+    bash: bool,
+    last_search: &mut Option<Vec<u8>>,
+) -> Result<(Vec<u8>, usize, bool), HistoryExpandError> {
     let next = slice[1];
-
-    let (event_bytes, mut consumed): (Vec<u8>, usize) = if matches!(next, b'$' | b'*' | b'^' | b':')
-    {
-        let Some(last) = history.entries().last() else {
-            return Err(event_not_found(format!("!{}", char::from(next))));
-        };
-        (last.command.as_bytes().to_vec(), 1usize)
-    } else if next == b'!' {
-        let Some(last) = history.entries().last() else {
-            return Err(event_not_found("!!"));
-        };
-        (last.command.as_bytes().to_vec(), 2usize)
-    } else if next == b'-' && slice.get(2).is_some_and(u8::is_ascii_digit) {
-        let mut end = 2usize;
-        while end < slice.len() && slice[end].is_ascii_digit() {
-            end += 1;
+    let make_err = |spec: &[u8], fallback: &str| {
+        if bash {
+            bash_event_err(spec)
+        } else {
+            event_not_found(fallback)
         }
-        let num_str = std::str::from_utf8(&slice[2..end]).unwrap_or("");
-        let offset = num_str.parse::<usize>().unwrap_or(0);
-        let entries = history.entries();
-        let entry = offset
-            .checked_sub(1)
-            .and_then(|back| entries.len().checked_sub(back + 1))
-            .and_then(|idx| entries.get(idx));
-        let Some(found) = entry else {
-            return Err(event_not_found(format!("!-{num_str}")));
-        };
-        (found.command.as_bytes().to_vec(), end)
-    } else if next.is_ascii_digit() {
-        let mut end = 1usize;
-        while end < slice.len() && slice[end].is_ascii_digit() {
-            end += 1;
-        }
-        let num_str = std::str::from_utf8(&slice[1..end]).unwrap_or("");
-        let id = num_str.parse::<u64>().unwrap_or(0);
-        let Some(found) = history.get(id) else {
-            return Err(event_not_found(format!("!{num_str}")));
-        };
-        (found.command.as_bytes().to_vec(), end)
-    } else if next == b'?' {
-        let mut end = 2usize;
-        while end < slice.len() && slice[end] != b'?' && slice[end] != b'\n' {
-            end += 1;
-        }
-        let needle = &slice[2..end];
-        if slice.get(end) == Some(&b'?') {
-            end += 1;
-        }
-        let found = history.entries().iter().rev().find(|e| {
-            !needle.is_empty()
-                && e.command
-                    .as_bytes()
-                    .windows(needle.len())
-                    .any(|w| w == needle)
-        });
-        let Some(entry) = found else {
-            return Err(event_not_found(String::from_utf8_lossy(needle)));
-        };
-        (entry.command.as_bytes().to_vec(), end)
-    } else {
-        let mut end = 1usize;
-        while end < slice.len() && !is_prefix_delimiter(slice[end]) {
-            end += 1;
-        }
-        let prefix = &slice[1..end];
-        let found = history
-            .entries()
-            .iter()
-            .rev()
-            .find(|e| e.command.as_bytes().trim_ascii_start().starts_with(prefix));
-        let Some(entry) = found else {
-            return Err(event_not_found(String::from_utf8_lossy(prefix)));
-        };
-        (entry.command.as_bytes().to_vec(), end)
     };
 
-    let mut words: Vec<Vec<u8>> =
-        if let Some((selected, next_pos)) = parse_word_selector(&event_bytes, slice, consumed)? {
-            consumed = next_pos;
-            selected
+    let (event_bytes, mut consumed): (Vec<u8>, usize) =
+        if matches!(next, b'$' | b'*' | b'^' | b':') || (bash && next == b'%') {
+            let Some(last) = history.entries().last() else {
+                return Err(make_err(&slice[..2], &format!("!{}", char::from(next))));
+            };
+            (last.command.as_bytes().to_vec(), 1usize)
+        } else if next == b'!' {
+            let Some(last) = history.entries().last() else {
+                return Err(make_err(b"!!", "!!"));
+            };
+            (last.command.as_bytes().to_vec(), 2usize)
+        } else if bash && next == b'#' {
+            (so_far.to_vec(), 2usize)
+        } else if next == b'-' && slice.get(2).is_some_and(u8::is_ascii_digit) {
+            let mut end = 2usize;
+            while end < slice.len() && slice[end].is_ascii_digit() {
+                end += 1;
+            }
+            let num_str = std::str::from_utf8(&slice[2..end]).unwrap_or("");
+            let offset = num_str.parse::<usize>().unwrap_or(0);
+            let entries = history.entries();
+            let entry = offset
+                .checked_sub(1)
+                .and_then(|back| entries.len().checked_sub(back + 1))
+                .and_then(|idx| entries.get(idx));
+            let Some(found) = entry else {
+                return Err(make_err(&slice[..end], &format!("!-{num_str}")));
+            };
+            (found.command.as_bytes().to_vec(), end)
+        } else if next.is_ascii_digit() {
+            let mut end = 1usize;
+            while end < slice.len() && slice[end].is_ascii_digit() {
+                end += 1;
+            }
+            let num_str = std::str::from_utf8(&slice[1..end]).unwrap_or("");
+            let id = num_str.parse::<u64>().unwrap_or(0);
+            let Some(found) = history.get(id) else {
+                return Err(make_err(&slice[..end], &format!("!{num_str}")));
+            };
+            (found.command.as_bytes().to_vec(), end)
+        } else if next == b'?' {
+            let mut end = 2usize;
+            while end < slice.len() && slice[end] != b'?' && slice[end] != b'\n' {
+                end += 1;
+            }
+            let needle = &slice[2..end];
+            if slice.get(end) == Some(&b'?') {
+                end += 1;
+            }
+            if bash && !needle.is_empty() {
+                *last_search = Some(needle.to_vec());
+            }
+            let target = if bash {
+                last_search.as_deref().unwrap_or(needle)
+            } else {
+                needle
+            };
+            let found = history.entries().iter().rev().find(|e| {
+                !target.is_empty()
+                    && e.command
+                        .as_bytes()
+                        .windows(target.len())
+                        .any(|w| w == target)
+            });
+            let Some(entry) = found else {
+                return Err(make_err(&slice[..end], &String::from_utf8_lossy(needle)));
+            };
+            (entry.command.as_bytes().to_vec(), end)
         } else {
-            vec![event_bytes.trim_ascii().to_vec()]
+            let mut end = 1usize;
+            while end < slice.len()
+                && !is_prefix_delimiter(slice[end], bash)
+                && (!bash || !matches!(slice[end], b'^' | b'$' | b'*' | b'-' | b'%'))
+            {
+                end += 1;
+            }
+            let prefix = &slice[1..end];
+            let found = history
+                .entries()
+                .iter()
+                .rev()
+                .find(|e| e.command.as_bytes().trim_ascii_start().starts_with(prefix));
+            let Some(entry) = found else {
+                return Err(make_err(&slice[..end], &String::from_utf8_lossy(prefix)));
+            };
+            (entry.command.as_bytes().to_vec(), end)
         };
 
+    let mut words: Vec<Vec<u8>> = if bash
+        && slice.get(consumed) == Some(&b':')
+        && slice.get(consumed + 1) == Some(&b'%')
+    {
+        consumed += 2;
+        let all = split_history_words(&event_bytes);
+        let needle = last_search.as_deref().unwrap_or(b"");
+        let matched = all
+            .into_iter()
+            .rev()
+            .find(|w| !needle.is_empty() && w.windows(needle.len()).any(|x| x == needle));
+        vec![matched.unwrap_or(b"").to_vec()]
+    } else if bash
+        && slice.get(consumed) == Some(&b'-')
+        && slice
+            .get(consumed + 1)
+            .is_some_and(|&c| c.is_ascii_digit() || matches!(c, b'^' | b'$' | b'*'))
+    {
+        let words_all = split_history_words(&event_bytes);
+        let last = words_all.len().saturating_sub(1);
+        let mut i = consumed + 1;
+        let end = parse_word_bound(slice, &mut i, last).unwrap_or(last);
+        consumed = i;
+        words_all[..=end.min(last)]
+            .iter()
+            .map(|w| w.to_vec())
+            .collect()
+    } else if let Some((selected, next_pos)) = parse_word_selector(&event_bytes, slice, consumed)? {
+        consumed = next_pos;
+        selected
+    } else {
+        vec![event_bytes.trim_ascii().to_vec()]
+    };
+
+    let mut print_only = false;
     while slice.get(consumed) == Some(&b':') {
+        if bash {
+            match slice.get(consumed + 1).copied() {
+                Some(b'p') => {
+                    print_only = true;
+                    consumed += 2;
+                    continue;
+                }
+                Some(b'q') => {
+                    let mut joined = Vec::new();
+                    for (idx, w) in words.iter().enumerate() {
+                        if idx > 0 {
+                            joined.push(b' ');
+                        }
+                        joined.extend_from_slice(w);
+                    }
+                    words = vec![bash_quote_word(&joined)];
+                    consumed += 2;
+                    continue;
+                }
+                Some(b'x') => {
+                    for w in &mut words {
+                        *w = bash_quote_word(w);
+                    }
+                    consumed += 2;
+                    continue;
+                }
+                Some(b'e') => {
+                    for w in &mut words {
+                        if let Some(dot) = w.iter().rposition(|&b| b == b'.')
+                            && w[dot..].iter().all(|&b| b != b'/')
+                        {
+                            *w = w[dot..].to_vec();
+                        } else {
+                            w.clear();
+                        }
+                    }
+                    consumed += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let Some(next_pos) = apply_modifier(history, cwd, &mut words, slice, consumed + 1)? else {
+            if bash {
+                return Err(HistoryExpandError {
+                    message: format!(
+                        "{}: history expansion failed",
+                        String::from_utf8_lossy(slice)
+                    ),
+                });
+            }
             break;
         };
         consumed = next_pos;
@@ -258,7 +534,7 @@ fn expand_designator(
         }
         joined.extend_from_slice(w);
     }
-    Ok((joined, consumed))
+    Ok((joined, consumed, print_only))
 }
 
 type SelectedWords = (Vec<Vec<u8>>, usize);
@@ -362,7 +638,7 @@ fn parse_word_bound(input: &[u8], i: &mut usize, last: usize) -> Option<usize> {
     }
 }
 
-const fn is_prefix_delimiter(b: u8) -> bool {
+const fn is_prefix_delimiter(b: u8, bash: bool) -> bool {
     matches!(
         b,
         b' ' | b'\t'
@@ -373,60 +649,32 @@ const fn is_prefix_delimiter(b: u8) -> bool {
             | b'&'
             | b'('
             | b')'
-            | b'\''
             | b'"'
             | b'<'
             | b'>'
             | b':'
             | b'!'
-    )
+    ) || (!bash && b == b'\'')
 }
 
-/// Splits a history command into quote-aware shell words for `!$`, `!*`, `!^`, and `:N`.
-pub(crate) fn split_history_words(cmd: &[u8]) -> Vec<&[u8]> {
-    let mut words = Vec::new();
-    let mut i = 0usize;
-    while i < cmd.len() {
-        while i < cmd.len() && matches!(cmd[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
+fn bash_quote_word(w: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w.len() + 2);
+    out.push(b'\'');
+    for &b in w {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
         }
-        if i >= cmd.len() {
-            break;
-        }
-        let start = i;
-        let mut in_single = false;
-        let mut in_double = false;
-        while i < cmd.len() {
-            let b = cmd[i];
-            if in_single {
-                if b == b'\'' {
-                    in_single = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'\\' && i + 1 < cmd.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' && !in_double {
-                in_single = true;
-                i += 1;
-                continue;
-            }
-            if b == b'"' {
-                in_double = !in_double;
-                i += 1;
-                continue;
-            }
-            if !in_double && matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                break;
-            }
-            i += 1;
-        }
-        words.push(&cmd[start..i]);
     }
-    words
+    out.push(b'\'');
+    out
+}
+
+fn bash_event_err(spec: &[u8]) -> HistoryExpandError {
+    HistoryExpandError {
+        message: format!("{}: event not found", String::from_utf8_lossy(spec)),
+    }
 }
 
 fn event_not_found(spec: impl fmt::Display) -> HistoryExpandError {
@@ -453,64 +701,37 @@ mod tests {
     #[test]
     fn expands_all_bang_designators_and_word_selectors() {
         let h = sample_history();
-
-        let r = expand_history_line(b"!!", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("cargo check --workspace"));
-
-        let r = expand_history_line(b"echo !$", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo --workspace"));
-
-        let r = expand_history_line(b"echo !^", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo check"));
-
-        let r = expand_history_line(b"run !*", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("run check --workspace"));
-
-        let r = expand_history_line(b"!-2", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo first second third"));
-
-        let r = expand_history_line(b"!1", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("git status -s"));
-
-        let r = expand_history_line(b"!ec", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo first second third"));
-
-        let r = expand_history_line(b"print !echo:$", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("print third"));
+        let cases: &[(&[u8], &str)] = &[
+            (b"!!", "cargo check --workspace"),
+            (b"echo !$", "echo --workspace"),
+            (b"echo !^", "echo check"),
+            (b"run !*", "run check --workspace"),
+            (b"!-2", "echo first second third"),
+            (b"!1", "git status -s"),
+            (b"!ec", "echo first second third"),
+            (b"print !echo:$", "print third"),
+        ];
+        for &(input, expected) in cases {
+            let r = expand_history_line(input, &h).unwrap();
+            assert!(r.expanded);
+            assert_eq!(r.line, SmallBytes::from(expected));
+        }
     }
 
     #[test]
     fn respects_single_quotes_backslash_escapes_and_non_designators() {
         let h = sample_history();
-
-        let r = expand_history_line(b"echo '!!' '!$'", &h).unwrap();
-        assert!(!r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo '!!' '!$'"));
-
-        let r = expand_history_line(b"echo \\!!", &h).unwrap();
-        assert!(!r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo \\!!"));
-
-        let r = expand_history_line(b"echo \"\\!!\"", &h).unwrap();
-        assert!(!r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo \"!!\""));
-
-        let r = expand_history_line(b"echo \\\\!!", &h).unwrap();
-        assert!(r.expanded);
-        assert_eq!(r.line, SmallBytes::from("echo \\\\cargo check --workspace"));
-
-        let r = expand_history_line(b"! true && echo hi!", &h).unwrap();
-        assert!(!r.expanded);
-        assert_eq!(r.line, SmallBytes::from("! true && echo hi!"));
-
+        for &(input, expected, exp) in &[
+            (b"echo '!!' '!$'".as_slice(), "echo '!!' '!$'", false),
+            (b"echo \\!!", "echo \\!!", false),
+            (b"echo \"\\!!\"", "echo \"!!\"", false),
+            (b"echo \\\\!!", "echo \\\\cargo check --workspace", true),
+            (b"! true && echo hi!", "! true && echo hi!", false),
+        ] {
+            let r = expand_history_line(input, &h).unwrap();
+            assert_eq!(r.expanded, exp);
+            assert_eq!(r.line, SmallBytes::from(expected));
+        }
         assert!(expand_history_line(b"!nonexistent", &h).is_err());
     }
 }

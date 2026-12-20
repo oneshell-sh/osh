@@ -336,6 +336,9 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return super::bash_jobs::bash_disown(args, state, world);
+    }
     let mut all = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
@@ -390,6 +393,9 @@ pub(crate) fn builtin_bg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return super::bash_jobs::bash_bg(args, state, world);
+    }
     if args.is_empty() {
         let Some(id) = resolve_job_or_err("bg", None, state, world) else {
             return Ok(ExitStatus::FAILURE);
@@ -457,6 +463,9 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return super::bash_jobs::bash_fg(args, state, world);
+    }
     let Some(id) = resolve_job_or_err("fg", args.first().map(SmallBytes::as_bytes), state, world)
     else {
         return Ok(ExitStatus::FAILURE);

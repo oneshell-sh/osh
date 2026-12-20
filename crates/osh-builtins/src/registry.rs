@@ -210,6 +210,11 @@ define_builtins![
     ),
     (b"getopts", modules::builtin_getopts),
     (b"hash", system::builtin_hash),
+    (
+        b"help",
+        crate::bash_help::builtin_help,
+        DialectMask::BASH_ONLY
+    ),
     (b"history", modules::builtin_history),
     (b"integer", vars::builtin_integer, DialectMask::ZSH_ONLY),
     (b"jobs", system::builtin_jobs),
@@ -217,6 +222,7 @@ define_builtins![
     (b"let", control::builtin_let),
     (b"limit", modules::builtin_limit, DialectMask::ZSH_ONLY),
     (b"local", vars::builtin_local),
+    (b"logout", control::builtin_logout, DialectMask::BASH_ONLY),
     (b"mapfile", bash::builtin_mapfile, DialectMask::BASH_ONLY),
     (
         b"pcre_compile",
@@ -255,6 +261,7 @@ define_builtins![
         modules::builtin_strftime,
         DialectMask::ZSH_ONLY
     ),
+    (b"suspend", modules::builtin_suspend, DialectMask::BASH_ONLY),
     (b"sysopen", modules::builtin_sysopen, DialectMask::ZSH_ONLY),
     (b"sysread", modules::builtin_sysread, DialectMask::ZSH_ONLY),
     (

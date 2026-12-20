@@ -403,14 +403,26 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(n) = raw_levels
                 && n <= 0
             {
+                if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                    let msg = format!("{n}: loop count out of range");
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        Some(kw),
+                        msg.as_bytes(),
+                    );
+                    ctx.state.last_status = ExitStatus::FAILURE;
+                    return Ok(crate::error::ControlFlow::Break(u32::MAX));
+                }
                 let msg = format!("argument is not positive: {n}");
                 crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, Some(kw), msg.as_bytes());
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
-            if !frames.iter().any(|f| !f.loop_stack.is_empty())
-                && frames.first().is_some_and(|f| f.pushed_eval_context)
-            {
+            let at_top_level = frames.first().is_some_and(|f| f.pushed_eval_context)
+                || (ctx.state.eval_context.len() == 1
+                    && ctx.state.eval_context[0].as_bytes() == b"file");
+            if !frames.iter().any(|f| !f.loop_stack.is_empty()) && at_top_level {
                 if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -420,6 +432,14 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     );
                     ctx.state.last_status = ExitStatus::FAILURE;
                     return Err(VmError::Exit(ExitStatus::FAILURE));
+                }
+                if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        Some(kw),
+                        b"only meaningful in a `for', `while', or `until' loop",
+                    );
                 }
                 ctx.state.last_status = ExitStatus::SUCCESS;
                 return Ok(crate::error::ControlFlow::Normal);
@@ -432,4 +452,41 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
     }
+}
+
+/// If a Bash `break`/`continue` has no enclosing loop at top level, emits Bash's diagnostic
+/// and returns `Ok(ControlFlow::Normal)`.
+pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
+    frames: &[crate::vm::CallFrame],
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    flow: crate::error::ControlFlow,
+) -> Option<crate::error::ControlFlow> {
+    if state.policy.dialect != osh_core::DialectId::Bash
+        || !matches!(
+            flow,
+            crate::error::ControlFlow::Break(_) | crate::error::ControlFlow::Continue(_)
+        )
+        || frames.iter().any(|f| !f.loop_stack.is_empty())
+    {
+        return None;
+    }
+    let at_top_level = frames.first().is_some_and(|f| f.pushed_eval_context)
+        || (state.eval_context.len() == 1 && state.eval_context[0].as_bytes() == b"file");
+    if !at_top_level {
+        return None;
+    }
+    let kw = if matches!(flow, crate::error::ControlFlow::Break(_)) {
+        "break"
+    } else {
+        "continue"
+    };
+    crate::vm::diag::write_diag_stderr(
+        state,
+        world,
+        Some(kw),
+        b"only meaningful in a `for', `while', or `until' loop",
+    );
+    state.last_status = ExitStatus::SUCCESS;
+    Some(crate::error::ControlFlow::Normal)
 }

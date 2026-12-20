@@ -345,6 +345,7 @@ pub struct FileMeta {
     pub uid: u32,
     pub gid: u32,
     pub atime_sec: i64,
+    pub atime_nsec: i64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
     pub ctime_sec: i64,
