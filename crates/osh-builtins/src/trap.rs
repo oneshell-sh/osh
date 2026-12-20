@@ -20,6 +20,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         return builtin_bash_trap(args, state, world);
     }
     if args.is_empty() || (args.len() == 1 && args[0].as_bytes() == b"-p") {
+        probe_all_startup_signals_ignored(state, world);
         let mut entries: Vec<(TrapTrigger, &TrapAction)> =
             state.traps.iter().map(|(&t, a)| (t, a)).collect();
         entries.sort_unstable_by_key(|(t, _)| *t);
@@ -105,6 +106,33 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
+/// Lazily probes whether `sig` was `SIG_IGN` at non-interactive POSIX/Bash startup.
+pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
+    sig: osh_core::Signal,
+    state: &mut ShellState,
+    world: &W,
+) {
+    if state.interactive
+        || state.policy.dialect == DialectId::Zsh
+        || state.traps.is_startup_probed(sig)
+    {
+        return;
+    }
+    // Skip SIGKILL (9), SIGSTOP (19), and SIGPIPE (13) which Rust `std` sets to SIG_IGN.
+    let ignored = !matches!(sig.0, 9 | 13 | 19) && world.is_signal_ignored(sig);
+    state.traps.record_startup_probe(sig, ignored);
+}
+
+/// Lazily probes signals `1..=31` when listing traps in non-interactive POSIX/Bash shells.
+pub(crate) fn probe_all_startup_signals_ignored<W: OsWorld>(state: &mut ShellState, world: &W) {
+    if state.interactive || state.policy.dialect == DialectId::Zsh {
+        return;
+    }
+    for s in 1..=31 {
+        probe_startup_signal_ignored(osh_core::Signal(s), state, world);
+    }
+}
+
 /// Sets the action of `trigger`. `None` goes back to the default one.
 pub(crate) fn install_trap<W: OsWorld>(
     trigger: TrapTrigger,
@@ -112,11 +140,11 @@ pub(crate) fn install_trap<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) {
-    if !state.interactive
-        && let TrapTrigger::Signal(sig) = trigger
-        && state.traps.is_startup_ignored(sig)
-    {
-        return;
+    if let TrapTrigger::Signal(sig) = trigger {
+        probe_startup_signal_ignored(sig, state, world);
+        if !state.interactive && state.traps.is_startup_ignored(sig) {
+            return;
+        }
     }
     let trap_fn_name = format!("TRAP{}", format_trigger(trigger, state.policy.dialect));
     if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {

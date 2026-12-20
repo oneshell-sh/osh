@@ -482,7 +482,7 @@ impl ShellState {
                 Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("restricted"), eff);
             }
             ZshOption::Extended("monitor") => {
-                if eff && !self.interactive && !self.has_tty {
+                if eff && !self.interactive && !self.has_tty.unwrap_or(false) {
                     return Err(StateError::UnknownOption {
                         name: "can't change option: monitor".to_owned(),
                     });

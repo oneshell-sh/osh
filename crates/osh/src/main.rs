@@ -94,9 +94,9 @@ fn main() {
     };
     let skip_zsh_rcs = config.no_rcs || matches!(effective_emulate, Some("sh" | "ksh"));
     let mut session = ShellSession::new_fast(world, session_dialect, interactive);
-    session.state.has_tty = session.world.isatty(Fd::STDIN)
-        || session.world.isatty(Fd::STDERR)
-        || std::fs::File::open("/dev/tty").is_ok();
+    if interactive {
+        session.state.has_tty = Some(true);
+    }
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
     let is_zsh = session_dialect == osh_core::DialectId::Zsh;
@@ -141,20 +141,7 @@ fn main() {
         session.init_params();
         if interactive {
             session.init_interactive_signals();
-        }
-        if interactive || session.world.isatty(Fd::STDOUT) || session.world.isatty(Fd::STDIN) {
             session.init_terminal_size();
-        }
-        if !interactive && config.dialect != osh_core::DialectId::Zsh {
-            for s in 1..=31 {
-                // Skip SIGKILL (9), SIGSTOP (19), and SIGPIPE (13) which Rust `std` sets to SIG_IGN.
-                if !matches!(s, 9 | 13 | 19) {
-                    let sig = osh_core::Signal(s);
-                    if session.world.is_signal_ignored(sig) {
-                        session.state.traps.mark_startup_ignored(sig);
-                    }
-                }
-            }
         }
         session.set_raw_argv0(config.raw_argv0);
         session.set_invocation_args(config.arg0, config.positional);
@@ -172,11 +159,13 @@ fn main() {
             .unwrap_or(config.dialect == osh_core::DialectId::Posix);
         for (flag, enable) in config.short_opts {
             if let Some(opt_name) = osh_state::zsh_options::resolve_short_option(flag, sh_letters) {
+                probe_tty_for_cli_monitor(&mut session, interactive, opt_name);
                 let _ = session.state.set_zsh_option(opt_name, enable);
             }
         }
         for (opt_name, enable) in config.named_opts {
             if config.dialect == osh_core::DialectId::Bash {
+                probe_tty_for_cli_monitor(&mut session, interactive, &opt_name);
                 if !session.state.set_bash_option(&opt_name, enable) {
                     let _ = writeln!(
                         std::io::stderr(),
@@ -186,9 +175,12 @@ fn main() {
                     );
                     process::exit(ExitStatus::MISUSE.code());
                 }
-            } else if let Err(err) = session.state.set_zsh_option(&opt_name, enable) {
-                let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
-                process::exit(ExitStatus::FAILURE.code());
+            } else {
+                probe_tty_for_cli_monitor(&mut session, interactive, &opt_name);
+                if let Err(err) = session.state.set_zsh_option(&opt_name, enable) {
+                    let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
+                    process::exit(ExitStatus::FAILURE.code());
+                }
             }
         }
         for (opt_name, enable) in config.bash_shopts {
@@ -246,6 +238,25 @@ fn main() {
     let final_status = session.run_exit_traps();
     drop(session);
     process::exit(final_status.code());
+}
+
+fn probe_tty_for_cli_monitor(session: &mut ShellSession<UnixWorld>, interactive: bool, name: &str) {
+    if interactive || session.state.has_tty.is_some() {
+        return;
+    }
+    let norm: String = name
+        .chars()
+        .filter(|&c| c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.strip_prefix("no").unwrap_or(&norm) != "monitor" {
+        return;
+    }
+    session.state.has_tty = Some(
+        session.world.isatty(Fd::STDIN)
+            || session.world.isatty(Fd::STDERR)
+            || std::fs::File::open("/dev/tty").is_ok(),
+    );
 }
 
 fn source_rc_stage(
