@@ -78,6 +78,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     state.last_status = code;
     if state.policy.dialect == DialectId::Bash
         && !state.trap_run.is_running(TrapTrigger::Exit)
+        && state.should_run_subshell_exit_trap()
         && let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit)
     {
         let res = osh_vm::run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
@@ -724,27 +725,23 @@ fn is_let_subscript_arith_err(expr: &[u8], msg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_dot, run_source_nonfatal};
-    use osh_core::{DialectId, ExitStatus, SmallBytes};
-    use osh_state::ShellState;
-    use osh_sys::MockWorld;
-    use osh_vm::{NoopEvalHost, VmError};
+    use {
+        super::{builtin_dot, run_source_nonfatal},
+        osh_core::{DialectId, ExitStatus, SmallBytes},
+        osh_state::ShellState,
+        osh_sys::MockWorld,
+        osh_vm::{NoopEvalHost, VmError},
+    };
 
     #[test]
     fn dot_aborts_shell_under_posix_builtins_but_command_dot_does_not() {
         let mut state = ShellState::new(DialectId::Zsh, false);
-        state
-            .set_zsh_option("posixbuiltins", true)
-            .expect("posixbuiltins");
+        state.set_zsh_option("posixbuiltins", true).expect("opt");
         let (mut world, mut host) = (MockWorld::new(), NoopEvalHost);
         let p = [SmallBytes::from("./nonexistent/file")];
-        assert!(matches!(
-            builtin_dot(&p, &mut state, &mut world, &mut host),
-            Err(VmError::Exit(ExitStatus::FAILURE))
-        ));
-        assert_eq!(
-            run_source_nonfatal(false, &p, &mut state, &mut world, &mut host).expect("nonfatal"),
-            ExitStatus::NOT_FOUND
-        );
+        let e = builtin_dot(&p, &mut state, &mut world, &mut host);
+        assert!(matches!(e, Err(VmError::Exit(ExitStatus::FAILURE))));
+        let r = run_source_nonfatal(false, &p, &mut state, &mut world, &mut host).expect("ok");
+        assert_eq!(r, ExitStatus::NOT_FOUND);
     }
 }

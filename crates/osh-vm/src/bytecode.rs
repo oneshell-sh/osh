@@ -272,6 +272,8 @@ pub fn compile_hir_subroot(
     let mut compiler = Compiler {
         unit: &unit,
         func_line_base,
+        subshell_end_line: None,
+        line_shift: 0,
         ops: Vec::with_capacity(init_cap),
         pc_lines: if has_lines {
             Vec::with_capacity(init_cap)
@@ -288,6 +290,7 @@ pub fn compile_hir_subroot(
         loop_meta: Vec::new(),
         loop_count: 0,
     };
+    compiler.init_bash_line_context(root, has_lines, func_id);
     // Unwrap a function definition's outer `{ ... }` block so DEBUG traps fire per statement
     // inside the function body rather than once on the function wrapper block.
     if func_id.is_some()
@@ -340,6 +343,8 @@ pub fn compile_hir_subroot(
 pub(super) struct Compiler<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) func_line_base: Option<u32>,
+    pub(super) subshell_end_line: Option<u32>,
+    pub(super) line_shift: u32,
     pub(super) ops: Vec<Op>,
     pub(super) pc_lines: Vec<u32>,
     pub(super) debug_hooks: Vec<DebugHook>,
@@ -383,6 +388,7 @@ impl Compiler<'_> {
             Some(base) if self.unit.dialect != osh_core::DialectId::Bash => {
                 file_line.saturating_sub(base)
             }
+            _ if self.line_shift > 0 => file_line.saturating_sub(self.line_shift).max(1),
             _ => file_line,
         })
     }
@@ -643,7 +649,7 @@ impl Compiler<'_> {
                 else_body,
                 redirs,
             } => {
-                self.with_redirs(redirs, |c| {
+                self.with_bash_compound_redirs(redirs, |c| {
                     let mut end_jumps = Vec::with_capacity(branches.len());
                     for &(cond, then_body) in branches {
                         c.with_suppressed_err(|c2| c2.compile_sublist(cond))?;
@@ -672,6 +678,9 @@ impl Compiler<'_> {
                 redirs,
             } => self.compile_case(id, *scrutinee, arms, redirs)?,
             Stmt::FuncDef { .. } => {
+                if let Some(end_ln) = self.subshell_end_line {
+                    self.current_line = end_ln;
+                }
                 self.emit(Op::DefFunc(id));
             }
             Stmt::AnonFunc { redirs, .. } => {

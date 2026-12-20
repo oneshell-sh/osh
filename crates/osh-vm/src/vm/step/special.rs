@@ -313,9 +313,9 @@ pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
     if state.policy.dialect != DialectId::Bash {
         return Ok(());
     }
-    let var = match unit.stmt(stmt).map(|(s, _)| s) {
-        Some(Stmt::Loop(osh_hir::LoopStmt::ForIn { var, .. }))
-        | Some(Stmt::Loop(osh_hir::LoopStmt::Select { var, .. })) => *var,
+    let (var, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
+        Some(Stmt::Loop(osh_hir::LoopStmt::ForIn { var, .. })) => (*var, false),
+        Some(Stmt::Loop(osh_hir::LoopStmt::Select { var, .. })) => (*var, true),
         _ => return Ok(()),
     };
     if let Some(name) = state.interner.try_resolve(var) {
@@ -325,7 +325,30 @@ pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
         if !valid {
             let s = String::from_utf8_lossy(name);
             let msg = format!("`{s}': not a valid identifier");
+            let fn_body_line = is_select
+                .then(|| {
+                    state
+                        .scopes
+                        .frames
+                        .iter()
+                        .rev()
+                        .find_map(|f| match f.kind {
+                            ScopeKind::Function { name, .. } => state.functions.get(name),
+                            _ => None,
+                        })
+                        .and_then(|entry| {
+                            let hir = entry.try_hir().ok()?;
+                            let (_, sp) = hir.stmt(entry.root)?;
+                            hir.file_line_at_offset(sp.start)
+                        })
+                })
+                .flatten();
+            let saved_ln = state.current_lineno;
+            if let Some(ln) = fn_body_line {
+                state.current_lineno = ln;
+            }
             crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
+            state.current_lineno = saved_ln;
             state.last_status = ExitStatus::FAILURE;
             if state.extra_option("posix", false) && !state.interactive {
                 return Err(VmError::Exit(ExitStatus::FAILURE));
@@ -423,6 +446,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let body_root = *body;
     if state.policy.dialect == DialectId::Bash
+        && state.subshell_depth == 0
         && let Some(ln) = vm.file_line_at_offset_cached(unit, span.end)
     {
         state.current_lineno = state.text_line_base + ln;

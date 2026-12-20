@@ -378,7 +378,10 @@ pub(super) fn check_printf_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.policy.dialect != DialectId::Bash || !target.contains(&b'[') {
+    if state.policy.dialect != DialectId::Bash
+        || !target.contains(&b'[')
+        || state.get_bash_shopt("assoc_expand_once") == Some(true)
+    {
         return check_target("printf", target, state, world);
     }
     let valid = if let Some((base, _)) = split_subscript(target)

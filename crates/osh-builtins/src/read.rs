@@ -547,7 +547,10 @@ fn check_bash_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.policy.dialect != DialectId::Bash || !target.contains(&b'[') {
+    if state.policy.dialect != DialectId::Bash
+        || !target.contains(&b'[')
+        || state.get_bash_shopt("assoc_expand_once") == Some(true)
+    {
         return check_target(cmd, target, state, world);
     }
     let valid = if let Some((base, _)) = osh_core::split_subscript(target)

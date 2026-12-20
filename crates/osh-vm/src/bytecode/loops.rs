@@ -1,12 +1,50 @@
 //! Loop and `case` statement bytecode lowering helpers.
 
-use osh_hir::{ArithId, CaseArm, CaseTerminator, LoopStmt, RedirId, StmtId, WordId};
+use osh_hir::{ArithId, CaseArm, CaseTerminator, HirUnit, LoopStmt, RedirId, Stmt, StmtId, WordId};
 use smallvec::SmallVec;
 
 use crate::bytecode::{Compiler, Op, UnwindEntry, UnwindKind};
 use crate::error::VmError;
 
 impl Compiler<'_> {
+    pub(super) fn init_bash_line_context(
+        &mut self,
+        root: StmtId,
+        has_lines: bool,
+        func_id: Option<u64>,
+    ) {
+        if !has_lines || func_id.is_some() || self.unit.dialect != osh_core::DialectId::Bash {
+            return;
+        }
+        let end_off = find_enclosing_subshell_close(self.unit, root);
+        self.subshell_end_line = end_off.and_then(|end| self.lineno_at_offset(end));
+        if self.subshell_end_line.is_none()
+            && let Some((open_off, body_start)) = find_dollar_paren_bounds(self.unit, root)
+            && let (Some(open_ln), Some(body_ln)) = (
+                self.lineno_at_offset(open_off),
+                self.lineno_at_offset(body_start),
+            )
+        {
+            self.line_shift = body_ln.saturating_sub(open_ln);
+        }
+    }
+
+    pub(super) fn with_bash_compound_redirs(
+        &mut self,
+        redirs: &SmallVec<[RedirId; 2]>,
+        body: impl FnOnce(&mut Self) -> Result<(), VmError>,
+    ) -> Result<(), VmError> {
+        let Some(end_ln) = self.subshell_end_line.filter(|_| !redirs.is_empty()) else {
+            return self.with_redirs(redirs, body);
+        };
+        let inner_ln = self.current_line;
+        self.current_line = end_ln;
+        self.with_redirs(redirs, |c| {
+            c.current_line = inner_ln;
+            body(c)
+        })
+    }
+
     pub(super) fn compile_case(
         &mut self,
         id: StmtId,
@@ -14,7 +52,7 @@ impl Compiler<'_> {
         arms: &[CaseArm],
         redirs: &SmallVec<[RedirId; 2]>,
     ) -> Result<(), VmError> {
-        self.with_redirs(redirs, |c| {
+        self.with_bash_compound_redirs(redirs, |c| {
             c.emit(Op::CaseInit(scrutinee));
             let case_start = c.pc();
             let mut end_jumps = Vec::new();
@@ -75,7 +113,7 @@ impl Compiler<'_> {
                 let is_while = matches!(loop_stmt, LoopStmt::While { .. });
                 let cond = *cond;
                 let body = *body;
-                self.with_redirs(redirs, |c| {
+                self.with_bash_compound_redirs(redirs, |c| {
                     let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
@@ -120,7 +158,7 @@ impl Compiler<'_> {
                 let is_select = matches!(loop_stmt, LoopStmt::Select { .. });
                 let var = *var;
                 let body = *body;
-                self.with_redirs(redirs, |c| {
+                self.with_bash_compound_redirs(redirs, |c| {
                     let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
@@ -167,7 +205,7 @@ impl Compiler<'_> {
                 let cond = *cond;
                 let step = *step;
                 let body = *body;
-                self.with_redirs(redirs, |c| {
+                self.with_bash_compound_redirs(redirs, |c| {
                     let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
@@ -218,7 +256,7 @@ impl Compiler<'_> {
             } => {
                 let count = *count;
                 let body = *body;
-                self.with_redirs(redirs, |c| {
+                self.with_bash_compound_redirs(redirs, |c| {
                     let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
@@ -248,4 +286,85 @@ impl Compiler<'_> {
             }
         }
     }
+}
+
+pub(super) fn find_dollar_paren_bounds(unit: &HirUnit, mut id: StmtId) -> Option<(u32, u32)> {
+    let body_start = loop {
+        let (stmt, sp) = unit.stmt(id)?;
+        match stmt {
+            Stmt::List { first, .. } => id = *first,
+            Stmt::Pipeline { stages, .. } if !stages.is_empty() => id = stages[0],
+            _ => break sp.start,
+        }
+    };
+    let src = unit.source.as_ref()?.as_bytes();
+    let mut pos = (body_start.saturating_sub(unit.source_byte_base) as usize).min(src.len());
+    while pos > 0 && matches!(src[pos - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        pos -= 1;
+    }
+    if pos >= 2 && &src[pos - 2..pos] == b"$(" {
+        return Some((unit.source_byte_base + (pos - 2) as u32, body_start));
+    }
+    None
+}
+
+pub(super) fn find_enclosing_subshell_close(unit: &HirUnit, root: StmtId) -> Option<u32> {
+    let sub_start = unit.stmts.iter().find_map(|(s, sp)| {
+        matches!(s, Stmt::Subshell { body, .. } if *body == root).then_some(sp.end)
+    })?;
+    let src = unit.source.as_ref()?.as_bytes();
+    let max_end = trailing_stmt_end(unit, root).max(sub_start);
+    let mut pos = (max_end.saturating_sub(unit.source_byte_base) as usize).min(src.len());
+    while pos < src.len() {
+        match src[pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => pos += 1,
+            b'#' => {
+                while pos < src.len() && src[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            b')' => return Some(unit.source_byte_base + pos as u32),
+            _ => break,
+        }
+    }
+    Some(sub_start)
+}
+
+fn trailing_stmt_end(unit: &HirUnit, mut id: StmtId) -> u32 {
+    let mut max_end = 0u32;
+    for _ in 0..64 {
+        let Some((stmt, span)) = unit.stmt(id) else {
+            break;
+        };
+        max_end = max_end.max(span.end);
+        match stmt {
+            Stmt::List { second, .. } => id = *second,
+            Stmt::Pipeline { stages, .. } if !stages.is_empty() => {
+                id = stages[stages.len() - 1];
+            }
+            Stmt::Block { body, redirs, .. } => {
+                for &r in redirs {
+                    if let Some((_, rsp)) = unit.redir(r) {
+                        max_end = max_end.max(rsp.end);
+                    }
+                }
+                id = *body;
+            }
+            Stmt::Simple(sc) => {
+                if let Some(&w) = sc.args.last()
+                    && let Some((_, wsp)) = unit.word(w)
+                {
+                    max_end = max_end.max(wsp.end);
+                }
+                for &r in &sc.redirs {
+                    if let Some((_, rsp)) = unit.redir(r) {
+                        max_end = max_end.max(rsp.end);
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    max_end
 }

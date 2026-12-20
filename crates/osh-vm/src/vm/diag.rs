@@ -266,6 +266,17 @@ pub(super) fn report_sh_error<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> VmError {
+    let err = match err {
+        VmError::Runtime(msg)
+            if state.policy.dialect == DialectId::Bash
+                && !state.interactive
+                && state.extra_option("posix", false)
+                && (msg.ends_with(": bad substitution") || msg == "bad substitution") =>
+        {
+            VmError::Fatal(msg)
+        }
+        other => other,
+    };
     let status = match err {
         VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_) => return err,
         VmError::Fatal(_) if state.command_source == CommandSource::Argument => {
