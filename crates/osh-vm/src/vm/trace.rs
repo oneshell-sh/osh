@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use osh_core::{ExitStatus, Fd, Pgid, Signal};
-use osh_jit_forge::JitExitCode;
+use osh_jit::JitExitCode;
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 

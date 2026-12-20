@@ -18,15 +18,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -345,8 +336,7 @@ dependencies = [
  "osh-builtins",
  "osh-core",
  "osh-hir",
- "osh-jit-forge",
- "osh-mir",
+ "osh-jit",
  "osh-parse",
  "osh-state",
  "osh-sys",
@@ -399,7 +389,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "osh-jit-forge"
+name = "osh-jit"
 version = "0.1.0"
 dependencies = [
  "forge-aarch64",
@@ -408,16 +398,9 @@ dependencies = [
  "forge-x86_64",
  "libc",
  "osh-core",
- "osh-mir",
- "rustc-hash",
-]
-
-[[package]]
-name = "osh-mir"
-version = "0.1.0"
-dependencies = [
- "osh-core",
  "osh-hir",
+ "osh-state",
+ "rustc-hash",
  "smallvec",
 ]
 
@@ -445,7 +428,6 @@ dependencies = [
 name = "osh-state"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "bitflags",
  "osh-core",
  "osh-hir",
@@ -464,11 +446,9 @@ dependencies = [
 name = "osh-vm"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "osh-core",
  "osh-hir",
- "osh-jit-forge",
- "osh-mir",
+ "osh-jit",
  "osh-pattern",
  "osh-state",
  "osh-sys",

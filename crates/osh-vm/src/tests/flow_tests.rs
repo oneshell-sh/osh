@@ -7,8 +7,8 @@ use osh_hir::{
     OpenMode, ParamExpand, ParamTarget, Redir, RedirFd, RedirKind, SimpleCmd, SpecialParam, Stmt,
     WordExpr, WordPart,
 };
-use osh_jit_forge::{ForgeJitBackend, JitOptTier};
-use osh_mir::MirBuilder;
+use osh_jit::mir::MirBuilder;
+use osh_jit::{ForgeJitBackend, JitOptTier};
 use osh_state::{ShellState, TrapAction, TrapTrigger, Value};
 use osh_sys::{MockWorld, OsWorld, SigDisp};
 use smallvec::smallvec;
@@ -340,7 +340,7 @@ fn mock_pipeline_lastpipe_and_signal_traps_and_jit_hook() {
 
     let mut host = NoopEvalHost;
     let jit = ForgeJitBackend::new().expect("supported host ISA");
-    let mut vm = ShellVm::new(Some(Box::new(jit)));
+    let mut vm = ShellVm::new(Some(jit));
     assert!(vm.has_jit());
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
         .unwrap();

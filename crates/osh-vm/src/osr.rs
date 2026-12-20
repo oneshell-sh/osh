@@ -1,62 +1,40 @@
 //! Live Tier-2 Forge JIT On-Stack Replacement (OSR) driver for hot loops in [`ShellVm`].
 
-mod analyze;
-mod analyze_cond;
-mod analyze_expr;
-mod analyze_helpers;
-mod analyze_stmt;
-mod array_access;
-mod counted;
-mod def_writes;
-mod expanded_text;
-mod feedback;
+#[cfg(test)]
+mod feedback_tests;
+mod func_cache;
 mod func_jit;
-mod func_lower;
-mod inline_args;
-mod inline_call;
 mod int_slot;
-mod int_text;
-mod layout;
-mod lower;
-mod lower_arith;
-mod lower_ctx;
-mod lower_expr;
-mod lower_flow;
-mod lower_stmt;
 mod native;
-mod plan;
-mod prescan;
 pub(crate) mod runtime;
-mod simple_cmd;
 mod state_bridge;
-mod visit;
 
 pub use runtime::{JitDisableReason, SharedJitRuntime};
 
-pub(crate) use func_jit::try_fast_func_dispatch;
+pub(crate) use func_jit::{CachedFuncJit, try_fast_func_dispatch};
 pub(crate) use state_bridge::NativeFrame;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwapOption;
 use osh_core::ExitStatus;
-use osh_jit_forge::{JitExitCode, JitOptTier};
-use osh_mir::MirFuncId;
+use osh_jit::mir::MirFuncId;
+use osh_jit::osr::analyze::analyze_loop;
+use osh_jit::osr::feedback::{
+    BailoutFeedback, MAX_FRUITLESS_BEFORE_BLACKLIST, MAX_FRUITLESS_BEFORE_RETRY,
+};
+use osh_jit::osr::inline_call::inlined_funcs_ids_match;
+use osh_jit::osr::lower::{LoopLayout, build_loop_mir};
+use osh_jit::{JitExitCode, JitOptTier};
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
 use crate::bytecode::BytecodeChunk;
 use crate::error::VmError;
-use crate::osr::analyze::analyze_loop;
-use crate::osr::feedback::{
-    BailoutFeedback, MAX_FRUITLESS_BEFORE_BLACKLIST, MAX_FRUITLESS_BEFORE_RETRY,
-};
 use crate::osr::func_jit::{EntryGuardCache, load_with_guard_cache};
-use crate::osr::lower::{LoopLayout, build_loop_mir};
 use crate::osr::native::{CodeSettings, NativeCode};
-use crate::osr::runtime::{OsrLoopSlot, WeakJitSlot};
+use crate::osr::runtime::{JitSlotTarget, OsrLoopSlot};
 use crate::osr::state_bridge::{
     CachedLoadStatus, funcnest_allows_call, settings_allow_native, state_allows_layout,
 };
@@ -73,7 +51,7 @@ pub const OSR_THRESHOLD: u32 = 32;
 pub(crate) struct CompiledOsrLoop {
     code: NativeCode,
     layout: LoopLayout,
-    guard_cache: ArcSwapOption<EntryGuardCache>,
+    guard_cache: Mutex<Option<Arc<EntryGuardCache>>>,
     exit_pc: u32,
     /// Entries that deoptimized before finishing one iteration since the last that did.
     fruitless_entries: AtomicU32,
@@ -199,27 +177,24 @@ impl ShellVm {
         };
 
         let settings = CodeSettings::of(state);
-        let slot_val = loop_slot.osr.load_full();
-        let cached = match slot_val.as_deref() {
+        let slot_val = loop_slot.osr.lock().ok().and_then(|g| g.clone());
+        let cached = match slot_val {
             Some(OsrLoopSlot::Ineligible) => {
                 lp.osr_ineligible = true;
                 return Ok(OsrBackedgeOutcome::NotRun);
             }
             Some(OsrLoopSlot::Compiled(cached))
                 if cached.code.settings == settings
-                    && inline_call::inlined_funcs_ids_match(
-                        &cached.layout.inlined_funcs,
-                        state,
-                    ) =>
+                    && inlined_funcs_ids_match(&cached.layout.inlined_funcs, state) =>
             {
-                Some(Arc::clone(cached))
+                Some(cached)
             }
             Some(OsrLoopSlot::Compiled(_)) | None => None,
         };
         let compiled = match cached {
             Some(compiled) => compiled,
             None => {
-                let slot_weak = WeakJitSlot::Osr(Arc::downgrade(&loop_slot.osr));
+                let slot_target = JitSlotTarget::Osr(Arc::downgrade(&loop_slot.osr));
                 let Some(compiled) = self.compile_osr_loop(
                     chunk,
                     loop_id,
@@ -227,7 +202,7 @@ impl ShellVm {
                     settings,
                     BailoutFeedback::default(),
                     1,
-                    slot_weak,
+                    slot_target,
                 ) else {
                     self.jit_runtime
                         .store_osr_slot(&loop_slot.osr, OsrLoopSlot::Ineligible);
@@ -401,7 +376,8 @@ impl ShellVm {
         }
         next_feedback.mark_recompiled();
         let next_count = compiled.compile_count.saturating_add(1);
-        let slot_weak = WeakJitSlot::Osr(Arc::downgrade(&chunk.loop_slots[loop_id as usize].osr));
+        let slot_target =
+            JitSlotTarget::Osr(Arc::downgrade(&chunk.loop_slots[loop_id as usize].osr));
         self.compile_osr_loop(
             chunk,
             loop_id,
@@ -409,7 +385,7 @@ impl ShellVm {
             settings,
             next_feedback,
             next_count,
-            slot_weak,
+            slot_target,
         )
         .map(|recompiled| OsrLoopSlot::Compiled(Arc::new(recompiled)))
     }
@@ -426,7 +402,7 @@ impl ShellVm {
         settings: CodeSettings,
         feedback: BailoutFeedback,
         compile_count: u32,
-        slot: WeakJitSlot,
+        slot: JitSlotTarget,
     ) -> Option<CompiledOsrLoop> {
         let meta = *chunk.loop_meta.get(loop_id as usize)?;
         let unit = &chunk.unit;
@@ -445,7 +421,7 @@ impl ShellVm {
         Some(CompiledOsrLoop {
             code,
             layout,
-            guard_cache: ArcSwapOption::empty(),
+            guard_cache: Mutex::new(None),
             exit_pc: meta.exit_pc,
             fruitless_entries: AtomicU32::new(0),
             feedback_tried,
@@ -468,7 +444,7 @@ fn loop_may_run(state: &ShellState, layout: &LoopLayout) -> bool {
     let calls_may_run = || {
         !state.xtrace_local
             && state.func_exit_trap.is_none()
-            && inline_call::inlined_funcs_allow_osr(&layout.inlined_funcs, state)
+            && osh_jit::osr::inline_call::inlined_funcs_allow_osr(&layout.inlined_funcs, state)
             && funcnest_allows_call(state, usize::from(layout.slots.max_inline_depth.max(1)))
     };
     settings_allow_native(state)

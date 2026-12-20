@@ -56,9 +56,9 @@ run_miri() {
     local miri_cargo="${MIRI_CARGO:-$HOME/.cargo/bin/cargo}"
     echo "==> Running Miri under Tree Borrows (required for rkyv 0.8 RelPtr)"
     MIRIFLAGS="-Zmiri-tree-borrows" "$miri_cargo" +nightly miri test \
-        -p osh-core -p osh-hir -p osh-mir -- --test-threads=1
+        -p osh-core -p osh-hir -- --test-threads=1
     MIRIFLAGS="-Zmiri-tree-borrows" "$miri_cargo" +nightly miri test \
-        -p osh-jit-forge --lib -- slab::tests arena::tests::pure_ osr_rt::tests::pure_memory
+        -p osh-jit --lib -- slab::tests arena::tests::pure_ osr_rt::tests::pure_memory mir::
 }
 
 mode="${1:---all}"

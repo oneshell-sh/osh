@@ -6,7 +6,7 @@
 //! call frame stack (zero Rust recursion across shell function calls), attributed
 //! 2-stage word expansion, Zsh/POSIX arithmetic and `[[ ... ]]` conditional evaluators,
 //! CLOEXEC-safe redirections with Zsh `MULTIOS`, pipelines, subshells, and an optional
-//! Tier-2 [`osh_jit_forge::JitBackend`] integration hook.
+//! Tier-2 [`osh_jit::ForgeJitBackend`] integration hook.
 //!
 //! # Examples
 //!

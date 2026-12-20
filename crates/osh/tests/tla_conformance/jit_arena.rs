@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, SourceId};
-use osh_jit_forge::{ArenaTraceEvent, ForgeJitBackend, JitBackend};
+use osh_jit::{ArenaTraceEvent, ForgeJitBackend};
 use osh_parse::SyntaxView;
 use osh_parse::zsh::{RUNTIME_PARSER, parse_zsh_all};
 use osh_state::ShellState;
@@ -199,7 +199,7 @@ fn real_jit_code_arena_lifecycle_trace_conforms_to_tla_spec() {
     let chunk_size = 64 * 1024;
     backend.set_code_budget_bytes(chunk_size * MAX_CHUNKS);
 
-    let mut vm = ShellVm::new(Some(Box::new(backend)));
+    let mut vm = ShellVm::new(Some(backend));
     vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut state = ShellState::new(DialectId::Zsh, false);
 

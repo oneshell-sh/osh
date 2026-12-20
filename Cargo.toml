@@ -4,8 +4,7 @@ members = [
     "crates/osh-core",
     "crates/osh-sys",
     "crates/osh-hir",
-    "crates/osh-mir",
-    "crates/osh-jit-forge",
+    "crates/osh-jit",
     "crates/osh-pattern",
     "crates/osh-state",
     "crates/osh-parse",
@@ -34,8 +33,7 @@ allow_attributes_without_reason = "warn"
 osh-core = { path = "crates/osh-core" }
 osh-sys = { path = "crates/osh-sys" }
 osh-hir = { path = "crates/osh-hir" }
-osh-mir = { path = "crates/osh-mir" }
-osh-jit-forge = { path = "crates/osh-jit-forge" }
+osh-jit = { path = "crates/osh-jit" }
 osh-pattern = { path = "crates/osh-pattern" }
 osh-state = { path = "crates/osh-state" }
 osh-parse = { path = "crates/osh-parse" }
@@ -44,7 +42,6 @@ osh-builtins = { path = "crates/osh-builtins" }
 osh-zle = { path = "crates/osh-zle" }
 
 bitflags = "2.9"
-arc-swap = "1"
 fancy-regex = "0.21"
 libc = "0.2"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
@@ -54,7 +51,6 @@ smallvec = "1.15"
 proptest = "1"
 
 forge-ir = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
-forge-opt = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
 forge-codegen = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
 forge-x86_64 = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
 forge-aarch64 = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }

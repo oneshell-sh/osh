@@ -1,0 +1,28 @@
+[package]
+name = "osh-jit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+osh-core.workspace = true
+osh-hir.workspace = true
+osh-state.workspace = true
+libc.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+forge-ir.workspace = true
+forge-codegen.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+forge-x86_64.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+forge-aarch64.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
