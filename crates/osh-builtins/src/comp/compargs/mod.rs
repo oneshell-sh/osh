@@ -182,7 +182,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
             let policy = Arc::clone(&state.policy);
             let _ = state.scopes.set_var(
                 sym,
-                Value::AssocArray(Box::new(assoc)),
+                Value::AssocArray(Arc::new(assoc)),
                 AssignScope::Default,
                 &policy,
             );

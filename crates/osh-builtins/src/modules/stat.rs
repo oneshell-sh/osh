@@ -6,6 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
@@ -116,7 +117,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         let policy = state.policy.clone();
         state.scopes.set_var(
             sym,
-            Value::AssocArray(Box::new(map)),
+            Value::AssocArray(Arc::new(map)),
             AssignScope::Default,
             &policy,
         )?;
@@ -181,7 +182,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
                 let v = iter.next().unwrap_or_default();
                 map.insert(k, v);
             }
-            Value::AssocArray(Box::new(map))
+            Value::AssocArray(Arc::new(map))
         } else {
             Value::DenseArray(arr_out)
         };

@@ -6,6 +6,7 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
+use std::sync::Arc;
 
 use crate::flags::FlagParser;
 use crate::util::{
@@ -490,10 +491,10 @@ fn apply_set_array<W: OsWorld>(
     let new_val = match existing {
         Some(Value::AssocArray(mut map)) => {
             if replace {
-                map.clear();
+                Arc::make_mut(&mut map).clear();
             }
             for [k, v] in vals.as_chunks::<2>().0 {
-                map.insert(k.clone(), v.clone());
+                Arc::make_mut(&mut map).insert(k.clone(), v.clone());
             }
             Value::AssocArray(map)
         }

@@ -15,6 +15,7 @@ use crate::osr_rt::arrays::{NOT_CANONICAL_INT, parse_element_int};
 use crate::osr_rt::{FastSlice, OsrBridge, SliceOrigin, VAR_POOL_WIDTH};
 use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
+use std::sync::Arc;
 
 /// Returns the default [`RuntimeHelpers`] table with all built-in OSR runtime helpers.
 #[must_use]
@@ -506,7 +507,7 @@ pub(super) extern "C" fn osh_rt_assoc_set(
         key = strip_nul_bytes(key);
         val = strip_nul_bytes(val);
     }
-    bridge.assoc_maps[aidx].insert(key, val);
+    Arc::make_mut(&mut bridge.assoc_maps[aidx]).insert(key, val);
 }
 
 pub(super) extern "C" fn osh_rt_assoc_exists(

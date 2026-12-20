@@ -4,6 +4,7 @@ use osh_core::{
 };
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::number_format::format_exported_slot;
 use crate::scope::{
@@ -193,7 +194,7 @@ impl ScopeStack {
             Some(v) if v.is_indexed_array() => slot.value.take(),
             Some(Value::AssocArray(_)) if keeps_assoc => slot.value.take(),
             None if keeps_assoc && slot.flags.contains(VarFlags::ASSOC) => {
-                Some(Value::AssocArray(Box::default()))
+                Some(Value::AssocArray(Arc::default()))
             }
             None if slot.flags.contains(VarFlags::ARRAY) => Some(if dialect == DialectId::Zsh {
                 Value::DenseArray(Vec::new())

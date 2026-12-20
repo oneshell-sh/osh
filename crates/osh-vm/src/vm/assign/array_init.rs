@@ -1,6 +1,7 @@
 //! Array and associative-array initializer evaluation (`a=(...)`, `a+=(...)`, `[k]=v`, `[k]+=v`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use osh_core::{ArrayBase, DialectId, SmallBytes};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
@@ -68,7 +69,7 @@ pub(crate) fn eval_array_init_fresh<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         let mut map = FxHashMap::with_capacity_and_hasher(cap, Default::default());
         apply_assoc_delta(&mut map, delta, attr, false);
-        Ok(Value::AssocArray(Box::new(map)))
+        Ok(Value::AssocArray(Arc::new(map)))
     } else {
         let delta = eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?;
         if ctx.state.policy.dialect == DialectId::Bash {

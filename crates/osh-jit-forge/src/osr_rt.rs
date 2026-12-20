@@ -12,6 +12,7 @@ mod tests;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
+use std::sync::Arc;
 
 use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
@@ -116,7 +117,7 @@ pub struct OsrRuntimeEnv<'a> {
     pub arrays: &'a [&'a [SmallBytes]],
     /// Arrays moved out of the shell state, by array slot. `Some` overrides `arrays[slot]`.
     pub owned_arrays: &'a mut [Option<OsrArray>],
-    pub assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
+    pub assoc_maps: &'a mut [Arc<FxHashMap<SmallBytes, SmallBytes>>],
     /// Borrowed async-signal-safe pending-signal bitmask for Forge JIT safepoint loads.
     pub pending_signals: &'a std::sync::atomic::AtomicU64,
     /// Borrowed active scope epoch counter for `GuardEpoch` checks.
@@ -247,7 +248,7 @@ pub(super) struct OsrBridge<'a> {
     pub(super) owned_arrays: &'a mut [Option<OsrArray>],
     /// Element writes since the last `ArrayCommit`, oldest first.
     pub(super) array_undo: &'a mut Vec<ArrayUndo>,
-    pub(super) assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
+    pub(super) assoc_maps: &'a mut [Arc<FxHashMap<SmallBytes, SmallBytes>>],
     pub(super) origins: &'a mut [SliceOrigin],
     pub(super) owned_slots: &'a mut [SmallBytes],
     pub(super) owned_dirty: Option<&'a mut Vec<u32>>,
@@ -515,7 +516,7 @@ pub fn invoke_osr(
     let mut array_undo = Vec::new();
     {
         let init_bytes: &[SmallBytes] = bytes_slots;
-        let mut empty_assocs: [Box<FxHashMap<SmallBytes, SmallBytes>>; 0] = [];
+        let mut empty_assocs: [Arc<FxHashMap<SmallBytes, SmallBytes>>; 0] = [];
         let mut bridge = OsrBridge {
             slices_ptr: fast_slices.as_mut_ptr(),
             slices_len: total_slices,

@@ -8,6 +8,7 @@ use osh_hir::{
 use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::error::VmError;
 use crate::expand::expand_word_fields;
@@ -397,7 +398,7 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => FxHashMap::default(),
             };
             apply_assoc_delta(&mut map, delta, attr, false);
-            Ok(Value::AssocArray(Box::new(map)))
+            Ok(Value::AssocArray(Arc::new(map)))
         }
         ExpandedArray::Indexed(delta) if is_bash => {
             build_bash_sparse_decl(existing(), append, delta, attr)

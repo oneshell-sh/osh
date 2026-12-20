@@ -8,6 +8,7 @@ use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr};
 use crate::zmodload::{ZmodloadOpts, is_module_loaded, resolve_module_name};
@@ -464,7 +465,7 @@ fn enable_module_param<W: OsWorld>(
                 SmallBytes::from("ppid"),
                 SmallBytes::from(world.ppid().0.to_string()),
             );
-            Value::AssocArray(Box::new(map))
+            Value::AssocArray(Arc::new(map))
         }
         b"epochtime" => {
             let (secs, nsecs) = world.realtime_now();
@@ -474,10 +475,10 @@ fn enable_module_param<W: OsWorld>(
             ])
         }
         b"terminfo" => {
-            Value::AssocArray(Box::new(crate::modules::build_terminfo_assoc(state, world)))
+            Value::AssocArray(Arc::new(crate::modules::build_terminfo_assoc(state, world)))
         }
         b"termcap" => {
-            Value::AssocArray(Box::new(crate::modules::build_termcap_assoc(state, world)))
+            Value::AssocArray(Arc::new(crate::modules::build_termcap_assoc(state, world)))
         }
         b"exint" => Value::Integer(42),
         b"exstr" => Value::Scalar(SmallBytes::from("example")),

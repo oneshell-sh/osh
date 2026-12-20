@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use osh_core::SmallBytes;
@@ -257,7 +258,7 @@ fn invoke_osr_ext_runs_bytes_len_pattern_array_and_assoc_helpers() {
         SmallBytes::from("k22"),
     ];
     let arrays: [&[SmallBytes]; 1] = [&arr];
-    let mut assoc_maps = vec![Box::new(FxHashMap::default())];
+    let mut assoc_maps = vec![Arc::new(FxHashMap::default())];
     let mut local_slots = [0u64, 1u64]; // lit 0 is "hit", bytes_var 0 starts at index 1
     let mut bytes_vars = [SmallBytes::empty()];
     let pending = AtomicU64::new(0);
@@ -654,7 +655,7 @@ fn pure_memory_extern_c_helpers_roundtrip_and_bounds_under_miri() {
     ];
     let arr = [SmallBytes::from("first"), SmallBytes::from("second")];
     let arrays: [&[SmallBytes]; 1] = [&arr];
-    let mut assoc_maps = vec![Box::new(FxHashMap::default())];
+    let mut assoc_maps = vec![Arc::new(FxHashMap::default())];
     let mut local_slots = [4u64];
     let mut bytes_vars = [SmallBytes::from("init")];
     let pending = AtomicU64::new(0);

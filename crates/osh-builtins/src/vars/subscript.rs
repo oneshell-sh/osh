@@ -5,6 +5,7 @@ use osh_hir::AssignScope;
 use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, StoreAttr, VmError};
+use std::sync::Arc;
 
 use super::apply::{TypesetOpts, find_slot_location, report_var_state_err};
 use crate::util::{eval_arith_int_arg, write_builtin_stderr, write_shell_stderr};
@@ -60,7 +61,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         let new_val = if opts.assoc {
             let mut map = rustc_hash::FxHashMap::default();
             map.insert(SmallBytes::from_slice(key), val);
-            Value::AssocArray(Box::new(map))
+            Value::AssocArray(Arc::new(map))
         } else {
             let n = eval_arith_int_arg(key, state, world, host)?;
             let mut arr = if state.policy.dialect == DialectId::Bash {
@@ -134,7 +135,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
         let cur = slot.value.get_or_insert_with(|| {
             if kind == 0 {
-                Value::AssocArray(Box::default())
+                Value::AssocArray(Arc::default())
             } else if state.policy.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
@@ -143,7 +144,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         });
         match cur {
             Value::AssocArray(m) => {
-                m.insert(SmallBytes::from_slice(key), val);
+                Arc::make_mut(m).insert(SmallBytes::from_slice(key), val);
             }
             _ if is_bash || cur.is_array() => {
                 if let Some(n) = parsed_idx {

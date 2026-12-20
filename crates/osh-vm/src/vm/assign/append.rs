@@ -5,6 +5,7 @@ use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
 use osh_state::{InPlaceOutcome, Value, strip_nul_bytes};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
@@ -135,7 +136,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                             return false;
                         };
                         if let Some(d) = delta.take() {
-                            apply_assoc_delta(map, d, attr, strip_nuls);
+                            apply_assoc_delta(Arc::make_mut(map), d, attr, strip_nuls);
                         }
                         true
                     })?;
@@ -144,22 +145,17 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(AssignOutcome::Ok);
             }
         }
-        let mut map = match ctx
-            .state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
+        let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+        let mut map = slot
             .and_then(|s| s.value.as_ref())
-        {
-            Some(Value::AssocArray(old)) => (**old).clone(),
-            _ => FxHashMap::default(),
-        };
+            .map_or_else(FxHashMap::default, Value::to_assoc);
         if let Some(d) = delta {
             apply_assoc_delta(&mut map, d, attr, false);
         }
         return commit_array_append_fallback(
             ctx,
             sym,
-            Value::AssocArray(Box::new(map)),
+            Value::AssocArray(Arc::new(map)),
             scope,
             env_prefix,
             uid_name,
@@ -352,19 +348,20 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
             Value::AssocArray(a) => {
                 match std::mem::take(rhs) {
                     Value::AssocArray(b) if strip_nuls => {
-                        a.extend(
-                            (*b).into_iter()
+                        Arc::make_mut(a).extend(
+                            Arc::unwrap_or_clone(b)
+                                .into_iter()
                                 .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v))),
                         );
                     }
-                    Value::AssocArray(b) => a.extend(*b),
+                    Value::AssocArray(b) => Arc::make_mut(a).extend(Arc::unwrap_or_clone(b)),
                     other => {
                         let s = other.to_scalar_bytes(b' ');
                         let s = if strip_nuls { strip_nul_bytes(s) } else { s };
                         if is_zsh {
                             *val = Value::Scalar(s);
                         } else {
-                            append_to_key_zero(a, &s, attr);
+                            append_to_key_zero(Arc::make_mut(a), &s, attr);
                         }
                     }
                 }
@@ -418,8 +415,8 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         (Value::AssocArray(a), Value::AssocArray(b)) => {
             let mut out = (**a).clone();
-            out.extend(*b);
-            Ok((Value::AssocArray(Box::new(out)), false))
+            out.extend(Arc::unwrap_or_clone(b));
+            Ok((Value::AssocArray(Arc::new(out)), false))
         }
         (Value::AssocArray(a), other) if ctx.state.policy.dialect != DialectId::Zsh => {
             let mut out = (**a).clone();
@@ -428,7 +425,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
                 first = attr.join(old, &first, |raw| coerce_scalar_to_arith(ctx, raw, 0))?;
             }
             out.insert(SmallBytes::from("0"), first);
-            Ok((Value::AssocArray(Box::new(out)), false))
+            Ok((Value::AssocArray(Arc::new(out)), false))
         }
         (Value::AssocArray(_), other) => Ok((Value::Scalar(other.to_scalar_bytes(b' ')), false)),
         (Value::Integer(n), Value::DenseArray(b)) => Ok((
