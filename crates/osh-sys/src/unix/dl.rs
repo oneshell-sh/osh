@@ -1,17 +1,21 @@
 //! Dynamic loadable builtin support (`dlopen`/`dlsym`/`dlclose`) and Bash `strmatch` ABI.
+//!
+//! Each shell session owns its own [`LoadedBuiltins`] registry (zero global builtin map).
+//! Only the `strmatch` C ABI callback remains process-wide because Bash loadable `.so`
+//! plugins invoke the exported `strmatch(pattern, string, flags)` symbol directly without
+//! a session pointer.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Callback type for Bash's `int strmatch(char *pattern, char *string, int flags)` symbol.
 pub type BashStrmatchFn = fn(pattern: &[u8], string: &[u8], flags: i32) -> i32;
 
+// Bash loadables call the exported C symbol `strmatch()` directly with no context pointer,
+// so this immutable callback slot is the sole unavoidable process-wide ABI hook in `dl.rs`.
 static STRMATCH_CB: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
-static LOADED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static LOADED_BUILTINS: OnceLock<Mutex<BTreeMap<Vec<u8>, LoadedEntry>>> = OnceLock::new();
 
 type BuiltinCFn = unsafe extern "C" fn(*mut WordList) -> libc::c_int;
 type LoadCFn = unsafe extern "C" fn(*const libc::c_char) -> libc::c_int;
@@ -44,10 +48,6 @@ struct BashBuiltin {
     long_doc: *const *const libc::c_char,
     short_doc: *const libc::c_char,
     handle: *mut libc::c_char,
-}
-
-fn loaded_map() -> &'static Mutex<BTreeMap<Vec<u8>, LoadedEntry>> {
-    LOADED_BUILTINS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 #[used]
@@ -106,127 +106,6 @@ fn last_dlerror() -> String {
     }
 }
 
-/// Dynamically loads builtin `name` from shared object `path` via `dlopen`/`dlsym`.
-///
-/// # Errors
-///
-/// Returns a human-readable diagnostic if loading or symbol resolution fails.
-pub fn load_dynamic_builtin(path: &[u8], name: &[u8]) -> Result<(), String> {
-    let c_path = CString::new(path).map_err(|_| "invalid shared object path".to_owned())?;
-    let c_name = CString::new(name).map_err(|_| "invalid builtin name".to_owned())?;
-    let mut struct_sym = Vec::with_capacity(name.len() + 8);
-    struct_sym.extend_from_slice(name);
-    struct_sym.extend_from_slice(b"_struct");
-    let c_struct_sym = CString::new(struct_sym).map_err(|_| "invalid builtin name".to_owned())?;
-
-    // SAFETY: `c_path` is NUL-terminated; `RTLD_NOW | RTLD_LOCAL` avoids polluting global symbols.
-    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        return Err(format!(
-            "cannot open shared object {}: {}",
-            String::from_utf8_lossy(path),
-            last_dlerror()
-        ));
-    }
-
-    // SAFETY: `handle` is an open `dlopen` handle and `c_struct_sym` is NUL-terminated.
-    let sym = unsafe { libc::dlsym(handle, c_struct_sym.as_ptr()) };
-    if sym.is_null() {
-        let err = last_dlerror();
-        // SAFETY: `handle` was opened above and is not stored anywhere yet.
-        unsafe {
-            libc::dlclose(handle);
-        }
-        return Err(format!(
-            "cannot find {} in {}: {err}",
-            String::from_utf8_lossy(name),
-            String::from_utf8_lossy(path)
-        ));
-    }
-
-    // SAFETY: Bash loadables export `<name>_struct` with `struct builtin` C layout.
-    let builtin_ref = unsafe { &*sym.cast::<BashBuiltin>() };
-    let Some(func_ptr) = builtin_ref.function else {
-        // SAFETY: `handle` was opened above and failed validation.
-        unsafe {
-            libc::dlclose(handle);
-        }
-        return Err(format!(
-            "{}: missing builtin function",
-            String::from_utf8_lossy(name)
-        ));
-    };
-
-    let mut load_sym = Vec::with_capacity(name.len() + 14);
-    load_sym.extend_from_slice(name);
-    load_sym.extend_from_slice(b"_builtin_load");
-    if let Ok(c_load) = CString::new(load_sym) {
-        // SAFETY: `handle` is valid and `c_load` is NUL-terminated.
-        let load_ptr = unsafe { libc::dlsym(handle, c_load.as_ptr()) };
-        if !load_ptr.is_null() {
-            // SAFETY: Optional Bash load hook has signature `int (*)(char *)`.
-            let load_fn: LoadCFn = unsafe { std::mem::transmute(load_ptr) };
-            // SAFETY: `c_name` is a valid NUL-terminated builtin name string.
-            let ok = unsafe { load_fn(c_name.as_ptr()) };
-            if ok == 0 {
-                // SAFETY: `handle` failed its load hook and is not retained.
-                unsafe {
-                    libc::dlclose(handle);
-                }
-                return Err(format!("{}: load failed", String::from_utf8_lossy(name)));
-            }
-        }
-    }
-
-    let mut unload_sym = Vec::with_capacity(name.len() + 16);
-    unload_sym.extend_from_slice(name);
-    unload_sym.extend_from_slice(b"_builtin_unload");
-    let unload_fn = CString::new(unload_sym).ok().and_then(|c_unload| {
-        // SAFETY: `handle` is valid and `c_unload` is NUL-terminated.
-        let p = unsafe { libc::dlsym(handle, c_unload.as_ptr()) };
-        (!p.is_null()).then_some(p as usize)
-    });
-
-    let entry = LoadedEntry {
-        handle: handle as usize,
-        func: func_ptr as usize,
-        unload_fn,
-    };
-
-    let prev = {
-        let mut map = loaded_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = map.insert(name.to_vec(), entry);
-        LOADED_COUNT.store(map.len(), Ordering::Release);
-        prev
-    };
-    if let Some(old) = prev {
-        close_entry(name, old);
-    }
-    Ok(())
-}
-
-/// Unloads a dynamically loaded builtin by `name`, returning `false` if not dynamically loaded.
-pub fn unload_dynamic_builtin(name: &[u8]) -> bool {
-    if LOADED_COUNT.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let removed = {
-        let mut map = loaded_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = map.remove(name);
-        LOADED_COUNT.store(map.len(), Ordering::Release);
-        removed
-    };
-    let Some(entry) = removed else {
-        return false;
-    };
-    close_entry(name, entry);
-    true
-}
-
 fn close_entry(name: &[u8], entry: LoadedEntry) {
     if let Some(unload_addr) = entry.unload_fn
         && let Ok(c_name) = CString::new(name)
@@ -236,8 +115,8 @@ fn close_entry(name: &[u8], entry: LoadedEntry) {
         // SAFETY: `c_name` is a valid NUL-terminated C string.
         unsafe { unload_fn(c_name.as_ptr()) };
     }
-    // Each `load_dynamic_builtin` calls `dlopen` once and retains one handle per entry,
-    // so every unload/overwrite must call `dlclose` 1:1 to avoid leaking linker refcounts
+    // Each `LoadedBuiltins::load` calls `dlopen` once and retains one handle per entry,
+    // so every unload/overwrite/drop must call `dlclose` 1:1 to avoid leaking linker refcounts
     // when multiple builtins are loaded from the same shared object.
     if entry.handle != 0 {
         // SAFETY: `entry.handle` came from a matching `dlopen` for this `LoadedEntry`.
@@ -247,31 +126,175 @@ fn close_entry(name: &[u8], entry: LoadedEntry) {
     }
 }
 
-/// Returns `true` if `name` is currently loaded as a dynamic Bash builtin.
-#[inline]
-#[must_use]
-pub fn has_loaded_builtin(name: &[u8]) -> bool {
-    if LOADED_COUNT.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    loaded_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(name)
+/// Per-session registry of dynamically loaded Bash builtins (`enable -f` / `enable -d`).
+///
+/// Not `Clone` so every retained `dlopen` handle has a single unambiguous owner and is
+/// released via `dlclose` exactly once.
+#[derive(Debug, Default)]
+pub struct LoadedBuiltins {
+    entries: BTreeMap<Vec<u8>, LoadedEntry>,
 }
 
-/// Returns sorted names of all currently loaded dynamic builtins.
-#[must_use]
-pub fn loaded_builtin_names() -> Vec<Vec<u8>> {
-    if LOADED_COUNT.load(Ordering::Acquire) == 0 {
-        return Vec::new();
+impl Drop for LoadedBuiltins {
+    fn drop(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        for (name, entry) in entries {
+            close_entry(&name, entry);
+        }
     }
-    loaded_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .cloned()
-        .collect()
+}
+
+impl LoadedBuiltins {
+    /// Creates an empty registry with zero allocations.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Dynamically loads builtin `name` from shared object `path` via `dlopen`/`dlsym`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable diagnostic if loading or symbol resolution fails.
+    pub fn load(&mut self, path: &[u8], name: &[u8]) -> Result<(), String> {
+        let c_path = CString::new(path).map_err(|_| "invalid shared object path".to_owned())?;
+        let c_name = CString::new(name).map_err(|_| "invalid builtin name".to_owned())?;
+        let mut struct_sym = Vec::with_capacity(name.len() + 8);
+        struct_sym.extend_from_slice(name);
+        struct_sym.extend_from_slice(b"_struct");
+        let c_struct_sym =
+            CString::new(struct_sym).map_err(|_| "invalid builtin name".to_owned())?;
+
+        // SAFETY: `c_path` is NUL-terminated; `RTLD_NOW | RTLD_LOCAL` avoids polluting global symbols.
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(format!(
+                "cannot open shared object {}: {}",
+                String::from_utf8_lossy(path),
+                last_dlerror()
+            ));
+        }
+
+        // SAFETY: `handle` is an open `dlopen` handle and `c_struct_sym` is NUL-terminated.
+        let sym = unsafe { libc::dlsym(handle, c_struct_sym.as_ptr()) };
+        if sym.is_null() {
+            let err = last_dlerror();
+            // SAFETY: `handle` was opened above and is not stored anywhere yet.
+            unsafe {
+                libc::dlclose(handle);
+            }
+            return Err(format!(
+                "cannot find {} in {}: {err}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(path)
+            ));
+        }
+
+        // SAFETY: Bash loadables export `<name>_struct` with `struct builtin` C layout.
+        let builtin_ref = unsafe { &*sym.cast::<BashBuiltin>() };
+        let Some(func_ptr) = builtin_ref.function else {
+            // SAFETY: `handle` was opened above and failed validation.
+            unsafe {
+                libc::dlclose(handle);
+            }
+            return Err(format!(
+                "{}: missing builtin function",
+                String::from_utf8_lossy(name)
+            ));
+        };
+
+        let mut load_sym = Vec::with_capacity(name.len() + 14);
+        load_sym.extend_from_slice(name);
+        load_sym.extend_from_slice(b"_builtin_load");
+        if let Ok(c_load) = CString::new(load_sym) {
+            // SAFETY: `handle` is valid and `c_load` is NUL-terminated.
+            let load_ptr = unsafe { libc::dlsym(handle, c_load.as_ptr()) };
+            if !load_ptr.is_null() {
+                // SAFETY: Optional Bash load hook has signature `int (*)(char *)`.
+                let load_fn: LoadCFn = unsafe { std::mem::transmute(load_ptr) };
+                // SAFETY: `c_name` is a valid NUL-terminated builtin name string.
+                let ok = unsafe { load_fn(c_name.as_ptr()) };
+                if ok == 0 {
+                    // SAFETY: `handle` failed its load hook and is not retained.
+                    unsafe {
+                        libc::dlclose(handle);
+                    }
+                    return Err(format!("{}: load failed", String::from_utf8_lossy(name)));
+                }
+            }
+        }
+
+        let mut unload_sym = Vec::with_capacity(name.len() + 16);
+        unload_sym.extend_from_slice(name);
+        unload_sym.extend_from_slice(b"_builtin_unload");
+        let unload_fn = CString::new(unload_sym).ok().and_then(|c_unload| {
+            // SAFETY: `handle` is valid and `c_unload` is NUL-terminated.
+            let p = unsafe { libc::dlsym(handle, c_unload.as_ptr()) };
+            (!p.is_null()).then_some(p as usize)
+        });
+
+        let entry = LoadedEntry {
+            handle: handle as usize,
+            func: func_ptr as usize,
+            unload_fn,
+        };
+
+        if let Some(old) = self.entries.insert(name.to_vec(), entry) {
+            close_entry(name, old);
+        }
+        Ok(())
+    }
+
+    /// Unloads a dynamically loaded builtin by `name`, returning `false` if not loaded.
+    pub fn unload(&mut self, name: &[u8]) -> bool {
+        let Some(entry) = self.entries.remove(name) else {
+            return false;
+        };
+        close_entry(name, entry);
+        true
+    }
+
+    /// Returns `true` if `name` is currently loaded as a dynamic Bash builtin.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, name: &[u8]) -> bool {
+        !self.entries.is_empty() && self.entries.contains_key(name)
+    }
+
+    /// Returns sorted names of all currently loaded dynamic builtins.
+    #[must_use]
+    pub fn names(&self) -> Vec<Vec<u8>> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        self.entries.keys().cloned().collect()
+    }
+
+    /// Invokes a previously loaded dynamic builtin with `args` (excluding `argv[0]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the builtin is no longer loaded.
+    pub fn call(&self, name: &[u8], args: &[&[u8]]) -> Result<i32, String> {
+        let func_addr = self
+            .entries
+            .get(name)
+            .map(|e| e.func)
+            .ok_or_else(|| format!("{}: not loaded", String::from_utf8_lossy(name)))?;
+
+        // Drop order is reverse of declaration: `nodes`, then `descs`, then `_storage`.
+        let (_storage, _descs, _nodes, head) = build_word_list(args);
+
+        // SAFETY: `func_addr` is a non-null `int (*)(WORD_LIST *)` resolved from `<name>_struct`.
+        let func: BuiltinCFn = unsafe { std::mem::transmute(func_addr) };
+        // SAFETY: `head` is NULL or a valid singly-linked `WORD_LIST` whose `WordDesc` and
+        // mutable `Box<[c_char]>` storage outlives this call.
+        let rc = unsafe { func(head) };
+        Ok(rc as i32)
+    }
 }
 
 struct RawWordStorage(Vec<*mut [libc::c_char]>);
@@ -326,32 +349,6 @@ fn build_word_list(
         nodes_ptr
     };
     (storage, descs, nodes, head)
-}
-
-/// Invokes a previously loaded dynamic builtin with `args` (excluding `argv[0]`).
-///
-/// # Errors
-///
-/// Returns an error string if the builtin is no longer loaded.
-pub fn call_loaded_builtin(name: &[u8], args: &[&[u8]]) -> Result<i32, String> {
-    let func_addr = {
-        let map = loaded_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(name)
-            .map(|e| e.func)
-            .ok_or_else(|| format!("{}: not loaded", String::from_utf8_lossy(name)))?
-    };
-
-    // Drop order is reverse of declaration: `nodes`, then `descs`, then `_storage`.
-    let (_storage, _descs, _nodes, head) = build_word_list(args);
-
-    // SAFETY: `func_addr` is a non-null `int (*)(WORD_LIST *)` resolved from `<name>_struct`.
-    let func: BuiltinCFn = unsafe { std::mem::transmute(func_addr) };
-    // SAFETY: `head` is NULL or a valid singly-linked `WORD_LIST` whose `WordDesc` and
-    // mutable `Box<[c_char]>` storage outlives this call.
-    let rc = unsafe { func(head) };
-    Ok(rc as i32)
 }
 
 #[cfg(test)]

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, OpenFlags,
+    OsWorld, PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet, SpawnSpec,
+    SysError, TtyOps, WaitOpts, WaitStatus,
 };
 use osh_zle::ZleHost;
 
@@ -139,7 +140,7 @@ macro_rules! delegate_world {
     };
 }
 
-impl OsWorld for TraceWorld {
+impl FdIo for TraceWorld {
     fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
         let fd = self.inner.open_fd(p, f, m)?;
         self.open_fds.insert(fd.as_raw());
@@ -153,7 +154,7 @@ impl OsWorld for TraceWorld {
     fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
         self.dup_high_calls += 1;
         if self.fail_dup_high_at == Some(self.dup_high_calls) {
-            return Err(SysError::new(24, "dup_high_cloexec"));
+            return Err(SysError::too_many_open_files("dup_high_cloexec"));
         }
         let hi = self.inner.dup_high_cloexec(fd, min_fd)?;
         self.open_fds.insert(hi.as_raw());
@@ -169,17 +170,17 @@ impl OsWorld for TraceWorld {
         self.open_fds.remove(&fd.as_raw());
         Ok(())
     }
-    fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
-        if sig == Signal::CONT {
-            self.resumed_after_cont = true;
-        }
-        self.inner.send_signal(target, sig)
+    delegate_world! {
+        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
+        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
+        fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError>;
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
     }
-    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
-        self.inner.tcsetpgrp(fd, pgid)?;
-        self.evs.push(Ev::TcSetPgrp(pgid));
-        Ok(())
+    delegate_world! {
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
     }
+}
+impl ProcessOps for TraceWorld {
     fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
         let st = if self.resumed_after_cont {
             self.resumed_after_cont = false;
@@ -190,23 +191,20 @@ impl OsWorld for TraceWorld {
         self.evs.push(Ev::Wait(st));
         Ok(st)
     }
-    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
-        let saved = self.inner.raw_mode_enter(fd)?;
-        self.evs.push(Ev::RawEnter);
-        Ok(saved)
+    delegate_world! {
+        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
+        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
+        fn exit_subshell(&mut self, status: ExitStatus) -> !;
+        fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
+        fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError>;
     }
-    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
-        if self.fail_raw_restores > 0 {
-            self.fail_raw_restores -= 1;
-            self.evs.push(Ev::RawRestoreErr);
-            return Err(SysError::from_io(
-                std::io::Error::from(std::io::ErrorKind::Interrupted),
-                "tcsetattr",
-            ));
+}
+impl SignalOps for TraceWorld {
+    fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
+        if sig == Signal::CONT {
+            self.resumed_after_cont = true;
         }
-        self.inner.raw_mode_restore(fd, saved)?;
-        self.evs.push(Ev::RawRestoreOk);
-        Ok(())
+        self.inner.send_signal(target, sig)
     }
     fn take_pending_signals(&mut self) -> SignalSet {
         self.take_calls += 1;
@@ -228,32 +226,59 @@ impl OsWorld for TraceWorld {
         atom
     }
     delegate_world! {
-        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
-        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
-        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
-        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
-        fn exit_subshell(&mut self, status: ExitStatus) -> !;
         fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError>;
         fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
-        fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
-        fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError>;
+    }
+}
+impl FsOps for TraceWorld {
+    delegate_world! {
         fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
         fn umask(&mut self, mask: Option<u32>) -> u32;
-        fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError>;
-        fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError>;
-        fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError>;
-        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
     }
     delegate_world! {
         fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
-        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
         fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
         fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
         fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;
-        fn pid(&self) -> Pid;
+    }
+}
+impl TtyOps for TraceWorld {
+    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
+        self.inner.tcsetpgrp(fd, pgid)?;
+        self.evs.push(Ev::TcSetPgrp(pgid));
+        Ok(())
+    }
+    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
+        let saved = self.inner.raw_mode_enter(fd)?;
+        self.evs.push(Ev::RawEnter);
+        Ok(saved)
+    }
+    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
+        if self.fail_raw_restores > 0 {
+            self.fail_raw_restores -= 1;
+            self.evs.push(Ev::RawRestoreErr);
+            return Err(SysError::from_io(
+                std::io::Error::from(std::io::ErrorKind::Interrupted),
+                "tcsetattr",
+            ));
+        }
+        self.inner.raw_mode_restore(fd, saved)?;
+        self.evs.push(Ev::RawRestoreOk);
+        Ok(())
+    }
+    delegate_world! {
+        fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError>;
+        fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError>;
+    }
+    delegate_world! {
         fn isatty(&self, fd: Fd) -> bool;
         fn term_size(&self, fd: Fd) -> Option<(u16, u16)>;
         fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError>;
+    }
+}
+impl HostInfo for TraceWorld {
+    delegate_world! {
+        fn pid(&self) -> Pid;
     }
 }
 

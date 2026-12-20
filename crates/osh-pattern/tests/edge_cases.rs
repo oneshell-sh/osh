@@ -5,7 +5,7 @@ use osh_hir::{ReplaceMode, ZshGlobQualifier};
 use osh_pattern::{
     CompiledPattern, GlobFsOpts, Pattern, PatternOpts, compile_pattern_bytes, expand_pathname_glob,
 };
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FsOps, MockWorld};
 
 #[test]
 fn binary_and_embedded_nul_pattern_matching_and_trimming() {

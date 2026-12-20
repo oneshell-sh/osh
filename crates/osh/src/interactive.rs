@@ -262,7 +262,7 @@ fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, defaul
 mod tests {
     use osh_core::{DialectId, ExitStatus, Fd, Pgid, Pid, Signal, SmallBytes};
     use osh_state::JobState;
-    use osh_sys::{MockWorld, OsWorld};
+    use osh_sys::{MockWorld, SignalOps, TtyOps};
     use osh_zle::ZleHost;
 
     use crate::ShellSession;

@@ -6,7 +6,7 @@ use osh_sys::OsWorld;
 use osh_vm::VmError;
 
 use crate::flags::FlagParser;
-use crate::registry::{SPECIAL_BUILTINS, is_builtin_for_dialect};
+use crate::registry::{SPECIAL_BUILTINS, is_builtin_for_world};
 use crate::usage::report_usage;
 use crate::util::{
     resolve_all_path_execs, resolve_path_exec, single_quote_bytes, write_all_fd,
@@ -90,7 +90,7 @@ impl Search<'_> {
             if KEYWORDS.binary_search(&name).is_ok() {
                 found.push(Meaning::Keyword);
             }
-            let builtin_ok = is_builtin_for_dialect(name, state.policy.dialect)
+            let builtin_ok = is_builtin_for_world(name, state.policy.dialect, world)
                 && !state.disabled_builtins.contains(name);
             let posix_special =
                 builtin_ok && is_posix(state) && SPECIAL_BUILTINS.binary_search(&name).is_ok();

@@ -7,7 +7,10 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid};
 
 #[cfg(unix)]
 use crate::UnixWorld;
-use crate::{ForkOutcome, MockWorld, OsWorld, PollReady, WaitOpts, WaitStatus};
+use crate::{
+    FdIo, ForkOutcome, FsOps, HostInfo, MockWorld, PollReady, ProcessOps, SignalOps, TtyOps,
+    WaitOpts, WaitStatus,
+};
 
 fn nfb(s: &str) -> NulFreeBytes {
     NulFreeBytes::new(s).expect("test literal has no interior NUL")

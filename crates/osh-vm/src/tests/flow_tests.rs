@@ -10,7 +10,7 @@ use osh_hir::{
 use osh_jit_forge::{ForgeJitBackend, JitOptTier};
 use osh_mir::MirBuilder;
 use osh_state::{ShellState, TrapAction, TrapTrigger, Value};
-use osh_sys::{MockWorld, OsWorld, SigDisp};
+use osh_sys::{MockWorld, SigDisp, SignalOps};
 use smallvec::smallvec;
 
 use crate::error::VmError;

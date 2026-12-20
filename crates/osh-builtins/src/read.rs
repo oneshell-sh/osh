@@ -13,8 +13,7 @@ use crate::read_stream::{
     read_n_chars, read_one_char, read_until_byte_into, read_until_delim, restore_read_scratch,
 };
 use crate::util::{
-    ERRNO_EBADF, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
-    write_shell_stderr,
+    is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
 use crate::var_target::{assign_target, check_target};
 
@@ -626,7 +625,7 @@ fn valid_bash_subscript_syntax(target: &[u8], open_idx: usize) -> bool {
 
 /// Reports that the input could not be read. Zsh only returns the status.
 fn read_failed<W: OsWorld>(state: &ShellState, world: &mut W, fd: Fd, err: SysError) -> ExitStatus {
-    if state.policy.dialect != DialectId::Zsh && err.errno() != ERRNO_EBADF {
+    if state.policy.dialect != DialectId::Zsh && !err.is_bad_fd() {
         let text = format!("{}: read error: {}", fd.as_raw(), err.reason());
         write_builtin_stderr(state, world, "read", &text);
     }

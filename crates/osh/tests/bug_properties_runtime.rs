@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use osh::ShellSession;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, Signal};
 use osh_sys::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, OpenFlags,
+    PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError,
+    TtyOps, WaitOpts, WaitStatus,
 };
 use proptest::prelude::*;
 
@@ -441,20 +442,20 @@ macro_rules! delegate_world {
     };
 }
 
-impl OsWorld for FaultHistWorld {
+impl FdIo for FaultHistWorld {
     fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
         if p.as_bytes() == self.target.as_slice() {
             if f.read && !f.write {
                 let idx = self.read_cursor;
                 self.read_cursor += 1;
                 if self.read_faults.get(idx).copied().unwrap_or(false) {
-                    return Err(SysError::new(13, "open"));
+                    return Err(SysError::permission_denied("open"));
                 }
             } else if f.write {
                 let idx = self.write_cursor;
                 self.write_cursor += 1;
                 if self.write_faults.get(idx).copied().unwrap_or(false) {
-                    return Err(SysError::new(13, "open"));
+                    return Err(SysError::permission_denied("open"));
                 }
             }
         }
@@ -468,35 +469,30 @@ impl OsWorld for FaultHistWorld {
         fn close_fd(&mut self, fd: Fd) -> Result<(), SysError>;
         fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
         fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
-        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
-        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
-        fn exit_subshell(&mut self, status: ExitStatus) -> !;
-        fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError>;
-        fn send_signal(&mut self, t: KillTarget, s: Signal) -> Result<(), SysError>;
-        fn set_signal_disposition(&mut self, s: Signal, d: SigDisp) -> Result<(), SysError>;
-        fn take_pending_signals(&mut self) -> SignalSet;
-        fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
-        fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError>;
-        fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError>;
-        fn chdir(&mut self, p: &NulFreeBytes) -> Result<(), SysError>;
         fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
-        fn umask(&mut self, mask: Option<u32>) -> u32;
-        fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>;
-        fn raw_mode_restore(&mut self, fd: Fd, s: &SavedTermios) -> Result<(), SysError>;
-        fn poll_readable(&mut self, fds: &[Fd], t: i32) -> Result<Vec<PollReady>, SysError>;
     }
-
     delegate_world! {
-        fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64;
-        fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
         fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
-        fn stat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>;
-        fn lstat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>;
-        fn read_dir(&self, p: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;
-        fn pid(&self) -> Pid;
-        fn isatty(&self, fd: Fd) -> bool;
-        fn term_size(&self, fd: Fd) -> Option<(u16, u16)>;
     }
+}
+
+impl ProcessOps for FaultHistWorld {
+    delegate_world! { fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>; fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>; fn exit_subshell(&mut self, status: ExitStatus) -> !; fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError>; fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError>; fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError>; }
+}
+impl SignalOps for FaultHistWorld {
+    delegate_world! { fn send_signal(&mut self, t: KillTarget, s: Signal) -> Result<(), SysError>; fn set_signal_disposition(&mut self, s: Signal, d: SigDisp) -> Result<(), SysError>; fn take_pending_signals(&mut self) -> SignalSet; fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet; }
+    delegate_world! { fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64; }
+}
+impl FsOps for FaultHistWorld {
+    delegate_world! { fn chdir(&mut self, p: &NulFreeBytes) -> Result<(), SysError>; fn umask(&mut self, mask: Option<u32>) -> u32; }
+    delegate_world! { fn getcwd(&self) -> Result<NulFreeBytes, SysError>; fn stat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>; fn lstat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>; fn read_dir(&self, p: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>; }
+}
+impl TtyOps for FaultHistWorld {
+    delegate_world! { fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>; fn raw_mode_restore(&mut self, fd: Fd, s: &SavedTermios) -> Result<(), SysError>; fn poll_readable(&mut self, fds: &[Fd], t: i32) -> Result<Vec<PollReady>, SysError>; }
+    delegate_world! { fn isatty(&self, fd: Fd) -> bool; fn term_size(&self, fd: Fd) -> Option<(u16, u16)>; }
+}
+impl HostInfo for FaultHistWorld {
+    delegate_world! { fn pid(&self) -> Pid; }
 }
 
 #[derive(Clone, Debug)]

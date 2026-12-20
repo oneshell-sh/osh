@@ -8,7 +8,7 @@ use osh_hir::{
     WordPart,
 };
 use osh_state::{ShellState, Value, VarFlags};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FsOps, MockWorld};
 use smallvec::smallvec;
 use std::sync::Arc;
 

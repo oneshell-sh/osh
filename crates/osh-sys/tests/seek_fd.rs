@@ -2,7 +2,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 
 use osh_core::{Fd, NulFreeBytes};
-use osh_sys::{MockWorld, OpenFlags, OsWorld, UnixWorld};
+use osh_sys::{FdIo, MockWorld, OpenFlags, UnixWorld};
 
 #[test]
 fn unix_and_mock_seek_fd_rel_handle_files_and_pipes() {

@@ -50,7 +50,7 @@ pub use glob_fs::{
 mod tests {
     use osh_core::{NulFreeBytes, SmallBytes};
     use osh_hir::{ReplaceMode, ZshGlobQualifier};
-    use osh_sys::{MockWorld, OsWorld};
+    use osh_sys::{FdIo, FsOps, HostInfo, MockWorld};
 
     use super::*;
 

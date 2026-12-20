@@ -9,31 +9,31 @@ mod fork_exec;
 mod spawn;
 mod stack;
 mod tty;
+mod world_traits;
 
-use std::ffi::CStr;
 use std::mem::MaybeUninit;
-use std::ptr::NonNull;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal};
 
 pub use environ::{os_environ_count, visit_os_environ};
 pub use stack::stack_bounds;
 
 use crate::signal::{SignalBridge, errno_ptr};
 use crate::types::{
-    CpuTimes, DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    FdIo, FileMeta, ForkOutcome, KillTarget, OpenFlags, ProcessOps, SigDisp, SignalOps, SignalSet,
+    SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 
 const GETCWD_INIT_CAP: usize = 256;
 const GETCWD_MAX_CAP: usize = 1 << 20;
 
-/// Single-threaded Unix [`OsWorld`] implementation.
+/// Single-threaded Unix [`crate::OsWorld`] implementation.
 #[derive(Debug, Default)]
 pub struct UnixWorld {
     signals: SignalBridge,
     spawn_scratch: spawn::SpawnScratch,
     read_bufs: crate::read_buf::SeekableReadBufCache,
+    loaded_builtins: dl::LoadedBuiltins,
 }
 
 impl UnixWorld {
@@ -45,6 +45,7 @@ impl UnixWorld {
             signals: SignalBridge::new(),
             spawn_scratch: spawn::SpawnScratch::new(),
             read_bufs: crate::read_buf::SeekableReadBufCache::new(),
+            loaded_builtins: dl::LoadedBuiltins::new(),
         }
     }
 
@@ -62,7 +63,7 @@ impl UnixWorld {
     }
 }
 
-impl OsWorld for UnixWorld {
+impl FdIo for UnixWorld {
     fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
         let mut fds = [0 as libc::c_int; 2];
         #[cfg(target_os = "linux")]
@@ -271,6 +272,90 @@ impl OsWorld for UnixWorld {
         Ok(n as usize)
     }
 
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        loop {
+            // SAFETY: `st` points to valid writable storage for `fstat`.
+            if unsafe { libc::fstat(fd.as_raw(), st.as_mut_ptr()) } == 0 {
+                // SAFETY: `fstat` returned 0, initializing `st`.
+                return Ok(dirfd::stat_to_meta(&unsafe { st.assume_init() }));
+            }
+            let err = SysError::last_os_error("fstat");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        }
+    }
+
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.read_bufs.unix_flush_fd(fd);
+        let raw_len = libc::off_t::try_from(len).map_err(|_| SysError::invalid("ftruncate"))?;
+        loop {
+            // SAFETY: `ftruncate` operates only on an OS file descriptor and byte length.
+            let rc = unsafe { libc::ftruncate(fd.as_raw(), raw_len) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = SysError::last_os_error("ftruncate");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        }
+    }
+
+    fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            // SAFETY: `flock` operates only on an integer file descriptor and lock flag.
+            if unsafe { libc::flock(fd.as_raw(), op) } == 0 {
+                return Ok(());
+            }
+            let err = SysError::last_os_error("flock");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        }
+    }
+
+    fn fcntl_lock_fd(&mut self, fd: Fd, exclusive: bool, blocking: bool) -> Result<bool, SysError> {
+        let lck = libc::flock {
+            l_type: if exclusive {
+                libc::F_WRLCK as libc::c_short
+            } else {
+                libc::F_RDLCK as libc::c_short
+            },
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        let cmd = if blocking {
+            libc::F_SETLKW
+        } else {
+            libc::F_SETLK
+        };
+        loop {
+            // SAFETY: `lck` is a valid initialized `libc::flock` pointer for `fcntl`.
+            if unsafe { libc::fcntl(fd.as_raw(), cmd, &lck) } == 0 {
+                return Ok(true);
+            }
+            let err = SysError::last_os_error("fcntl(F_SETLK)");
+            if err.is_interrupted() {
+                continue;
+            }
+            if !blocking && (err.is_would_block() || err.is_permission_denied()) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+}
+
+impl ProcessOps for UnixWorld {
     #[inline]
     fn spawn_validates_program(&self) -> bool {
         true
@@ -350,17 +435,49 @@ impl OsWorld for UnixWorld {
         }
     }
 
+    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.read_bufs.unix_flush_all();
+        spawn::spawn_multio_tee(input, outputs)
+    }
+
+    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.read_bufs.unix_flush_all();
+        spawn::spawn_multio_cat(inputs, output)
+    }
+
+    fn load_dynamic_builtin(&mut self, path: &[u8], name: &[u8]) -> Result<(), String> {
+        self.loaded_builtins.load(path, name)
+    }
+
+    fn unload_dynamic_builtin(&mut self, name: &[u8]) -> bool {
+        self.loaded_builtins.unload(name)
+    }
+
+    fn has_loaded_builtin(&self, name: &[u8]) -> bool {
+        self.loaded_builtins.contains(name)
+    }
+
+    fn loaded_builtin_names(&self) -> Vec<Vec<u8>> {
+        self.loaded_builtins.names()
+    }
+
+    fn call_loaded_builtin(&self, name: &[u8], args: &[&[u8]]) -> Result<i32, String> {
+        self.loaded_builtins.call(name, args)
+    }
+}
+
+impl SignalOps for UnixWorld {
     fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
         let raw_pid = match target {
             KillTarget::Pid(p) => {
                 if p.0 <= 0 {
-                    return Err(SysError::new(libc::EINVAL, "kill"));
+                    return Err(SysError::invalid("kill"));
                 }
                 p.0
             }
             KillTarget::Pgid(pg) => {
                 if pg.0 <= 0 {
-                    return Err(SysError::new(libc::EINVAL, "kill"));
+                    return Err(SysError::invalid("kill"));
                 }
                 -pg.0
             }
@@ -390,342 +507,6 @@ impl OsWorld for UnixWorld {
         self.signals.pending_mask_atomic()
     }
 
-    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
-        self.read_bufs.unix_flush_all();
-        spawn::spawn_multio_tee(input, outputs)
-    }
-
-    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
-        self.read_bufs.unix_flush_all();
-        spawn::spawn_multio_cat(inputs, output)
-    }
-
-    fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
-        let mut cap = GETCWD_INIT_CAP;
-        loop {
-            let mut buf = vec![0u8; cap];
-            // SAFETY: `buf` has capacity `cap` writable bytes for `getcwd`.
-            let ptr = unsafe { libc::getcwd(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
-            if !ptr.is_null() {
-                // SAFETY: On non-null return, `getcwd` wrote a NUL-terminated C string into `buf`.
-                let cstr = unsafe { CStr::from_ptr(ptr) };
-                return NulFreeBytes::new(cstr.to_bytes())
-                    .map_err(|_| SysError::new(libc::EINVAL, "getcwd"));
-            }
-            let err = SysError::last_os_error("getcwd");
-            if err.errno() == libc::ERANGE && cap < GETCWD_MAX_CAP {
-                cap *= 2;
-                continue;
-            }
-            return Err(err);
-        }
-    }
-
-    fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
-        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string.
-        let rc = unsafe { libc::chdir(path.as_c_str().as_ptr()) };
-        if rc != 0 {
-            return Err(SysError::last_os_error("chdir"));
-        }
-        Ok(())
-    }
-
-    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
-        let mut st = MaybeUninit::<libc::stat>::uninit();
-        loop {
-            // SAFETY: `st` points to valid writable storage for `fstat`.
-            if unsafe { libc::fstat(fd.as_raw(), st.as_mut_ptr()) } == 0 {
-                // SAFETY: `fstat` returned 0, initializing `st`.
-                return Ok(dirfd::stat_to_meta(&unsafe { st.assume_init() }));
-            }
-            let err = SysError::last_os_error("fstat");
-            if !err.is_interrupted() {
-                return Err(err);
-            }
-        }
-    }
-
-    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
-        self.read_bufs.unix_flush_fd(fd);
-        let raw_len =
-            libc::off_t::try_from(len).map_err(|_| SysError::new(libc::EINVAL, "ftruncate"))?;
-        loop {
-            // SAFETY: `ftruncate` operates only on an OS file descriptor and byte length.
-            let rc = unsafe { libc::ftruncate(fd.as_raw(), raw_len) };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = SysError::last_os_error("ftruncate");
-            if !err.is_interrupted() {
-                return Err(err);
-            }
-        }
-    }
-
-    fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        dirfd::stat_impl(path, true)
-    }
-
-    fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        dirfd::stat_impl(path, false)
-    }
-
-    fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
-        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string.
-        let raw_dir = unsafe { libc::opendir(path.as_c_str().as_ptr()) };
-        let Some(dir_ptr) = NonNull::new(raw_dir) else {
-            return Err(SysError::last_os_error("opendir"));
-        };
-        let _guard = dirfd::DirGuard(dir_ptr);
-
-        let mut entries = Vec::new();
-        loop {
-            set_raw_errno(0);
-            // SAFETY: `dir_ptr` is an open `DIR*` guarded by `_guard`.
-            let ent = unsafe { libc::readdir(dir_ptr.as_ptr()) };
-            if ent.is_null() {
-                let err = raw_errno();
-                if err != 0 {
-                    return Err(SysError::new(err, "readdir"));
-                }
-                break;
-            }
-            // SAFETY: `ent` is non-null and points to a valid `libc::dirent` with NUL-terminated `d_name`.
-            let (name_bytes, d_type) = unsafe {
-                let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
-                (name, (*ent).d_type)
-            };
-            if name_bytes == b"." || name_bytes == b".." {
-                continue;
-            }
-            let (kind, is_dir) = match d_type {
-                libc::DT_DIR => (crate::DirEntryKind::Dir, true),
-                libc::DT_REG => (crate::DirEntryKind::File, false),
-                libc::DT_LNK => (crate::DirEntryKind::Symlink, false),
-                libc::DT_FIFO | libc::DT_CHR | libc::DT_BLK | libc::DT_SOCK => {
-                    (crate::DirEntryKind::Other, false)
-                }
-                _ => dirfd::stat_unknown_entry(path, name_bytes),
-            };
-            entries.push(DirEntry {
-                name: SmallBytes::from_slice(name_bytes),
-                is_dir,
-                kind,
-            });
-        }
-        Ok(entries)
-    }
-
-    fn pid(&self) -> Pid {
-        // SAFETY: `getpid` is always safe and infallible on POSIX.
-        Pid(unsafe { libc::getpid() })
-    }
-
-    fn umask(&mut self, mask: Option<u32>) -> u32 {
-        match mask {
-            Some(new_mask) => {
-                // SAFETY: `umask` is always safe and returns the previous mask.
-                unsafe { libc::umask(new_mask as libc::mode_t) as u32 }
-            }
-            None => {
-                // SAFETY: `osh` is single-threaded, so querying via two `umask` calls is race-free.
-                unsafe {
-                    let old = libc::umask(0);
-                    libc::umask(old);
-                    old as u32
-                }
-            }
-        }
-    }
-
-    fn isatty(&self, fd: Fd) -> bool {
-        tty::isatty(fd)
-    }
-
-    fn ttyname(&self, fd: Fd) -> Option<SmallBytes> {
-        tty::ttyname(fd)
-    }
-
-    fn ppid(&self) -> Pid {
-        // SAFETY: `getppid` is always safe and infallible on POSIX.
-        Pid(unsafe { libc::getppid() })
-    }
-    fn uid(&self) -> u32 {
-        // SAFETY: `getuid` is always safe and infallible on POSIX.
-        unsafe { libc::getuid() }
-    }
-    fn euid(&self) -> u32 {
-        // SAFETY: `geteuid` is always safe and infallible on POSIX.
-        unsafe { libc::geteuid() }
-    }
-    fn gid(&self) -> u32 {
-        // SAFETY: `getgid` is always safe and infallible on POSIX.
-        unsafe { libc::getgid() }
-    }
-    fn egid(&self) -> u32 {
-        // SAFETY: `getegid` is always safe and infallible on POSIX.
-        unsafe { libc::getegid() }
-    }
-
-    fn groups(&self) -> Vec<u32> {
-        let own = self.gid();
-        let mut list = vec![own];
-        // SAFETY: With a size of 0, `getgroups` only returns how many groups there are.
-        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-        let mut others = vec![0; usize::try_from(count).unwrap_or(0)];
-        // SAFETY: `others` has room for `count` groups.
-        let count = unsafe { libc::getgroups(count.max(0), others.as_mut_ptr()) };
-        others.truncate(usize::try_from(count).unwrap_or(0));
-        list.extend(others.into_iter().filter(|&group| group != own));
-        list
-    }
-
-    fn cpu_times_split(&self) -> (CpuTimes, CpuTimes) {
-        (
-            tty::cpu_times(libc::RUSAGE_SELF),
-            tty::cpu_times(libc::RUSAGE_CHILDREN),
-        )
-    }
-
-    fn hostname(&self) -> SmallBytes {
-        tty::hostname()
-    }
-    fn realtime_now(&self) -> (i64, u32) {
-        tty::realtime_now()
-    }
-    fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
-        tty::setpgid(pid, pgid)
-    }
-    fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
-        tty::tcgetpgrp(fd)
-    }
-    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
-        tty::tcsetpgrp(fd, pgid)
-    }
-    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
-        tty::term_size(fd)
-    }
-    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
-        tty::raw_mode_enter(fd)
-    }
-    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
-        tty::raw_mode_restore(fd, saved)
-    }
-
-    fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
-        if fds.is_empty() {
-            return Ok(Vec::new());
-        }
-        for &fd in fds {
-            self.read_bufs.unix_flush_fd(fd);
-        }
-        let mut pollfds: Vec<libc::pollfd> = fds
-            .iter()
-            .map(|&fd| libc::pollfd {
-                fd: fd.as_raw(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        // SAFETY: `pollfds` is a valid contiguous writable array of `pollfds.len()` `libc::pollfd` items.
-        let rc = unsafe {
-            libc::poll(
-                pollfds.as_mut_ptr(),
-                pollfds.len() as libc::nfds_t,
-                timeout_ms as libc::c_int,
-            )
-        };
-        if rc < 0 {
-            return Err(SysError::last_os_error("poll"));
-        }
-        if rc == 0 {
-            return Ok(Vec::new());
-        }
-        let mut ready = Vec::with_capacity(rc as usize);
-        for (pfd, &fd) in pollfds.iter().zip(fds.iter()) {
-            let rev = pfd.revents;
-            if rev == 0 {
-                continue;
-            }
-            let readable = (rev & libc::POLLIN) != 0;
-            let hangup = (rev & libc::POLLHUP) != 0;
-            let error = (rev & (libc::POLLERR | libc::POLLNVAL)) != 0;
-            if readable || hangup || error {
-                ready.push(PollReady {
-                    fd,
-                    readable,
-                    hangup,
-                    error,
-                });
-            }
-        }
-        Ok(ready)
-    }
-
-    fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
-        let op = if exclusive {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_SH
-        };
-        loop {
-            // SAFETY: `flock` operates only on an integer file descriptor and lock flag.
-            if unsafe { libc::flock(fd.as_raw(), op) } == 0 {
-                return Ok(());
-            }
-            let err = SysError::last_os_error("flock");
-            if !err.is_interrupted() {
-                return Err(err);
-            }
-        }
-    }
-
-    fn fcntl_lock_fd(&mut self, fd: Fd, exclusive: bool, blocking: bool) -> Result<bool, SysError> {
-        let lck = libc::flock {
-            l_type: if exclusive {
-                libc::F_WRLCK as libc::c_short
-            } else {
-                libc::F_RDLCK as libc::c_short
-            },
-            l_whence: libc::SEEK_SET as libc::c_short,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-        };
-        let cmd = if blocking {
-            libc::F_SETLKW
-        } else {
-            libc::F_SETLK
-        };
-        loop {
-            // SAFETY: `lck` is a valid initialized `libc::flock` pointer for `fcntl`.
-            if unsafe { libc::fcntl(fd.as_raw(), cmd, &lck) } == 0 {
-                return Ok(true);
-            }
-            let err = SysError::last_os_error("fcntl(F_SETLK)");
-            if err.is_interrupted() {
-                continue;
-            }
-            if !blocking && (err.errno() == libc::EAGAIN || err.errno() == libc::EACCES) {
-                return Ok(false);
-            }
-            return Err(err);
-        }
-    }
-
-    fn open_pty(&mut self, echo: bool, nonblocking: bool) -> Result<(Fd, Fd), SysError> {
-        tty::open_pty(echo, nonblocking)
-    }
-
-    fn setup_pty_child(&mut self, slave_fd: Fd) -> Result<(), SysError> {
-        tty::setup_pty_child(slave_fd)
-    }
-    fn get_nofile_limit(&self) -> Result<u64, SysError> {
-        environ::get_nofile_limit()
-    }
-    fn set_nofile_limit(&mut self, s: u64, h: bool) -> Result<(), SysError> {
-        environ::set_nofile_limit(s, h)
-    }
     fn is_signal_ignored(&self, sig: Signal) -> bool {
         environ::is_signal_ignored(sig)
     }

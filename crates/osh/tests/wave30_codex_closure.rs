@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use osh_core::{DialectId, Fd, NulFreeBytes};
-use osh_sys::{MockWorld, OpenFlags, OsWorld};
+use osh_sys::{FdIo, MockWorld, OpenFlags};
 use osh_vm::{ForkChildPolicy, SavedFdFrame, prepare_forked_child_fds};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");

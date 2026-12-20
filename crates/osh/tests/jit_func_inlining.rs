@@ -11,7 +11,7 @@ use osh_frontend::SyntaxView;
 use osh_hir::HirUnit;
 use osh_parse_zsh::{RUNTIME_PARSER, parse_zsh_all};
 use osh_state::ShellState;
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FdIo, MockWorld};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
 struct TestEvalHost;

@@ -371,7 +371,7 @@ fn write_print_output<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     match write_all_fd(world, fd, data) {
         Ok(()) => Ok(ExitStatus::SUCCESS),
-        Err(e) if e.errno() == crate::util::ERRNO_EBADF => {
+        Err(e) if e.is_bad_fd() => {
             if state.policy.dialect == DialectId::Bash {
                 if !(fd == Fd::STDOUT && state.cmd_closed_stdout) {
                     write_builtin_stderr(
@@ -388,7 +388,7 @@ fn write_print_output<W: OsWorld>(
             }
             Ok(ExitStatus::SUCCESS)
         }
-        Err(e) if e.errno() == crate::util::ERRNO_EPIPE => {
+        Err(e) if e.is_broken_pipe() => {
             Err(VmError::Exit(ExitStatus::from_signal(osh_core::Signal(13))))
         }
         Err(e) => Err(VmError::Sys(e)),

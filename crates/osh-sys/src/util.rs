@@ -12,7 +12,7 @@ use crate::{OsWorld, SysError};
 pub fn write_all_fd<W: OsWorld>(world: &mut W, fd: Fd, mut buf: &[u8]) -> Result<(), SysError> {
     while !buf.is_empty() {
         match world.write_fd(fd, buf) {
-            Ok(0) => return Err(SysError::new(32, "write_fd")),
+            Ok(0) => return Err(SysError::broken_pipe("write_fd")),
             Ok(n) => buf = &buf[n..],
             Err(err) if err.is_interrupted() => continue,
             Err(err) => return Err(err),

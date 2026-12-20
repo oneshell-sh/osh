@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use osh::ShellSession;
 use osh_core::{DialectId, ExitStatus, Fd, Interner, SourceId, Span, SyntaxOptions};
 use osh_hir::{HirUnit, ListOp, Stmt, verify_hir};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FdIo, MockWorld};
 use osh_vm::{
     CachedChunkRef, FileStamp, SavedFdFrame, compile_hir, decode_bytecode_bundle,
     encode_bytecode_bundle,

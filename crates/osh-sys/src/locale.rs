@@ -27,8 +27,6 @@ unsafe extern "C" {
         tm: *const libc::tm,
         locale: libc::locale_t,
     ) -> libc::size_t;
-    /// POSIX `tzset` (`<time.h>`).
-    fn tzset();
 }
 
 #[cfg(target_os = "linux")]
@@ -407,7 +405,9 @@ pub fn locale_decimal_point(lc_numeric: Option<&[u8]>) -> u8 {
     b'.'
 }
 
-/// Formats `unix_secs` via POSIX `localtime_r` and `strftime_l` honoring `tz` and `lc_time`.
+/// Formats `unix_secs` via pure-Rust timezone resolution and thread-safe `strftime_l`.
+///
+/// Never mutates process-global `environ` or calls `tzset()`.
 #[must_use]
 pub fn format_strftime_with_tz(
     fmt: &[u8],
@@ -417,12 +417,9 @@ pub fn format_strftime_with_tz(
 ) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
-        use std::sync::Mutex;
-        static TZ_LOCK: Mutex<()> = Mutex::new(());
-
         let t = libc::time_t::try_from(unix_secs).ok()?;
-        let c_fmt = CString::new(fmt).ok()?;
-        let c_tz = tz.and_then(|b| CString::new(b).ok());
+        let expanded_fmt = crate::tz::expand_strftime_epoch_specifier(fmt, unix_secs);
+        let c_fmt = CString::new(expanded_fmt).ok()?;
 
         let loc_name = lc_time.filter(|b| !b.is_empty()).unwrap_or(b"C");
         let c_loc = CString::new(loc_name).unwrap_or_else(|_| CString::from(c"C"));
@@ -437,71 +434,78 @@ pub fn format_strftime_with_tz(
             return None;
         }
 
-        // SAFETY: `libc::tm` is a C POD struct; zero-initialization before `localtime_r` is standard.
+        // SAFETY: `libc::tm` is a C POD struct; zero-initialization before populating is standard.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let result = {
-            let _guard = TZ_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // SAFETY: `TZ_LOCK` serializes `getenv`/`setenv`/`unsetenv`/`tzset`/`localtime_r`/`strftime_l`.
-            let prev_tz = unsafe {
-                let p = libc::getenv(c"TZ".as_ptr());
-                (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_owned())
-            };
-            // SAFETY: `c"TZ"` and `c_tz` are valid NUL-terminated C strings.
-            unsafe {
-                match &c_tz {
-                    Some(v) => {
-                        libc::setenv(c"TZ".as_ptr(), v.as_ptr(), 1);
-                    }
-                    None => {
-                        libc::unsetenv(c"TZ".as_ptr());
+        let c_zone: Option<CString>;
+        let valid = if let Some(tz_bytes) = tz {
+            let resolved = crate::tz::resolve_tz(tz_bytes, unix_secs);
+            if let Some(info) = resolved
+                && let Some(ct) = crate::tz::civil_from_unix(unix_secs, info.utc_offset_sec)
+            {
+                let z = CString::new(info.abbr).ok();
+                tm.tm_sec = i32::from(ct.sec);
+                tm.tm_min = i32::from(ct.min);
+                tm.tm_hour = i32::from(ct.hour);
+                tm.tm_mday = i32::from(ct.day);
+                tm.tm_mon = i32::from(ct.month) - 1;
+                tm.tm_year = ct.year - 1900;
+                tm.tm_wday = i32::from(ct.wday);
+                tm.tm_yday = i32::from(ct.yday);
+                tm.tm_isdst = i32::from(info.is_dst);
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                    target_os = "dragonfly"
+                ))]
+                {
+                    tm.tm_gmtoff = libc::c_long::from(info.utc_offset_sec);
+                    if let Some(ref zc) = z {
+                        tm.tm_zone = zc.as_ptr();
                     }
                 }
-                tzset();
-            }
-            // SAFETY: `&t` and `&mut tm` are valid pointers.
-            let res = unsafe { libc::localtime_r(&t, &mut tm) };
-            let formatted = if res.is_null() {
-                None
+                c_zone = z;
+                true
             } else {
-                let mut cap = fmt.len().saturating_mul(4).max(128);
-                loop {
-                    let mut buf = vec![0u8; cap];
-                    // SAFETY: `buf` has `cap` writable bytes; `c_fmt`, `tm`, and `loc` are valid.
-                    let n = unsafe {
-                        strftime_l(
-                            buf.as_mut_ptr().cast::<libc::c_char>(),
-                            buf.len(),
-                            c_fmt.as_ptr(),
-                            &raw const tm,
-                            loc,
-                        )
-                    };
-                    if n > 0 {
-                        buf.truncate(n);
-                        break Some(buf);
-                    }
-                    if fmt.is_empty() || cap >= 65536 {
-                        break Some(Vec::new());
-                    }
-                    cap *= 2;
-                }
-            };
-            // SAFETY: Restores previous `TZ` and calls `tzset`.
-            unsafe {
-                match &prev_tz {
-                    Some(v) => {
-                        libc::setenv(c"TZ".as_ptr(), v.as_ptr(), 1);
-                    }
-                    None => {
-                        libc::unsetenv(c"TZ".as_ptr());
-                    }
-                }
-                tzset();
+                c_zone = None;
+                false
             }
-            formatted
+        } else {
+            c_zone = None;
+            // SAFETY: `&t` and `&mut tm` are valid pointers; `TZ` is not mutated by `osh`.
+            !unsafe { libc::localtime_r(&t, &mut tm) }.is_null()
         };
+
+        let result = if !valid {
+            None
+        } else {
+            let mut cap = fmt.len().saturating_mul(4).max(128);
+            loop {
+                let mut buf = vec![0u8; cap];
+                // SAFETY: `buf` has `cap` writable bytes; `c_fmt`, `tm` (and `c_zone` if set),
+                // and `loc` all remain alive for this call.
+                let n = unsafe {
+                    strftime_l(
+                        buf.as_mut_ptr().cast::<libc::c_char>(),
+                        buf.len(),
+                        c_fmt.as_ptr(),
+                        &raw const tm,
+                        loc,
+                    )
+                };
+                if n > 0 {
+                    buf.truncate(n);
+                    break Some(buf);
+                }
+                if fmt.is_empty() || cap >= 65536 {
+                    break Some(Vec::new());
+                }
+                cap *= 2;
+            }
+        };
+        drop(c_zone);
         // SAFETY: `loc` was created by `newlocale` above.
         unsafe { libc::freelocale(loc) };
         result
@@ -583,5 +587,60 @@ mod tests {
         assert!(ct.hour < 24);
         assert!(ct.min < 60);
         assert!(ct.sec <= 60);
+    }
+
+    #[test]
+    fn format_strftime_with_tz_concurrent_with_env_var_reads() {
+        use super::format_strftime_with_tz;
+        let expected_tokyo = format_strftime_with_tz(b"%F %T %Z", 0, Some(b"Asia/Tokyo"), None)
+            .expect("Asia/Tokyo formatted");
+        assert_eq!(expected_tokyo, b"1970-01-01 09:00:00 JST");
+        let expected_utc =
+            format_strftime_with_tz(b"%F %T %Z", 0, Some(b"UTC"), None).expect("UTC formatted");
+        assert_eq!(expected_utc, b"1970-01-01 00:00:00 UTC");
+        let expected_ny = format_strftime_with_tz(b"%F %T %Z", 0, Some(b"America/New_York"), None)
+            .expect("America/New_York formatted");
+        assert_eq!(expected_ny, b"1969-12-31 19:00:00 EST");
+        let expected_est5edt = format_strftime_with_tz(b"%F %T %Z", 0, Some(b"EST5EDT"), None)
+            .expect("EST5EDT formatted");
+        assert_eq!(expected_est5edt, b"1969-12-31 19:00:00 EST");
+
+        let baseline_path = std::env::var_os("PATH");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let expected_tokyo = expected_tokyo.clone();
+                let expected_ny = expected_ny.clone();
+                let expected_utc = expected_utc.clone();
+                s.spawn(move || {
+                    for _ in 0..100 {
+                        let out = match t % 3 {
+                            0 => format_strftime_with_tz(b"%F %T %Z", 0, Some(b"Asia/Tokyo"), None),
+                            1 => format_strftime_with_tz(
+                                b"%F %T %Z",
+                                0,
+                                Some(b"America/New_York"),
+                                None,
+                            ),
+                            _ => format_strftime_with_tz(b"%F %T %Z", 0, Some(b"UTC"), None),
+                        }
+                        .expect("formatted");
+                        match t % 3 {
+                            0 => assert_eq!(out, expected_tokyo),
+                            1 => assert_eq!(out, expected_ny),
+                            _ => assert_eq!(out, expected_utc),
+                        }
+                    }
+                });
+            }
+            for _ in 0..2 {
+                let baseline_path = baseline_path.clone();
+                s.spawn(move || {
+                    for _ in 0..500 {
+                        assert_eq!(std::env::var_os("PATH"), baseline_path);
+                        let _ = std::env::var_os("TZ");
+                    }
+                });
+            }
+        });
     }
 }

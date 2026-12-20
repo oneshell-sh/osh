@@ -689,12 +689,9 @@ fn parse_fd_bytes(raw: &[u8]) -> Option<Fd> {
     Fd::new(num).ok()
 }
 
-/// POSIX `EBADF` errno constant (9 across Linux, macOS, and BSD).
-const ERRNO_EBADF: i32 = 9;
-
 #[inline]
 pub(super) fn is_ebadf(err: SysError) -> bool {
-    err.errno() == ERRNO_EBADF
+    err.is_bad_fd()
 }
 
 #[inline]

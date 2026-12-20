@@ -14,9 +14,6 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::diag::write_diag_stderr;
 
-/// POSIX `EINVAL` errno constant across Unix targets.
-const ERRNO_EINVAL: i32 = 22;
-
 /// Expands a redirection target word. In Bash, expanding to 0 or >1 fields fails with
 /// `<raw_word>: ambiguous redirect`, and non-interactive POSIX mode disables globbing.
 pub(super) fn expand_redir_word<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -114,7 +111,7 @@ pub(super) fn map_var_alloc_dup_error<W: OsWorld, B: BuiltinDispatcher<W>>(
     let VmError::Sys(se) = &err else {
         return err;
     };
-    if se.errno() != ERRNO_EINVAL {
+    if !se.is_invalid() {
         return err;
     }
     let reason = se.reason();

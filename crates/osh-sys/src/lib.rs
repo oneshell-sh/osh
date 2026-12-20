@@ -14,6 +14,8 @@ pub mod resource;
 pub mod signal;
 pub mod types;
 #[cfg(unix)]
+mod tz;
+#[cfg(unix)]
 pub mod unix;
 mod util;
 
@@ -41,14 +43,12 @@ pub use resource::{
     set_rlimit as set_resource_limit,
 };
 pub use types::{
-    CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
-    SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    CpuTimes, DirEntry, FdAction, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget,
+    OpenFlags, OsWorld, PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet,
+    SignalSetIter, SpawnSpec, SysError, SysErrorKind, TtyOps, WaitOpts, WaitStatus,
 };
 #[cfg(unix)]
-pub use unix::dl::{
-    BashStrmatchFn, call_loaded_builtin, has_loaded_builtin, load_dynamic_builtin,
-    loaded_builtin_names, register_bash_strmatch, unload_dynamic_builtin,
-};
+pub use unix::dl::{BashStrmatchFn, LoadedBuiltins, register_bash_strmatch};
 pub use unix::{UnixWorld, os_environ_count, stack_bounds, visit_os_environ};
 #[cfg(unix)]
 pub use util::{absolutize_path, write_all_fd};

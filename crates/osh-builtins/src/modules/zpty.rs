@@ -17,7 +17,6 @@ use self::reap::{
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr};
 
-const ERRNO_EIO: i32 = 5;
 const ZPTY_SYNC_OK: u8 = 0;
 const ZPTY_SYNC_ERR: u8 = 1;
 const ZPTY_CHILD_SETUP_EXIT: ExitStatus = ExitStatus(127);
@@ -262,7 +261,7 @@ fn zpty_spawn<W: OsWorld>(
                     let _ = world.close_fd(rfd);
                     res
                 }
-                None => Err(SysError::new(ERRNO_EIO, "setup_pty_child")),
+                None => Err(SysError::io_error("setup_pty_child")),
             };
             if let Err(err) = handshake {
                 pending.cleanup(world);
@@ -336,7 +335,7 @@ fn read_sync_handshake<W: OsWorld>(world: &mut W, sync_r: Fd) -> Result<(), SysE
         let errno = i32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
         return Err(SysError::new(errno, "setup_pty_child"));
     }
-    Err(SysError::new(ERRNO_EIO, "setup_pty_child"))
+    Err(SysError::io_error("setup_pty_child"))
 }
 
 fn report_no_such_pty<W: OsWorld>(state: &ShellState, world: &mut W, name: &SmallBytes) {
@@ -581,7 +580,7 @@ fn read_pty_chunk<W: OsWorld>(world: &mut W, fd: Fd, buf: &mut [u8]) -> PtyRead 
             Ok(n) => return PtyRead::Bytes(n),
             Err(err) if err.is_interrupted() => continue,
             Err(err) if err.is_would_block() => return PtyRead::WouldBlock,
-            Err(err) if err.errno() == ERRNO_EIO => return PtyRead::Eof,
+            Err(err) if err.is_io_error() => return PtyRead::Eof,
             Err(_) => return PtyRead::Eof,
         }
     }

@@ -3,21 +3,22 @@
 mod dirfd;
 mod fs;
 mod proc_tty;
+mod world_traits;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal};
 
 use crate::mock::fs::MockFs;
 use crate::mock::proc_tty::MockProcTty;
 use crate::types::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady, SavedTermios,
-    SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    FdIo, FileMeta, ForkOutcome, KillTarget, OpenFlags, ProcessOps, SigDisp, SignalOps, SignalSet,
+    SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 
-/// Optional callback invoked on [`OsWorld::spawn_external`] inside [`MockWorld`].
+/// Optional callback invoked on [`ProcessOps::spawn_external`] inside [`MockWorld`].
 pub type MockSpawnHook = Box<dyn FnMut(&SpawnSpec) -> Result<WaitStatus, SysError>>;
 
 #[derive(Clone, Debug)]
@@ -241,7 +242,7 @@ impl MockWorld {
     }
 }
 
-impl OsWorld for MockWorld {
+impl FdIo for MockWorld {
     fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
         let pipe_id = self.pipes.len();
         self.pipes.push(MockPipe {
@@ -512,6 +513,65 @@ impl OsWorld for MockWorld {
         }
     }
 
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        if self.fail_fstat {
+            return Err(SysError::new(libc::EIO, "fstat"));
+        }
+        let slot = self
+            .fds
+            .get(&fd)
+            .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
+        match &self.descs[slot.desc_id].desc {
+            MockDesc::File { path, .. } | MockDesc::Dir { path } => self.fs.stat_resolved(path),
+            MockDesc::PipeRead { pipe_id } | MockDesc::PipeWrite { pipe_id } => Ok(FileMeta {
+                mode: 0o010_600,
+                dev: 0x5049_5045,
+                ino: (*pipe_id as u64) + 1,
+                nlink: 1,
+                ..FileMeta::default()
+            }),
+            MockDesc::Buffer { .. } => Err(SysError::new(libc::EINVAL, "fstat")),
+        }
+    }
+
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        let slot = *self
+            .fds
+            .get(&fd)
+            .ok_or_else(|| SysError::new(libc::EBADF, "ftruncate"))?;
+        match &mut self.descs[slot.desc_id].desc {
+            MockDesc::File {
+                path,
+                writable: true,
+                offset,
+                ..
+            } => {
+                self.fs.truncate_resolved(path, len)?;
+                *offset = (*offset).min(len as usize);
+                Ok(())
+            }
+            _ => Err(SysError::new(libc::EBADF, "ftruncate")),
+        }
+    }
+
+    fn flock_fd(&mut self, _fd: Fd, _exclusive: bool) -> Result<(), SysError> {
+        Ok(())
+    }
+
+    fn fcntl_lock_fd(
+        &mut self,
+        fd: Fd,
+        _exclusive: bool,
+        _blocking: bool,
+    ) -> Result<bool, SysError> {
+        if !self.fds.contains_key(&fd) {
+            return Err(SysError::new(libc::EBADF, "fcntl(F_SETLK)"));
+        }
+        Ok(true)
+    }
+}
+
+impl ProcessOps for MockWorld {
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
         self.spawned.push(spec.clone());
         let status = if let Some(hook) = self.spawn_hook.as_mut() {
@@ -549,6 +609,16 @@ impl OsWorld for MockWorld {
         }
     }
 
+    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.relay_fds(&[input], outputs)
+    }
+
+    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.relay_fds(inputs, &[output])
+    }
+}
+
+impl SignalOps for MockWorld {
     fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
         self.sent_signals.push((target, sig));
         if matches!(target, KillTarget::Pid(p) if p == self.pid)
@@ -580,170 +650,5 @@ impl OsWorld for MockWorld {
 
     fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64 {
         &self.pending_signals
-    }
-
-    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
-        self.relay_fds(&[input], outputs)
-    }
-
-    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
-        self.relay_fds(inputs, &[output])
-    }
-
-    fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
-        if self.fail_getcwd {
-            return Err(SysError::new(libc::ENOENT, "getcwd"));
-        }
-        NulFreeBytes::new(self.fs.cwd().to_vec()).map_err(|_| SysError::new(libc::EINVAL, "getcwd"))
-    }
-
-    fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
-        self.fs.chdir(path)
-    }
-
-    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
-        if self.fail_fstat {
-            return Err(SysError::new(libc::EIO, "fstat"));
-        }
-        let slot = self
-            .fds
-            .get(&fd)
-            .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
-        match &self.descs[slot.desc_id].desc {
-            MockDesc::File { path, .. } | MockDesc::Dir { path } => self.fs.stat_resolved(path),
-            MockDesc::PipeRead { pipe_id } | MockDesc::PipeWrite { pipe_id } => Ok(FileMeta {
-                mode: 0o010_600,
-                dev: 0x5049_5045,
-                ino: (*pipe_id as u64) + 1,
-                nlink: 1,
-                ..FileMeta::default()
-            }),
-            MockDesc::Buffer { .. } => Err(SysError::new(libc::EINVAL, "fstat")),
-        }
-    }
-    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
-        let slot = *self
-            .fds
-            .get(&fd)
-            .ok_or_else(|| SysError::new(libc::EBADF, "ftruncate"))?;
-        match &mut self.descs[slot.desc_id].desc {
-            MockDesc::File {
-                path,
-                writable: true,
-                offset,
-                ..
-            } => {
-                self.fs.truncate_resolved(path, len)?;
-                *offset = (*offset).min(len as usize);
-                Ok(())
-            }
-            _ => Err(SysError::new(libc::EBADF, "ftruncate")),
-        }
-    }
-    fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        self.stat_checked(path, true)
-    }
-
-    fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        self.stat_checked(path, false)
-    }
-
-    fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
-        self.read_dir_checked(path)
-    }
-
-    fn pid(&self) -> Pid {
-        self.pid
-    }
-
-    fn umask(&mut self, mask: Option<u32>) -> u32 {
-        let prev = self.umask;
-        if let Some(m) = mask {
-            self.umask = m & 0o777;
-        }
-        prev
-    }
-
-    fn isatty(&self, fd: Fd) -> bool {
-        self.proc_tty.isatty(fd, self.fds.contains_key(&fd))
-    }
-
-    fn ttyname(&self, fd: Fd) -> Option<SmallBytes> {
-        self.proc_tty.ttyname(fd, self.fds.contains_key(&fd))
-    }
-
-    fn ppid(&self) -> Pid {
-        self.proc_tty.ppid
-    }
-
-    fn uid(&self) -> u32 {
-        self.proc_tty.uid
-    }
-
-    fn euid(&self) -> u32 {
-        self.proc_tty.euid
-    }
-
-    fn gid(&self) -> u32 {
-        self.proc_tty.gid
-    }
-
-    fn egid(&self) -> u32 {
-        self.proc_tty.egid
-    }
-
-    fn hostname(&self) -> SmallBytes {
-        self.proc_tty.hostname.clone()
-    }
-
-    fn realtime_now(&self) -> (i64, u32) {
-        self.proc_tty.now()
-    }
-
-    fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
-        self.proc_tty.setpgid(self.pid, pid, pgid)
-    }
-
-    fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
-        self.proc_tty
-            .tcgetpgrp(self.pid, fd, self.fds.contains_key(&fd))
-    }
-
-    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
-        self.proc_tty
-            .tcsetpgrp(fd, self.fds.contains_key(&fd), pgid)
-    }
-
-    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
-        self.proc_tty.term_size(fd, self.fds.contains_key(&fd))
-    }
-
-    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
-        self.proc_tty.raw_mode_enter(fd, self.fds.contains_key(&fd))
-    }
-
-    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
-        self.proc_tty
-            .raw_mode_restore(fd, self.fds.contains_key(&fd), saved)
-    }
-
-    fn poll_readable(&mut self, fds: &[Fd], _timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
-        Ok(self.poll_readable_impl(fds))
-    }
-
-    fn flock_fd(&mut self, _fd: Fd, _exclusive: bool) -> Result<(), SysError> {
-        Ok(())
-    }
-
-    fn fcntl_lock_fd(
-        &mut self,
-        fd: Fd,
-        _exclusive: bool,
-        _blocking: bool,
-    ) -> Result<bool, SysError> {
-        if !self.fds.contains_key(&fd) {
-            return Err(SysError::new(libc::EBADF, "fcntl(F_SETLK)"));
-        }
-        Ok(true)
     }
 }

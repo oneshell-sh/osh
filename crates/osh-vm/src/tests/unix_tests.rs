@@ -10,7 +10,7 @@ use osh_hir::{
     StmtId, Subscript, WordExpr, WordPart,
 };
 use osh_state::{HotOptions, ShellState, Value};
-use osh_sys::{OsWorld, UnixWorld};
+use osh_sys::{FsOps, UnixWorld};
 use smallvec::smallvec;
 
 use crate::tests::{TestBuiltins, lit_word, simple_words, span};

@@ -148,7 +148,7 @@ pub(crate) fn write_file<W: OsWorld>(
             break Ok(());
         }
         match world.write_fd(fd, buf) {
-            Ok(0) => break Err(SysError::new(32, "write")),
+            Ok(0) => break Err(SysError::broken_pipe("write")),
             Ok(n) => buf = &buf[n..],
             Err(e) if e.is_interrupted() => continue,
             Err(e) => break Err(e),
@@ -171,7 +171,7 @@ pub(crate) fn atomic_rewrite<W: OsWorld>(
         use std::os::unix::ffi::OsStrExt;
         let sfx = format!(".osh.tmp.{}", world.pid().0);
         let tmp = NulFreeBytes::new([path.as_bytes(), sfx.as_bytes()].concat())
-            .map_err(|_| SysError::new(22, "open"))?;
+            .map_err(|_| SysError::invalid("open"))?;
         let tmp_os = OsStr::from_bytes(tmp.as_bytes());
         write_file(world, &tmp, OpenFlags::WRITE_TRUNC, data)
             .and_then(|()| {

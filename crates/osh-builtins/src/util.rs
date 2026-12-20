@@ -6,11 +6,6 @@ use osh_state::{CommandSource, ShellState};
 use osh_sys::OsWorld;
 pub(crate) use osh_sys::write_all_fd;
 
-/// POSIX `EBADF` errno value (Bad file descriptor).
-pub(crate) const ERRNO_EBADF: i32 = 9;
-/// POSIX `EPIPE` errno value (Broken pipe).
-pub(crate) const ERRNO_EPIPE: i32 = 32;
-
 fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
     if state.policy.dialect == DialectId::Zsh {
         for frame in state.eval_context.iter().rev() {

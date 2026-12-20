@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{FsOps, MockWorld};
 
 use crate::{
     Color, CompletionItem, HighlightStyle, ReadLineResult, ZleEditor, ZleHost,
