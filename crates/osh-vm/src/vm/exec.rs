@@ -416,6 +416,9 @@ fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     keep_pushed: bool,
 ) -> Result<PrefixEnv, VmError> {
     if !outlive_command {
+        if keep_pushed && let Some(env_res) = try_eval_simple_temp_env(ctx, unit, assigns) {
+            return Ok(env_res);
+        }
         let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
         ctx.state.scopes.push_frame(frame);
     }
@@ -446,6 +449,72 @@ fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(err)
         }
     }
+}
+
+fn try_eval_simple_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assigns: &[osh_hir::Assignment],
+) -> Option<PrefixEnv> {
+    if assigns.len() != 1
+        || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+        || crate::vm::xtrace::is_xtrace_active(ctx.state)
+    {
+        return None;
+    }
+    let assign = &assigns[0];
+    if assign.append {
+        return None;
+    }
+    let osh_hir::AssignTarget::Var(sym) = assign.target else {
+        return None;
+    };
+    let osh_hir::AssignRhs::Scalar(word_id) = assign.rhs else {
+        return None;
+    };
+    let name = ctx.state.interner.try_resolve(sym)?;
+    if name.is_empty()
+        || name.iter().all(u8::is_ascii_digit)
+        || matches!(
+            name,
+            b"UID"
+                | b"EUID"
+                | b"PATH"
+                | b"path"
+                | b"MANPATH"
+                | b"manpath"
+                | b"FPATH"
+                | b"fpath"
+                | b"CDPATH"
+                | b"cdpath"
+                | b"MAILPATH"
+                | b"mailpath"
+                | b"MODULE_PATH"
+                | b"module_path"
+        )
+    {
+        return None;
+    }
+    let (word, _) = unit.word(word_id)?;
+    if word.concat_override.is_some() {
+        return None;
+    }
+    let val = match word.parts.as_slice() {
+        [] => SmallBytes::empty(),
+        [osh_hir::WordPart::Literal { bytes, quoted }]
+            if bytes.as_bytes().is_ascii()
+                && (*quoted
+                    || (!bytes.as_bytes().starts_with(b"=")
+                        && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN))) =>
+        {
+            bytes.clone()
+        }
+        _ => return None,
+    };
+    ctx.state
+        .scopes
+        .try_push_simple_temp_env(sym, val, &ctx.state.policy)
+        .then_some(PrefixEnv::KeptPushed)
 }
 
 /// Sends the trace to the stderr from before `redirs`. Returns where it went until now.

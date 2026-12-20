@@ -202,6 +202,50 @@ impl ScopeStack {
         }
         Ok(Some(val))
     }
+
+    /// Pushes a single plain exported scalar into a recycled `TempEnv` frame in one lookup.
+    ///
+    /// Returns `false` when the caller should fall back to full `TempEnv` assignment evaluation.
+    pub fn try_push_simple_temp_env(
+        &mut self,
+        name: Symbol,
+        val: SmallBytes,
+        policy: &SemanticsPolicy,
+    ) -> bool {
+        if self.has_sub_namerefs
+            || self.has_private_vars
+            || (policy.nul_in_scalar != NulPolicy::Allow && val.as_bytes().contains(&0))
+        {
+            return false;
+        }
+        match self.resolve_symbol(name, policy.scope_mode) {
+            Ok((resolved, _)) if resolved != name => return false,
+            Ok((_, LookupHit::Slot { frame, slot })) => {
+                if let ScopeCell::Slot(existing) = &self.frames[frame].slots[slot] {
+                    if !(existing.flags - VarFlags::EXPORT).is_empty()
+                        || existing.tied_peer.is_some()
+                    {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Ok((_, LookupHit::Missing | LookupHit::UnsetShadow { .. })) => {}
+            Err(_) => return false,
+        }
+        let mut frame = self.take_recycled_frame(ScopeKind::TempEnv);
+        frame.push_slot(VarSlot::new(
+            name,
+            Some(Value::Scalar(val)),
+            VarFlags::EXPORT,
+        ));
+        frame.touched_export = true;
+        self.frames.push(frame);
+        self.bump_epoch_pub();
+        self.invalidate_env_cache();
+        true
+    }
 }
 
 #[cfg(test)]

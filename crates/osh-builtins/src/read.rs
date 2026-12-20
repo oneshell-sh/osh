@@ -281,7 +281,30 @@ pub(crate) fn builtin_read<W: OsWorld>(
 
     if extra_vars.is_empty() {
         let name = first_var;
-        if !no_assign && !check_target("read", name, state, world) {
+        let plain_var = !no_assign && !name.contains(&b'[');
+        if plain_var {
+            if !is_valid_ident(name) {
+                if let Some(s) = scratch_owned {
+                    restore_read_scratch(state, s);
+                }
+                let text = String::from_utf8_lossy(name);
+                if state.policy.dialect == DialectId::Zsh {
+                    crate::util::write_shell_stderr(
+                        state,
+                        world,
+                        &format!("not an identifier: {text}"),
+                    );
+                } else {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "read",
+                        &format!("`{text}': not a valid identifier"),
+                    );
+                }
+                return Ok(ExitStatus::FAILURE);
+            }
+        } else if !no_assign && !check_target("read", name, state, world) {
             if let Some(s) = scratch_owned {
                 restore_read_scratch(state, s);
             }
@@ -304,7 +327,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
             out.push(b'\n');
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
-        if !no_assign && !assign_target(name, trimmed, state, world, host)? {
+        if plain_var {
+            let sym = state.intern(name);
+            store_text(sym, trimmed, state, world, host)?;
+        } else if !no_assign && !assign_target(name, trimmed, state, world, host)? {
             return Ok(ExitStatus::FAILURE);
         }
     } else {
