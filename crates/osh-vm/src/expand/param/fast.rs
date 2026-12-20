@@ -32,6 +32,10 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !is_array && slot.flags.intersects(FORMAT_FLAGS) {
         return Ok(None);
     }
+    if is_array && ctx.state.policy.array_base == osh_core::ArrayBase::ZeroBased {
+        // The name stands for one element.
+        return Ok(None);
+    }
     if matches!(slot.value, Some(Value::AssocArray(_)))
         && ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
     {
