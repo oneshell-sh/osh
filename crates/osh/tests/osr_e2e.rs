@@ -21,7 +21,9 @@ fn run_session_expect_osr(name: &str, script: &str) -> Vec<u8> {
     assert_eq!(st_jit, ExitStatus::SUCCESS, "[{name}] JIT run failed");
     assert!(
         sess_jit.osr_compiled_count() >= 1,
-        "[{name}] expected Forge OSR JIT compilation, got 0 compiled loops"
+        "[{name}] expected Forge OSR JIT compilation, got 0 compiled loops (out={:?}, err={:?})",
+        String::from_utf8_lossy(sess_jit.world.stdout_bytes()),
+        String::from_utf8_lossy(sess_jit.world.stderr_bytes()),
     );
 
     let mut sess_vm = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
@@ -180,6 +182,116 @@ print -r -- "${+x}:$x ${+s}:$s ${+u}:$u $sc"
 "#,
     );
     assert_eq!(out7, b"1:7 1:hit 1:5 9\n");
+}
+
+fn run_session_compare_no_jit(name: &str, script: &str) -> (ExitStatus, Vec<u8>, Vec<u8>) {
+    let mut sess_jit = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+    let st_jit = sess_jit.eval_source(script.as_bytes());
+    let mut sess_vm = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+    sess_vm.set_jit_enabled(false);
+    let st_vm = sess_vm.eval_source(script.as_bytes());
+    assert_eq!(sess_vm.osr_compiled_count(), 0);
+    assert_eq!(st_jit, st_vm, "[{name}] JIT vs VM exit status mismatch");
+    assert_eq!(
+        sess_jit.world.stdout_bytes(),
+        sess_vm.world.stdout_bytes(),
+        "[{name}] JIT vs VM stdout mismatch"
+    );
+    assert_eq!(
+        sess_jit.world.stderr_bytes(),
+        sess_vm.world.stderr_bytes(),
+        "[{name}] JIT vs VM stderr mismatch"
+    );
+    assert!(
+        sess_jit.osr_compiled_count() >= 1,
+        "[{name}] expected Forge OSR JIT compilation, got 0 compiled loops (out={:?}, err={:?})",
+        String::from_utf8_lossy(sess_jit.world.stdout_bytes()),
+        String::from_utf8_lossy(sess_jit.world.stderr_bytes()),
+    );
+    (
+        st_jit,
+        sess_jit.world.stdout_bytes().to_vec(),
+        sess_jit.world.stderr_bytes().to_vec(),
+    )
+}
+
+#[test]
+fn parsed_zsh_osr_const_idiv_and_rem_parity() {
+    let out = run_session_expect_osr(
+        "const_idiv_rem_mix",
+        r#"
+integer i=-100 s=0
+while (( i <= 100 )); do
+  (( s += i / 1 + i / 2 + i / -2 + i / 3 + i / -3 ))
+  (( s += i / 7 + i / -7 + i / 10 + i / -10 + i / 64 + i / -64 ))
+  (( s += i % 3 + i % -3 + i % 7 + i % 10 + i % 64 ))
+  (( i += 1 ))
+done
+print -r -- "$s"
+"#,
+    );
+    assert_batched_parity(
+        "osr_e2e_const_idiv_rem",
+        &[(
+            "const_idiv_rem_mix",
+            r#"
+integer i=-100 s=0
+while (( i <= 100 )); do
+  (( s += i / 1 + i / 2 + i / -2 + i / 3 + i / -3 ))
+  (( s += i / 7 + i / -7 + i / 10 + i / -10 + i / 64 + i / -64 ))
+  (( s += i % 3 + i % -3 + i % 7 + i % 10 + i % 64 ))
+  (( i += 1 ))
+done
+print -r -- "$s"
+"#,
+        )],
+    );
+    assert!(!out.is_empty());
+
+    // `i64::MIN / -1` and `i64::MIN % -1` triggered after loop becomes hot in OSR.
+    let (st_ovf, out_ovf, _err_ovf) = run_session_compare_no_jit(
+        "const_idiv_min_overflow",
+        r#"
+integer i=0 min=-9223372036854775807 q=0 r=0 x=10
+(( min -= 1 ))
+while (( i < 200 )); do
+  if (( i == 150 )); then
+    (( q = min / -1 ))
+    (( r = min % -1 ))
+    break
+  else
+    (( q = x / -1 ))
+    (( r = x % -1 ))
+  fi
+  (( i += 1 ))
+done
+print -r -- "$q $r"
+"#,
+    );
+    assert_eq!(st_ovf, ExitStatus::SUCCESS);
+    assert_eq!(out_ovf, b"-9223372036854775808 0\n");
+
+    // `x / 0` triggered after loop becomes hot in OSR.
+    let (st_zero, _out_zero, err_zero) = run_session_compare_no_jit(
+        "const_idiv_by_zero",
+        r#"
+integer i=0 s=0
+while (( i < 200 )); do
+  if (( i == 150 )); then
+    (( s += i / 0 ))
+  fi
+  (( s += i / 10 ))
+  (( i += 1 ))
+done
+print -r -- "$s"
+"#,
+    );
+    assert_eq!(st_zero, ExitStatus::SUCCESS);
+    assert!(
+        String::from_utf8_lossy(&err_zero).contains("division by zero"),
+        "expected division by zero stderr, got: {}",
+        String::from_utf8_lossy(&err_zero)
+    );
 }
 
 #[test]

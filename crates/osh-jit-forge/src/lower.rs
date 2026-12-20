@@ -219,7 +219,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.builder.store(MemFlags::default(), val, base, off);
     }
 
-    fn c64(&mut self, v: i64) -> Value {
+    pub(crate) fn c64(&mut self, v: i64) -> Value {
         self.builder.iconst(Type::I64, v)
     }
 
@@ -525,6 +525,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     fn lower_idiv(&mut self, dst: MirVal, lhs: MirVal, rhs: MirVal) {
         let lhs_val = self.val(lhs);
+        if let Some(d) = self.const_ints[rhs.index()] {
+            if d == 1 {
+                self.const_ints[dst.index()] = self.const_ints[lhs.index()];
+                self.def(dst, lhs_val);
+            } else {
+                let quotient = self.lower_idiv_const(lhs_val, d);
+                self.def(dst, quotient);
+            }
+            return;
+        }
         let rhs_val = self.val(rhs);
 
         // Guard divisor == 0 so x86-64 `idiv` never traps with SIGFPE.
@@ -541,7 +551,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.def(dst, quotient);
     }
 
-    fn emit_cold_guard(&mut self, fail_cond: Value, deopt_id: u32, exit_code: JitExitCode) {
+    pub(crate) fn emit_cold_guard(
+        &mut self,
+        fail_cond: Value,
+        deopt_id: u32,
+        exit_code: JitExitCode,
+    ) {
         let deopt_bb = self.builder.create_block();
         let cont_bb = self.builder.create_block();
         self.builder.set_cold(deopt_bb);

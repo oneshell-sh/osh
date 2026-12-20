@@ -53,6 +53,7 @@
 
 pub mod abi;
 pub mod backend;
+mod div_magic;
 pub mod lower;
 mod lower_ext;
 mod osr_ops;
