@@ -5,17 +5,15 @@
 //! decimal field (given a default `IFS`); byte strings are checked natively before each call.
 
 use osh_core::SmallBytes;
-use osh_hir::{ParamTarget, WordId, WordPart, literal_text};
+use osh_hir::{WordId, WordPart, literal_text};
 use osh_mir::{CmpOp, CompiledPattern, MirVal};
 use osh_state::ShellState;
 
 use crate::osr::analyze::Analyzer;
-use crate::osr::analyze_helpers::{is_plain_named_param, unwrap_single_part};
-use crate::osr::func_plan::{FuncBytesOrigin, FuncIntOrigin, FuncPlan};
 use crate::osr::inline_call::{bytes_expr_may_have_effect, int_expr_may_have_effect};
 use crate::osr::int_text::parse_canonical_decimal;
-use crate::osr::lower_stmt::MirLowerCtx;
-use crate::osr::plan::{OsrBytesExpr, OsrInlineArg, OsrIntExpr};
+use crate::osr::lower_ctx::LowerCtx;
+use crate::osr::plan::{BytesExpr, BytesOrigin, Footprint, InlineArg, IntExpr, IntOrigin};
 
 /// Matches values holding any byte outside a set that never splits (default `IFS`) or globs.
 const MAY_EXPAND_PATTERN: &[u8] = b"*[!A-Za-z0-9_./:,@%+-]*";
@@ -30,43 +28,43 @@ struct ParamUse {
 }
 
 impl ParamUse {
-    fn of(plan: &FuncPlan, pos: u32) -> Self {
-        let int_var = plan
+    fn of(callee: &Footprint, pos: u32) -> Self {
+        let int_var = callee
             .int_vars
             .iter()
-            .find(|v| v.origin == FuncIntOrigin::Positional(pos));
+            .find(|v| v.origin == IntOrigin::Positional(pos));
         Self {
             int: int_var.is_some(),
             int_text: int_var.is_some_and(|v| v.uses.str_entry),
-            bytes: plan
+            bytes: callee
                 .bytes_vars
                 .iter()
-                .any(|v| v.origin == FuncBytesOrigin::Positional(pos)),
-            any_positional: plan.max_pos_arg > 0
-                || plan
+                .any(|v| v.origin == BytesOrigin::Positional(pos)),
+            any_positional: callee.max_pos_arg > 0
+                || callee
                     .int_vars
                     .iter()
-                    .any(|v| v.origin == FuncIntOrigin::ArgCount),
+                    .any(|v| v.origin == IntOrigin::ArgCount),
         }
     }
 }
 
-/// Analyzes the argument words of an inlined call to `plan`, in source order.
+/// Analyzes the argument words of an inlined call to a function, in source order.
 pub(super) fn analyze_call_args(
     analyzer: &mut Analyzer<'_>,
-    plan: &FuncPlan,
+    callee: &Footprint,
     words: &[WordId],
-) -> Option<Vec<OsrInlineArg>> {
+) -> Option<Vec<InlineArg>> {
     // A missing argument expands to empty text, which no integer can represent.
-    if plan.int_vars.iter().any(|v| {
+    if callee.int_vars.iter().any(|v| {
         v.uses.str_entry
-            && matches!(v.origin, FuncIntOrigin::Positional(pos) if pos as usize > words.len())
+            && matches!(v.origin, IntOrigin::Positional(pos) if pos as usize > words.len())
     }) {
         return None;
     }
     let mut args = Vec::with_capacity(words.len());
     for (i, &wid) in words.iter().enumerate() {
-        let param = ParamUse::of(plan, u32::try_from(i + 1).ok()?);
+        let param = ParamUse::of(callee, u32::try_from(i + 1).ok()?);
         args.push(analyze_call_arg(analyzer, wid, &param)?);
     }
     Some(args)
@@ -76,7 +74,7 @@ fn analyze_call_arg(
     analyzer: &mut Analyzer<'_>,
     wid: WordId,
     param: &ParamUse,
-) -> Option<OsrInlineArg> {
+) -> Option<InlineArg> {
     let unit = analyzer.unit;
     let parts = &unit.word(wid)?.0.parts;
     // An unquoted leading `=` expands to a command path in Zsh.
@@ -90,7 +88,7 @@ fn analyze_call_arg(
     }
     let unquoted = param.any_positional && is_unquoted_expansion(parts);
     if unquoted {
-        analyzer.unquoted_args = Some(args_split(analyzer.state));
+        analyzer.footprint.unquoted_args = Some(args_split(analyzer.state));
     }
 
     match (param.int, param.bytes) {
@@ -100,15 +98,15 @@ fn analyze_call_arg(
             if int_expr_may_have_effect(unit, &int) || bytes_expr_may_have_effect(unit, &bytes) {
                 return None;
             }
-            Some(OsrInlineArg::Both { bytes, int })
+            Some(InlineArg::Both { bytes, int })
         }
-        (true, false) => Some(OsrInlineArg::Int {
+        (true, false) => Some(InlineArg::Int {
             expr: analyzer.analyze_int_arg(wid, param.int_text || unquoted)?,
             bind: true,
         }),
         (false, true) => {
             let (expr, guard) = analyzer.analyze_bytes_arg(wid, unquoted)?;
-            Some(OsrInlineArg::Bytes {
+            Some(InlineArg::Bytes {
                 expr,
                 bind: true,
                 guard,
@@ -117,13 +115,13 @@ fn analyze_call_arg(
         (false, false) => {
             let (expr, guard) = analyzer.analyze_bytes_arg(wid, unquoted)?;
             Some(if guard || bytes_expr_may_have_effect(unit, &expr) {
-                OsrInlineArg::Bytes {
+                InlineArg::Bytes {
                     expr,
                     bind: false,
                     guard,
                 }
             } else {
-                OsrInlineArg::PureUnused
+                InlineArg::PureUnused
             })
         }
     }
@@ -131,20 +129,20 @@ fn analyze_call_arg(
 
 impl Analyzer<'_> {
     /// `exact` requires the argument text to be the canonical decimal form of the integer.
-    pub(super) fn analyze_int_arg(&mut self, wid: WordId, exact: bool) -> Option<OsrIntExpr> {
+    pub(super) fn analyze_int_arg(&mut self, wid: WordId, exact: bool) -> Option<IntExpr> {
         if exact {
             let parts = &self.unit.word(wid)?.0.parts;
             if let Some(lit) = literal_text(parts) {
-                return parse_canonical_decimal(lit.as_bytes()).map(OsrIntExpr::Const);
-            }
-            if let Some(WordPart::Param(p)) = unwrap_single_part(parts)
-                && is_plain_named_param(p)
-                && let ParamTarget::Named(sym) = p.target
-            {
-                return self.read_int_text(sym).map(OsrIntExpr::Var);
+                return parse_canonical_decimal(lit.as_bytes()).map(IntExpr::Const);
             }
         }
-        self.analyze_int_word(wid)
+        let expr = self.analyze_int_word(wid)?;
+        if let IntExpr::Var(idx) = expr
+            && exact
+        {
+            self.note_text_read(idx)?;
+        }
+        Some(expr)
     }
 
     /// Returns the argument text and whether it needs a native expansion guard.
@@ -152,30 +150,18 @@ impl Analyzer<'_> {
         &mut self,
         wid: WordId,
         unquoted: bool,
-    ) -> Option<(OsrBytesExpr, bool)> {
-        let parts = &self.unit.word(wid)?.0.parts;
-        let int = match unwrap_single_part(parts) {
-            Some(WordPart::Arith(_)) => Some(self.analyze_int_word(wid)?),
-            Some(WordPart::Param(p)) if is_plain_named_param(p) => match p.target {
-                ParamTarget::Named(sym) if self.is_int_sym(sym) => {
-                    Some(OsrIntExpr::Var(self.read_int_text(sym)?))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(expr) = int {
-            return Some((OsrBytesExpr::IntToStr(Box::new(expr)), false));
-        }
+    ) -> Option<(BytesExpr, bool)> {
         let expr = self.analyze_bytes_word(wid)?;
-        if unquoted {
-            // A failed guard replays the iteration in Tier-1, so nothing may be committed before it.
-            if self.has_assoc_set {
-                return None;
-            }
-            self.has_arg_guard = true;
+        if !unquoted || matches!(expr, BytesExpr::IntToStr(_)) {
+            return Some((expr, false));
         }
-        Some((expr, unquoted))
+        // A failed guard replays the iteration in Tier-1, so nothing may be committed before it.
+        // Function code has no guard.
+        if self.footprint.has_assoc_set || self.is_function() {
+            return None;
+        }
+        self.has_arg_guard = true;
+        Some((expr, true))
     }
 }
 
@@ -212,14 +198,14 @@ pub(super) fn unquoted_args_allow_osr(compiled: Option<bool>, state: &ShellState
 }
 
 /// Replays the iteration in Tier-1 unless `val` expands to exactly one unchanged field.
-pub(super) fn lower_arg_guard(outer: &mut MirLowerCtx<'_>, val: MirVal, splits: bool) {
+pub(super) fn lower_arg_guard(outer: &mut LowerCtx<'_>, val: MirVal) {
     let span = outer.span;
     let deopt_bb = outer.b.create_block();
     let ok_bb = outer.b.create_block();
     let len = outer.b.bytes_len(val, span);
     let zero = outer.b.const_int(0, span);
     let non_empty = outer.b.icmp(CmpOp::Ne, len, zero, span);
-    if splits {
+    if outer.args_split {
         let check_bb = outer.b.create_block();
         outer
             .b
@@ -235,7 +221,7 @@ pub(super) fn lower_arg_guard(outer: &mut MirLowerCtx<'_>, val: MirVal, splits: 
     outer.b.switch_to_block(deopt_bb);
     let one = outer.b.const_int(1, span);
     let bad_epoch = outer.b.iadd(outer.expected_epoch, one, span);
-    outer.b.guard_epoch(bad_epoch, outer.deopt_header, span);
+    outer.b.guard_epoch(bad_epoch, outer.deopt_fallback, span);
     outer.b.jump(ok_bb, vec![]);
     outer.b.switch_to_block(ok_bb);
 }

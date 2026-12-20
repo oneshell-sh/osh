@@ -1,20 +1,33 @@
-//! Entry validation, scope slot location, and writeback bridge between `ShellState` and OSR.
+//! Moves variables between `ShellState` and native slots, and decides when native code may run.
 
 use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes, Symbol};
 use osh_hir::AssignScope;
+use osh_mir::LocalSlot;
 use osh_state::{
-    HotOptions, ScopeCell, ScopeKind, ScopeStack, ShellState, TrapTrigger, Value, VarFlags,
+    HotOptions, ScopeCell, ScopeKind, ScopeStack, ShellState, TrapTrigger, Value, VarFlags, VarSlot,
 };
 use smallvec::SmallVec;
 
+use crate::arith::stored_int;
 use crate::error::VmError;
-use crate::osr::CompiledOsrLoop;
 use crate::osr::array_access::array_slot_allows_osr;
 use crate::osr::inline_args::unquoted_args_allow_osr;
-use crate::osr::inline_call::inlined_funcs_allow_osr;
 use crate::osr::int_slot::{JUSTIFY_FLAGS, load_int, store_int};
-use crate::osr::lower::OsrSlotLayout;
-use crate::vm::{ActiveLoop, IterState};
+use crate::osr::int_text::parse_canonical_decimal;
+use crate::osr::layout::SlotLayout;
+use crate::osr::plan::{AssocVar, BytesOrigin, BytesVar, IntOrigin, IntVar};
+
+/// Attributes that change text when it is stored.
+const CONVERT_FLAGS: VarFlags = VarFlags::READONLY
+    .union(VarFlags::INTEGER)
+    .union(VarFlags::FLOAT)
+    .union(VarFlags::LOWERCASE)
+    .union(VarFlags::UPPERCASE);
+
+const SPECIAL_FLAGS: VarFlags = VarFlags::SPECIAL.union(JUSTIFY_FLAGS);
+
+/// Frame and slot index of a variable in the scope stack.
+pub(super) type ScopeLoc = (usize, usize);
 
 /// Checks whether entering `additional_depth` nested shell function call(s) stays within
 /// `FUNCNEST` (or `state.max_call_depth` when unset/negative), matching Tier-1 `effective_funcnest`.
@@ -45,251 +58,241 @@ pub(super) fn funcnest_allows_call(state: &ShellState, additional_depth: usize) 
     depth.saturating_add(additional_depth) <= limit
 }
 
-pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bool {
-    if state.policy.errexit
-        || state.hot_opt_any(
-            HotOptions::XTRACE
-                | HotOptions::ERR_RETURN
-                | HotOptions::WARN_NESTED_VAR
-                | HotOptions::WARN_CREATE_GLOBAL,
-        )
-    {
-        return false;
-    }
-    if state.functions.has_warn_nested()
-        && state
-            .scopes
-            .frames
+/// Returns `false` when an option or trap observes single commands.
+pub(super) fn settings_allow_native(state: &ShellState) -> bool {
+    let observed = HotOptions::XTRACE
+        | HotOptions::ERR_RETURN
+        | HotOptions::WARN_NESTED_VAR
+        | HotOptions::WARN_CREATE_GLOBAL;
+    !state.policy.errexit
+        && !state.hot_opt_any(observed)
+        && [TrapTrigger::Debug, TrapTrigger::Err, TrapTrigger::Zerr]
+            .into_iter()
+            .all(|trigger| state.traps.get(trigger).is_none())
+}
+
+/// Checks the settings that the compiled code depends on. `argc` counts the arguments of a
+/// function call.
+pub(super) fn state_allows_layout(state: &ShellState, layout: &SlotLayout, argc: usize) -> bool {
+    let footprint = &layout.footprint;
+    let is_renamed = |name: &[u8]| {
+        state.disabled_builtins.contains(name)
+            || state
+                .interner
+                .lookup(name)
+                .is_some_and(|sym| state.functions.get(sym).is_some())
+    };
+    let reads_may_fail =
+        footprint.has_array_index_get || footprint.has_assoc_get || argc < footprint.max_pos_arg;
+    let writes_export = footprint.has_assoc_set
+        || footprint.has_local_decl
+        || footprint.array_vars.iter().any(|a| a.written);
+    (layout.match_pat_raws.is_empty() || state.disabled_patterns.is_empty())
+        && !(footprint.has_array_index_get && state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT))
+        && !(state.policy.nounset && reads_may_fail)
+        && !(state.scopes.allexport && writes_export)
+        && unquoted_args_allow_osr(footprint.unquoted_args, state)
+        && !footprint
+            .checked_builtins
             .iter()
-            .rev()
-            .find_map(|f| match f.kind {
-                ScopeKind::Function { name, .. } => Some(name),
-                _ => None,
-            })
-            .is_some_and(|fn_sym| {
+            .any(|name| is_renamed(name))
+}
+
+/// Values that native code starts with and leaves behind.
+pub(super) struct NativeFrame {
+    pub(super) local_slots: SmallVec<[u64; 16]>,
+    pub(super) bytes_vars: SmallVec<[SmallBytes; 16]>,
+    pub(super) array_locs: SmallVec<[ScopeLoc; 4]>,
+    pub(super) assoc_locs: SmallVec<[ScopeLoc; 4]>,
+}
+
+impl NativeFrame {
+    /// Reads the variables of `layout`. `args` are the arguments of a function call. Returns
+    /// `None` when a value needs something that native code cannot do.
+    pub(super) fn load(
+        layout: &SlotLayout,
+        literals: &[SmallBytes],
+        args: &[SmallBytes],
+        status: ExitStatus,
+        state: &ShellState,
+    ) -> Option<Self> {
+        let footprint = &layout.footprint;
+        // Native lengths count bytes.
+        let needs_ascii = footprint.has_bytes_len && state.hot_opt(HotOptions::MULTIBYTE);
+        let is_allowed = |text: &SmallBytes| !needs_ascii || text.as_bytes().is_ascii();
+        if !literals.iter().all(is_allowed) {
+            return None;
+        }
+
+        let mut frame = Self {
+            local_slots: SmallVec::from_elem(0, layout.total_local_slots),
+            bytes_vars: SmallVec::from_elem(SmallBytes::empty(), footprint.bytes_vars.len()),
+            array_locs: SmallVec::with_capacity(footprint.array_vars.len()),
+            assoc_locs: SmallVec::with_capacity(footprint.assoc_vars.len()),
+        };
+        for var in &footprint.int_vars {
+            frame.set(var.slot, load_int_var(state, var, args)?);
+        }
+        for var in &footprint.bytes_vars {
+            let text = load_bytes_var(state, var, args)?;
+            if !is_allowed(&text) {
+                return None;
+            }
+            frame.bytes_vars[var.init_bytes_idx] = text;
+            frame.local_slots[var.slot.index()] = (literals.len() + var.init_bytes_idx) as u64;
+        }
+        for var in &footprint.array_vars {
+            let (loc, slot) = locate_plain_slot(&state.scopes, var.sym, state.policy.scope_mode)?;
+            if frame.array_locs.contains(&loc)
+                || !array_slot_allows_osr(slot, var.written, needs_ascii)
+            {
+                return None;
+            }
+            frame.array_locs.push(loc);
+        }
+        for var in &footprint.assoc_vars {
+            let (loc, slot) = locate_plain_slot(&state.scopes, var.sym, state.policy.scope_mode)?;
+            let Some(Value::AssocArray(map)) = &slot.value else {
+                return None;
+            };
+            if frame.assoc_locs.contains(&loc)
+                || !assoc_slot_is_plain(slot, var)
+                || !map.values().all(is_allowed)
+            {
+                return None;
+            }
+            frame.assoc_locs.push(loc);
+        }
+        frame.set(layout.control.epoch, state.scopes.scope_epoch() as i64);
+        frame.set(layout.control.status, i64::from(status.0));
+        Some(frame)
+    }
+
+    pub(super) fn get(&self, slot: LocalSlot) -> i64 {
+        self.local_slots[slot.index()] as i64
+    }
+
+    pub(super) fn set(&mut self, slot: LocalSlot, val: i64) {
+        self.local_slots[slot.index()] = val as u64;
+    }
+
+    /// Returns `true` when native code finished an iteration or the function.
+    pub(super) fn body_ran(&self, layout: &SlotLayout) -> bool {
+        self.get(layout.control.body_ran) != 0
+    }
+
+    pub(super) fn status(&self, layout: &SlotLayout) -> ExitStatus {
+        ExitStatus(self.get(layout.control.status) as i32)
+    }
+
+    fn is_dirty(&self, flag: Option<LocalSlot>) -> bool {
+        flag.is_none_or(|slot| self.get(slot) != 0)
+    }
+
+    /// Stores every variable that native code wrote.
+    pub(super) fn store(&self, layout: &SlotLayout, state: &mut ShellState) -> Result<(), VmError> {
+        for var in &layout.footprint.int_vars {
+            if let Some(sym) = var.global()
+                && var.uses.written
+                && self.is_dirty(var.dirty_slot)
+            {
+                store_int(state, sym, self.get(var.slot), var.uses)?;
+            }
+        }
+        for var in &layout.footprint.bytes_vars {
+            if let Some(sym) = var.global()
+                && var.written
+                && self.is_dirty(var.dirty_slot)
+            {
+                let text = Value::Scalar(self.bytes_vars[var.init_bytes_idx].clone());
                 state
-                    .functions
-                    .get(fn_sym)
-                    .is_some_and(|e| e.warn_nested_var)
-            })
-    {
-        return false;
-    }
-    if state.traps.get(TrapTrigger::Debug).is_some()
-        || state.traps.get(TrapTrigger::Err).is_some()
-        || state.traps.get(TrapTrigger::Zerr).is_some()
-    {
-        return false;
-    }
-    if !layout.match_pat_raws.is_empty() && !state.disabled_patterns.is_empty() {
-        return false;
-    }
-    if layout.has_array_index_get && state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
-        return false;
-    }
-    if state.policy.nounset && (layout.has_array_index_get || layout.has_assoc_get) {
-        return false;
-    }
-    if layout.has_assoc_set && state.scopes.allexport {
-        return false;
-    }
-    if state.scopes.allexport
-        && (layout.has_local_decl || layout.array_vars.iter().any(|a| a.written))
-    {
-        return false;
-    }
-    if !layout.inlined_funcs.is_empty()
-        && (state.xtrace_local
-            || state.func_exit_trap.is_some()
-            || !inlined_funcs_allow_osr(&layout.inlined_funcs, state)
-            || !funcnest_allows_call(state, 1))
-    {
-        return false;
-    }
-    if !unquoted_args_allow_osr(layout.unquoted_args, state) {
-        return false;
-    }
-    for &name in &layout.checked_builtins {
-        if state.disabled_builtins.contains(name) {
-            return false;
+                    .scopes
+                    .set_var(sym, text, AssignScope::Default, &state.policy)?;
+            }
         }
-        if let Some(sym) = state.interner.lookup(name)
-            && state.functions.get(sym).is_some()
-        {
-            return false;
-        }
+        Ok(())
     }
-    true
+
+    /// Stores integers changed by a loop condition (`while (( i++ < n ))`) that ended the loop
+    /// before native code ran the body. Body-only variables keep their values.
+    pub(super) fn store_condition_effects(
+        &self,
+        entry_slots: &[u64],
+        layout: &SlotLayout,
+        state: &mut ShellState,
+    ) -> Result<(), VmError> {
+        for var in &layout.footprint.int_vars {
+            let slot = var.slot.index();
+            if let Some(sym) = var.global()
+                && var.uses.written
+                && entry_slots[slot] != self.local_slots[slot]
+            {
+                store_int(state, sym, self.get(var.slot), var.uses)?;
+            }
+        }
+        Ok(())
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-pass read-only OSR entry validation populates slot buffers and pinned locations"
-)]
-pub(super) fn populate_and_validate_osr_inputs(
-    compiled: &CompiledOsrLoop,
-    lp: &ActiveLoop,
-    iter_state: Option<&IterState>,
-    state: &ShellState,
-    local_slots: &mut [u64],
-    bytes_vars: &mut [SmallBytes],
-    array_locs: &mut SmallVec<[(usize, usize); 4]>,
-    assoc_locs: &mut SmallVec<[(usize, usize); 4]>,
-) -> Result<bool, VmError> {
-    let layout = &compiled.layout;
-    let mode = state.policy.scope_mode;
-    let check_ascii = layout.has_bytes_len && state.hot_opt(HotOptions::MULTIBYTE);
-
-    if check_ascii && compiled.literals.iter().any(|l| !l.as_bytes().is_ascii()) {
-        return Ok(false);
-    }
-
-    for var in &layout.int_vars {
-        if var.is_local {
-            local_slots[var.slot.index()] = 0;
-            continue;
-        }
-        let Some(init_val) = load_int(state, var.sym, var.uses) else {
-            return Ok(false);
-        };
-        local_slots[var.slot.index()] = init_val as u64;
-    }
-
-    let lit_len = compiled.literals.len();
-    for var in &layout.bytes_vars {
-        if var.is_local {
-            bytes_vars[var.init_bytes_idx] = SmallBytes::empty();
-            local_slots[var.slot.index()] = (lit_len + var.init_bytes_idx) as u64;
-            continue;
-        }
-        let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
-            return Ok(false);
-        };
-        let init_bytes = match slot_opt {
-            None => {
-                if state.policy.nounset && var.read_before_write {
-                    return Ok(false);
-                }
-                SmallBytes::empty()
+fn load_int_var(state: &ShellState, var: &IntVar, args: &[SmallBytes]) -> Option<i64> {
+    match var.origin {
+        IntOrigin::Global(sym) => load_int(state, sym, var.uses),
+        IntOrigin::Local(_) => Some(0),
+        IntOrigin::ArgCount => i64::try_from(args.len()).ok(),
+        IntOrigin::Positional(pos) => {
+            let Some(arg) = args.get(pos as usize - 1) else {
+                return (!var.uses.str_entry).then_some(0);
+            };
+            let text = arg.as_bytes();
+            if var.uses.str_entry {
+                parse_canonical_decimal(text)
+            } else if text.iter().all(u8::is_ascii_whitespace) {
+                Some(0)
+            } else {
+                stored_int(state, text)
             }
-            Some(slot) => {
-                if slot.flags.intersects(VarFlags::SPECIAL | JUSTIFY_FLAGS) {
-                    return Ok(false);
-                }
-                if var.written
-                    && (slot.tied_peer.is_some()
-                        || slot.flags.intersects(
-                            VarFlags::READONLY
-                                | VarFlags::INTEGER
-                                | VarFlags::FLOAT
-                                | VarFlags::LOWERCASE
-                                | VarFlags::UPPERCASE,
-                        ))
-                {
-                    return Ok(false);
-                }
-                match &slot.value {
-                    None => SmallBytes::empty(),
-                    Some(Value::Scalar(s)) => s.clone(),
-                    Some(_) => return Ok(false),
-                }
-            }
-        };
-        if check_ascii && !init_bytes.as_bytes().is_ascii() {
-            return Ok(false);
         }
-        bytes_vars[var.init_bytes_idx] = init_bytes;
-        local_slots[var.slot.index()] = (lit_len + var.init_bytes_idx) as u64;
     }
-
-    for arr in &layout.array_vars {
-        let Some((fi, si)) = locate_plain_slot(&state.scopes, arr.sym, mode) else {
-            return Ok(false);
-        };
-        let ScopeCell::Slot(ref slot) = state.scopes.frames[fi].slots[si] else {
-            return Ok(false);
-        };
-        if slot.flags.intersects(VarFlags::SPECIAL | JUSTIFY_FLAGS) {
-            return Ok(false);
-        }
-        if !array_slot_allows_osr(slot, arr.written, check_ascii) || array_locs.contains(&(fi, si))
-        {
-            return Ok(false);
-        }
-        array_locs.push((fi, si));
-    }
-
-    for assoc in &layout.assoc_vars {
-        let Some((fi, si)) = locate_plain_slot(&state.scopes, assoc.sym, mode) else {
-            return Ok(false);
-        };
-        if assoc_locs.contains(&(fi, si)) {
-            return Ok(false);
-        }
-        let ScopeCell::Slot(ref slot) = state.scopes.frames[fi].slots[si] else {
-            return Ok(false);
-        };
-        if slot.tied_peer.is_some() || slot.flags.intersects(VarFlags::SPECIAL | JUSTIFY_FLAGS) {
-            return Ok(false);
-        }
-        if assoc.written
-            && slot.flags.intersects(
-                VarFlags::READONLY
-                    | VarFlags::UNIQUE
-                    | VarFlags::EXPORT
-                    | VarFlags::INTEGER
-                    | VarFlags::FLOAT
-                    | VarFlags::LOWERCASE
-                    | VarFlags::UPPERCASE,
-            )
-        {
-            return Ok(false);
-        }
-        let Some(Value::AssocArray(ref map)) = slot.value else {
-            return Ok(false);
-        };
-        if check_ascii && map.values().any(|v| !v.as_bytes().is_ascii()) {
-            return Ok(false);
-        }
-        assoc_locs.push((fi, si));
-    }
-
-    if layout.is_repeat {
-        let Some(IterState::Repeat { remaining }) = iter_state else {
-            return Ok(false);
-        };
-        let Ok(rem_i64) = i64::try_from(*remaining) else {
-            return Ok(false);
-        };
-        let slot = layout.iter_slot.expect("repeat iter_slot");
-        local_slots[slot.index()] = rem_i64 as u64;
-    } else if layout.for_in_var.is_some() {
-        let Some(IterState::ForIn { items, idx }) = iter_state else {
-            return Ok(false);
-        };
-        if check_ascii && items.iter().any(|e| !e.as_bytes().is_ascii()) {
-            return Ok(false);
-        }
-        let Ok(idx_i64) = i64::try_from(*idx) else {
-            return Ok(false);
-        };
-        let Ok(len_i64) = i64::try_from(items.len()) else {
-            return Ok(false);
-        };
-        local_slots[layout.iter_slot.expect("for-in iter_slot").index()] = idx_i64 as u64;
-        local_slots[layout.iter_len_slot.expect("for-in len_slot").index()] = len_i64 as u64;
-    }
-
-    local_slots[layout.epoch_slot.index()] = state.scopes.scope_epoch();
-    local_slots[layout.status_slot.index()] = i64::from(lp.last_body_status.0) as u64;
-    Ok(true)
 }
 
-pub(super) fn locate_plain_slot(
+fn load_bytes_var(state: &ShellState, var: &BytesVar, args: &[SmallBytes]) -> Option<SmallBytes> {
+    let sym = match var.origin {
+        BytesOrigin::Global(sym) => sym,
+        BytesOrigin::Local(_) | BytesOrigin::Lent(_) => return Some(SmallBytes::empty()),
+        BytesOrigin::Positional(pos) => {
+            let arg = args.get(pos as usize - 1);
+            return Some(arg.cloned().unwrap_or_else(SmallBytes::empty));
+        }
+    };
+    let Some(slot) = state.scopes.try_get(sym, state.policy.scope_mode).ok()? else {
+        let is_error = state.policy.nounset && var.read_before_write;
+        return (!is_error).then(SmallBytes::empty);
+    };
+    if slot.flags.intersects(SPECIAL_FLAGS)
+        || (var.written && (slot.tied_peer.is_some() || slot.flags.intersects(CONVERT_FLAGS)))
+    {
+        return None;
+    }
+    match &slot.value {
+        None => Some(SmallBytes::empty()),
+        Some(Value::Scalar(text)) => Some(text.clone()),
+        Some(_) => None,
+    }
+}
+
+fn assoc_slot_is_plain(slot: &VarSlot, var: &AssocVar) -> bool {
+    let write_rejects = CONVERT_FLAGS | VarFlags::UNIQUE | VarFlags::EXPORT;
+    slot.tied_peer.is_none()
+        && !slot.flags.intersects(SPECIAL_FLAGS)
+        && !(var.written && slot.flags.intersects(write_rejects))
+}
+
+/// Finds the slot that `sym` resolves to, unless it is a nameref or hides an unset variable.
+fn locate_plain_slot(
     scopes: &ScopeStack,
     sym: Symbol,
     mode: ScopeLookupMode,
-) -> Option<(usize, usize)> {
+) -> Option<(ScopeLoc, &VarSlot)> {
     let active_local_frame = if scopes.has_private_vars {
         scopes.active_local_frame_idx()
     } else {
@@ -308,7 +311,7 @@ pub(super) fn locate_plain_slot(
                     {
                         continue;
                     }
-                    return Some((idx, slot_idx));
+                    return Some(((idx, slot_idx), s));
                 }
                 ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow => return None,
             }
@@ -327,82 +330,4 @@ pub(super) fn locate_plain_slot(
         }
     }
     None
-}
-
-/// Writes back integers changed by a loop condition (`while (( i++ < n ))`) that ended the loop
-/// before native code ran the body. Body-only variables keep their values.
-pub(super) fn writeback_condition_effects(
-    layout: &OsrSlotLayout,
-    state: &mut ShellState,
-    entry_slots: &[u64],
-    local_slots: &[u64],
-) -> Result<(), VmError> {
-    for var in &layout.int_vars {
-        let slot = var.slot.index();
-        if !var.is_local && var.uses.written && entry_slots[slot] != local_slots[slot] {
-            store_int(
-                state,
-                var.sym,
-                local_slots[var.slot.index()] as i64,
-                var.uses,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn writeback_osr_outputs(
-    layout: &OsrSlotLayout,
-    lp: &mut ActiveLoop,
-    iter_state: Option<&mut IterState>,
-    state: &mut ShellState,
-    local_slots: &[u64],
-    bytes_vars: &[SmallBytes],
-) -> Result<(), VmError> {
-    let policy = state.policy.clone();
-
-    for var in &layout.int_vars {
-        if !var.is_local
-            && var.uses.written
-            && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0)
-        {
-            store_int(
-                state,
-                var.sym,
-                local_slots[var.slot.index()] as i64,
-                var.uses,
-            )?;
-        }
-    }
-
-    for var in &layout.bytes_vars {
-        if !var.is_local
-            && var.written
-            && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0)
-        {
-            let bytes = bytes_vars[var.init_bytes_idx].clone();
-            state
-                .scopes
-                .set_var(var.sym, Value::Scalar(bytes), AssignScope::Default, &policy)?;
-        }
-    }
-
-    if let Some(iter_slot) = layout.iter_slot {
-        let cur = local_slots[iter_slot.index()] as i64;
-        match iter_state {
-            Some(IterState::Repeat { remaining }) if layout.is_repeat => {
-                *remaining = cur.max(0) as u64;
-            }
-            Some(IterState::ForIn { idx, .. }) if layout.for_in_var.is_some() => {
-                *idx = cur.max(0) as usize;
-            }
-            _ => {}
-        }
-    }
-
-    let status = ExitStatus(local_slots[layout.status_slot.index()] as i32);
-    lp.last_body_status = status;
-    state.last_status = status;
-    lp.ran_body = true;
-    Ok(())
 }

@@ -1,0 +1,250 @@
+//! Lowering of `case` and of loops inside functions.
+
+use osh_hir::CaseTerminator;
+use osh_mir::{MirBlockId, MirTy, MirVal};
+
+use crate::osr::lower_ctx::{LiveState, LoopTargets, LowerCtx};
+use crate::osr::plan::{BytesExpr, CaseArm, CasePattern, InnerLoopKind, NativeStmt};
+
+impl LowerCtx<'_> {
+    pub(super) fn lower_case(
+        &mut self,
+        scrutinee: &BytesExpr,
+        arms: &[CaseArm],
+        live: LiveState,
+    ) -> Option<LiveState> {
+        let (scrut_val, cur) = self.lower_bytes_expr(scrutinee, live)?;
+        if arms.is_empty() {
+            let mut out = cur;
+            out.status = self.b.const_int(0, self.span);
+            return Some(out);
+        }
+
+        let merge_bb = self.b.create_block();
+        let merge_state = self.add_state_params(merge_bb, true);
+        let mut any_fallthrough = false;
+        let mut reaches_no_match = true;
+
+        let n = arms.len();
+        let test_bbs: Vec<MirBlockId> = (0..n).map(|_| self.b.create_block()).collect();
+        let body_bbs: Vec<MirBlockId> = (0..n).map(|_| self.b.create_block()).collect();
+        let test_states: Vec<LiveState> = test_bbs
+            .iter()
+            .map(|&bb| self.add_state_params(bb, true))
+            .collect();
+        let test_matched: Vec<MirVal> = test_bbs
+            .iter()
+            .map(|&bb| self.b.add_block_param(bb, MirTy::Bool))
+            .collect();
+        let body_states: Vec<LiveState> = body_bbs
+            .iter()
+            .map(|&bb| self.add_state_params(bb, true))
+            .collect();
+
+        let no_match_bb = self.b.create_block();
+        let no_match_state = self.add_state_params(no_match_bb, true);
+        let no_match_flag = self.b.add_block_param(no_match_bb, MirTy::Bool);
+
+        let false_v = self.const_bool(false);
+        let mut init_args = cur.to_args(true);
+        init_args.push(false_v);
+        self.b.jump(test_bbs[0], init_args);
+
+        for i in 0..n {
+            self.b.switch_to_block(test_bbs[i]);
+            let tstate = test_states[i].clone();
+            let prev_matched = test_matched[i];
+            let next_test_bb = if i + 1 < n {
+                test_bbs[i + 1]
+            } else {
+                no_match_bb
+            };
+
+            let mut matched_always = false;
+            for (pi, pat) in arms[i].patterns.iter().enumerate() {
+                let is_last = pi + 1 == arms[i].patterns.len();
+                let is_match = match pat {
+                    CasePattern::Wildcard => {
+                        self.b.jump(body_bbs[i], tstate.to_args(true));
+                        matched_always = true;
+                        if matches!(arms[i].terminator, CaseTerminator::Break) {
+                            reaches_no_match = false;
+                        }
+                        break;
+                    }
+                    CasePattern::Literal(lit) => {
+                        let lit = self.literal(lit);
+                        self.b.bytes_eq(scrut_val, lit, self.span)
+                    }
+                    CasePattern::Glob { pattern, raw } => {
+                        let pidx = self.register_match_pattern(pattern, raw);
+                        self.b.pattern_match(scrut_val, pidx, self.span)
+                    }
+                };
+                let body_args = tstate.to_args(true);
+                if is_last {
+                    let mut next_args = tstate.to_args(true);
+                    next_args.push(prev_matched);
+                    self.b
+                        .branch(is_match, body_bbs[i], body_args, next_test_bb, next_args);
+                } else {
+                    let next_pat = self.b.create_block();
+                    self.b
+                        .branch(is_match, body_bbs[i], body_args, next_pat, vec![]);
+                    self.b.switch_to_block(next_pat);
+                }
+            }
+            if !matched_always && arms[i].patterns.is_empty() {
+                let mut next_args = tstate.to_args(true);
+                next_args.push(prev_matched);
+                self.b.jump(next_test_bb, next_args);
+            }
+
+            self.b.switch_to_block(body_bbs[i]);
+            let mut bstate = body_states[i].clone();
+            if matches!(arms[i].body, NativeStmt::Empty) {
+                bstate.status = self.b.const_int(0, self.span);
+            }
+            if let Some(after_arm) = self.lower_stmt(&arms[i].body, bstate) {
+                match arms[i].terminator {
+                    CaseTerminator::Break => {
+                        self.b.jump(merge_bb, after_arm.to_args(true));
+                        any_fallthrough = true;
+                    }
+                    CaseTerminator::Fallthrough => {
+                        if i + 1 < n {
+                            self.b.jump(body_bbs[i + 1], after_arm.to_args(true));
+                        } else {
+                            self.b.jump(merge_bb, after_arm.to_args(true));
+                            any_fallthrough = true;
+                        }
+                    }
+                    CaseTerminator::ContinueTest => {
+                        let true_v = self.const_bool(true);
+                        let mut next_args = after_arm.to_args(true);
+                        next_args.push(true_v);
+                        self.b.jump(next_test_bb, next_args);
+                        if i + 1 == n {
+                            reaches_no_match = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.b.switch_to_block(no_match_bb);
+        let zero = self.b.const_int(0, self.span);
+        self.b.branch(
+            no_match_flag,
+            merge_bb,
+            no_match_state.to_args(true),
+            merge_bb,
+            no_match_state.to_args_with_status(zero, true),
+        );
+        if reaches_no_match {
+            any_fallthrough = true;
+        }
+
+        if any_fallthrough {
+            self.b.switch_to_block(merge_bb);
+            Some(merge_state)
+        } else {
+            self.b.switch_to_block(merge_bb);
+            self.b.jump(self.end_bb, merge_state.to_args(false));
+            None
+        }
+    }
+
+    pub(super) fn lower_loop(
+        &mut self,
+        kind: &InnerLoopKind,
+        body: &NativeStmt,
+        mut live: LiveState,
+    ) -> Option<LiveState> {
+        if let InnerLoopKind::CFor { init: Some(id), .. } = kind {
+            let _ = self.lower_arith_val(*id, &mut live)?;
+        }
+        let header_bb = self.b.create_loop_header();
+        let body_bb = self.b.create_block();
+        let latch_bb = self.b.create_block();
+        let after_bb = self.b.create_block();
+
+        let hdr_state = self.add_state_params(header_bb, true);
+        let hdr_ran = self.b.add_block_param(header_bb, MirTy::Bool);
+        let latch_state = self.add_state_params(latch_bb, true);
+        let after_state = self.add_state_params(after_bb, true);
+
+        let false_v = self.const_bool(false);
+        let mut init_args = live.to_args(true);
+        init_args.push(false_v);
+        self.b.jump(header_bb, init_args);
+
+        self.b.switch_to_block(header_bb);
+        self.b.safepoint(self.deopt_loop, self.span);
+        let cond_exit_bb = self.b.create_block();
+        let cond_exit_state = self.add_state_params(cond_exit_bb, true);
+
+        let after_cond = match kind {
+            InnerLoopKind::While(cond) => {
+                let (flag, mut after) = self.lower_cond(cond, hdr_state)?;
+                self.b
+                    .branch(flag, body_bb, vec![], cond_exit_bb, after.to_args(true));
+                after.status = self.b.const_int(0, self.span);
+                after
+            }
+            InnerLoopKind::Until(cond) => {
+                let (flag, mut after) = self.lower_cond(cond, hdr_state)?;
+                let keep = self.b.bool_not(flag, self.span);
+                self.b
+                    .branch(keep, body_bb, vec![], cond_exit_bb, after.to_args(true));
+                after.status = self.b.const_int(1, self.span);
+                after
+            }
+            InnerLoopKind::CFor { cond, .. } => {
+                let mut after = hdr_state;
+                if let Some(cid) = cond {
+                    let flag = self.lower_arith_cond(*cid, &mut after)?;
+                    self.b
+                        .branch(flag, body_bb, vec![], cond_exit_bb, after.to_args(true));
+                } else {
+                    self.b.jump(body_bb, vec![]);
+                }
+                after
+            }
+        };
+
+        self.b.switch_to_block(cond_exit_bb);
+        let zero = self.b.const_int(0, self.span);
+        self.b.branch(
+            hdr_ran,
+            after_bb,
+            cond_exit_state.to_args(true),
+            after_bb,
+            cond_exit_state.to_args_with_status(zero, true),
+        );
+
+        self.b.switch_to_block(body_bb);
+        self.loop_stack.push(LoopTargets { latch_bb, after_bb });
+        let body_fallthrough = self.lower_stmt(body, after_cond);
+        self.loop_stack.pop();
+        if let Some(after_body) = body_fallthrough {
+            self.b.jump(latch_bb, after_body.to_args(true));
+        }
+
+        self.b.switch_to_block(latch_bb);
+        let mut post_latch = latch_state;
+        if let InnerLoopKind::CFor {
+            step: Some(sid), ..
+        } = kind
+        {
+            let _ = self.lower_arith_val(*sid, &mut post_latch)?;
+        }
+        let true_v = self.const_bool(true);
+        let mut back_args = post_latch.to_args(true);
+        back_args.push(true_v);
+        self.b.jump(header_bb, back_args);
+
+        self.b.switch_to_block(after_bb);
+        Some(after_state)
+    }
+}

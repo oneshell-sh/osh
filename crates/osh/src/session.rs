@@ -125,6 +125,13 @@ impl<W: OsWorld> ShellSession<W> {
         self.vm.osr_compiled_count()
     }
 
+    /// Returns the number of functions currently compiled natively as a whole.
+    #[inline]
+    #[must_use]
+    pub fn func_jit_compiled_count(&self) -> usize {
+        self.vm.func_jit_compiled_count()
+    }
+
     /// Enables or disables the file-backed on-disk bytecode cache (`bc-v1`).
     #[inline]
     pub fn set_disk_cache_enabled(&mut self, enabled: bool) {

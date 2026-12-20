@@ -60,7 +60,7 @@ Init ==
     /\ tier1Iter = 0
     /\ tier1CondVal = 0
 
-\* `try_osr_backedge` begins `state_allows_osr` + `populate_and_validate_osr_inputs`
+\* `try_osr_backedge` begins `state_allows_layout` + `NativeFrame::load`
 \* (`crates/osh-vm/src/osr.rs:201-225`, `state_bridge.rs:21-256`).
 StartPreCheck ==
     /\ phase = "Idle"
@@ -158,7 +158,7 @@ HeaderConditionTrue ==
        >>
 
 \* Loop header condition is false (`iter = MaxIter`); jump to `exit_bb` (`JitExitCode::Completed`)
-\* and run `writeback_osr_outputs` (`state_bridge.rs:302-356`).
+\* and run `NativeFrame::store` (`state_bridge.rs`).
 HeaderConditionFalse ==
     /\ phase = "LoopHeader"
     /\ iter = MaxIter

@@ -12,7 +12,6 @@ use osh_hir::{
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{has_no_param_mods, unwrap_single_part};
-use crate::osr::func_analyze::FuncAnalyzer;
 
 #[derive(Default)]
 struct Expansions<'a> {
@@ -123,22 +122,6 @@ fn starts_with_expansion(unit: &HirUnit, id: ArithId) -> bool {
 }
 
 impl Analyzer<'_> {
-    /// Requires each `$x` in expand-first arithmetic `id` to hold canonical decimal text.
-    pub(super) fn check_expanded_text(&mut self, id: ArithId) -> Option<()> {
-        for p in plain_expansions(self.unit, id)? {
-            if p.subscript.is_some() || !matches!(p.op, ParamOp::None) {
-                continue;
-            }
-            let ParamTarget::Named(sym) = p.target else {
-                return None;
-            };
-            self.read_int_text(sym)?;
-        }
-        Some(())
-    }
-}
-
-impl FuncAnalyzer<'_> {
     /// Requires each `$x` and `$1` in expand-first arithmetic `id` to hold canonical decimal text.
     pub(super) fn check_expanded_text(&mut self, id: ArithId) -> Option<()> {
         for p in plain_expansions(self.unit, id)? {
@@ -151,7 +134,7 @@ impl FuncAnalyzer<'_> {
                 }
                 ParamTarget::Positional(n) if n >= 1 => {
                     let idx = self.use_pos_int(n)?;
-                    self.note_text_read(idx);
+                    self.note_text_read(idx)?;
                 }
                 _ => return None,
             }

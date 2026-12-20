@@ -14,13 +14,14 @@ use osh_mir::MirVal;
 use osh_state::{ScopeCell, ScopeStack, Value, VarFlags, VarSlot};
 
 use crate::osr::analyze::Analyzer;
+use crate::osr::analyze_expr::is_supported_assign_op;
 use crate::osr::analyze_helpers::{
     has_no_param_mods, is_plain_named_param, unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::expanded_text::element_index;
 use crate::osr::int_text::parse_canonical_decimal;
-use crate::osr::lower_stmt::{LiveState, MirLowerCtx};
-use crate::osr::plan::{OsrArrayVar, OsrBytesExpr, OsrIntExpr, OsrStmt};
+use crate::osr::lower_ctx::{LiveState, LowerCtx};
+use crate::osr::plan::{ArrayVar, BytesExpr, IntExpr, NativeStmt};
 
 /// Attributes that make an element write more than a plain store.
 const ARRAY_WRITE_REJECT_FLAGS: VarFlags = VarFlags::READONLY
@@ -43,29 +44,31 @@ impl Analyzer<'_> {
         var: Symbol,
         index: WordId,
         rhs: WordId,
-    ) -> Option<OsrStmt> {
-        if word_has_subscript_flags(self.unit, index) {
+    ) -> Option<NativeStmt> {
+        if self.is_local_sym(var) {
             return None;
         }
         match self.runtime_value_kind(var)? {
             Value::AssocArray(_) => {
-                let key = self.analyze_assign_bytes_word(index)?;
+                let key = self.analyze_assoc_key_word(index)?;
                 let val = self.analyze_assign_bytes_word(rhs)?;
                 let assoc_slot = self.use_assoc_var(var, true)?;
-                self.has_assoc_set = true;
-                Some(OsrStmt::AssocSet {
+                self.footprint.has_assoc_set = true;
+                Some(NativeStmt::AssocSet {
                     assoc_slot,
                     var_sym: var,
                     key,
                     val,
                 })
             }
-            Value::DenseArray(_) | Value::SparseArray(_) => {
+            Value::DenseArray(_) | Value::SparseArray(_)
+                if !self.is_function() && !word_has_subscript_flags(self.unit, index) =>
+            {
                 let val = self.analyze_assign_bytes_word(rhs)?;
                 let index = self.analyze_index_word(index)?;
                 let arr_slot = self.use_array_var(var, true)?;
-                self.has_fallible_arith = true;
-                Some(OsrStmt::ArraySet {
+                self.footprint.has_fallible_arith = true;
+                Some(NativeStmt::ArraySet {
                     arr_slot,
                     index,
                     val,
@@ -76,32 +79,30 @@ impl Analyzer<'_> {
     }
 
     /// Analyzes assignment subscript text, which Tier-1 expands and then evaluates as arithmetic.
-    fn analyze_index_word(&mut self, wid: WordId) -> Option<OsrIntExpr> {
+    fn analyze_index_word(&mut self, wid: WordId) -> Option<IntExpr> {
         let parts = &self.unit.word(wid)?.0.parts;
         if let Some(lit) = literal_text(parts) {
             let text = lit.as_bytes();
             if let Some(n) = parse_canonical_decimal(text) {
-                return Some(OsrIntExpr::Const(n));
+                return Some(IntExpr::Const(n));
             }
             let is_name = text.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
                 && !text.first()?.is_ascii_digit();
             if is_name {
                 let sym = self.state.interner.lookup(text)?;
-                return self
-                    .use_int_var(sym, true, false, false)
-                    .map(OsrIntExpr::Var);
+                return self.use_int_var(sym, true, false, false).map(IntExpr::Var);
             }
         } else {
             match unwrap_single_part(parts) {
                 Some(WordPart::Arith(aid)) => {
                     self.check_arith(*aid)?;
-                    return Some(OsrIntExpr::Arith(*aid));
+                    return Some(IntExpr::Arith(*aid));
                 }
                 Some(WordPart::Param(p)) if is_plain_named_param(p) => {
                     let ParamTarget::Named(sym) = p.target else {
                         return None;
                     };
-                    return self.read_int_text(sym).map(OsrIntExpr::Var);
+                    return self.read_int_text(sym).map(IntExpr::Var);
                 }
                 _ => {}
             }
@@ -109,7 +110,7 @@ impl Analyzer<'_> {
         let arith = self.unit.subscript_arith_for(wid)?;
         self.check_expanded_text(arith)?;
         self.check_arith(arith)?;
-        Some(OsrIntExpr::Arith(arith))
+        Some(IntExpr::Arith(arith))
     }
 
     /// Checks `${a[i]}` read as an integer inside arithmetic.
@@ -130,16 +131,18 @@ impl Analyzer<'_> {
         reads: bool,
         writes: bool,
     ) -> Option<()> {
-        if !matches!(
+        let is_indexed = matches!(
             self.runtime_value_kind(var)?,
             Value::DenseArray(_) | Value::SparseArray(_)
-        ) {
+        );
+        // Element access deoptimizes often and writes in place, which a function cannot undo.
+        if !is_indexed || self.is_function() {
             return None;
         }
         self.check_arith(index)?;
         self.use_array_var(var, writes)?;
-        self.has_array_index_get |= reads;
-        self.has_fallible_arith = true;
+        self.footprint.has_array_index_get |= reads;
+        self.footprint.has_fallible_arith = true;
         Some(())
     }
 
@@ -181,30 +184,19 @@ impl Analyzer<'_> {
     }
 }
 
-const fn is_supported_assign_op(op: ArithAssignOp) -> bool {
-    matches!(
-        op,
-        ArithAssignOp::Assign
-            | ArithAssignOp::AddAssign
-            | ArithAssignOp::SubAssign
-            | ArithAssignOp::MulAssign
-            | ArithAssignOp::DivAssign
-            | ArithAssignOp::RemAssign
-    )
-}
-
-impl MirLowerCtx<'_> {
+impl LowerCtx<'_> {
     /// Lowers `arr[index]=val`, expanding `val` before `index` as Tier-1 does.
     pub(super) fn lower_array_set(
         &mut self,
         arr_slot: u16,
-        index: &OsrIntExpr,
-        val: &OsrBytesExpr,
+        index: &IntExpr,
+        val: &BytesExpr,
         live: LiveState,
     ) -> Option<LiveState> {
         let (v, live) = self.lower_bytes_expr(val, live)?;
         let (i, mut live) = self.lower_int_expr(index, live)?;
         let one_based = self.arrays_one_based();
+        let arr_slot = self.array_slot(arr_slot);
         self.b.array_set(arr_slot, i, v, one_based, self.span);
         live.status = self.b.const_int(0, self.span);
         Some(live)
@@ -214,9 +206,7 @@ impl MirLowerCtx<'_> {
     pub(super) fn lower_arith_element(
         &mut self,
         id: ArithId,
-        cur_ints: &mut [MirVal],
-        cur_bytes: &[MirVal],
-        cur_dirty: &mut [MirVal],
+        live: &mut LiveState,
     ) -> Option<MirVal> {
         let one_based = self.arrays_one_based();
         let expr = &self.unit.native_arith(id)?.0;
@@ -246,14 +236,15 @@ impl MirLowerCtx<'_> {
             _ => return None,
         };
         let arr = self.array_vars.iter().find(|a| a.sym == var)?.arr_slot;
+        let arr = self.array_slot(arr);
         // A plain assignment in Bash evaluates its value before the subscript.
         let early_value = match *expr {
             ArithExpr::Assign { op, value, .. } if self.unit.reads_value_before_subscript(op) => {
-                Some(self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?)
+                Some(self.lower_arith_val(value, live)?)
             }
             _ => None,
         };
-        let i = self.lower_arith_val(index, cur_ints, cur_bytes, cur_dirty)?;
+        let i = self.lower_arith_val(index, live)?;
 
         let (next, result) = match *expr {
             ArithExpr::Subscript { .. } => {
@@ -265,7 +256,7 @@ impl MirLowerCtx<'_> {
                     .then(|| self.b.array_get_int(arr, i, one_based, true, self.span));
                 let rhs = match early_value {
                     Some(rhs) => rhs,
-                    None => self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?,
+                    None => self.lower_arith_val(value, live)?,
                 };
                 let next = if is_plain {
                     rhs
@@ -273,7 +264,7 @@ impl MirLowerCtx<'_> {
                     let old = before.unwrap_or_else(|| {
                         self.b.array_get_int(arr, i, one_based, true, self.span)
                     });
-                    self.apply_assign_op(op, old, rhs)?
+                    self.lower_assign_op(op, old, rhs)?
                 };
                 (next, next)
             }
@@ -300,15 +291,14 @@ impl MirLowerCtx<'_> {
         &mut self,
         p: &ParamExpand,
         empty_is_zero: bool,
-        cur_ints: &mut [MirVal],
-        cur_bytes: &[MirVal],
-        cur_dirty: &mut [MirVal],
+        live: &mut LiveState,
     ) -> Option<MirVal> {
         let ParamTarget::Named(var) = p.target else {
             return None;
         };
         let arr = self.array_vars.iter().find(|a| a.sym == var)?.arr_slot;
-        let i = self.lower_arith_val(element_index(p)?, cur_ints, cur_bytes, cur_dirty)?;
+        let arr = self.array_slot(arr);
+        let i = self.lower_arith_val(element_index(p)?, live)?;
         let one_based = self.arrays_one_based();
         Some(
             self.b
@@ -316,29 +306,7 @@ impl MirLowerCtx<'_> {
         )
     }
 
-    /// Computes the value stored by `lhs op= rhs`.
-    pub(super) fn apply_assign_op(
-        &mut self,
-        op: ArithAssignOp,
-        lhs: MirVal,
-        rhs: MirVal,
-    ) -> Option<MirVal> {
-        Some(match op {
-            ArithAssignOp::Assign => rhs,
-            ArithAssignOp::AddAssign => self.b.iadd(lhs, rhs, self.span),
-            ArithAssignOp::SubAssign => self.b.isub(lhs, rhs, self.span),
-            ArithAssignOp::MulAssign => self.b.imul(lhs, rhs, self.span),
-            ArithAssignOp::DivAssign => self.b.idiv(lhs, rhs, self.span),
-            ArithAssignOp::RemAssign => {
-                let q = self.b.idiv(lhs, rhs, self.span);
-                let prod = self.b.imul(q, rhs, self.span);
-                self.b.isub(lhs, prod, self.span)
-            }
-            _ => return None,
-        })
-    }
-
-    fn arrays_one_based(&self) -> bool {
+    pub(super) fn arrays_one_based(&self) -> bool {
         matches!(self.array_base, ArrayBase::OneBased)
     }
 }
@@ -362,11 +330,11 @@ pub(super) fn array_slot_allows_osr(slot: &VarSlot, written: bool, check_ascii: 
 /// Moves every written or sparse array out of its scope slot. Dense arrays that are only read
 /// stay in place and are borrowed.
 pub(super) fn take_owned_arrays(
-    vars: &[OsrArrayVar],
+    vars: &[ArrayVar],
     locs: &[(usize, usize)],
     scopes: &mut ScopeStack,
 ) -> Vec<Option<OsrArray>> {
-    let is_borrowed = |scopes: &ScopeStack, var: &OsrArrayVar, (frame, slot): (usize, usize)| {
+    let is_borrowed = |scopes: &ScopeStack, var: &ArrayVar, (frame, slot): (usize, usize)| {
         !var.written
             && matches!(
                 &scopes.frames[frame].slots[slot],

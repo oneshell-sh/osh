@@ -1,96 +1,106 @@
-//! HIR loop eligibility analysis for Tier-2 Forge OSR compilation.
+//! Decides whether a hot loop or shell function can run natively and records the variables it uses.
 
 use osh_core::Symbol;
-use osh_hir::{
-    AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, FlowControl, HirUnit, ListOp,
-    LoopStmt, ParamOp, ParamTarget, SimpleForm, Stmt, StmtId, WordId, WordPart, literal_text,
-};
-use osh_mir::LocalSlot;
+use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
 use osh_state::{ShellState, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
 
-use crate::osr::analyze_helpers::{
-    compute_definitely_written, flatten_seq, has_no_param_mods, is_flow_count_one,
-    is_plain_named_param, prescan_var_hints, unwrap_single_part,
-};
-use crate::osr::inline_call::try_analyze_inline_call;
-use crate::osr::int_slot::IntUse;
-use crate::osr::int_text::parse_canonical_decimal;
+use crate::osr::analyze_helpers::is_lazy_special_name;
+use crate::osr::def_writes::{DefWrites, loop_def_writes, stmt_def_writes};
 use crate::osr::plan::{
-    OsrArrayVar, OsrAssocVar, OsrBytesExpr, OsrBytesVar, OsrIntExpr, OsrIntVar, OsrLoopKind,
-    OsrLoopPlan, OsrStmt,
+    ArithExists, ArrayVar, AssocVar, BytesOrigin, BytesVar, Footprint, FuncPlan, IntOrigin, IntVar,
+    LoopKind, LoopPlan, NativeStmt,
 };
+use crate::osr::prescan::VarHints;
+
+/// Highest `$n` that native code reads.
+const MAX_POSITIONAL: u32 = 32;
+
+/// What the analyzed code compiles to.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum Target {
+    /// Iterations of a running loop. Native code starts with the current variable values and can
+    /// resume Tier-1 at the next iteration.
+    Loop,
+    /// A whole function call. Native code must finish it or leave no trace.
+    Function,
+}
 
 pub(super) struct Analyzer<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) state: &'a ShellState,
-    pub(super) forced_int: FxHashSet<Symbol>,
-    forced_bytes: FxHashSet<Symbol>,
+    pub(super) target: Target,
+    pub(super) hints: VarHints,
+    pub(super) local_syms: FxHashSet<Symbol>,
     pub(super) int_index: FxHashMap<Symbol, usize>,
-    pub(super) int_vars: Vec<OsrIntVar>,
-    /// Integer slots assigned on every path from the start of the iteration to this point.
-    pub(super) int_assigned: FxHashSet<usize>,
-    int_read: Vec<bool>,
+    pos_int_index: FxHashMap<u32, usize>,
+    arg_count_idx: Option<usize>,
     bytes_index: FxHashMap<Symbol, usize>,
-    bytes_vars: Vec<OsrBytesVar>,
-    bytes_read: Vec<bool>,
+    pos_bytes_index: FxHashMap<u32, usize>,
     array_index: FxHashMap<Symbol, u16>,
-    array_vars: Vec<OsrArrayVar>,
     assoc_index: FxHashMap<Symbol, u16>,
-    assoc_vars: Vec<OsrAssocVar>,
-    pub(super) has_bytes_len: bool,
-    pub(super) has_array_index_get: bool,
-    pub(super) has_assoc_get: bool,
-    pub(super) has_assoc_set: bool,
-    pub(super) has_fallible_arith: bool,
-    pub(super) has_local_decl: bool,
-    pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    pub(super) footprint: Footprint,
+    /// Integer slots given a value on every path from the start of the code to this point.
+    pub(super) int_assigned: FxHashSet<usize>,
+    /// `(dst, src, src_at_entry)` for `dst=$src` copies into local integer slots.
+    pub(super) int_copies: Vec<(usize, usize, bool)>,
+    pub(super) exists: ArithExists,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
     pub(super) has_arg_guard: bool,
-    pub(super) unquoted_args: Option<bool>,
+    pub(super) has_loops: bool,
+    pub(super) has_deopt_fallback: bool,
+    pub(super) loop_depth: u32,
+    pub(super) cond_depth: u32,
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(
-        unit: &'a HirUnit,
-        state: &'a ShellState,
-        forced_int: FxHashSet<Symbol>,
-        forced_bytes: FxHashSet<Symbol>,
-    ) -> Self {
+    fn new(unit: &'a HirUnit, state: &'a ShellState, target: Target, hints: VarHints) -> Self {
         Self {
             unit,
             state,
-            forced_int,
-            forced_bytes,
+            target,
+            hints,
+            local_syms: FxHashSet::default(),
             int_index: FxHashMap::default(),
-            int_vars: Vec::new(),
-            int_assigned: FxHashSet::default(),
-            int_read: Vec::new(),
+            pos_int_index: FxHashMap::default(),
+            arg_count_idx: None,
             bytes_index: FxHashMap::default(),
-            bytes_vars: Vec::new(),
-            bytes_read: Vec::new(),
+            pos_bytes_index: FxHashMap::default(),
             array_index: FxHashMap::default(),
-            array_vars: Vec::new(),
             assoc_index: FxHashMap::default(),
-            assoc_vars: Vec::new(),
-            has_bytes_len: false,
-            has_array_index_get: false,
-            has_assoc_get: false,
-            has_assoc_set: false,
-            has_fallible_arith: false,
-            has_local_decl: false,
-            checked_builtins: SmallVec::new(),
+            footprint: Footprint::default(),
+            int_assigned: FxHashSet::default(),
+            int_copies: Vec::new(),
+            exists: ArithExists::default(),
             inlined_funcs: Vec::new(),
             has_arg_guard: false,
-            unquoted_args: None,
+            has_loops: false,
+            has_deopt_fallback: false,
+            loop_depth: u32::from(target == Target::Loop),
+            cond_depth: 0,
         }
     }
 
+    pub(super) fn is_function(&self) -> bool {
+        self.target == Target::Function
+    }
+
     pub(super) fn mark_builtin_checked(&mut self, name: &'static [u8]) {
-        if !self.checked_builtins.contains(&name) {
-            self.checked_builtins.push(name);
+        if !self.footprint.checked_builtins.contains(&name) {
+            self.footprint.checked_builtins.push(name);
         }
+    }
+
+    pub(super) fn is_local_sym(&self, sym: Symbol) -> bool {
+        self.local_syms.contains(&sym)
+    }
+
+    pub(super) fn is_int_sym(&self, sym: Symbol) -> bool {
+        self.hints.ints.contains(&sym) || self.int_index.contains_key(&sym)
+    }
+
+    pub(super) fn is_bytes_sym(&self, sym: Symbol) -> bool {
+        self.hints.bytes.contains(&sym) || self.bytes_index.contains_key(&sym)
     }
 
     fn is_forbidden_sym(&self, sym: Symbol) -> bool {
@@ -102,8 +112,30 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    fn is_non_scalar_sym(&self, sym: Symbol) -> bool {
-        self.array_index.contains_key(&sym) || self.assoc_index.contains_key(&sym)
+    fn can_be_int(&self, sym: Symbol) -> bool {
+        !self.is_forbidden_sym(sym)
+            && !self.is_bytes_sym(sym)
+            && !self.array_index.contains_key(&sym)
+            && !self.assoc_index.contains_key(&sym)
+    }
+
+    fn can_be_bytes(&self, sym: Symbol) -> bool {
+        !self.is_forbidden_sym(sym)
+            && !self.is_int_sym(sym)
+            && !self.array_index.contains_key(&sym)
+            && !self.assoc_index.contains_key(&sym)
+    }
+
+    fn push_int_var(&mut self, origin: IntOrigin) -> usize {
+        let idx = self.footprint.int_vars.len();
+        self.footprint.int_vars.push(IntVar::new(origin));
+        idx
+    }
+
+    fn push_bytes_var(&mut self, origin: BytesOrigin) -> usize {
+        let idx = self.footprint.bytes_vars.len();
+        self.footprint.bytes_vars.push(BytesVar::new(origin, idx));
+        idx
     }
 
     pub(super) fn use_int_var(
@@ -113,32 +145,18 @@ impl<'a> Analyzer<'a> {
         write_arith: bool,
         write_scalar: bool,
     ) -> Option<usize> {
-        if self.is_forbidden_sym(sym)
-            || self.bytes_index.contains_key(&sym)
-            || self.is_non_scalar_sym(sym)
-            || self.forced_bytes.contains(&sym)
-        {
+        if !self.can_be_int(sym) {
             return None;
         }
         let idx = match self.int_index.get(&sym) {
             Some(&idx) => idx,
             None => {
-                let idx = self.int_vars.len();
+                let idx = self.push_int_var(IntOrigin::Global(sym));
                 self.int_index.insert(sym, idx);
-                self.int_read.push(false);
-                self.int_vars.push(OsrIntVar {
-                    sym,
-                    slot: LocalSlot(0),
-                    conditionally_written: false,
-                    dirty_slot: None,
-                    is_local: false,
-                    uses: IntUse::default(),
-                });
                 idx
             }
         };
-        self.int_read[idx] |= is_read;
-        let uses = &mut self.int_vars[idx].uses;
+        let uses = &mut self.footprint.int_vars[idx].uses;
         uses.note(is_read, write_arith, write_scalar);
         Some(idx)
     }
@@ -149,58 +167,103 @@ impl<'a> Analyzer<'a> {
         is_read: bool,
         is_write: bool,
     ) -> Option<usize> {
-        if self.is_forbidden_sym(sym)
-            || self.int_index.contains_key(&sym)
-            || self.is_non_scalar_sym(sym)
-            || self.forced_int.contains(&sym)
-        {
+        if !self.can_be_bytes(sym) {
             return None;
         }
-        if let Some(&idx) = self.bytes_index.get(&sym) {
-            let entry = &mut self.bytes_vars[idx];
-            if is_read {
-                self.bytes_read[idx] = true;
-                if !entry.written {
-                    entry.read_before_write = true;
-                }
+        let idx = match self.bytes_index.get(&sym) {
+            Some(&idx) => idx,
+            None => {
+                let idx = self.push_bytes_var(BytesOrigin::Global(sym));
+                self.bytes_index.insert(sym, idx);
+                idx
             }
-            if is_write {
-                entry.written = true;
-            }
-            return Some(idx);
-        }
-        let idx = self.bytes_vars.len();
-        self.bytes_index.insert(sym, idx);
-        self.bytes_read.push(is_read);
-        self.bytes_vars.push(OsrBytesVar {
-            sym,
-            slot: LocalSlot(0),
-            init_bytes_idx: idx,
-            written: is_write,
-            conditionally_written: false,
-            dirty_slot: None,
-            read_before_write: is_read,
-            is_local: false,
-        });
+        };
+        self.footprint.bytes_vars[idx].note(is_read, is_write);
         Some(idx)
     }
 
-    /// Allocates a private loop-local byte slot (never read from or written to `ShellState`)
-    /// used as a `BytesCopy` ping-pong pool for inlined shell-function local variables.
-    pub(super) fn alloc_private_bytes_slot(&mut self, sym: Symbol) -> usize {
-        let idx = self.bytes_vars.len();
-        self.bytes_read.push(false);
-        self.bytes_vars.push(OsrBytesVar {
-            sym,
-            slot: LocalSlot(0),
-            init_bytes_idx: idx,
-            written: true,
-            conditionally_written: false,
-            dirty_slot: None,
-            read_before_write: false,
-            is_local: true,
-        });
-        idx
+    /// Allocates a byte slot for a local variable of an inlined function. The loop owns it because
+    /// values copied into it must survive until the next iteration.
+    pub(super) fn lend_bytes_slot(&mut self, sym: Symbol) -> usize {
+        self.push_bytes_var(BytesOrigin::Lent(sym))
+    }
+
+    /// Reads `$#` of the compiled function.
+    pub(super) fn use_arg_count(&mut self) -> Option<usize> {
+        if !self.is_function() {
+            return None;
+        }
+        Some(match self.arg_count_idx {
+            Some(idx) => idx,
+            None => {
+                let idx = self.push_int_var(IntOrigin::ArgCount);
+                self.arg_count_idx = Some(idx);
+                idx
+            }
+        })
+    }
+
+    fn note_positional(&mut self, pos: u32) -> Option<()> {
+        if !self.is_function() || pos == 0 || pos > MAX_POSITIONAL {
+            return None;
+        }
+        self.footprint.max_pos_arg = self.footprint.max_pos_arg.max(pos as usize);
+        Some(())
+    }
+
+    /// Reads `$pos` of the compiled function as an integer.
+    pub(super) fn use_pos_int(&mut self, pos: u32) -> Option<usize> {
+        self.note_positional(pos)?;
+        Some(match self.pos_int_index.get(&pos) {
+            Some(&idx) => idx,
+            None => {
+                let idx = self.push_int_var(IntOrigin::Positional(pos));
+                self.pos_int_index.insert(pos, idx);
+                idx
+            }
+        })
+    }
+
+    /// Reads `$pos` of the compiled function as text.
+    pub(super) fn use_pos_bytes(&mut self, pos: u32) -> Option<usize> {
+        self.note_positional(pos)?;
+        Some(match self.pos_bytes_index.get(&pos) {
+            Some(&idx) => idx,
+            None => {
+                let idx = self.push_bytes_var(BytesOrigin::Positional(pos));
+                self.pos_bytes_index.insert(pos, idx);
+                idx
+            }
+        })
+    }
+
+    pub(super) fn declare_local_int(&mut self, sym: Symbol) -> Option<usize> {
+        if !self.can_be_int(sym) {
+            return None;
+        }
+        if let Some(&idx) = self.int_index.get(&sym) {
+            return self.is_local_sym(sym).then_some(idx);
+        }
+        self.local_syms.insert(sym);
+        self.footprint.has_local_decl = true;
+        let idx = self.push_int_var(IntOrigin::Local(sym));
+        self.int_index.insert(sym, idx);
+        self.footprint.int_vars[idx].uses.note(false, true, false);
+        Some(idx)
+    }
+
+    pub(super) fn declare_local_bytes(&mut self, sym: Symbol) -> Option<usize> {
+        if !self.can_be_bytes(sym) {
+            return None;
+        }
+        if let Some(&idx) = self.bytes_index.get(&sym) {
+            return self.is_local_sym(sym).then_some(idx);
+        }
+        self.local_syms.insert(sym);
+        self.footprint.has_local_decl = true;
+        let idx = self.push_bytes_var(BytesOrigin::Local(sym));
+        self.bytes_index.insert(sym, idx);
+        Some(idx)
     }
 
     pub(super) fn use_array_var(&mut self, sym: Symbol, is_write: bool) -> Option<u16> {
@@ -211,13 +274,14 @@ impl<'a> Analyzer<'a> {
         {
             return None;
         }
+        let vars = &mut self.footprint.array_vars;
         if let Some(&slot) = self.array_index.get(&sym) {
-            self.array_vars[slot as usize].written |= is_write;
+            vars[slot as usize].written |= is_write;
             return Some(slot);
         }
-        let slot = u16::try_from(self.array_vars.len()).ok()?;
+        let slot = u16::try_from(vars.len()).ok()?;
         self.array_index.insert(sym, slot);
-        self.array_vars.push(OsrArrayVar {
+        vars.push(ArrayVar {
             sym,
             arr_slot: slot,
             written: is_write,
@@ -233,15 +297,14 @@ impl<'a> Analyzer<'a> {
         {
             return None;
         }
+        let vars = &mut self.footprint.assoc_vars;
         if let Some(&slot) = self.assoc_index.get(&sym) {
-            if is_write {
-                self.assoc_vars[slot as usize].written = true;
-            }
+            vars[slot as usize].written |= is_write;
             return Some(slot);
         }
-        let slot = u16::try_from(self.assoc_vars.len()).ok()?;
+        let slot = u16::try_from(vars.len()).ok()?;
         self.assoc_index.insert(sym, slot);
-        self.assoc_vars.push(OsrAssocVar {
+        vars.push(AssocVar {
             sym,
             assoc_slot: slot,
             written: is_write,
@@ -258,250 +321,49 @@ impl<'a> Analyzer<'a> {
             .and_then(|slot| slot.value.as_ref())
     }
 
-    /// Analyzes a statement that may not run, so its assignments do not count afterwards.
-    fn analyze_conditional(&mut self, stmt_id: StmtId) -> Option<OsrStmt> {
-        let assigned = self.int_assigned.clone();
-        let stmt = self.analyze_stmt(stmt_id);
-        self.int_assigned = assigned;
-        stmt
-    }
-
-    fn analyze_stmt(&mut self, stmt_id: StmtId) -> Option<OsrStmt> {
-        let stmt = &self.unit.stmt(stmt_id)?.0;
-        match stmt {
-            Stmt::Empty => Some(OsrStmt::Empty),
-            Stmt::List { first, op, second } => match op {
-                ListOp::Seq => {
-                    let mut seq = Vec::new();
-                    flatten_seq(self.analyze_stmt(*first)?, &mut seq);
-                    flatten_seq(self.analyze_stmt(*second)?, &mut seq);
-                    Some(match seq.len() {
-                        0 => OsrStmt::Empty,
-                        1 => seq.pop().expect("len 1"),
-                        _ => OsrStmt::Seq(seq),
-                    })
-                }
-                ListOp::And => {
-                    let a = self.analyze_stmt(*first)?;
-                    let b = self.analyze_conditional(*second)?;
-                    Some(OsrStmt::And {
-                        first: Box::new(a),
-                        second: Box::new(b),
-                    })
-                }
-                ListOp::Or => {
-                    let a = self.analyze_stmt(*first)?;
-                    let b = self.analyze_conditional(*second)?;
-                    Some(OsrStmt::Or {
-                        first: Box::new(a),
-                        second: Box::new(b),
-                    })
-                }
-                ListOp::Async | ListOp::Disown => None,
-            },
-            Stmt::Block {
-                body,
-                scope: BlockScopeKind::Shared,
-                redirs,
-            } if redirs.is_empty() => self.analyze_stmt(*body),
-            Stmt::Pipeline {
-                stages,
-                negated,
-                timed: None,
-                ..
-            } if stages.len() == 1 => {
-                let inner = self.analyze_stmt(stages[0])?;
-                Some(if *negated {
-                    OsrStmt::Not(Box::new(inner))
-                } else {
-                    inner
-                })
-            }
-            Stmt::ArithCmd { expr, redirs } if redirs.is_empty() => {
-                self.check_arith(*expr)?;
-                self.mark_arith_stmt_assigned(*expr);
-                Some(OsrStmt::Arith(*expr))
-            }
-            Stmt::CondCmd { expr, redirs } if redirs.is_empty() => {
-                Some(OsrStmt::Cond(self.analyze_cond_expr(*expr)?))
-            }
-            Stmt::If {
-                branches,
-                else_body,
-                redirs,
-            } if redirs.is_empty() => {
-                let mut out_branches = Vec::with_capacity(branches.len());
-                for &(cond_stmt, body_stmt) in branches {
-                    let c = self.analyze_cond_stmt(cond_stmt)?;
-                    let b = self.analyze_conditional(body_stmt)?;
-                    out_branches.push((c, b));
-                }
-                let else_s = match else_body {
-                    Some(eb) => Some(Box::new(self.analyze_conditional(*eb)?)),
-                    None => None,
-                };
-                Some(OsrStmt::If {
-                    branches: out_branches,
-                    else_body: else_s,
-                })
-            }
-            Stmt::Flow(fc) => match fc {
-                FlowControl::Break(opt) if is_flow_count_one(self.unit, *opt) => {
-                    Some(OsrStmt::Break)
-                }
-                FlowControl::Continue(opt) if is_flow_count_one(self.unit, *opt) => {
-                    Some(OsrStmt::Continue)
-                }
-                _ => None,
-            },
-            Stmt::Simple(cmd) if cmd.redirs.is_empty() => match cmd.form(self.unit) {
-                SimpleForm::NoCommand => self.analyze_bare_assigns(&cmd.assigns),
-                _ if !cmd.assigns.is_empty() => None,
-                SimpleForm::Break(count) if is_flow_count_one(self.unit, count) => {
-                    self.mark_builtin_checked(b"break");
-                    Some(OsrStmt::Break)
-                }
-                SimpleForm::Continue(count) if is_flow_count_one(self.unit, count) => {
-                    self.mark_builtin_checked(b"continue");
-                    Some(OsrStmt::Continue)
-                }
-                form @ (SimpleForm::Const { .. } | SimpleForm::Test { .. }) => {
-                    Some(OsrStmt::Cond(self.analyze_simple_cond(&form)?))
-                }
-                SimpleForm::Call { name, args } => {
-                    try_analyze_inline_call(self, name.as_bytes(), args)
-                }
-                _ => None,
-            },
-            _ => None,
+    /// Marks variables that some committing path leaves unwritten. Their earlier value stays
+    /// visible, so any read of them counts as a read of that value.
+    fn note_conditional_writes(&mut self, definite: &DefWrites) {
+        for (var, &is_definite) in self.footprint.int_vars.iter_mut().zip(&definite.ints) {
+            var.conditionally_written = var.global().is_some() && var.uses.written && !is_definite;
+            var.uses.read_before_write |= var.conditionally_written && var.uses.read;
+        }
+        for (var, &is_definite) in self.footprint.bytes_vars.iter_mut().zip(&definite.bytes) {
+            var.conditionally_written = var.global().is_some() && var.written && !is_definite;
+            var.read_before_write |= var.conditionally_written && var.read;
         }
     }
 
-    fn analyze_bare_assigns(&mut self, assigns: &[Assignment]) -> Option<OsrStmt> {
-        let mut seq = Vec::with_capacity(assigns.len());
-        for assign in assigns {
-            if assign.scope != AssignScope::Default || assign.append {
-                return None;
-            }
-            let AssignRhs::Scalar(rhs_word) = assign.rhs else {
-                return None;
-            };
-            match assign.target {
-                AssignTarget::Var(dst_sym) => {
-                    seq.push(self.analyze_var_assign(dst_sym, rhs_word)?);
-                }
-                AssignTarget::Subscript { var, index } => {
-                    seq.push(self.analyze_subscript_assign(var, index, rhs_word)?);
-                }
-            }
-        }
-        Some(match seq.len() {
-            0 => OsrStmt::Empty,
-            1 => seq.pop().expect("len 1"),
-            _ => OsrStmt::Seq(seq),
-        })
-    }
-
-    fn analyze_var_assign(&mut self, dst_sym: Symbol, rhs_word: WordId) -> Option<OsrStmt> {
-        let stmt = self.analyze_var_assign_inner(dst_sym, rhs_word)?;
-        if let OsrStmt::IntAssign { dst, .. } = &stmt {
-            self.int_assigned.insert(*dst);
-        }
-        Some(stmt)
-    }
-
-    fn analyze_var_assign_inner(&mut self, dst_sym: Symbol, rhs_word: WordId) -> Option<OsrStmt> {
-        let word = &self.unit.word(rhs_word)?.0;
-
-        if let Some(part) = unwrap_single_part(&word.parts) {
-            match part {
-                WordPart::Arith(aid) => {
-                    self.check_arith(*aid)?;
-                    let dst = self.use_int_var(dst_sym, false, false, true)?;
-                    return Some(OsrStmt::IntAssign {
-                        dst,
-                        expr: OsrIntExpr::Arith(*aid),
-                    });
-                }
-                WordPart::Param(p)
-                    if matches!(p.op, ParamOp::Length)
-                        && p.subscript.is_none()
-                        && has_no_param_mods(p) =>
-                {
-                    let ParamTarget::Named(src_sym) = p.target else {
-                        return None;
-                    };
-                    let src = self.use_bytes_var(src_sym, true, false)?;
-                    let dst = self.use_int_var(dst_sym, false, false, true)?;
-                    self.has_bytes_len = true;
-                    return Some(OsrStmt::IntAssign {
-                        dst,
-                        expr: OsrIntExpr::BytesLen(Box::new(OsrBytesExpr::Var(src))),
-                    });
-                }
-                WordPart::Param(p) if is_plain_named_param(p) => {
-                    let ParamTarget::Named(src_sym) = p.target else {
-                        return None;
-                    };
-                    if self.forced_int.contains(&dst_sym) || self.is_int_sym(src_sym) {
-                        let src = self.read_int_text(src_sym)?;
-                        let dst = self.use_int_var(dst_sym, false, false, true)?;
-                        return Some(OsrStmt::IntAssign {
-                            dst,
-                            expr: OsrIntExpr::Var(src),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if self.forced_int.contains(&dst_sym)
-            && let Some(lit) = literal_text(&word.parts)
-            && let Some(n) = parse_canonical_decimal(lit.as_bytes())
-        {
-            let dst = self.use_int_var(dst_sym, false, false, true)?;
-            return Some(OsrStmt::IntAssign {
-                dst,
-                expr: OsrIntExpr::Const(n),
-            });
-        }
-
-        let expr = self.analyze_assign_bytes_word(rhs_word)?;
-        let dst = self.use_bytes_var(dst_sym, false, true)?;
-        Some(OsrStmt::BytesAssign { dst, expr })
+    /// Associative array writes happen in place, so nothing after them may deoptimize.
+    fn can_undo(&self) -> bool {
+        !self.footprint.has_assoc_set
+            || !(self.footprint.has_fallible_arith || self.has_deopt_fallback || self.has_loops)
     }
 }
 
-/// Analyzes `stmt_id` for Tier-2 Forge OSR eligibility across `while`, `until`, `for (( ... ))`,
-/// `repeat`, and single-variable `for x in ...` loops.
-pub(super) fn analyze_osr_loop(
+/// Analyzes the `while`, `until`, `for (( ... ))`, `repeat`, or single-variable `for x in ...`
+/// loop `stmt_id`.
+pub(super) fn analyze_loop(
     unit: &HirUnit,
     stmt_id: StmtId,
     state: &ShellState,
-) -> Option<OsrLoopPlan> {
+) -> Option<LoopPlan> {
     let (stmt, span) = unit.stmt(stmt_id)?;
     let Stmt::Loop(lp) = stmt else {
         return None;
     };
-
-    let mut forced_int = FxHashSet::default();
-    let mut forced_bytes = FxHashSet::default();
-    prescan_var_hints(unit, stmt_id, &mut forced_int, &mut forced_bytes);
-    if forced_int.iter().any(|s| forced_bytes.contains(s)) {
+    let hints = VarHints::of(unit, state, stmt_id);
+    if hints.ints.iter().any(|s| hints.bytes.contains(s)) {
         return None;
     }
 
-    let mut analyzer = Analyzer::new(unit, state, forced_int, forced_bytes);
-
-    let (kind, body_id) = match lp {
+    let mut analyzer = Analyzer::new(unit, state, Target::Loop, hints);
+    let (mut kind, body_id) = match lp {
         LoopStmt::While { cond, body, redirs } if redirs.is_empty() => {
-            let c = analyzer.analyze_cond_stmt(*cond)?;
-            (OsrLoopKind::While(c), *body)
+            (LoopKind::While(analyzer.analyze_cond_stmt(*cond)?), *body)
         }
         LoopStmt::Until { cond, body, redirs } if redirs.is_empty() => {
-            let c = analyzer.analyze_cond_stmt(*cond)?;
-            (OsrLoopKind::Until(c), *body)
+            (LoopKind::Until(analyzer.analyze_cond_stmt(*cond)?), *body)
         }
         LoopStmt::CFor {
             cond,
@@ -510,28 +372,20 @@ pub(super) fn analyze_osr_loop(
             redirs,
             ..
         } if redirs.is_empty() => {
-            if let Some(c) = cond {
-                analyzer.check_arith(*c)?;
+            for id in [cond, step].into_iter().flatten() {
+                analyzer.check_arith(*id)?;
             }
-            if let Some(s) = step {
-                analyzer.check_arith(*s)?;
-            }
-            (
-                OsrLoopKind::CFor {
-                    cond: *cond,
-                    step: *step,
-                },
-                *body,
-            )
+            let (cond, step) = (*cond, *step);
+            (LoopKind::CFor { cond, step }, *body)
         }
-        LoopStmt::Repeat { body, redirs, .. } if redirs.is_empty() => (OsrLoopKind::Repeat, *body),
+        LoopStmt::Repeat { body, redirs, .. } if redirs.is_empty() => (LoopKind::Repeat, *body),
         LoopStmt::ForIn {
             var, body, redirs, ..
         } if redirs.is_empty() && unit.for_extra_vars_for(stmt_id).is_empty() => {
-            let var_idx = analyzer.use_bytes_var(*var, false, true)?;
+            let var = analyzer.use_bytes_var(*var, false, true)?;
             (
-                OsrLoopKind::ForIn {
-                    var: var_idx,
+                LoopKind::ForIn {
+                    var,
                     iter_arr_slot: 0,
                 },
                 *body,
@@ -541,153 +395,89 @@ pub(super) fn analyze_osr_loop(
     };
 
     let body = analyzer.analyze_stmt(body_id)?;
-    if matches!(body, OsrStmt::Empty) && matches!(kind, OsrLoopKind::CFor { step: None, .. }) {
+    if matches!(body, NativeStmt::Empty) && matches!(kind, LoopKind::CFor { step: None, .. }) {
         return None;
     }
-    if analyzer.has_fallible_arith && analyzer.has_assoc_set {
+    if !analyzer.can_undo() {
         return None;
     }
-
-    let kind = match kind {
-        OsrLoopKind::ForIn { var, .. } => OsrLoopKind::ForIn {
-            var,
-            iter_arr_slot: u16::try_from(analyzer.array_vars.len()).ok()?,
-        },
-        other => other,
-    };
-
-    let (def_ints, def_bytes) = compute_definitely_written(
-        unit,
-        &kind,
-        &body,
-        &analyzer.int_index,
-        analyzer.int_vars.len(),
-        analyzer.bytes_vars.len(),
-    );
-    for (idx, var) in analyzer.int_vars.iter_mut().enumerate() {
-        var.conditionally_written = !var.is_local && var.uses.written && !def_ints[idx];
-        if var.conditionally_written && analyzer.int_read[idx] {
-            var.uses.read_before_write = true;
-        }
+    if let LoopKind::ForIn { iter_arr_slot, .. } = &mut kind {
+        *iter_arr_slot = u16::try_from(analyzer.footprint.array_vars.len()).ok()?;
     }
-    for (idx, var) in analyzer.bytes_vars.iter_mut().enumerate() {
-        var.conditionally_written = !var.is_local && var.written && !def_bytes[idx];
-        if var.conditionally_written && analyzer.bytes_read[idx] {
-            var.read_before_write = true;
-        }
-    }
+    let definite = loop_def_writes(unit, &kind, &body, &analyzer.int_index, &analyzer.footprint);
+    analyzer.note_conditional_writes(&definite);
 
-    Some(OsrLoopPlan {
+    Some(LoopPlan {
         kind,
         body,
-        int_vars: analyzer.int_vars,
-        bytes_vars: analyzer.bytes_vars,
-        array_vars: analyzer.array_vars,
-        assoc_vars: analyzer.assoc_vars,
-        has_bytes_len: analyzer.has_bytes_len,
-        has_array_index_get: analyzer.has_array_index_get,
-        has_assoc_get: analyzer.has_assoc_get,
-        has_assoc_set: analyzer.has_assoc_set,
-        has_fallible_arith: analyzer.has_fallible_arith,
-        has_local_decl: analyzer.has_local_decl,
-        checked_builtins: analyzer.checked_builtins,
+        footprint: analyzer.footprint,
+        exists: analyzer.exists,
         inlined_funcs: analyzer.inlined_funcs,
         has_arg_guard: analyzer.has_arg_guard,
-        unquoted_args: analyzer.unquoted_args,
         span: *span,
     })
 }
 
-/// Returns `true` when `name` is a lazy/dynamic special parameter synthesized on demand
-/// (matching `expand/lazy_params.rs` and `arith/parse.rs`), so Tier-2 OSR and Whole-Function
-/// JIT must never treat an unmaterialized absence in `state.scopes` as `0` / `""`.
-#[must_use]
-pub(super) fn is_lazy_special_name(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"0" | b"_"
-            | b"OPTIND"
-            | b"OPTARG"
-            | b"ZSH_VERSION"
-            | b"ZSH_PATCHLEVEL"
-            | b"ZSH_NAME"
-            | b"ZSH_ARGZERO"
-            | b"OSTYPE"
-            | b"MACHTYPE"
-            | b"CPUTYPE"
-            | b"VENDOR"
-            | b"HOST"
-            | b"USERNAME"
-            | b"UID"
-            | b"EUID"
-            | b"GID"
-            | b"EGID"
-            | b"PPID"
-            | b"TTY"
-            | b"LINENO"
-            | b"EPOCHSECONDS"
-            | b"EPOCHREALTIME"
-            | b"epochtime"
-            | b"ZSH_EVAL_CONTEXT"
-            | b"zsh_eval_context"
-            | b"IFS"
-            | b"SECONDS"
-            | b"RANDOM"
-            | b"ZSH_SUBSHELL"
-            | b"PWD"
-            | b"ERRNO"
-            | b"FUNCNEST"
-            | b"TRY_BLOCK_ERROR"
-            | b"PIPESTATUS"
-            | b"pipestatus"
-            | b"status"
-            | b"sysparams"
-            | b"modules"
-            | b"widgets"
-            | b"options"
-            | b"functions"
-            | b"functions_source"
-            | b"funcstack"
-            | b"functrace"
-            | b"funcfiletrace"
-            | b"funcsourcetrace"
-            | b"parameters"
-            | b"aliases"
-            | b"galiases"
-            | b"saliases"
-            | b"dis_aliases"
-            | b"dis_galiases"
-            | b"dis_saliases"
-            | b"dis_builtins"
-            | b"dis_functions"
-            | b"dis_reswords"
-            | b"builtins"
-            | b"reswords"
-            | b"nameddirs"
-            | b"userdirs"
-            | b"langinfo"
-            | b"dirstack"
-            | b"argv"
-            | b"ARGC"
-            | b"path"
-            | b"PATH"
-            | b"fpath"
-            | b"FPATH"
-            | b"CDPATH"
-            | b"MANPATH"
-            | b"MAILPATH"
-            | b"MODULE_PATH"
-            | b"commands"
-            | b"MATCH"
-            | b"MBEGIN"
-            | b"MEND"
-            | b"match"
-            | b"mbegin"
-            | b"mend"
-            | b"signals"
-            | b"histwords"
-            | b"historywords"
-            | b"HISTCMD"
-            | b"history"
-    )
+/// Analyzes the body `root` of a shell function.
+pub(super) fn analyze_function(
+    unit: &HirUnit,
+    root: StmtId,
+    state: &ShellState,
+) -> Option<FuncPlan> {
+    let (_, span) = unit.stmt(root)?;
+    let mut hints = VarHints::of(unit, state, root);
+    // Variables used both ways stay integers; their text is derived with `IntToStr`.
+    let ints = &hints.ints;
+    hints.bytes.retain(|s| !ints.contains(s));
+
+    let mut analyzer = Analyzer::new(unit, state, Target::Function, hints);
+    let body = analyzer.analyze_stmt(root)?;
+    analyzer.resolve_text_reads()?;
+    if !has_completing_path(&body) || !analyzer.can_undo() {
+        return None;
+    }
+    let definite = stmt_def_writes(unit, &body, &analyzer.int_index, &analyzer.footprint);
+    analyzer.note_conditional_writes(&definite);
+
+    Some(FuncPlan {
+        body,
+        footprint: analyzer.footprint,
+        exists: analyzer.exists,
+        has_loops: analyzer.has_loops,
+        has_deopt_fallback: analyzer.has_deopt_fallback,
+        span: *span,
+    })
+}
+
+/// Returns `false` when every path through `stmt` falls back to Tier-1.
+fn has_completing_path(stmt: &NativeStmt) -> bool {
+    match stmt {
+        NativeStmt::DeoptFallback => false,
+        NativeStmt::Seq(items) => {
+            for item in items {
+                if item.can_return() {
+                    return true;
+                }
+                if !has_completing_path(item) {
+                    return false;
+                }
+            }
+            true
+        }
+        NativeStmt::If {
+            branches,
+            else_body,
+        } => {
+            branches.iter().any(|(_, b)| has_completing_path(b))
+                || else_body.as_deref().is_none_or(has_completing_path)
+        }
+        NativeStmt::Case { arms, .. } => {
+            arms.is_empty() || arms.iter().any(|a| has_completing_path(&a.body))
+        }
+        NativeStmt::And { first, second } | NativeStmt::Or { first, second } => {
+            has_completing_path(first) || has_completing_path(second)
+        }
+        NativeStmt::Not(inner) => has_completing_path(inner),
+        _ => true,
+    }
 }

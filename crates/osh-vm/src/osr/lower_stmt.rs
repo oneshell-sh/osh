@@ -1,191 +1,57 @@
-//! Structured statement and condition SSA MIR lowering for Forge OSR loops.
+//! Statement lowering.
 
-use osh_core::{ArrayBase, SmallBytes, Span, Symbol};
-use osh_hir::HirUnit;
-use osh_mir::{
-    CmpOp, CompiledPattern, DeoptPointId, LocalSlot, MirBlockId, MirBuilder, MirTy, MirVal,
-};
-use rustc_hash::FxHashMap;
+use osh_mir::CmpOp;
 
-use crate::osr::plan::{OsrArrayVar, OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntVar, OsrStmt};
+use crate::osr::inline_call::lower_inline_call;
+use crate::osr::lower_ctx::{LiveState, LowerCtx};
+use crate::osr::plan::{BytesExpr, Cond, NativeStmt};
 
-/// SSA values live across control-flow merges inside a lowered OSR loop body.
-#[derive(Clone)]
-pub(super) struct LiveState {
-    pub(super) ints: Vec<MirVal>,
-    pub(super) bytes: Vec<MirVal>,
-    pub(super) dirty: Vec<MirVal>,
-    pub(super) status: MirVal,
-    pub(super) iter: Option<MirVal>,
-    pub(super) rem: Option<MirVal>,
-}
-
-impl LiveState {
-    pub(super) fn to_args(&self, include_rem: bool) -> Vec<MirVal> {
-        let cap = self.ints.len()
-            + self.bytes.len()
-            + self.dirty.len()
-            + 1
-            + usize::from(self.iter.is_some())
-            + usize::from(include_rem && self.rem.is_some());
-        let mut out = Vec::with_capacity(cap);
-        out.extend_from_slice(&self.ints);
-        out.extend_from_slice(&self.bytes);
-        out.extend_from_slice(&self.dirty);
-        out.push(self.status);
-        if let Some(it) = self.iter {
-            out.push(it);
-        }
-        if include_rem && let Some(r) = self.rem {
-            out.push(r);
-        }
-        out
-    }
-
-    pub(super) fn to_args_with_status(&self, status: MirVal, include_rem: bool) -> Vec<MirVal> {
-        let mut clone = self.clone();
-        clone.status = status;
-        clone.to_args(include_rem)
-    }
-}
-
-pub(super) struct MirLowerCtx<'a> {
-    pub(super) b: &'a mut MirBuilder,
-    pub(super) unit: &'a HirUnit,
-    pub(super) int_vars: &'a [OsrIntVar],
-    pub(super) int_index: &'a FxHashMap<Symbol, usize>,
-    pub(super) int_dirty_idx: &'a [Option<usize>],
-    pub(super) bytes_vars: &'a [OsrBytesVar],
-    pub(super) bytes_index: &'a FxHashMap<Symbol, usize>,
-    pub(super) bytes_dirty_idx: &'a [Option<usize>],
-    pub(super) dirty_slots: &'a [LocalSlot],
-    pub(super) array_base: ArrayBase,
-    pub(super) array_vars: &'a [OsrArrayVar],
-    pub(super) has_fallible: bool,
-    /// Unquoted inlined-call arguments undergo field splitting or globbing.
-    pub(super) args_split: bool,
-    pub(super) has_iter: bool,
-    pub(super) has_inner_rem: bool,
-    pub(super) latch_bb: MirBlockId,
-    pub(super) exit_bb: MirBlockId,
-    pub(super) expected_epoch: MirVal,
-    pub(super) deopt_header: DeoptPointId,
-    pub(super) span: Span,
-    pub(super) lit_dedup: FxHashMap<SmallBytes, u32>,
-    pub(super) trim_pat_indices: Vec<usize>,
-    pub(super) match_pat_raws: Vec<(usize, SmallBytes)>,
-}
-
-impl MirLowerCtx<'_> {
-    pub(super) fn add_state_params(&mut self, bb: MirBlockId, include_rem: bool) -> LiveState {
-        let ints = (0..self.int_vars.len())
-            .map(|_| self.b.add_block_param(bb, MirTy::Int64))
-            .collect();
-        let bytes = (0..self.bytes_vars.len())
-            .map(|_| self.b.add_block_param(bb, MirTy::Bytes))
-            .collect();
-        let dirty = (0..self.dirty_slots.len())
-            .map(|_| self.b.add_block_param(bb, MirTy::Int64))
-            .collect();
-        let status = self.b.add_block_param(bb, MirTy::Int64);
-        let iter = self
-            .has_iter
-            .then(|| self.b.add_block_param(bb, MirTy::Int64));
-        let rem =
-            (include_rem && self.has_inner_rem).then(|| self.b.add_block_param(bb, MirTy::Int64));
-        LiveState {
-            ints,
-            bytes,
-            dirty,
-            status,
-            iter,
-            rem,
-        }
-    }
-
-    pub(super) fn mark_int_dirty(&mut self, idx: usize, dirty: &mut [MirVal]) {
-        if let Some(di) = self.int_dirty_idx[idx] {
-            dirty[di] = self.b.const_int(1, self.span);
-        }
-    }
-
-    pub(super) fn mark_bytes_dirty(&mut self, idx: usize, dirty: &mut [MirVal]) {
-        if let Some(di) = self.bytes_dirty_idx[idx] {
-            dirty[di] = self.b.const_int(1, self.span);
-        }
-    }
-
-    pub(super) fn intern_literal(&mut self, bytes: &SmallBytes) -> u32 {
-        if let Some(&idx) = self.lit_dedup.get(bytes) {
-            return idx;
-        }
-        let idx = self.b.add_literal(bytes.clone());
-        self.lit_dedup.insert(bytes.clone(), idx);
-        idx
-    }
-
-    pub(super) fn register_trim_pattern(&mut self, pat: &CompiledPattern) -> u32 {
-        let idx = self.b.add_pattern(pat.clone());
-        self.trim_pat_indices.push(idx as usize);
-        idx
-    }
-
-    pub(super) fn register_match_pattern(
+impl LowerCtx<'_> {
+    /// Lowers a statement. Returns `None` if control never reaches its end.
+    pub(super) fn lower_stmt(
         &mut self,
-        pat: &CompiledPattern,
-        raw: &SmallBytes,
-    ) -> u32 {
-        let idx = self.b.add_pattern(pat.clone());
-        self.match_pat_raws.push((idx as usize, raw.clone()));
-        idx
-    }
-
-    /// Lowers a structured `OsrStmt`. Returns `Some(live)` if control can fall through,
-    /// or `None` if all paths terminated with `break` or `continue`.
-    pub(super) fn lower_stmt(&mut self, stmt: &OsrStmt, mut live: LiveState) -> Option<LiveState> {
+        stmt: &NativeStmt,
+        mut live: LiveState,
+    ) -> Option<LiveState> {
         match stmt {
-            OsrStmt::Empty => Some(live),
-            OsrStmt::Seq(items) => {
+            NativeStmt::Empty => Some(live),
+            NativeStmt::Seq(items) => {
                 for item in items {
                     live = self.lower_stmt(item, live)?;
                 }
                 Some(live)
             }
-            OsrStmt::Arith(arith_id) => {
-                let val =
-                    self.lower_arith_val(*arith_id, &mut live.ints, &live.bytes, &mut live.dirty)?;
-                let zero = self.b.const_int(0, self.span);
-                let truthy = self.b.icmp(CmpOp::Ne, val, zero, self.span);
-                live.status = self.bool_to_status_i64(truthy);
+            NativeStmt::Arith(arith_id) => {
+                let val = self.lower_arith_val(*arith_id, &mut live)?;
+                let truthy = self.is_nonzero(val);
+                live.status = self.bool_to_status(truthy);
                 Some(live)
             }
-            OsrStmt::Cond(cond) => {
+            NativeStmt::Cond(cond) => {
                 let (flag, mut after) = self.lower_cond(cond, live)?;
-                after.status = self.bool_to_status_i64(flag);
+                after.status = self.bool_to_status(flag);
                 Some(after)
             }
-            OsrStmt::IntAssign { dst, expr } => {
+            NativeStmt::IntAssign { dst, expr } => {
                 let (val, mut after) = self.lower_int_expr(expr, live)?;
-                after.ints[*dst] = val;
-                self.mark_int_dirty(*dst, &mut after.dirty);
+                self.set_int(*dst, val, &mut after);
                 after.status = self.b.const_int(0, self.span);
                 Some(after)
             }
-            OsrStmt::BytesAssign { dst, expr } => {
-                let needs_copy = self.bytes_expr_needs_copy(expr);
+            NativeStmt::BytesAssign { dst, expr } => {
+                let needs_copy = self.needs_copy(expr);
                 let (raw_val, mut after) = self.lower_bytes_expr(expr, live)?;
                 let final_val = if needs_copy {
                     self.b
-                        .bytes_copy(raw_val, self.bytes_vars[*dst].slot, self.span)
+                        .bytes_copy(raw_val, self.vars.bytes[*dst].slot, self.span)
                 } else {
                     raw_val
                 };
-                after.bytes[*dst] = final_val;
-                self.mark_bytes_dirty(*dst, &mut after.dirty);
+                self.set_bytes(*dst, final_val, &mut after);
                 after.status = self.b.const_int(0, self.span);
                 Some(after)
             }
-            OsrStmt::AssocSet {
+            NativeStmt::AssocSet {
                 assoc_slot,
                 var_sym,
                 key,
@@ -193,63 +59,91 @@ impl MirLowerCtx<'_> {
             } => {
                 let (k, live1) = self.lower_bytes_expr(key, live)?;
                 let (v, mut live2) = self.lower_bytes_expr(val, live1)?;
-                self.b.assoc_set(*var_sym, k, v, *assoc_slot, self.span);
+                let slot = self.assoc_slot(*assoc_slot);
+                self.b.assoc_set(*var_sym, k, v, slot, self.span);
                 live2.status = self.b.const_int(0, self.span);
                 Some(live2)
             }
-            OsrStmt::ArraySet {
+            NativeStmt::ArraySet {
                 arr_slot,
                 index,
                 val,
             } => self.lower_array_set(*arr_slot, index, val, live),
-            OsrStmt::If {
+            NativeStmt::If {
                 branches,
                 else_body,
             } => self.lower_if(branches, else_body.as_deref(), live),
-            OsrStmt::And { first, second } => self.lower_short_circuit(first, second, true, live),
-            OsrStmt::Or { first, second } => self.lower_short_circuit(first, second, false, live),
-            OsrStmt::Not(inner) => {
+            NativeStmt::And { first, second } => {
+                self.lower_short_circuit(first, second, true, live)
+            }
+            NativeStmt::Or { first, second } => {
+                self.lower_short_circuit(first, second, false, live)
+            }
+            NativeStmt::Not(inner) => {
                 let mut after = self.lower_stmt(inner, live)?;
                 let zero = self.b.const_int(0, self.span);
                 let was_ok = self.b.icmp(CmpOp::Eq, after.status, zero, self.span);
-                after.status = self.bool_to_i64(was_ok);
+                after.status = self.bool_to_int(was_ok);
                 Some(after)
             }
-            OsrStmt::Break => {
-                let zero = self.b.const_int(0, self.span);
-                let args = live.to_args_with_status(zero, false);
-                self.b.jump(self.exit_bb, args);
+            NativeStmt::Case { scrutinee, arms } => self.lower_case(scrutinee, arms, live),
+            NativeStmt::Loop { kind, body } => self.lower_loop(kind, body, live),
+            NativeStmt::SetStatus(code) => {
+                live.status = self.b.const_int(*code, self.span);
+                Some(live)
+            }
+            NativeStmt::Return(opt_expr) => {
+                let (ret_status, after) = match opt_expr {
+                    None => (live.status, live),
+                    Some(expr) => self.lower_int_expr(expr, live)?,
+                };
+                self.b
+                    .jump(self.end_bb, after.to_args_with_status(ret_status, false));
                 None
             }
-            OsrStmt::Continue => {
+            NativeStmt::Break => {
+                let after_bb = self.loop_stack.last()?.after_bb;
                 let zero = self.b.const_int(0, self.span);
-                let args = live.to_args_with_status(zero, true);
-                self.b.jump(self.latch_bb, args);
+                self.b.jump(after_bb, live.to_args_with_status(zero, false));
                 None
             }
-            OsrStmt::InlineCall(call) => {
-                crate::osr::inline_call::lower_inline_call(self, call, live)
+            NativeStmt::Continue => {
+                let latch_bb = self.loop_stack.last()?.latch_bb;
+                let zero = self.b.const_int(0, self.span);
+                self.b.jump(latch_bb, live.to_args_with_status(zero, true));
+                None
             }
+            NativeStmt::DeoptFallback => {
+                let one = self.b.const_int(1, self.span);
+                let bad_epoch = self.b.iadd(self.expected_epoch, one, self.span);
+                self.b
+                    .guard_epoch(bad_epoch, self.deopt_fallback, self.span);
+                self.b.jump(self.end_bb, live.to_args(false));
+                None
+            }
+            NativeStmt::InlineCall(call) => lower_inline_call(self, call, live),
         }
     }
 
-    fn bytes_expr_needs_copy(&self, expr: &OsrBytesExpr) -> bool {
-        match expr {
-            OsrBytesExpr::Literal(_) => false,
-            OsrBytesExpr::Var(idx) => self.bytes_vars[*idx].written,
-            OsrBytesExpr::Trim { .. } => self.has_fallible,
-            OsrBytesExpr::ArrayGet { .. }
-            | OsrBytesExpr::AssocGet { .. }
-            | OsrBytesExpr::IntToStr(_)
-            | OsrBytesExpr::Concat(_) => true,
-            OsrBytesExpr::OneField(inner) => self.bytes_expr_needs_copy(inner),
-        }
+    /// Returns `true` when a variable may outlive the storage of the value assigned to it.
+    fn needs_copy(&self, expr: &BytesExpr) -> bool {
+        self.copies_scratch
+            && match expr {
+                BytesExpr::Literal(_) => false,
+                BytesExpr::Var(idx) => self.vars.bytes[*idx].written,
+                BytesExpr::Trim { .. } => self.has_fallible,
+                BytesExpr::ArrayGet { .. }
+                | BytesExpr::AssocGet { .. }
+                | BytesExpr::IntToStr(_)
+                | BytesExpr::Concat(_) => true,
+                BytesExpr::OneField(inner) => self.needs_copy(inner),
+            }
     }
 
     fn lower_if(
         &mut self,
-        branches: &[(OsrCond, OsrStmt)],
-        else_body: Option<&OsrStmt>,
+        branches: &[(Cond, NativeStmt)],
+        else_body: Option<&NativeStmt>,
         mut cur: LiveState,
     ) -> Option<LiveState> {
         let merge_bb = self.b.create_block();
@@ -292,15 +186,15 @@ impl MirLowerCtx<'_> {
         } else {
             // Keep unreachable merge block well-terminated for `verify_mir`.
             self.b.switch_to_block(merge_bb);
-            self.b.jump(self.exit_bb, merge_state.to_args(false));
+            self.b.jump(self.end_bb, merge_state.to_args(false));
             None
         }
     }
 
     fn lower_short_circuit(
         &mut self,
-        first: &OsrStmt,
-        second: &OsrStmt,
+        first: &NativeStmt,
+        second: &NativeStmt,
         run_second_on_true: bool,
         live: LiveState,
     ) -> Option<LiveState> {
@@ -326,100 +220,5 @@ impl MirLowerCtx<'_> {
 
         self.b.switch_to_block(merge_bb);
         Some(merge_state)
-    }
-
-    pub(super) fn lower_cond(
-        &mut self,
-        cond: &OsrCond,
-        mut live: LiveState,
-    ) -> Option<(MirVal, LiveState)> {
-        match cond {
-            OsrCond::Arith(aid) => {
-                let flag =
-                    self.lower_arith_cond(*aid, &mut live.ints, &live.bytes, &mut live.dirty)?;
-                Some((flag, live))
-            }
-            OsrCond::Not(inner) => {
-                let (flag, after) = self.lower_cond(inner, live)?;
-                let inv = self.b.bool_not(flag, self.span);
-                Some((inv, after))
-            }
-            OsrCond::And(lhs, rhs) => self.lower_cond_short_circuit(lhs, rhs, true, live),
-            OsrCond::Or(lhs, rhs) => self.lower_cond_short_circuit(lhs, rhs, false, live),
-            OsrCond::IntCmp { op, lhs, rhs } => {
-                let (l, live1) = self.lower_int_expr(lhs, live)?;
-                let (r, live2) = self.lower_int_expr(rhs, live1)?;
-                let flag = self.b.icmp(*op, l, r, self.span);
-                Some((flag, live2))
-            }
-            OsrCond::BytesNonEmpty(expr) => {
-                let (val, after) = self.lower_bytes_expr(expr, live)?;
-                let len = self.b.bytes_len(val, self.span);
-                let zero = self.b.const_int(0, self.span);
-                let flag = self.b.icmp(CmpOp::Ne, len, zero, self.span);
-                Some((flag, after))
-            }
-            OsrCond::BytesEmpty(expr) => {
-                let (val, after) = self.lower_bytes_expr(expr, live)?;
-                let len = self.b.bytes_len(val, self.span);
-                let zero = self.b.const_int(0, self.span);
-                let flag = self.b.icmp(CmpOp::Eq, len, zero, self.span);
-                Some((flag, after))
-            }
-            OsrCond::BytesEq { lhs, rhs, negated } => {
-                let (l, live1) = self.lower_bytes_expr(lhs, live)?;
-                let (r, live2) = self.lower_bytes_expr(rhs, live1)?;
-                let mut flag = self.b.bytes_eq(l, r, self.span);
-                if *negated {
-                    flag = self.b.bool_not(flag, self.span);
-                }
-                Some((flag, live2))
-            }
-            OsrCond::PatternMatch {
-                src,
-                pattern,
-                raw_pattern,
-                negated,
-            } => {
-                let (s, after) = self.lower_bytes_expr(src, live)?;
-                let pidx = self.register_match_pattern(pattern, raw_pattern);
-                let mut flag = self.b.pattern_match(s, pidx, self.span);
-                if *negated {
-                    flag = self.b.bool_not(flag, self.span);
-                }
-                Some((flag, after))
-            }
-        }
-    }
-
-    fn lower_cond_short_circuit(
-        &mut self,
-        lhs: &OsrCond,
-        rhs: &OsrCond,
-        is_and: bool,
-        live: LiveState,
-    ) -> Option<(MirVal, LiveState)> {
-        let (lflag, live1) = self.lower_cond(lhs, live)?;
-        let rhs_bb = self.b.create_block();
-        let merge_bb = self.b.create_block();
-        let merge_state = self.add_state_params(merge_bb, true);
-        let res_flag = self.b.add_block_param(merge_bb, MirTy::Bool);
-
-        let mut short_args = live1.to_args(true);
-        short_args.push(lflag);
-        if is_and {
-            self.b.branch(lflag, rhs_bb, vec![], merge_bb, short_args);
-        } else {
-            self.b.branch(lflag, merge_bb, short_args, rhs_bb, vec![]);
-        }
-
-        self.b.switch_to_block(rhs_bb);
-        let (rflag, live2) = self.lower_cond(rhs, live1)?;
-        let mut rhs_args = live2.to_args(true);
-        rhs_args.push(rflag);
-        self.b.jump(merge_bb, rhs_args);
-
-        self.b.switch_to_block(merge_bb);
-        Some((res_flag, merge_state))
     }
 }

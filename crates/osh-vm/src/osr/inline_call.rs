@@ -1,26 +1,17 @@
-//! Monomorphic shell-function call-site inlining inside Tier-2 Forge OSR loops.
+//! Compiles shell function calls inside a native loop into the loop itself.
 
 use std::sync::Arc;
 
-use osh_core::Symbol;
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithBinOp, ArithExpr, ArithId, HirUnit, WordId};
-use rustc_hash::FxHashMap;
 
-use crate::osr::analyze::Analyzer;
-use crate::osr::counted::{bytes_expr_writes_sym, int_expr_writes_sym};
-use crate::osr::func_analyze::analyze_jit_function;
-use crate::osr::func_lower::{FuncLiveState, FuncLowerCtx};
-use crate::osr::func_lower_expr::count_scratch_uses;
-use crate::osr::func_plan::{
-    FuncBytesExpr, FuncBytesOrigin, FuncCond, FuncIntExpr, FuncIntOrigin, FuncLoopKind, FuncPlan,
-    FuncStmt,
-};
+use crate::osr::analyze::{Analyzer, analyze_function};
 use crate::osr::inline_args::{analyze_call_args, lower_arg_guard};
-use crate::osr::lower_stmt::{LiveState, MirLowerCtx};
-use crate::osr::plan::{OsrBytesExpr, OsrInlineArg, OsrInlineCall, OsrIntExpr, OsrStmt};
-
-/// Scratch results an inlined call may hold at once, kept below the 32-entry OSR scratch ring.
-const MAX_INLINE_SCRATCH: usize = 24;
+use crate::osr::layout::{VarIndex, VarTable};
+use crate::osr::lower_ctx::{LiveState, LowerCtx};
+use crate::osr::plan::{
+    BytesExpr, BytesOrigin, InlineArg, InlineCall, IntExpr, IntOrigin, MAX_SCRATCH, NativeStmt,
+};
 
 /// Attempts to analyze a simple command `f arg1 ...` inside an OSR loop body as a monomorphic
 /// inlineable shell function call guarded by `(func_sym, entry.id)`.
@@ -28,7 +19,7 @@ pub(super) fn try_analyze_inline_call(
     analyzer: &mut Analyzer<'_>,
     name: &[u8],
     call_args: &[WordId],
-) -> Option<OsrStmt> {
+) -> Option<NativeStmt> {
     let func_sym = analyzer.state.interner.lookup(name)?;
     let entry = analyzer.state.functions.get(func_sym)?.clone();
 
@@ -42,34 +33,35 @@ pub(super) fn try_analyze_inline_call(
     }
 
     let callee_hir = entry.try_hir().ok()?;
-    let mut callee_plan = analyze_jit_function(callee_hir, entry.root, analyzer.state)?;
+    let callee_plan = analyze_function(callee_hir, entry.root, analyzer.state)?;
     // Keep inlined loop callees leaf-like (no nested loops inside an inlined loop call).
     if callee_plan.has_loops {
         return None;
     }
 
-    if analyzer.state.policy.nounset && call_args.len() < callee_plan.max_pos_arg {
+    let callee = &callee_plan.footprint;
+    if analyzer.state.policy.nounset && call_args.len() < callee.max_pos_arg {
         return None;
     }
 
-    let args = analyze_call_args(analyzer, &callee_plan, call_args)?;
-    let transient_args = args.iter().filter(|a| !arg_is_stable(a)).count();
-    if transient_args + count_scratch_uses(&callee_plan.body) > MAX_INLINE_SCRATCH {
+    let args = analyze_call_args(analyzer, &callee_plan.footprint, call_args)?;
+    let arg_scratch = args.iter().map(arg_scratch_uses).sum::<usize>();
+    if arg_scratch + callee_plan.body.scratch_uses() > MAX_SCRATCH {
         return None;
     }
 
-    let mut global_int_map = Vec::with_capacity(callee_plan.int_vars.len());
+    let mut global_int_map = Vec::with_capacity(callee.int_vars.len());
     let mut assigned = Vec::new();
-    for var in &callee_plan.int_vars {
+    for var in &callee.int_vars {
         match var.origin {
-            FuncIntOrigin::Global(sym) => {
+            IntOrigin::Global(sym) => {
                 let outer_idx = analyzer.use_int_var(
                     sym,
                     var.uses.read_before_write,
                     var.uses.written_as_arith,
                     var.uses.written_as_scalar,
                 )?;
-                analyzer.int_vars[outer_idx].uses.literal_base |= var.uses.literal_base;
+                analyzer.footprint.int_vars[outer_idx].uses.literal_base |= var.uses.literal_base;
                 if var.uses.str_read {
                     let at_entry =
                         var.uses.str_entry && !analyzer.int_assigned.contains(&outer_idx);
@@ -80,7 +72,7 @@ pub(super) fn try_analyze_inline_call(
                 }
                 global_int_map.push(Some(outer_idx));
             }
-            FuncIntOrigin::Local(_) | FuncIntOrigin::ArgCount | FuncIntOrigin::Positional(_) => {
+            IntOrigin::Local(_) | IntOrigin::ArgCount | IntOrigin::Positional(_) => {
                 global_int_map.push(None);
             }
         }
@@ -88,44 +80,41 @@ pub(super) fn try_analyze_inline_call(
 
     analyzer.int_assigned.extend(assigned);
 
-    let mut bytes_map = Vec::with_capacity(callee_plan.bytes_vars.len());
-    for var in &callee_plan.bytes_vars {
+    let mut bytes_map = Vec::with_capacity(callee.bytes_vars.len());
+    for var in &callee.bytes_vars {
         match var.origin {
-            FuncBytesOrigin::Global(sym) => {
+            BytesOrigin::Global(sym) => {
                 let outer_idx = analyzer.use_bytes_var(sym, var.read_before_write, var.written)?;
                 bytes_map.push(Some(outer_idx));
             }
-            FuncBytesOrigin::Local(sym) => {
-                let priv_idx = analyzer.alloc_private_bytes_slot(sym);
-                bytes_map.push(Some(priv_idx));
+            BytesOrigin::Local(sym) => {
+                let outer_idx = analyzer.lend_bytes_slot(sym);
+                bytes_map.push(Some(outer_idx));
             }
-            FuncBytesOrigin::Positional(_) => bytes_map.push(None),
+            BytesOrigin::Lent(_) | BytesOrigin::Positional(_) => bytes_map.push(None),
         }
     }
 
-    let mut array_slot_map = Vec::with_capacity(callee_plan.array_vars.len());
-    for arr in &callee_plan.array_vars {
-        array_slot_map.push(analyzer.use_array_var(arr.sym, false)?);
+    let mut array_slots = Vec::with_capacity(callee.array_vars.len());
+    for arr in &callee.array_vars {
+        array_slots.push(analyzer.use_array_var(arr.sym, false)?);
     }
 
-    let mut assoc_slot_map = Vec::with_capacity(callee_plan.assoc_vars.len());
-    for assoc in &callee_plan.assoc_vars {
-        assoc_slot_map.push(analyzer.use_assoc_var(assoc.sym, assoc.written)?);
+    let mut assoc_slots = Vec::with_capacity(callee.assoc_vars.len());
+    for assoc in &callee.assoc_vars {
+        assoc_slots.push(analyzer.use_assoc_var(assoc.sym, assoc.written)?);
     }
 
-    remap_func_plan_slots(&mut callee_plan, &array_slot_map, &assoc_slot_map);
-
-    analyzer.has_bytes_len |= callee_plan.has_bytes_len;
-    analyzer.has_array_index_get |= callee_plan.has_array_index_get;
-    analyzer.has_assoc_get |= callee_plan.has_assoc_get;
-    analyzer.has_assoc_set |= callee_plan.has_assoc_set;
-    analyzer.has_fallible_arith |= callee_plan.has_fallible_arith || callee_plan.has_deopt_fallback;
-    analyzer.has_local_decl |= callee_plan.has_local_decl;
-    analyzer.unquoted_args = analyzer.unquoted_args.or(callee_plan.unquoted_args);
-    for &bname in &callee_plan.checked_builtins {
-        if !analyzer.checked_builtins.contains(&bname) {
-            analyzer.checked_builtins.push(bname);
-        }
+    let outer = &mut analyzer.footprint;
+    outer.has_bytes_len |= callee.has_bytes_len;
+    outer.has_array_index_get |= callee.has_array_index_get;
+    outer.has_assoc_get |= callee.has_assoc_get;
+    outer.has_assoc_set |= callee.has_assoc_set;
+    outer.has_fallible_arith |= callee.has_fallible_arith || callee_plan.has_deopt_fallback;
+    outer.has_local_decl |= callee.has_local_decl;
+    outer.unquoted_args = outer.unquoted_args.or(callee.unquoted_args);
+    for &name in &callee.checked_builtins {
+        analyzer.mark_builtin_checked(name);
     }
     if !analyzer
         .inlined_funcs
@@ -135,259 +124,193 @@ pub(super) fn try_analyze_inline_call(
         analyzer.inlined_funcs.push((func_sym, entry.id));
     }
 
-    Some(OsrStmt::InlineCall(Box::new(OsrInlineCall {
+    Some(NativeStmt::InlineCall(Box::new(InlineCall {
         callee_unit: Arc::clone(callee_hir),
         callee_plan,
         args,
         global_int_map,
         bytes_map,
+        array_slots,
+        assoc_slots,
     })))
 }
 
-/// Lowers an inlined monomorphic shell function call directly into the enclosing OSR loop's MIR.
+/// Lowers an inlined call into the MIR of the enclosing loop.
 pub(super) fn lower_inline_call(
-    outer: &mut MirLowerCtx<'_>,
-    call: &OsrInlineCall,
+    outer: &mut LowerCtx<'_>,
+    call: &InlineCall,
     mut live: LiveState,
 ) -> Option<LiveState> {
     let span = outer.span;
     let plan = &call.callee_plan;
 
-    let mut eval_bytes = Vec::with_capacity(call.args.len());
-    let mut eval_ints = Vec::with_capacity(call.args.len());
+    let mut args = Vec::with_capacity(call.args.len());
     for arg in &call.args {
-        match arg {
-            OsrInlineArg::PureUnused => {
-                eval_bytes.push(None);
-                eval_ints.push(None);
-            }
-            OsrInlineArg::Bytes { expr, bind, guard } => {
+        args.push(match arg {
+            InlineArg::PureUnused => (None, None),
+            InlineArg::Bytes { expr, bind, guard } => {
                 let (v, next) = outer.lower_bytes_expr(expr, live)?;
                 live = next;
                 if *guard {
-                    lower_arg_guard(outer, v, outer.args_split);
+                    lower_arg_guard(outer, v);
                 }
-                eval_bytes.push(bind.then_some(v));
-                eval_ints.push(None);
+                (bind.then_some(v), None)
             }
-            OsrInlineArg::Int { expr, bind } => {
+            InlineArg::Int { expr, bind } => {
                 let (v, next) = outer.lower_int_expr(expr, live)?;
                 live = next;
-                eval_bytes.push(None);
-                eval_ints.push(bind.then_some(v));
+                (None, bind.then_some(v))
             }
-            OsrInlineArg::Both { bytes, int } => {
-                let (bv, next1) = outer.lower_bytes_expr(bytes, live)?;
-                let (iv, next2) = outer.lower_int_expr(int, next1)?;
-                live = next2;
-                eval_bytes.push(Some(bv));
-                eval_ints.push(Some(iv));
+            InlineArg::Both { bytes, int } => {
+                let (bv, next) = outer.lower_bytes_expr(bytes, live)?;
+                let (iv, next) = outer.lower_int_expr(int, next)?;
+                live = next;
+                (Some(bv), Some(iv))
             }
-        }
+        });
     }
+    let arg_at = |pos: u32| args.get(pos as usize - 1).copied().unwrap_or((None, None));
 
     let zero = outer.b.const_int(0, span);
-    let empty_lit = outer.intern_literal(&osh_core::SmallBytes::empty());
-    let empty_bytes = outer.b.const_bytes(empty_lit, span);
+    let empty = outer.literal(&SmallBytes::empty());
 
-    let mut int_index = FxHashMap::default();
-    let mut pos_int_index = FxHashMap::default();
-    let mut arg_count_idx = None;
-    let mut callee_int_dirty_idx = Vec::with_capacity(plan.int_vars.len());
-    let mut init_ints = Vec::with_capacity(plan.int_vars.len());
-    for (ci, var) in plan.int_vars.iter().enumerate() {
-        match var.origin {
-            FuncIntOrigin::Global(sym) => {
-                int_index.insert(sym, ci);
-                let oi = call.global_int_map[ci]?;
-                callee_int_dirty_idx.push(outer.int_dirty_idx[oi]);
-                init_ints.push(live.ints[oi]);
-            }
-            FuncIntOrigin::Local(sym) => {
-                int_index.insert(sym, ci);
-                callee_int_dirty_idx.push(None);
-                init_ints.push(zero);
-            }
-            FuncIntOrigin::ArgCount => {
-                arg_count_idx = Some(ci);
-                callee_int_dirty_idx.push(None);
-                init_ints.push(outer.b.const_int(call.args.len() as i64, span));
-            }
-            FuncIntOrigin::Positional(pos) => {
-                pos_int_index.insert(pos, ci);
-                callee_int_dirty_idx.push(None);
-                let val = eval_ints
-                    .get((pos - 1) as usize)
-                    .and_then(|o| *o)
-                    .unwrap_or(zero);
-                init_ints.push(val);
-            }
-        }
+    let ints = plan.footprint.int_vars.clone();
+    let mut int_dirty = Vec::with_capacity(ints.len());
+    let mut init_ints = Vec::with_capacity(ints.len());
+    for (var, outer_idx) in ints.iter().zip(&call.global_int_map) {
+        int_dirty.push(outer_idx.and_then(|idx| outer.vars.int_dirty[idx]));
+        init_ints.push(match var.origin {
+            IntOrigin::Global(_) => live.ints[(*outer_idx)?],
+            IntOrigin::Local(_) => zero,
+            IntOrigin::ArgCount => outer.b.const_int(call.args.len() as i64, span),
+            IntOrigin::Positional(pos) => arg_at(pos).1.unwrap_or(zero),
+        });
     }
 
-    let mut callee_bytes_vars = plan.bytes_vars.clone();
-    let mut bytes_index = FxHashMap::default();
-    let mut pos_bytes_index = FxHashMap::default();
-    let mut callee_bytes_dirty_idx = Vec::with_capacity(callee_bytes_vars.len());
-    let mut init_bytes = Vec::with_capacity(callee_bytes_vars.len());
-    for (ci, var) in callee_bytes_vars.iter_mut().enumerate() {
-        match var.origin {
-            FuncBytesOrigin::Global(sym) => {
-                bytes_index.insert(sym, ci);
-                let oi = call.bytes_map[ci]?;
-                var.slot = outer.bytes_vars[oi].slot;
-                callee_bytes_dirty_idx.push(outer.bytes_dirty_idx[oi]);
-                init_bytes.push(live.bytes[oi]);
-            }
-            FuncBytesOrigin::Local(sym) => {
-                bytes_index.insert(sym, ci);
-                let oi = call.bytes_map[ci]?;
-                var.slot = outer.bytes_vars[oi].slot;
-                callee_bytes_dirty_idx.push(None);
-                init_bytes.push(empty_bytes);
-            }
-            FuncBytesOrigin::Positional(pos) => {
-                pos_bytes_index.insert(pos, ci);
-                callee_bytes_dirty_idx.push(None);
+    let mut bytes = plan.footprint.bytes_vars.clone();
+    let mut bytes_dirty = Vec::with_capacity(bytes.len());
+    let mut init_bytes = Vec::with_capacity(bytes.len());
+    for (var, outer_idx) in bytes.iter_mut().zip(&call.bytes_map) {
+        bytes_dirty.push(outer_idx.and_then(|idx| outer.vars.bytes_dirty[idx]));
+        if let Some(idx) = *outer_idx {
+            var.slot = outer.vars.bytes[idx].slot;
+        }
+        init_bytes.push(match var.origin {
+            BytesOrigin::Global(_) => live.bytes[(*outer_idx)?],
+            BytesOrigin::Local(_) | BytesOrigin::Lent(_) => empty,
+            BytesOrigin::Positional(pos) => {
                 // Marks the slot unstable so `r=$1` copies bytes a later iteration recycles.
-                var.written = match call.args.get((pos - 1) as usize) {
-                    Some(OsrInlineArg::Bytes {
-                        expr: OsrBytesExpr::Var(oi),
+                var.written = match call.args.get(pos as usize - 1) {
+                    Some(InlineArg::Bytes {
+                        expr: BytesExpr::Var(idx),
                         ..
-                    }) => outer.bytes_vars[*oi].written,
+                    }) => outer.vars.bytes[*idx].written,
                     Some(arg) => !arg_is_stable(arg),
                     None => false,
                 };
-                let val = eval_bytes
-                    .get((pos - 1) as usize)
-                    .and_then(|o| *o)
-                    .unwrap_or(empty_bytes);
-                init_bytes.push(val);
+                arg_at(pos).0.unwrap_or(empty)
             }
-        }
+        });
     }
 
-    let init_status = if matches!(plan.body, FuncStmt::Empty) {
+    let init_status = if matches!(plan.body, NativeStmt::Empty) {
         zero
     } else {
         live.status
     };
+    let vars = VarTable {
+        index: VarIndex::new(&ints, &bytes),
+        ints,
+        bytes,
+        int_dirty,
+        bytes_dirty,
+        dirty_slots: outer.vars.dirty_slots.clone(),
+    };
 
-    let after_inline_bb = outer.b.create_block();
-    let saved_lit_dedup = std::mem::take(&mut outer.lit_dedup);
-    let mut fctx = FuncLowerCtx {
+    let after_bb = outer.b.create_block();
+    let mut inner = LowerCtx {
         b: outer.b,
         unit: &call.callee_unit,
-        int_vars: &plan.int_vars,
-        int_index: &int_index,
-        pos_int_index: &pos_int_index,
-        arg_count_idx,
-        int_dirty_idx: &callee_int_dirty_idx,
-        bytes_vars: &callee_bytes_vars,
-        bytes_index: &bytes_index,
-        pos_bytes_index: &pos_bytes_index,
-        bytes_dirty_idx: &callee_bytes_dirty_idx,
-        dirty_slots: outer.dirty_slots,
-        arith_word_assoc_exists: &plan.arith_word_assoc_exists,
-        arith_word_always_one: &plan.arith_word_always_one,
+        vars: &vars,
+        exists: &plan.exists,
+        array_vars: &plan.footprint.array_vars,
+        array_slots: Some(&call.array_slots),
+        assoc_slots: Some(&call.assoc_slots),
         array_base: outer.array_base,
-        has_loops: true,
         has_fallible: outer.has_fallible,
-        scratch_unsafe: true,
-        return_bb: after_inline_bb,
-        expected_epoch: outer.expected_epoch,
-        deopt_fallback: outer.deopt_header,
-        deopt_loop: outer.deopt_header,
+        copies_scratch: true,
+        args_split: outer.args_split,
+        has_iter: false,
+        has_rem: false,
+        end_bb: after_bb,
         loop_stack: Vec::new(),
+        expected_epoch: outer.expected_epoch,
+        deopt_fallback: outer.deopt_fallback,
+        deopt_loop: outer.deopt_loop,
         span,
-        lit_dedup: saved_lit_dedup,
-        trim_pat_indices: Vec::new(),
-        match_pat_raws: Vec::new(),
+        patterns: std::mem::take(&mut outer.patterns),
     };
-
-    let after_state = fctx.add_state_params(after_inline_bb);
-    let entry_state = FuncLiveState {
+    let after = inner.add_state_params(after_bb, false);
+    let entry_state = LiveState {
         ints: init_ints,
         bytes: init_bytes,
-        dirty: live.dirty.clone(),
+        dirty: live.dirty,
         status: init_status,
+        iter: None,
+        rem: None,
     };
-
-    if let Some(fallthrough) = fctx.lower_stmt(&plan.body, entry_state) {
-        fctx.b.jump(after_inline_bb, fallthrough.to_args());
+    if let Some(end) = inner.lower_stmt(&plan.body, entry_state) {
+        inner.b.jump(after_bb, end.to_args(false));
     }
+    outer.patterns = inner.patterns;
 
-    let lit_dedup_back = fctx.lit_dedup;
-    let trim_pats = fctx.trim_pat_indices;
-    let match_pats = fctx.match_pat_raws;
-    outer.lit_dedup = lit_dedup_back;
-    outer.trim_pat_indices.extend(trim_pats);
-    outer.match_pat_raws.extend(match_pats);
-
-    outer.b.switch_to_block(after_inline_bb);
-    for (ci, var) in plan.int_vars.iter().enumerate() {
-        if let FuncIntOrigin::Global(_) = var.origin
+    outer.b.switch_to_block(after_bb);
+    for ((var, outer_idx), val) in vars.ints.iter().zip(&call.global_int_map).zip(after.ints) {
+        if let Some(idx) = *outer_idx
             && var.uses.written
-            && let Some(oi) = call.global_int_map[ci]
         {
-            live.ints[oi] = after_state.ints[ci];
+            live.ints[idx] = val;
         }
     }
-    for (ci, var) in callee_bytes_vars.iter().enumerate() {
-        if let FuncBytesOrigin::Global(_) = var.origin
+    for ((var, outer_idx), val) in vars.bytes.iter().zip(&call.bytes_map).zip(after.bytes) {
+        if let Some(idx) = *outer_idx
             && var.written
-            && let Some(oi) = call.bytes_map[ci]
+            && var.global().is_some()
         {
-            live.bytes[oi] = after_state.bytes[ci];
+            live.bytes[idx] = val;
         }
     }
-    live.dirty = after_state.dirty;
-    live.status = after_state.status;
+    live.dirty = after.dirty;
+    live.status = after.status;
     Some(live)
 }
 
-pub(super) fn inline_call_writes_sym(unit: &HirUnit, call: &OsrInlineCall, sym: Symbol) -> bool {
-    call.callee_plan
-        .int_vars
-        .iter()
-        .any(|v| v.uses.written && v.origin == FuncIntOrigin::Global(sym))
-        || call.args.iter().any(|arg| match arg {
-            OsrInlineArg::PureUnused => false,
-            OsrInlineArg::Bytes { expr, .. } => bytes_expr_writes_sym(unit, expr, sym),
-            OsrInlineArg::Int { expr, .. } => int_expr_writes_sym(unit, expr, sym),
-            OsrInlineArg::Both { bytes, int } => {
-                bytes_expr_writes_sym(unit, bytes, sym) || int_expr_writes_sym(unit, int, sym)
-            }
-        })
+/// Returns `true` when evaluating `expr` can change state or deoptimize.
+pub(super) fn int_expr_may_have_effect(unit: &HirUnit, expr: &IntExpr) -> bool {
+    matches!(expr, IntExpr::Element { .. })
+        || expr.any_arith(unit, &mut |id| arith_may_have_effect(unit, id))
 }
 
-pub(super) fn int_expr_may_have_effect(unit: &HirUnit, expr: &OsrIntExpr) -> bool {
-    match expr {
-        OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
-        OsrIntExpr::Arith(aid) => arith_may_have_effect(unit, *aid),
-        OsrIntExpr::BytesLen(b) => bytes_expr_may_have_effect(unit, b),
-        OsrIntExpr::Element { .. } => true,
+/// Returns `true` when evaluating `expr` can change state or deoptimize.
+pub(super) fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &BytesExpr) -> bool {
+    matches!(expr, BytesExpr::OneField(_))
+        || expr.any_arith(unit, &mut |id| arith_may_have_effect(unit, id))
+}
+
+fn arg_scratch_uses(arg: &InlineArg) -> usize {
+    match arg {
+        InlineArg::PureUnused | InlineArg::Int { .. } => 0,
+        InlineArg::Bytes { expr, .. } | InlineArg::Both { bytes: expr, .. } => expr.scratch_uses(),
     }
 }
 
 /// Returns `true` when the argument bytes are not held in a recycled scratch slot.
-fn arg_is_stable(arg: &OsrInlineArg) -> bool {
+fn arg_is_stable(arg: &InlineArg) -> bool {
     match arg {
-        OsrInlineArg::PureUnused | OsrInlineArg::Int { .. } => true,
-        OsrInlineArg::Bytes { expr, .. } | OsrInlineArg::Both { bytes: expr, .. } => {
-            matches!(expr, OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_))
+        InlineArg::PureUnused | InlineArg::Int { .. } => true,
+        InlineArg::Bytes { expr, .. } | InlineArg::Both { bytes: expr, .. } => {
+            matches!(expr, BytesExpr::Literal(_) | BytesExpr::Var(_))
         }
-    }
-}
-
-pub(super) fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &OsrBytesExpr) -> bool {
-    match expr {
-        OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
-        OsrBytesExpr::ArrayGet { index, .. } => int_expr_may_have_effect(unit, index),
-        OsrBytesExpr::AssocGet { key, .. } => bytes_expr_may_have_effect(unit, key),
-        OsrBytesExpr::IntToStr(e) => int_expr_may_have_effect(unit, e),
-        OsrBytesExpr::OneField(_) => true,
-        OsrBytesExpr::Concat(parts) => parts.iter().any(|p| bytes_expr_may_have_effect(unit, p)),
     }
 }
 
@@ -419,123 +342,6 @@ fn arith_may_have_effect(unit: &HirUnit, id: ArithId) -> bool {
         | ArithExpr::PostInc { .. }
         | ArithExpr::PostDec { .. } => true,
         _ => true,
-    }
-}
-
-fn remap_func_plan_slots(plan: &mut FuncPlan, arr_map: &[u16], assoc_map: &[u16]) {
-    remap_stmt(&mut plan.body, arr_map, assoc_map);
-    for (slot, _, key) in plan.arith_word_assoc_exists.values_mut() {
-        *slot = assoc_map[*slot as usize];
-        remap_bytes(key, arr_map, assoc_map);
-    }
-}
-
-fn remap_stmt(stmt: &mut FuncStmt, arr_map: &[u16], assoc_map: &[u16]) {
-    match stmt {
-        FuncStmt::Seq(items) => {
-            for s in items {
-                remap_stmt(s, arr_map, assoc_map);
-            }
-        }
-        FuncStmt::Cond(c) => remap_cond(c, arr_map, assoc_map),
-        FuncStmt::IntAssign { expr, .. } => remap_int(expr, arr_map, assoc_map),
-        FuncStmt::BytesAssign { expr, .. } => remap_bytes(expr, arr_map, assoc_map),
-        FuncStmt::AssocSet {
-            assoc_slot,
-            key,
-            val,
-            ..
-        } => {
-            *assoc_slot = assoc_map[*assoc_slot as usize];
-            remap_bytes(key, arr_map, assoc_map);
-            remap_bytes(val, arr_map, assoc_map);
-        }
-        FuncStmt::If {
-            branches,
-            else_body,
-        } => {
-            for (c, b) in branches {
-                remap_cond(c, arr_map, assoc_map);
-                remap_stmt(b, arr_map, assoc_map);
-            }
-            if let Some(eb) = else_body {
-                remap_stmt(eb, arr_map, assoc_map);
-            }
-        }
-        FuncStmt::Case { scrutinee, arms } => {
-            remap_bytes(scrutinee, arr_map, assoc_map);
-            for arm in arms {
-                remap_stmt(&mut arm.body, arr_map, assoc_map);
-            }
-        }
-        FuncStmt::Loop { kind, body } => {
-            match kind {
-                FuncLoopKind::While(c) | FuncLoopKind::Until(c) => {
-                    remap_cond(c, arr_map, assoc_map);
-                }
-                FuncLoopKind::CFor { .. } => {}
-            }
-            remap_stmt(body, arr_map, assoc_map);
-        }
-        FuncStmt::And { first, second } | FuncStmt::Or { first, second } => {
-            remap_stmt(first, arr_map, assoc_map);
-            remap_stmt(second, arr_map, assoc_map);
-        }
-        FuncStmt::Not(inner) => remap_stmt(inner, arr_map, assoc_map),
-        FuncStmt::Return(Some(expr)) => remap_int(expr, arr_map, assoc_map),
-        _ => {}
-    }
-}
-
-fn remap_cond(cond: &mut FuncCond, arr_map: &[u16], assoc_map: &[u16]) {
-    match cond {
-        FuncCond::Not(i) => remap_cond(i, arr_map, assoc_map),
-        FuncCond::And(a, b) | FuncCond::Or(a, b) => {
-            remap_cond(a, arr_map, assoc_map);
-            remap_cond(b, arr_map, assoc_map);
-        }
-        FuncCond::IntCmp { lhs, rhs, .. } => {
-            remap_int(lhs, arr_map, assoc_map);
-            remap_int(rhs, arr_map, assoc_map);
-        }
-        FuncCond::BytesNonEmpty(b)
-        | FuncCond::BytesEmpty(b)
-        | FuncCond::PatternMatch { src: b, .. } => remap_bytes(b, arr_map, assoc_map),
-        FuncCond::BytesEq { lhs, rhs, .. } => {
-            remap_bytes(lhs, arr_map, assoc_map);
-            remap_bytes(rhs, arr_map, assoc_map);
-        }
-        FuncCond::Const(_) | FuncCond::Arith(_) => {}
-    }
-}
-
-fn remap_int(expr: &mut FuncIntExpr, arr_map: &[u16], assoc_map: &[u16]) {
-    match expr {
-        FuncIntExpr::BytesLen(b) => remap_bytes(b, arr_map, assoc_map),
-        FuncIntExpr::AssocExists {
-            assoc_slot, key, ..
-        } => {
-            *assoc_slot = assoc_map[*assoc_slot as usize];
-            remap_bytes(key, arr_map, assoc_map);
-        }
-        _ => {}
-    }
-}
-
-fn remap_bytes(expr: &mut FuncBytesExpr, arr_map: &[u16], assoc_map: &[u16]) {
-    match expr {
-        FuncBytesExpr::ArrayGet { arr_slot, index } => {
-            *arr_slot = arr_map[*arr_slot as usize];
-            remap_int(index, arr_map, assoc_map);
-        }
-        FuncBytesExpr::AssocGet {
-            assoc_slot, key, ..
-        } => {
-            *assoc_slot = assoc_map[*assoc_slot as usize];
-            remap_bytes(key, arr_map, assoc_map);
-        }
-        FuncBytesExpr::IntToStr(e) => remap_int(e, arr_map, assoc_map),
-        FuncBytesExpr::Literal(_) | FuncBytesExpr::Var(_) | FuncBytesExpr::Trim { .. } => {}
     }
 }
 

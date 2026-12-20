@@ -1,14 +1,12 @@
 //! Moves integers between shell variables and native code, for loops and for functions.
 
 use osh_core::Symbol;
-use osh_hir::{ArithId, AssignScope};
+use osh_hir::AssignScope;
 use osh_state::{ShellState, Value, VarFlags};
 
 use crate::arith::store::{NumberStore, creates_number};
 use crate::arith::{ArithVal, stored_int};
 use crate::error::VmError;
-use crate::osr::analyze::Analyzer;
-use crate::osr::func_analyze::FuncAnalyzer;
 use crate::osr::int_text::int_text_is_exact;
 
 /// Attributes that change the text of a value when it is read.
@@ -19,6 +17,7 @@ pub(super) const JUSTIFY_FLAGS: VarFlags = VarFlags::LEFT_JUSTIFY
 /// What native code does with an integer variable.
 #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
 pub(super) struct IntUse {
+    pub(super) read: bool,
     pub(super) written: bool,
     /// By an arithmetic expression.
     pub(super) written_as_arith: bool,
@@ -36,6 +35,7 @@ pub(super) struct IntUse {
 impl IntUse {
     /// Adds what another part of the code does.
     pub(super) const fn note(&mut self, is_read: bool, write_arith: bool, write_scalar: bool) {
+        self.read |= is_read;
         self.read_before_write |= is_read && !self.written;
         self.written |= write_arith || write_scalar;
         self.written_as_arith |= write_arith;
@@ -102,27 +102,3 @@ pub(super) fn store_int(
     NumberStore::plan(state, sym, val, None)?.commit(state, sym, val)?;
     Ok(())
 }
-
-/// Records that the arithmetic node `id` writes the variable `sym`.
-macro_rules! impl_use_arith_target {
-    ($($analyzer:ident),*) => {$(
-        impl $analyzer<'_> {
-            pub(super) fn use_arith_target(
-                &mut self,
-                id: ArithId,
-                sym: Symbol,
-                is_read: bool,
-            ) -> Option<()> {
-                let format = self.unit.arith_format(id);
-                if format.is_some_and(|f| f.output.is_some()) {
-                    return None;
-                }
-                let idx = self.use_int_var(sym, is_read, true, false)?;
-                self.int_vars[idx].uses.literal_base |= format.is_some();
-                Some(())
-            }
-        }
-    )*};
-}
-
-impl_use_arith_target!(Analyzer, FuncAnalyzer);
