@@ -1,4 +1,4 @@
-//! `rkyv`-backed `OSHB` v4 bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
+//! `rkyv`-backed `OSHB` v8 bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
 //!
 //! Layout:
 //! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 4`, `schema_hash = BYTECODE_SCHEMA_HASH`,
@@ -364,7 +364,7 @@ pub fn verify_bytecode_bundle_header(bytes: &[u8]) -> Result<FileStamp, Bytecode
     parse_and_verify_header(bytes, None).map(|hdr| hdr.stamp)
 }
 
-/// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB` v4.
+/// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB` v8.
 #[must_use]
 pub fn encode_bytecode_bundle(
     stamp: FileStamp,
@@ -514,7 +514,7 @@ fn intern_bundle_symbols(archived: &ArchivedWireBundle, interner: &mut Interner)
     local_syms
 }
 
-/// Decodes and validates an `OSHB` v4 bundle from an `Arc<AlignedVec<16>>`, keeping pure top-level
+/// Decodes and validates an `OSHB` v8 bundle from an `Arc<AlignedVec<16>>`, keeping pure top-level
 /// function bodies deferred inside zero-copy [`osh_hir::LazyHirArchive`] handles.
 ///
 /// # Errors
@@ -580,7 +580,7 @@ pub fn decode_bytecode_bundle_lazy(
     Ok((hdr.stamp, entries))
 }
 
-/// Decodes and validates an `OSHB` v4 bytecode bundle into eager ready-to-execute [`CachedChunk`]
+/// Decodes and validates an `OSHB` v8 bytecode bundle into eager ready-to-execute [`CachedChunk`]
 /// entries (used by `.zwc` loading and slice-based unit tests).
 ///
 /// # Errors

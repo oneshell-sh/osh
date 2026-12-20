@@ -1,5 +1,5 @@
 //! Lazy top-level function-definition encoding, decoding, execution, and chunk validation
-//! for `OSHB` v4 bytecode bundles.
+//! for `OSHB` v8 bytecode bundles.
 
 use std::sync::Arc;
 
@@ -73,7 +73,7 @@ pub struct CachedLazyFuncGroup {
     pub items: SmallVec<[CachedLazyFuncItem; 1]>,
 }
 
-/// One decoded top-level entry in an `OSHB` v4 bundle, preserving exact source execution order.
+/// One decoded top-level entry in an `OSHB` v8 bundle, preserving exact source execution order.
 #[derive(Clone, Debug)]
 pub enum CachedEntry {
     Chunk(CachedChunk),

@@ -1,11 +1,43 @@
 //! Date and time prompt escape formatting (`%w`, `%W`, `%D`, `%D{...}`, `%T`, `%*`, `%t`).
 
-pub(super) fn emit_prompt_date(code: u8, fmt_arg: Option<&[u8]>, out: &mut Vec<u8>) {
+use osh_state::ShellState;
+
+pub(super) fn emit_prompt_date(
+    code: u8,
+    fmt_arg: Option<&[u8]>,
+    state: &ShellState,
+    out: &mut Vec<u8>,
+) {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = dur.as_secs() as i64;
     let nsecs = dur.subsec_nanos();
+    let tz_val = state
+        .core
+        .interner
+        .lookup(b"TZ")
+        .and_then(|sym| state.core.scopes.get(sym))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| val.to_scalar_bytes(b' '));
+    let tz = tz_val.as_ref().map(osh_core::SmallBytes::as_bytes);
+    let lc_val = state
+        .core
+        .interner
+        .lookup(b"LC_TIME")
+        .and_then(|sym| state.core.scopes.get(sym))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| val.to_scalar_bytes(b' '));
+    let lc_time = lc_val.as_ref().map(osh_core::SmallBytes::as_bytes);
+    if code == b'D'
+        && let Some(fmt) = fmt_arg
+    {
+        let pre = preexpand_zsh_subsec(fmt, nsecs);
+        if let Some(rendered) = osh_sys::format_strftime_with_tz(&pre, secs, tz, lc_time) {
+            out.extend_from_slice(&rendered);
+            return;
+        }
+    }
     let (year, month, day, wday, hour, min, sec) = osh_sys::local_civil_time(secs).map_or_else(
         || civil_from_unix(secs),
         |ct| (ct.year, ct.month, ct.day, ct.wday, ct.hour, ct.min, ct.sec),
@@ -99,6 +131,41 @@ fn format_strftime_prompt(
         }
         i += 1;
     }
+}
+
+fn preexpand_zsh_subsec(fmt: &[u8], nsecs: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fmt.len());
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' || i + 1 >= fmt.len() {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        let spec_start = i;
+        i += 1;
+        let width_start = i;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            let width = (i > width_start)
+                .then(|| std::str::from_utf8(&fmt[width_start..i]).ok()?.parse().ok())
+                .flatten()
+                .unwrap_or(3usize)
+                .min(9);
+            let full = format!("{nsecs:09}");
+            out.extend_from_slice(&full.as_bytes()[..width]);
+            i += 1;
+        } else if i < fmt.len() && fmt[i] == b'N' && i == width_start {
+            out.extend_from_slice(format!("{nsecs:09}").as_bytes());
+            i += 1;
+        } else {
+            out.extend_from_slice(&fmt[spec_start..=i.min(fmt.len() - 1)]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32, u32) {

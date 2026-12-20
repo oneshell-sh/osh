@@ -189,7 +189,7 @@ fn expand_prompt_into(
                 } else {
                     None
                 };
-                emit_prompt_date(code, fmt_arg, out);
+                emit_prompt_date(code, fmt_arg, state, out);
             }
             b'{' => {
                 // Literal escape sequence `% {... %}` terminated by `%} `.
