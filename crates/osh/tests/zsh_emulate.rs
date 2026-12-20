@@ -6,7 +6,11 @@
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
-const ZSH_BIN: &str = "/usr/bin/zsh";
+const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 /// Defines `emit`, which prints every option. The names are read up front because the `(ok)` flags
