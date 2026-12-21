@@ -535,6 +535,9 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
+    if !env_prefix {
+        special::normalize_region_highlight_if_zle(ctx.state, sym);
+    }
 }
 
 pub(super) fn resolve_var_name_lossy<W: OsWorld, B: BuiltinDispatcher<W>>(

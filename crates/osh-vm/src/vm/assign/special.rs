@@ -552,6 +552,70 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     }
 }
 
+/// Normalizes Zsh `$region_highlight` array entries on write while ZLE is active, matching
+/// Zsh `Src/Zle/zle_refresh.c` (`X04zlehighlight.ztst` Tests 3–6): truncate from the first
+/// NUL byte, keep at most the first 4 whitespace-separated fields, and strip from the first
+/// `,` onward inside a 4th `memo=...` field.
+pub(super) fn normalize_region_highlight_if_zle(state: &mut ShellState, sym: Symbol) {
+    if state.core.options.dialect != DialectId::Zsh
+        || !state.zle_ref().is_some_and(|z| z.active)
+        || state.core.interner.try_resolve(sym) != Some(b"region_highlight")
+    {
+        return;
+    }
+    for frame in state.core.scopes.frames.iter_mut().rev() {
+        if let Some(si) = frame.find_slot(sym)
+            && let ScopeCell::Slot(ref mut slot) = frame.slots[si]
+        {
+            if let Some(Value::DenseArray(elems)) = slot.value.as_mut() {
+                for elem in elems.iter_mut() {
+                    normalize_region_highlight_entry(elem);
+                }
+            }
+            break;
+        }
+    }
+}
+
+fn normalize_region_highlight_entry(elem: &mut SmallBytes) {
+    let raw = elem.as_bytes();
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    let mut tokens = [(0usize, 0usize); 4];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let len = trimmed.len();
+    while i < len && count < 4 {
+        while i < len && trimmed[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len && !trimmed[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        tokens[count] = (start, i);
+        count += 1;
+    }
+    let end = if count == 4 {
+        let (s4, e4) = tokens[3];
+        let fourth = &trimmed[s4..e4];
+        if fourth.starts_with(b"memo=")
+            && let Some(comma) = fourth.iter().position(|&b| b == b',')
+        {
+            s4 + comma
+        } else {
+            e4
+        }
+    } else {
+        len
+    };
+    if end < raw.len() {
+        *elem = SmallBytes::from_slice(&trimmed[..end]);
+    }
+}
+
 #[cfg(test)]
 mod ifs_tests {
     use osh_core::{DialectId, SmallBytes};

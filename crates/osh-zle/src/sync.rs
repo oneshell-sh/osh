@@ -243,7 +243,7 @@ fn read_int(state: &ShellState, name: &str) -> Option<i64> {
     Some(val.to_int())
 }
 
-fn read_array(state: &ShellState, name: &str) -> Vec<SmallBytes> {
+pub(crate) fn read_array(state: &ShellState, name: &str) -> Vec<SmallBytes> {
     let Some(sym) = state.core.interner.lookup(name.as_bytes()) else {
         return Vec::new();
     };

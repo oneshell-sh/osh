@@ -22,7 +22,9 @@ use crate::keymap::{
 };
 use crate::raw_mode::RawModeGuard;
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
-use crate::sync::{read_scalar_bytes, record_history, select_output_fd, sync_term_dimensions};
+use crate::sync::{
+    read_array, read_scalar_bytes, record_history, select_output_fd, sync_term_dimensions,
+};
 use crate::trace::{ZleObserverSlot, ZleTraceEvent, emit, emit_signal_poll};
 use crate::vi::ViState;
 use crate::vi::ops::is_vi_range_widget;
@@ -719,6 +721,8 @@ impl ZleEditor {
         let status = isearch_status.or(zle_status);
         let menu_rows = self.completion.render_rows(term_cols);
         let clear_screen = std::mem::take(&mut self.clear_next_frame);
+        let zle_highlight = read_array(state, "zle_highlight");
+        let nearcolor = state.session.modules.is_loaded(b"zsh/nearcolor");
 
         let frame = RenderFrame {
             prompt: self.prompt_expanded.as_bytes(),
@@ -728,6 +732,8 @@ impl ZleEditor {
             cursor_byte: self.buffer.cursor_byte(),
             postdisplay: self.buffer.postdisplay(),
             region_highlight: self.buffer.region_highlight(),
+            zle_highlight: &zle_highlight,
+            nearcolor,
             status_line: status.as_deref(),
             menu_rows: &menu_rows,
             term_cols,

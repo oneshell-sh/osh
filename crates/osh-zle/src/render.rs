@@ -3,8 +3,17 @@
 
 use std::fmt::Write as _;
 
+#[path = "render_highlight.rs"]
+mod render_highlight;
+
 use osh_core::{Fd, SmallBytes};
 use osh_sys::OsWorld;
+
+pub use render_highlight::rgb_to_nearcolor_256;
+use render_highlight::{
+    SGR_RESET_PREFIX, ZleHighlightConfig, emit_styled_text, parse_highlight_spans,
+    parse_predisplay_highlight, write_color_sgr,
+};
 
 /// Terminal color parsed from a Zsh `region_highlight` style specification.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -41,7 +50,7 @@ impl HighlightStyle {
             && !self.standout
     }
 
-    fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         if let Some(fg) = other.fg {
             self.fg = Some(fg);
         }
@@ -109,37 +118,7 @@ pub struct HighlightSpan {
 /// into typed [`HighlightSpan`] values.
 #[must_use]
 pub fn parse_region_highlight(specs: &[SmallBytes]) -> Vec<HighlightSpan> {
-    let mut spans = Vec::with_capacity(specs.len());
-    for raw in specs {
-        let Ok(spec) = raw.as_str() else {
-            continue;
-        };
-        let mut parts = spec.split_whitespace();
-        let Some(start_tok) = parts.next() else {
-            continue;
-        };
-        // Skip predisplay-targeted spans (`P0 4 ...`) when styling BUFFER.
-        if start_tok.starts_with('P') {
-            continue;
-        }
-        let Some(end_tok) = parts.next() else {
-            continue;
-        };
-        let Some(style_tok) = parts.next() else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (start_tok.parse::<usize>(), end_tok.parse::<usize>()) else {
-            continue;
-        };
-        if start >= end {
-            continue;
-        }
-        let style = parse_style_list(style_tok);
-        if !style.is_plain() {
-            spans.push(HighlightSpan { start, end, style });
-        }
-    }
-    spans
+    parse_highlight_spans(specs, false)
 }
 
 /// Computes the terminal display column width of `bytes`, ignoring ANSI CSI/OSC
@@ -217,6 +196,8 @@ pub(crate) struct RenderFrame<'a> {
     pub cursor_byte: usize,
     pub postdisplay: &'a str,
     pub region_highlight: &'a [SmallBytes],
+    pub zle_highlight: &'a [SmallBytes],
+    pub nearcolor: bool,
     pub status_line: Option<&'a str>,
     pub menu_rows: &'a [String],
     pub term_cols: usize,
@@ -298,7 +279,13 @@ impl ScreenRenderer {
             && prompt_tail_cols < cols
             && self.last_prompt.as_deref() == Some(prompt_clean.as_slice());
 
+        let zle_hl = ZleHighlightConfig::parse(frame.zle_highlight);
+        let has_custom = zle_hl.has_custom_codes();
+
         if frame.clear_screen {
+            if has_custom {
+                out.extend_from_slice(SGR_RESET_PREFIX);
+            }
             out.extend_from_slice(b"\x1b[2J\x1b[H");
             self.prev_cursor_row = 0;
             self.prev_end_row = 0;
@@ -321,10 +308,19 @@ impl ScreenRenderer {
             emit_with_crlf(&prompt_clean, &mut out);
             self.last_prompt = Some(prompt_clean);
         }
-        emit_with_crlf(frame.predisplay.as_bytes(), &mut out);
-
-        let spans = parse_region_highlight(frame.region_highlight);
-        emit_highlighted_buffer(frame.buffer, &spans, &mut out);
+        if has_custom {
+            out.extend_from_slice(SGR_RESET_PREFIX);
+        }
+        let pre_spans = parse_predisplay_highlight(frame.region_highlight);
+        let buf_spans = parse_region_highlight(frame.region_highlight);
+        emit_styled_text(
+            frame.predisplay,
+            &pre_spans,
+            &zle_hl,
+            frame.nearcolor,
+            &mut out,
+        );
+        emit_styled_text(frame.buffer, &buf_spans, &zle_hl, frame.nearcolor, &mut out);
 
         if !frame.postdisplay.is_empty() {
             out.extend_from_slice(b"\x1b[90m");
@@ -410,46 +406,7 @@ impl std::fmt::Write for ByteWriter<'_> {
     }
 }
 
-fn emit_highlighted_buffer(buffer: &str, spans: &[HighlightSpan], out: &mut Vec<u8>) {
-    if spans.is_empty() {
-        emit_with_crlf(buffer.as_bytes(), out);
-        return;
-    }
-
-    let chars: Vec<char> = buffer.chars().collect();
-    let mut styles = vec![HighlightStyle::default(); chars.len()];
-    for span in spans {
-        let start = span.start.min(chars.len());
-        let end = span.end.min(chars.len());
-        for slot in &mut styles[start..end] {
-            slot.merge(span.style);
-        }
-    }
-
-    let mut active = HighlightStyle::default();
-    let mut enc = [0u8; 4];
-    for (&ch, &style) in chars.iter().zip(&styles) {
-        if style != active {
-            if !active.is_plain() {
-                out.extend_from_slice(b"\x1b[0m");
-            }
-            if !style.is_plain() {
-                style.write_sgr(out);
-            }
-            active = style;
-        }
-        if ch == '\n' {
-            out.extend_from_slice(b"\r\n");
-        } else {
-            out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
-        }
-    }
-    if !active.is_plain() {
-        out.extend_from_slice(b"\x1b[0m");
-    }
-}
-
-fn emit_with_crlf(bytes: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn emit_with_crlf(bytes: &[u8], out: &mut Vec<u8>) {
     let mut prev = 0u8;
     for &b in bytes {
         if b == b'\n' && prev != b'\r' {
@@ -545,99 +502,6 @@ fn advance_position(text: &str, cols: usize, row: &mut usize, col: &mut usize) {
             continue;
         }
         advance_cell_width(char_display_width(ch), cols, row, col);
-    }
-}
-
-fn parse_style_list(spec: &str) -> HighlightStyle {
-    let mut style = HighlightStyle::default();
-    for raw_tok in spec.split(',') {
-        let tok = raw_tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        if let Some(color_spec) = tok.strip_prefix("fg=") {
-            style.fg = parse_color(color_spec);
-        } else if let Some(color_spec) = tok.strip_prefix("bg=") {
-            style.bg = parse_color(color_spec);
-        } else {
-            match tok {
-                "none" => style = HighlightStyle::default(),
-                "bold" => style.bold = true,
-                "dim" | "faint" => style.dim = true,
-                "italic" => style.italic = true,
-                "underline" => style.underline = true,
-                "standout" | "reverse" => style.standout = true,
-                _ => {}
-            }
-        }
-    }
-    style
-}
-
-fn parse_color(spec: &str) -> Option<Color> {
-    if let Some(hex) = spec.strip_prefix('#') {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some(Color::Rgb(r, g, b));
-        }
-        if hex.len() == 3 {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            return Some(Color::Rgb(r, g, b));
-        }
-        return None;
-    }
-    if let Ok(idx) = spec.parse::<u8>() {
-        return Some(Color::Palette256(idx));
-    }
-    match spec.to_ascii_lowercase().as_str() {
-        "default" | "none" => Some(Color::Default),
-        "black" => Some(Color::Named(0)),
-        "red" => Some(Color::Named(1)),
-        "green" => Some(Color::Named(2)),
-        "yellow" => Some(Color::Named(3)),
-        "blue" => Some(Color::Named(4)),
-        "magenta" => Some(Color::Named(5)),
-        "cyan" => Some(Color::Named(6)),
-        "white" => Some(Color::Named(7)),
-        "brightblack" | "gray" | "grey" => Some(Color::Named(8)),
-        "brightred" => Some(Color::Named(9)),
-        "brightgreen" => Some(Color::Named(10)),
-        "brightyellow" => Some(Color::Named(11)),
-        "brightblue" => Some(Color::Named(12)),
-        "brightmagenta" => Some(Color::Named(13)),
-        "brightcyan" => Some(Color::Named(14)),
-        "brightwhite" => Some(Color::Named(15)),
-        _ => None,
-    }
-}
-
-fn write_color_sgr(sgr: &mut String, first: &mut bool, color: Color, is_fg: bool) {
-    if !*first {
-        sgr.push(';');
-    }
-    *first = false;
-    match color {
-        Color::Default => sgr.push_str(if is_fg { "39" } else { "49" }),
-        Color::Named(n) if n < 8 => {
-            let base = if is_fg { 30 } else { 40 };
-            let _ = write!(sgr, "{}", base + n);
-        }
-        Color::Named(n) => {
-            let base = if is_fg { 90 } else { 100 };
-            let _ = write!(sgr, "{}", base + (n - 8));
-        }
-        Color::Palette256(idx) => {
-            let prefix = if is_fg { "38;5;" } else { "48;5;" };
-            let _ = write!(sgr, "{prefix}{idx}");
-        }
-        Color::Rgb(r, g, b) => {
-            let prefix = if is_fg { "38;2;" } else { "48;2;" };
-            let _ = write!(sgr, "{prefix}{r};{g};{b}");
-        }
     }
 }
 
