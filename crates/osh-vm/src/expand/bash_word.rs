@@ -31,9 +31,11 @@ pub(crate) enum AtomFragment<T> {
     },
 }
 
-/// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics.
-#[must_use]
-pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment>> {
+/// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics, enforcing
+/// [`MAX_CARTESIAN_ITEMS`] and returning [`VmError`] instead of silently dropping errors.
+pub(crate) fn try_combine_fragments(
+    fragments: Vec<WordFragment>,
+) -> Result<Vec<Vec<Segment>>, VmError> {
     let atom_frags = fragments
         .into_iter()
         .map(|f| match f {
@@ -48,21 +50,20 @@ pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment
             },
         })
         .collect();
-    combine_atoms(atom_frags)
+    try_combine_atoms(atom_frags)
 }
 
-/// Combines Stage-A fragments with Zsh splice + `RC_EXPAND_PARAM` semantics:
-/// leading splice elements finalize before later Cartesian products, while active Cartesian
-/// elements attach to the first element of a following splice before trailing elements emit.
+/// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics.
 ///
-/// Direct callers that cannot propagate errors are still bounded at [`MAX_CARTESIAN_ITEMS`].
+/// Compatibility wrapper for callers that have not yet migrated to [`try_combine_fragments`]
+/// (`cond_regex.rs`, `glob_ifs/brace.rs`, `param/slice_ops.rs`).
 #[must_use]
-pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Vec<T>> {
-    try_combine_atoms(fragments).unwrap_or_default()
+pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment>> {
+    try_combine_fragments(fragments).unwrap_or_default()
 }
 
-/// Fallible variant of [`combine_atoms`] that enforces [`MAX_CARTESIAN_ITEMS`] using
-/// `checked_mul` and `try_reserve`, returning [`VmError`] instead of aborting on OOM.
+/// Combines Stage-A fragments with Zsh splice + `RC_EXPAND_PARAM` semantics, enforcing
+/// [`MAX_CARTESIAN_ITEMS`] using `checked_mul` and `try_reserve` so OOM returns [`VmError`].
 pub(crate) fn try_combine_atoms<T: Clone>(
     fragments: Vec<AtomFragment<T>>,
 ) -> Result<Vec<Vec<T>>, VmError> {

@@ -105,6 +105,10 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
                     if !state.set_bash_option(&name, on) {
                         let message = format!("{name}: invalid option name");
                         write_builtin_stderr(state, world, "set", &message);
+                        state.core.last_status = ExitStatus(2);
+                        if !state.core.interactive && state.core.options.posix_mode() {
+                            return Err(VmError::Exit(ExitStatus(2)));
+                        }
                         return Ok(ExitStatus(2));
                     }
                     if name == "ignoreeof" {
@@ -122,7 +126,12 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
             let option = format!("{}{}", if on { '-' } else { '+' }, letter as char);
             let message = state.message(Message::BadOption { option: &option });
             write_builtin_stderr(state, world, "set", &message);
-            return Ok(report_usage("set", state, world));
+            let st = report_usage("set", state, world);
+            if !state.core.interactive && state.core.options.posix_mode() {
+                state.core.last_status = ExitStatus(2);
+                return Err(VmError::Exit(ExitStatus(2)));
+            }
+            return Ok(st);
         }
     };
     refresh_exported_bash_opt_var(state, b"SHELLOPTS");

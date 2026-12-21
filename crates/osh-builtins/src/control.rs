@@ -293,13 +293,16 @@ pub(crate) fn builtin_eval<W: OsWorld>(
             Ok(ExitStatus::FAILURE)
         }
         Err(VmError::State(se)) => {
-            let msg = state.describe_error(&se);
-            write_shell_stderr(state, world, &msg);
+            write_shell_stderr(state, world, &state.describe_error(&se));
             Ok(ExitStatus::FAILURE)
         }
         Err(VmError::SyntaxError(msg)) => {
-            if msg.starts_with("(eval):") {
-                let _ = write_all_fd(world, Fd::STDERR, format!("{msg}\n").as_bytes());
+            let line =
+                (!msg.ends_with('\n') && msg.starts_with("(eval):")).then(|| format!("{msg}\n"));
+            if let Some(buf) = line {
+                let _ = write_all_fd(world, Fd::STDERR, buf.as_bytes());
+            } else if msg.ends_with('\n') {
+                let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
             } else {
                 write_shell_stderr(state, world, &msg);
             }
@@ -309,7 +312,7 @@ pub(crate) fn builtin_eval<W: OsWorld>(
                 state.core.last_status = ExitStatus::MISUSE;
                 Err(VmError::Exit(ExitStatus::MISUSE))
             } else {
-                Ok(ExitStatus::FAILURE)
+                Ok(ExitStatus(if is_bash { 2 } else { 1 }))
             }
         }
         Err(err) => Err(err),
@@ -572,10 +575,7 @@ fn run_source<W: OsWorld>(
             Ok(st)
         }
         Err(VmError::SyntaxError(msg)) => {
-            let mut line = Vec::with_capacity(msg.len() + 1);
-            line.extend_from_slice(msg.as_bytes());
-            line.push(b'\n');
-            let _ = write_all_fd(world, Fd::STDERR, &line);
+            let _ = write_all_fd(world, Fd::STDERR, format!("{msg}\n").as_bytes());
             let st = ExitStatus(126);
             state.core.last_status = st;
             Ok(st)

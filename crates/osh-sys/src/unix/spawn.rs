@@ -243,7 +243,19 @@ fn close_fd_range(lo: u32, hi: u32) {
         }
     }
 
-    let capped_hi = hi.min(4096);
+    let fallback_cap = {
+        let mut rlim = MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: `rlim` is valid writable storage for `getrlimit(RLIMIT_NOFILE, ...)`.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, rlim.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `getrlimit` returned 0 so `rlim` is initialized.
+            let cur = unsafe { rlim.assume_init().rlim_cur };
+            u32::try_from(cur).unwrap_or(65536).clamp(4096, 65536)
+        } else {
+            4096
+        }
+    };
+    let capped_hi = hi.min(fallback_cap);
     for fd in lo..=capped_hi {
         // SAFETY: Best-effort close of unused descriptor in forked child.
         let _ = unsafe { libc::close(fd as libc::c_int) };

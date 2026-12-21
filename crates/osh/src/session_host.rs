@@ -407,6 +407,18 @@ impl SessionHost {
                 Ok(None) => break,
                 Err(diag) if state.core.options.dialect != DialectId::Zsh => {
                     let msg = format_sh_syntax_error(diag_context(state), source, &diag, origin);
+                    if !diag.discards_line
+                        && origin == ParseOrigin::Eval
+                        && state
+                            .core
+                            .eval_context
+                            .last()
+                            .is_some_and(|t| t.as_bytes() == b"eval")
+                    {
+                        return Err(VmError::SyntaxError(
+                            String::from_utf8_lossy(&msg).into_owned(),
+                        ));
+                    }
                     write_stderr_all(world, &msg);
                     if diag.discards_line {
                         last_status = ExitStatus::FAILURE;

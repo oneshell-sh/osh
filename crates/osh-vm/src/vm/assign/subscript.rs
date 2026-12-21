@@ -240,6 +240,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             if !env_prefix
                 && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && !crate::vm::assign::special::is_posix_sh_startup_emulation(ctx.state)
                 && ctx.state.core.interner.try_resolve(var) == Some(b"argv")
             {
                 let key = index.index_text(ctx, unit)?;

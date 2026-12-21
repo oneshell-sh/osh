@@ -342,7 +342,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
     true
 }
 
-fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
+pub(super) fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
     state.core.options.dialect == DialectId::Posix
         || (!state.in_function()
             && matches!(

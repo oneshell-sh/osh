@@ -27,7 +27,9 @@ use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
-pub(crate) use bash_word::{AtomFragment, append_fragment_scalar, combine_fragments};
+pub(crate) use bash_word::{
+    AtomFragment, append_fragment_scalar, combine_fragments, try_combine_fragments,
+};
 use bash_word::{
     append_fragment_pattern, append_fragment_pattern_sep, is_unquoted_bash_array_ref,
     split_fragment_with_ifs, starts_with_assign_literal,
@@ -324,7 +326,7 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             fragments.push(expand_part(ctx, unit, part, false, &mut qualifiers)?);
         }
         if !ifs_changed {
-            let mut combined = combine_fragments(fragments);
+            let mut combined = try_combine_fragments(fragments)?;
             let ifs = read_ifs(ctx);
             for field in &mut combined {
                 dyn_dir::try_apply_bash_assign_arg_tildes(ctx, field);
@@ -357,7 +359,7 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 };
                 split_frags.push(split_fragment_with_ifs(frag, ifs));
             }
-            let combined = combine_fragments(split_frags);
+            let combined = try_combine_fragments(split_frags)?;
             for mut field in combined {
                 dyn_dir::try_apply_bash_assign_arg_tildes(ctx, &mut field);
                 after_split.push(field);
@@ -659,7 +661,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 sub_frags.push(frag);
             }
-            let fields = combine_fragments(sub_frags);
+            let fields = try_combine_fragments(sub_frags)?;
             if is_bash_dq && fields.is_empty() {
                 Ok(WordFragment::Splice(Vec::new()))
             } else if fields.len() == 1 {

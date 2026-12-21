@@ -147,6 +147,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && !special::is_posix_sh_startup_emulation(ctx.state)
         && ctx.state.core.interner.try_resolve(sym) == Some(b"argv")
         && ctx.state.core.scopes.try_get(sym)?.is_none()
     {
@@ -480,7 +481,10 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         PathVarKind::None => {}
         PathVarKind::Upper => {
             ctx.state.core.path_table.clear();
-            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
+            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && !env_prefix
+                && !special::is_posix_sh_startup_emulation(ctx.state)
+            {
                 let scalar = ctx
                     .state
                     .core
@@ -508,7 +512,10 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         PathVarKind::Lower => {
-            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh && !env_prefix {
+            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && !env_prefix
+                && !special::is_posix_sh_startup_emulation(ctx.state)
+            {
                 ctx.state.core.path_table.clear();
                 let joined = ctx
                     .state

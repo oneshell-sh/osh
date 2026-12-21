@@ -83,9 +83,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
             );
         }
         return match dispatch_builtin(cmd, &rest[1..], state, world, host) {
-            Err(VmError::Exit(st) | VmError::Aborted(st))
-                if cmd != b"exit" && state.core.options.dialect != DialectId::Zsh =>
-            {
+            Err(VmError::Exit(st) | VmError::Aborted(st)) if cmd != b"exit" => {
                 state.core.last_status = st;
                 Ok(st)
             }
@@ -457,7 +455,9 @@ fn run_whence<W: OsWorld>(
                 }
             }
 
-            if RESERVED_WORDS.binary_search(&raw).is_ok() {
+            if RESERVED_WORDS.binary_search(&raw).is_ok()
+                && !state.core.disabled_reswords.contains(raw)
+            {
                 found = true;
                 emit(
                     &mut out,
