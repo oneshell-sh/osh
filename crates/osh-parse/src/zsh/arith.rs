@@ -18,7 +18,7 @@ use crate::zsh::arith::helpers::{
 use crate::zsh::param::parse_braced_param;
 use crate::zsh::word::{SCAN, WordCtx, parse_word_expr, parse_word_no_glob};
 
-const MAX_ARITH_NESTING: u16 = 512;
+const MAX_ARITH_NESTING: u16 = 256;
 const RECURSION_ERR: &str = "expression recursion level exceeded";
 
 /// Parses a top-level Zsh `$((...))` / `((...))` expression, deferring math syntax errors

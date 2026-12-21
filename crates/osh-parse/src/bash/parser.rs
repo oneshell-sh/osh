@@ -14,10 +14,10 @@ use crate::bash::lexer::Lexer;
 use crate::bash::word::{Bash, WordCtx};
 
 /// Nesting beyond this is reported instead of overflowing the stack.
-const MAX_PARSE_NESTING: u16 = 512;
+const MAX_PARSE_NESTING: u16 = 256;
 /// Caps recursive `parse_nested_stmt` (`$(...)` / `` `...` `` / `<(...)`) below debug stack limits
 /// while staying above runtime `MAX_CMDSUBST_DEPTH` (128).
-const MAX_CMDSUBST_PARSE_DEPTH: u16 = 192;
+const MAX_CMDSUBST_PARSE_DEPTH: u16 = 156;
 
 thread_local! {
     static CMDSUBST_PARSE_DEPTH: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };

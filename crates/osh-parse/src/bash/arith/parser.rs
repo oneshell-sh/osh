@@ -13,7 +13,7 @@ use super::lexer::Token;
 use crate::bash::word::{SCAN, WordCtx, parse_arith_dynamic_word};
 
 /// Nesting beyond this is reported instead of overflowing the stack.
-const MAX_NESTING: u16 = 512;
+const MAX_NESTING: u16 = 256;
 
 /// What `$` means in the text.
 #[derive(Copy, Clone, Eq, PartialEq)]
