@@ -163,7 +163,9 @@ impl Analyzer<'_> {
     }
 
     fn analyze_return(&mut self, code: Option<WordId>) -> Option<NativeStmt> {
-        if !self.is_function() {
+        if !self.is_function()
+            || (code.is_some() && self.state.core.options.emulation == osh_state::EmulationMode::Sh)
+        {
             return None;
         }
         Some(NativeStmt::Return(match code {

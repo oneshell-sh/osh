@@ -144,11 +144,12 @@ echo "neg=$s1 r257=$s2 r256=$s3 ok=$ok"
         "neg=255 r257=1 r256=0 ok=40\n",
         0,
     );
-    // Pre-existing Tier-1 bug in `crates/osh-vm/src/vm/step/nullcmd.rs:316`: `sh` bypasses
-    // `builtin_return` masking; assert JIT parity with Tier-1 on `sh`.
-    let sh_jit = run_osh(&["sh", "-c"], bash_script, false);
-    let sh_tier1 = run_osh(&["sh", "-c"], bash_script, true);
-    assert_eq!(sh_jit, sh_tier1);
+    assert_parity(
+        &["sh", "-c"],
+        bash_script,
+        "neg=255 r257=1 r256=0 ok=40\n",
+        0,
+    );
 
     let zsh_script = r#"
 f_neg() { return -1; }
