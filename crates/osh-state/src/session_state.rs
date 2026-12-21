@@ -45,6 +45,8 @@ pub struct SessionState {
     pub pcre_spec: Option<PcreSpec>,
     /// Bounded per-session LRU cache for compiled `[[ =~ ]]` and PCRE regular expressions.
     pub regex_cache: RegexCache,
+    /// Whether `ttyctl -f` has frozen the terminal modes for this session.
+    pub tty_frozen: bool,
 }
 
 impl SessionState {

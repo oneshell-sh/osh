@@ -5,6 +5,33 @@ mod read;
 
 pub(crate) use read::builtin_read;
 
+/// Zsh `pushln [args...]` — equivalent to `print -nz -- args...`.
+pub(crate) fn builtin_pushln<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut forwarded = Vec::with_capacity(args.len() + 2);
+    forwarded.push(SmallBytes::from("-nz"));
+    forwarded.push(SmallBytes::from("--"));
+    forwarded.extend_from_slice(args);
+    builtin_print(&forwarded, state, world, host)
+}
+
+/// Zsh `getln [args...]` — equivalent to `read -zr args...`.
+pub(crate) fn builtin_getln<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut forwarded = Vec::with_capacity(args.len() + 1);
+    forwarded.push(SmallBytes::from("-zr"));
+    forwarded.extend_from_slice(args);
+    builtin_read(&forwarded, state, world, host)
+}
+
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;

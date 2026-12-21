@@ -28,6 +28,7 @@ pub(crate) struct DialectMask(u8);
 
 impl DialectMask {
     pub(crate) const ALL: Self = Self(0b1111);
+    pub(crate) const BASH_AND_ZSH: Self = Self((1 << 0) | (1 << 2));
     pub(crate) const BASH_ONLY: Self = Self(1 << 2);
     pub(crate) const ZSH_ONLY: Self = Self(1 << 0);
 
@@ -130,6 +131,7 @@ define_builtins![
     (b"bindkey", zle_comp::builtin_bindkey, DialectMask::ZSH_ONLY),
     (b"break", control::builtin_break),
     (b"builtin", system::builtin_builtin),
+    (b"bye", control::builtin_exit, DialectMask::ZSH_ONLY),
     (
         b"caller",
         crate::bash_ext::builtin_caller,
@@ -241,6 +243,7 @@ define_builtins![
         modules::builtin_functions,
         DialectMask::ZSH_ONLY
     ),
+    (b"getln", io::builtin_getln, DialectMask::ZSH_ONLY),
     (b"getopts", modules::builtin_getopts),
     (b"hash", system::builtin_hash),
     (
@@ -256,7 +259,12 @@ define_builtins![
     (b"limit", modules::builtin_limit, DialectMask::ZSH_ONLY),
     (b"ln", modules::builtin_zf_ln, DialectMask::ZSH_ONLY),
     (b"local", vars::builtin_local),
-    (b"logout", control::builtin_logout, DialectMask::BASH_ONLY),
+    (b"log", modules::builtin_log, DialectMask::ZSH_ONLY),
+    (
+        b"logout",
+        control::builtin_logout,
+        DialectMask::BASH_AND_ZSH
+    ),
     (b"mapfile", bash::builtin_mapfile, DialectMask::BASH_ONLY),
     (b"mkdir", modules::builtin_zf_mkdir, DialectMask::ZSH_ONLY),
     (b"mv", modules::builtin_zf_mv, DialectMask::ZSH_ONLY),
@@ -280,7 +288,9 @@ define_builtins![
     (b"printf", io::builtin_printf),
     (b"private", private::builtin_private, DialectMask::ZSH_ONLY),
     (b"pushd", system::builtin_pushd),
+    (b"pushln", io::builtin_pushln, DialectMask::ZSH_ONLY),
     (b"pwd", system::builtin_pwd),
+    (b"r", modules::builtin_r, DialectMask::ZSH_ONLY),
     (b"read", io::builtin_read),
     (b"readarray", bash::builtin_mapfile, DialectMask::BASH_ONLY),
     (b"readonly", vars::builtin_readonly),
@@ -299,7 +309,11 @@ define_builtins![
         modules::builtin_strftime,
         DialectMask::ZSH_ONLY
     ),
-    (b"suspend", modules::builtin_suspend, DialectMask::BASH_ONLY),
+    (
+        b"suspend",
+        modules::builtin_suspend,
+        DialectMask::BASH_AND_ZSH
+    ),
     (b"sync", modules::builtin_zf_sync, DialectMask::ZSH_ONLY),
     (
         b"syserror",
@@ -318,6 +332,7 @@ define_builtins![
     (b"times", modules::builtin_times),
     (b"trap", trap::builtin_trap),
     (b"true", control::builtin_true),
+    (b"ttyctl", modules::builtin_ttyctl, DialectMask::ZSH_ONLY),
     (b"type", system::builtin_type),
     (b"typeset", vars::builtin_typeset),
     (b"ulimit", modules::builtin_ulimit),
@@ -335,6 +350,7 @@ define_builtins![
     (b"vared", modules::builtin_vared, DialectMask::ZSH_ONLY),
     (b"wait", system::builtin_wait),
     (b"whence", system::builtin_whence, DialectMask::ZSH_ONLY),
+    (b"where", system::builtin_where, DialectMask::ZSH_ONLY),
     (b"which", system::builtin_which, DialectMask::ZSH_ONLY),
     (
         b"zcompile",

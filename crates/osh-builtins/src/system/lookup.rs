@@ -316,7 +316,7 @@ pub(crate) fn builtin_whence<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_whence(args, false, false, state, world)
+    run_whence(args, false, false, false, state, world)
 }
 
 /// `type [-wpafm] name...` (equivalent to `whence -v`)
@@ -329,7 +329,7 @@ pub(crate) fn builtin_type<W: OsWorld>(
     if state.core.options.dialect != DialectId::Zsh {
         return builtin_bash_type(args, state, world);
     }
-    run_whence(args, true, false, state, world)
+    run_whence(args, true, false, false, state, world)
 }
 
 /// `which [-wpafm] name...` (equivalent to `whence -c`)
@@ -339,13 +339,24 @@ pub(crate) fn builtin_which<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_whence(args, false, true, state, world)
+    run_whence(args, false, true, false, state, world)
+}
+
+/// `where [-wpafm] name...` (equivalent to `whence -ca`)
+pub(crate) fn builtin_where<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    run_whence(args, false, true, true, state, world)
 }
 
 fn run_whence<W: OsWorld>(
     args: &[SmallBytes],
     default_verbose: bool,
     default_csh: bool,
+    default_all: bool,
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
@@ -353,7 +364,7 @@ fn run_whence<W: OsWorld>(
     let mut csh = default_csh;
     let mut kind_only = false;
     let mut path_only = false;
-    let mut all = false;
+    let mut all = default_all;
     let mut show_func = false;
     let mut pattern_mode = false;
     let mut resolve_symlink_final = false;

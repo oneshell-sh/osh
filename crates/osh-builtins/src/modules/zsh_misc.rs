@@ -627,3 +627,41 @@ pub(crate) fn builtin_vared<W: OsWorld>(
         .set_var(sym, value, AssignScope::Default, &policy)?;
     Ok(ExitStatus::SUCCESS)
 }
+
+/// Zsh `ttyctl [-fu]` — reports or toggles terminal-mode freezing.
+pub(crate) fn builtin_ttyctl<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut fp = FlagParser::new(args);
+    let mut saw_flag = false;
+    while let Some((_, c)) = fp.next_flag() {
+        saw_flag = true;
+        match c {
+            b'f' => state.session.tty_frozen = true,
+            b'u' => state.session.tty_frozen = false,
+            _ => return Ok(fp.bad_option(state, world, "ttyctl", c)),
+        }
+    }
+    if !saw_flag {
+        let msg = if state.session.tty_frozen {
+            b"tty is frozen\n".as_slice()
+        } else {
+            b"tty is not frozen\n".as_slice()
+        };
+        write_all_fd(world, Fd::STDOUT, msg)?;
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// Zsh `log` — lists logged-in users matching `WATCH` (no-op without utmp tracking).
+pub(crate) fn builtin_log<W: OsWorld>(
+    _args: &[SmallBytes],
+    _state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    Ok(ExitStatus::SUCCESS)
+}

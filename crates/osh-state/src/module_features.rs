@@ -246,6 +246,7 @@ pub(crate) fn module_for_builtin(name: &[u8]) -> Option<(&'static [u8], bool)> {
         | b"zf_rm" | b"zf_rmdir" | b"zf_sync" => Some((b"zsh/files", false)),
         b"pcre_compile" | b"pcre_study" | b"pcre_match" => Some((b"zsh/pcre", false)),
         b"zftp" => Some((b"zsh/zftp", false)),
+        b"example" => Some((b"zsh/example", false)),
         b"zpty" => Some((b"zsh/zpty", false)),
         b"zselect" => Some((b"zsh/zselect", false)),
         b"zprof" => Some((b"zsh/zprof", false)),

@@ -1,6 +1,6 @@
 //! `fc` and `history` builtins backed by [`osh_state::HistoryStore`].
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{HistoryEntry, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
@@ -353,4 +353,77 @@ fn resolve_history_range(
     } else {
         (end, start)
     })
+}
+
+/// Zsh `r [old=new ...] [event]` — re-executes a history event with optional substitution.
+pub(crate) fn builtin_r<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    state.session.histfile.ensure_started_if_interactive(
+        &state.core,
+        &mut state.session.history,
+        world,
+    );
+    let mut repls: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut event_arg: Option<&SmallBytes> = None;
+    for arg in args {
+        let bytes = arg.as_bytes();
+        if event_arg.is_none()
+            && let Some(eq) = bytes.iter().position(|&b| b == b'=')
+            && eq > 0
+        {
+            repls.push((&bytes[..eq], &bytes[eq + 1..]));
+        } else if event_arg.is_none() {
+            event_arg = Some(arg);
+        } else {
+            break;
+        }
+    }
+
+    let entries = state.session.history.entries();
+    let idx = if let Some(ev) = event_arg {
+        if entries.is_empty() {
+            let msg = if parse_int_arg(ev.as_bytes()).is_some() {
+                format!("no such event: {}", String::from_utf8_lossy(ev.as_bytes()))
+            } else {
+                format!(
+                    "event not found: {}",
+                    String::from_utf8_lossy(ev.as_bytes())
+                )
+            };
+            write_builtin_stderr(state, world, "fc", &msg);
+            return Ok(ExitStatus::FAILURE);
+        }
+        match resolve_history_range(entries, Some(ev), Some(ev)) {
+            Ok((start, _)) => start,
+            Err(msg) => {
+                write_builtin_stderr(state, world, "fc", &msg);
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
+    } else if let Some(last) = entries.len().checked_sub(1) {
+        last
+    } else {
+        write_builtin_stderr(state, world, "fc", "no such event: 0");
+        return Ok(ExitStatus::FAILURE);
+    };
+
+    let mut cmd = entries[idx].command.as_bytes().to_vec();
+    for (old, new) in repls {
+        if let Some(pos) = cmd.windows(old.len()).position(|w| w == old) {
+            let mut next = Vec::with_capacity(cmd.len() - old.len() + new.len());
+            next.extend_from_slice(&cmd[..pos]);
+            next.extend_from_slice(new);
+            next.extend_from_slice(&cmd[pos + old.len()..]);
+            cmd = next;
+        }
+    }
+
+    let mut echoed = cmd.clone();
+    echoed.push(b'\n');
+    write_all_fd(world, Fd::STDERR, &echoed)?;
+    host.eval_bytes(state, world, DialectId::Zsh, &cmd)
 }

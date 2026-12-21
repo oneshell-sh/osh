@@ -29,7 +29,7 @@ pub(crate) use files::{
     builtin_zf_mv, builtin_zf_rm, builtin_zf_rmdir, builtin_zf_sync,
 };
 pub(crate) use getopts::builtin_getopts;
-pub(crate) use history::{builtin_fc, builtin_history};
+pub(crate) use history::{builtin_fc, builtin_history, builtin_r};
 pub(crate) use limit::{builtin_limit, builtin_ulimit, builtin_unlimit};
 pub(crate) use pcre::{builtin_pcre_compile, builtin_pcre_match, builtin_pcre_study};
 pub(crate) use stat::builtin_zstat;
@@ -43,5 +43,5 @@ pub(crate) use terminfo::{
 pub(crate) use zpty::builtin_zpty;
 pub(crate) use zsh_misc::{
     builtin_bg, builtin_disable, builtin_disown, builtin_enable, builtin_fg, builtin_functions,
-    builtin_times, builtin_vared,
+    builtin_log, builtin_times, builtin_ttyctl, builtin_vared,
 };
