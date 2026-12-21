@@ -215,17 +215,6 @@ exit 0"#,
 exit 0"#,
             ),
             (
-                r#"set -x; time echo a 2>/dev/null; ! false"#,
-                r#"a
-+ echo a
-
-real	0m0.000s
-user	0m0.000s
-sys	0m0.000s
-+ false
-exit 0"#,
-            ),
-            (
                 r#"set -x; command echo hi; builtin echo hi; exec 3>/dev/null"#,
                 r#"hi
 hi
@@ -278,6 +267,29 @@ exit 1"#,
 exit 0"#,
             ),
         ],
+    );
+
+    let time_script = r#"set -x; time echo a 2>/dev/null; ! false"#;
+    let time_out = recorded::run("--dialect=bash", time_script);
+    let normalized = time_out
+        .lines()
+        .map(|line| {
+            for label in ["real\t0m", "user\t0m", "sys\t0m"] {
+                if let Some(rest) = line.strip_prefix(label)
+                    && let Some(num) = rest.strip_suffix('s')
+                    && !num.is_empty()
+                    && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                {
+                    return format!("{label}0.000s");
+                }
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        normalized, "a\n+ echo a\n\nreal\t0m0.000s\nuser\t0m0.000s\nsys\t0m0.000s\n+ false\nexit 0",
+        "{time_script}\nraw={time_out:?}"
     );
 }
 

@@ -418,8 +418,6 @@ pub fn format_strftime_with_tz(
     #[cfg(unix)]
     {
         let t = libc::time_t::try_from(unix_secs).ok()?;
-        let expanded_fmt = crate::tz::expand_strftime_epoch_specifier(fmt, unix_secs);
-        let c_fmt = CString::new(expanded_fmt).ok()?;
 
         let loc_name = lc_time.filter(|b| !b.is_empty()).unwrap_or(b"C");
         let c_loc = CString::new(loc_name).unwrap_or_else(|_| CString::from(c"C"));
@@ -437,12 +435,14 @@ pub fn format_strftime_with_tz(
         // SAFETY: `libc::tm` is a C POD struct; zero-initialization before populating is standard.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         let c_zone: Option<CString>;
+        let mut resolved_offset: Option<i32> = None;
         let valid = if let Some(tz_bytes) = tz {
             let resolved = crate::tz::resolve_tz(tz_bytes, unix_secs);
             if let Some(info) = resolved
                 && let Some(ct) = crate::tz::civil_from_unix(unix_secs, info.utc_offset_sec)
             {
                 let z = CString::new(info.abbr).ok();
+                resolved_offset = Some(info.utc_offset_sec);
                 tm.tm_sec = i32::from(ct.sec);
                 tm.tm_min = i32::from(ct.min);
                 tm.tm_hour = i32::from(ct.hour);
@@ -487,7 +487,11 @@ pub fn format_strftime_with_tz(
 
         let result = if !valid {
             None
-        } else {
+        } else if let Ok(c_fmt) = CString::new(crate::tz::expand_strftime_specifiers(
+            fmt,
+            unix_secs,
+            resolved_offset,
+        )) {
             let mut cap = fmt.len().saturating_mul(4).max(128);
             loop {
                 let mut buf = vec![0u8; cap];
@@ -511,6 +515,8 @@ pub fn format_strftime_with_tz(
                 }
                 cap *= 2;
             }
+        } else {
+            None
         };
         drop(c_zone);
         // SAFETY: `loc` was created by `newlocale` above.
@@ -599,18 +605,19 @@ mod tests {
     #[test]
     fn format_strftime_with_tz_concurrent_with_env_var_reads() {
         use super::format_strftime_with_tz;
-        let expected_tokyo = format_strftime_with_tz(b"%F %T %Z", 0, Some(b"Asia/Tokyo"), None)
+        let expected_tokyo = format_strftime_with_tz(b"%F %T %z %Z", 0, Some(b"Asia/Tokyo"), None)
             .expect("Asia/Tokyo formatted");
-        assert_eq!(expected_tokyo, b"1970-01-01 09:00:00 JST");
+        assert_eq!(expected_tokyo, b"1970-01-01 09:00:00 +0900 JST");
         let expected_utc =
-            format_strftime_with_tz(b"%F %T %Z", 0, Some(b"UTC"), None).expect("UTC formatted");
-        assert_eq!(expected_utc, b"1970-01-01 00:00:00 UTC");
-        let expected_ny = format_strftime_with_tz(b"%F %T %Z", 0, Some(b"America/New_York"), None)
-            .expect("America/New_York formatted");
-        assert_eq!(expected_ny, b"1969-12-31 19:00:00 EST");
-        let expected_est5edt = format_strftime_with_tz(b"%F %T %Z", 0, Some(b"EST5EDT"), None)
+            format_strftime_with_tz(b"%F %T %z %Z", 0, Some(b"UTC"), None).expect("UTC formatted");
+        assert_eq!(expected_utc, b"1970-01-01 00:00:00 +0000 UTC");
+        let expected_ny =
+            format_strftime_with_tz(b"%F %T %z %Z", 0, Some(b"America/New_York"), None)
+                .expect("America/New_York formatted");
+        assert_eq!(expected_ny, b"1969-12-31 19:00:00 -0500 EST");
+        let expected_est5edt = format_strftime_with_tz(b"%F %T %z %Z", 0, Some(b"EST5EDT"), None)
             .expect("EST5EDT formatted");
-        assert_eq!(expected_est5edt, b"1969-12-31 19:00:00 EST");
+        assert_eq!(expected_est5edt, b"1969-12-31 19:00:00 -0500 EST");
 
         let baseline_path = std::env::var_os("PATH");
         std::thread::scope(|s| {
@@ -621,14 +628,19 @@ mod tests {
                 s.spawn(move || {
                     for _ in 0..100 {
                         let out = match t % 3 {
-                            0 => format_strftime_with_tz(b"%F %T %Z", 0, Some(b"Asia/Tokyo"), None),
+                            0 => format_strftime_with_tz(
+                                b"%F %T %z %Z",
+                                0,
+                                Some(b"Asia/Tokyo"),
+                                None,
+                            ),
                             1 => format_strftime_with_tz(
-                                b"%F %T %Z",
+                                b"%F %T %z %Z",
                                 0,
                                 Some(b"America/New_York"),
                                 None,
                             ),
-                            _ => format_strftime_with_tz(b"%F %T %Z", 0, Some(b"UTC"), None),
+                            _ => format_strftime_with_tz(b"%F %T %z %Z", 0, Some(b"UTC"), None),
                         }
                         .expect("formatted");
                         match t % 3 {

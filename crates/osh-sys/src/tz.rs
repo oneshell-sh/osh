@@ -593,9 +593,14 @@ fn eval_posix_tz(tz: &PosixTz, unix_secs: i64) -> TzOffset {
     }
 }
 
-/// Replaces `%s` (skipping `%%`) in a `strftime` format string with `unix_secs` because
-/// glibc's `strftime_l` ignores `tm_gmtoff` and calls `mktime` in the process TZ for `%s`.
-pub(crate) fn expand_strftime_epoch_specifier(fmt: &[u8], unix_secs: i64) -> Vec<u8> {
+/// Replaces `%s` and `%z` (skipping `%%`) in a `strftime` format string because
+/// glibc's `strftime_l` ignores `tm_gmtoff` for `%s` and Apple Libc ignores `tm_gmtoff`
+/// for `%z` in synthetic `struct tm` values.
+pub(crate) fn expand_strftime_specifiers(
+    fmt: &[u8],
+    unix_secs: i64,
+    utc_offset_sec: Option<i32>,
+) -> Vec<u8> {
     if !fmt.contains(&b'%') {
         return fmt.to_vec();
     }
@@ -611,6 +616,19 @@ pub(crate) fn expand_strftime_epoch_specifier(fmt: &[u8], unix_secs: i64) -> Vec
                 }
                 b's' => {
                     out.extend_from_slice(unix_secs.to_string().as_bytes());
+                    i += 2;
+                    continue;
+                }
+                b'z' => {
+                    if let Some(off) = utc_offset_sec {
+                        let sign = if off < 0 { '-' } else { '+' };
+                        let abs = off.unsigned_abs();
+                        let hh = abs / 3600;
+                        let mm = (abs % 3600) / 60;
+                        out.extend_from_slice(format!("{sign}{hh:02}{mm:02}").as_bytes());
+                    } else {
+                        out.extend_from_slice(b"%z");
+                    }
                     i += 2;
                     continue;
                 }
@@ -678,6 +696,14 @@ mod tests {
 
     #[test]
     fn expand_epoch_specifier_preserves_escaped_percent() {
-        assert_eq!(expand_strftime_epoch_specifier(b"%%s %s", 42), b"%%s 42");
+        assert_eq!(
+            expand_strftime_specifiers(b"%%s %s %%z %z", 42, Some(32_400)),
+            b"%%s 42 %%z +0900"
+        );
+        assert_eq!(
+            expand_strftime_specifiers(b"%z", 42, Some(-18_000)),
+            b"-0500"
+        );
+        assert_eq!(expand_strftime_specifiers(b"%z", 42, None), b"%z");
     }
 }

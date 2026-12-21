@@ -293,10 +293,16 @@ print -r -- "plus_fn:" *(N+myq:t)
 
 #[test]
 fn stat_and_zsh_system_builtins_are_gated_until_zmodload() {
-    let script = r#"
+    let stat_fmt = if cfg!(target_os = "macos") {
+        "-f '%z'"
+    } else {
+        "-c '%s'"
+    };
+    let script = format!(
+        r#"
 whence -w stat zstat sysopen sysread syswrite zsystem
-ext_sz=$(/usr/bin/stat -c '%s' /etc/hosts)
-got_sz=$(stat -c '%s' /etc/hosts)
+ext_sz=$(/usr/bin/stat {stat_fmt} /etc/hosts)
+got_sz=$(stat {stat_fmt} /etc/hosts)
 print -r -- "EXT_EQ:$(( got_sz == ext_sz ))"
 zmodload zsh/stat
 whence -w stat zstat
@@ -304,10 +310,11 @@ z_sz=$(zstat +size /etc/hosts)
 print -r -- "ZSTAT_EQ:$(( z_sz == ext_sz ))"
 zmodload zsh/system
 whence -w sysopen sysread syswrite zsystem
-"#;
+"#
+    );
 
     let osh_out = Command::new(OSH_BIN)
-        .args(["zsh", "-fc", script])
+        .args(["zsh", "-fc", &script])
         .output()
         .expect("run osh stat/system gating check");
     let stdout = String::from_utf8_lossy(&osh_out.stdout);

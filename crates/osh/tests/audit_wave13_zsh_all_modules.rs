@@ -120,7 +120,6 @@ import os, pty, select, subprocess, sys, time
 osh = sys.argv[1]
 master, slave = pty.openpty()
 slave_name = os.ttyname(slave)
-os.close(slave)
 script = f'''
 zmodload zsh/clone
 clone {slave_name}
@@ -131,9 +130,14 @@ fi
 print "PARENT_PID=$!"
 wait $! 2>/dev/null
 '''
-proc = subprocess.run([osh, "zsh", "-fc", script], capture_output=True, text=True, timeout=10)
+proc = subprocess.Popen(
+    [osh, "zsh", "-fc", script],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
 buf = b""
-deadline = time.time() + 3.0
+deadline = time.time() + 5.0
 while time.time() < deadline and b"CLONED_OK" not in buf:
     r, _, _ = select.select([master], [], [], 0.2)
     if r:
@@ -144,11 +148,13 @@ while time.time() < deadline and b"CLONED_OK" not in buf:
             buf += chunk
         except OSError:
             break
+stdout, stderr = proc.communicate(timeout=10)
+os.close(slave)
 os.close(master)
-print("PARENT_OUT=" + proc.stdout.strip())
+print("PARENT_OUT=" + stdout.strip())
 print("CHILD_OUT=" + buf.decode("utf-8", "replace").strip())
-assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr}"
-assert "PARENT_PID=" in proc.stdout, proc.stdout
+assert proc.returncode == 0, f"rc={proc.returncode} err={stderr}"
+assert "PARENT_PID=" in stdout, stdout
 assert "CLONED_OK" in buf.decode("utf-8", "replace"), buf
 "#;
     let pty_out = Command::new("python3")

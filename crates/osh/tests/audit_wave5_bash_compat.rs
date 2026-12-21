@@ -5,7 +5,11 @@
 use std::process::{Command, Stdio};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 
 fn run_shell(bin: &str, script: &str) -> (String, String, i32) {
     let mut cmd = Command::new(bin);

@@ -13,7 +13,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

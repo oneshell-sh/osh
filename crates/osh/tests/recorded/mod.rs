@@ -3,7 +3,7 @@
 use std::process::{Command, Stdio};
 
 /// Runs `script` and returns its output, followed by its error messages without their prefix.
-fn run(dialect: &str, script: &str) -> String {
+pub fn run(dialect: &str, script: &str) -> String {
     let applet = match dialect {
         "--dialect=bash" | "bash" => "bash",
         "--dialect=zsh" | "zsh" => "zsh",

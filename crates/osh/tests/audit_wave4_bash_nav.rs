@@ -20,6 +20,7 @@ impl TempDir {
             std::env::temp_dir().join(format!("osh-wave4-{prefix}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         Self(dir)
     }
 }

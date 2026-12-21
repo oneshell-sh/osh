@@ -10,7 +10,7 @@ fn bash_globasciiranges_controls_utf8_and_c_locale_ranges() {
     let base = std::env::temp_dir().join(format!("osh-wave8-globascii-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("mkdir");
-    for name in ["a", "A", "b", "B", "z", "Z"] {
+    for name in ["a1", "A2", "b1", "B2", "z1", "Z2"] {
         std::fs::write(base.join(name), b"").expect("touch");
     }
 
@@ -28,7 +28,7 @@ x=bfoo
 echo "trim_off:${{x#[A-Z]}} sub_off:${{x/[A-Z]/_}}"
 y=b
 echo "up_off:${{y^^[A-Z]}}"
-echo "glob_off:$(echo [A-Z])"
+echo "glob_off:$(echo [A-Z]?)"
 
 shopt -s globasciiranges
 for ch in a A b B y Y z Z; do
@@ -38,7 +38,7 @@ echo
 case b in [A-Z]) echo case_on:1;; *) echo case_on:0;; esac
 echo "trim_on:${{x#[A-Z]}} sub_on:${{x/[A-Z]/_}}"
 echo "up_on:${{y^^[A-Z]}}"
-echo "glob_on:$(echo [A-Z])"
+echo "glob_on:$(echo [A-Z]?)"
 
 export LC_ALL=C
 shopt -u globasciiranges
@@ -58,11 +58,11 @@ shopt -u globasciiranges
     assert_eq!(lines[1], "case_off:1");
     assert_eq!(lines[2], "trim_off:foo sub_off:_foo");
     assert_eq!(lines[3], "up_off:B");
-    assert_eq!(lines[4], "glob_off:A b B z Z");
+    assert_eq!(lines[4], "glob_off:A2 b1 B2 z1 Z2");
     assert_eq!(lines[5], "a:0 A:1 b:0 B:1 y:0 Y:1 z:0 Z:1 ");
     assert_eq!(lines[6], "case_on:0");
     assert_eq!(lines[7], "trim_on:bfoo sub_on:bfoo");
     assert_eq!(lines[8], "up_on:b");
-    assert_eq!(lines[9], "glob_on:A B Z");
+    assert_eq!(lines[9], "glob_on:A2 B2 Z2");
     assert_eq!(lines[10], "c_loc:0");
 }

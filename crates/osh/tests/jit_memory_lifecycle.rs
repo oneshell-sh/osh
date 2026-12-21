@@ -84,10 +84,23 @@ fn two_hundred_hot_functions_compile_and_match_no_jit() {
     assert_eq!(jit_st, vm_st);
     assert_eq!(jit_out, vm_out);
     assert_eq!(func_cnt, 200);
-    let expected_mapped = 200usize.div_ceil(15) * 65_536;
+    let page_size = std::process::Command::new("getconf")
+        .arg("PAGESIZE")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            16_384
+        } else {
+            4_096
+        });
+    let chunk_size = 65_536usize.max(page_size * 4);
+    let slots_per_chunk = (chunk_size / page_size) - 1;
+    let expected_mapped = 200usize.div_ceil(slots_per_chunk) * chunk_size;
     assert_eq!(
         mapped, expected_mapped,
-        "200 small hot functions occupy 1 page each (15 per 64 KiB chunk -> 14 chunks)"
+        "200 small hot functions occupy 1 page each ({slots_per_chunk} per {chunk_size}-byte chunk)"
     );
 }
 

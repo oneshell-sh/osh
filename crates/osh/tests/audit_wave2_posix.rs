@@ -20,8 +20,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 const DASH_BIN: &str = "/usr/bin/dash";
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn has_dash() -> bool {
+    std::path::Path::new(DASH_BIN).is_file()
+}
 
 struct TempDir {
     path: PathBuf,
@@ -70,9 +78,11 @@ fn dash_skips_zsh_rcs_and_exits_2_on_bad_o() {
         assert_eq!(stdout, "OK\n", "dash must never source zsh rcs: {args:?}");
     }
 
-    let dash_ref = run_bin(DASH_BIN, &["-o", "nosuchopt", "-c", "echo hi"], &[]);
+    if has_dash() {
+        let dash_ref = run_bin(DASH_BIN, &["-o", "nosuchopt", "-c", "echo hi"], &[]);
+        assert_eq!(dash_ref.status.code(), Some(2));
+    }
     let osh_dash = run_bin(OSH_BIN, &["dash", "-o", "nosuchopt", "-c", "echo hi"], &[]);
-    assert_eq!(dash_ref.status.code(), Some(2));
     assert_eq!(osh_dash.status.code(), Some(2));
 }
 
@@ -142,25 +152,33 @@ fn bash_sets_bash_execution_string_on_dash_c() {
 fn sh_and_ksh_do_not_tie_lowercase_path_peers() {
     let script = "PATH=/usr/bin:/bin; path=p; cdpath=c; fpath=f; manpath=m; mailpath=l; \
                   echo \"$PATH|$path|$cdpath|$fpath|$manpath|$mailpath\"";
-    let dash_ref = run_bin(DASH_BIN, &["-c", script], &[]);
+    let expected_path = "/usr/bin:/bin|p|c|f|m|l\n";
+    if has_dash() {
+        let dash_ref = run_bin(DASH_BIN, &["-c", script], &[]);
+        assert_eq!(String::from_utf8_lossy(&dash_ref.stdout), expected_path);
+    }
     let osh_dash = run_bin(OSH_BIN, &["dash", "-c", script], &[]);
     assert!(osh_dash.status.success());
     assert_eq!(
         String::from_utf8_lossy(&osh_dash.stdout),
-        String::from_utf8_lossy(&dash_ref.stdout),
+        expected_path,
         "dash must not clobber $PATH via tied peers"
     );
 
     let peers_script = "CDPATH=/a:/b; cdpath=c; FPATH=/a:/b; fpath=f; MANPATH=/a:/b; manpath=m; \
                         MAILPATH=/a:/b; mailpath=l; \
                         echo \"$CDPATH|$cdpath|$FPATH|$fpath|$MANPATH|$manpath|$MAILPATH|$mailpath\"";
-    let peers_ref = run_bin(DASH_BIN, &["-c", peers_script], &[]);
+    let expected_peers = "/a:/b|c|/a:/b|f|/a:/b|m|/a:/b|l\n";
+    if has_dash() {
+        let peers_ref = run_bin(DASH_BIN, &["-c", peers_script], &[]);
+        assert_eq!(String::from_utf8_lossy(&peers_ref.stdout), expected_peers);
+    }
     for dialect in ["sh", "ksh"] {
         let out = run_bin(OSH_BIN, &[dialect, "-c", peers_script], &[]);
         assert!(out.status.success(), "dialect={dialect}");
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&peers_ref.stdout),
+            expected_peers,
             "dialect={dialect} must not clobber uppercase special peers"
         );
     }
@@ -176,12 +194,11 @@ fn sh_and_ksh_do_not_tie_lowercase_path_peers() {
 
 #[test]
 fn posix_and_sh_flag_letters_match_posix() {
-    for script in [
-        "echo \"$-\"",
-        "set -f; echo \"$-\"",
-        "set -euf; echo \"$-\"",
+    for (script, expected) in [
+        ("echo \"$-\"", ""),
+        ("set -f; echo \"$-\"", "f"),
+        ("set -euf; echo \"$-\"", "efu"),
     ] {
-        let dash_ref = run_bin(DASH_BIN, &["-c", script], &[]);
         let osh_dash = run_bin(OSH_BIN, &["dash", "-c", script], &[]);
         let osh_sh = run_bin(OSH_BIN, &["sh", "-c", script], &[]);
         assert!(osh_dash.status.success());
@@ -190,13 +207,17 @@ fn posix_and_sh_flag_letters_match_posix() {
         let sorted = |s: &str| {
             let mut chars: Vec<char> = s.trim().chars().collect();
             chars.sort_unstable();
-            chars
+            chars.into_iter().collect::<String>()
         };
-        let ref_s = String::from_utf8_lossy(&dash_ref.stdout);
+        if has_dash() {
+            let dash_ref = run_bin(DASH_BIN, &["-c", script], &[]);
+            let ref_s = String::from_utf8_lossy(&dash_ref.stdout);
+            assert_eq!(sorted(&ref_s), expected, "dash ref script={script}");
+        }
         let dash_s = String::from_utf8_lossy(&osh_dash.stdout);
         let sh_s = String::from_utf8_lossy(&osh_sh.stdout);
-        assert_eq!(sorted(&dash_s), sorted(&ref_s), "dash script={script}");
-        assert_eq!(sorted(&sh_s), sorted(&ref_s), "sh script={script}");
+        assert_eq!(sorted(&dash_s), expected, "dash script={script}");
+        assert_eq!(sorted(&sh_s), expected, "sh script={script}");
         for forbidden in ['5', '9', 'F', 'y', 'b'] {
             assert!(
                 !dash_s.contains(forbidden) && !sh_s.contains(forbidden),
@@ -218,12 +239,14 @@ fn posix_special_builtin_errors_abort_non_interactive_only() {
         "eval \"(\"; echo AFTER",
     ];
     for script in cases {
-        let dash_ref = run_bin(DASH_BIN, &["-c", script], &[]);
-        assert!(!dash_ref.status.success(), "dash ref should fail: {script}");
-        assert!(
-            !String::from_utf8_lossy(&dash_ref.stdout).contains("AFTER"),
-            "dash ref should abort: {script}"
-        );
+        if has_dash() {
+            let dash_ref = run_bin(DASH_BIN, &["-c", script], &[]);
+            assert!(!dash_ref.status.success(), "dash ref should fail: {script}");
+            assert!(
+                !String::from_utf8_lossy(&dash_ref.stdout).contains("AFTER"),
+                "dash ref should abort: {script}"
+            );
+        }
 
         for dialect in ["dash", "sh"] {
             if dialect == "dash" && script == "eval \"(\"; echo AFTER" {
@@ -247,13 +270,20 @@ fn posix_special_builtin_errors_abort_non_interactive_only() {
         "command shift 99; echo AFTER",
         "command eval \"(\"; echo AFTER",
     ] {
-        let dash_ref = run_bin(DASH_BIN, &["-c", cmd_script], &[]);
         let osh_dash = run_bin(OSH_BIN, &["dash", "-c", cmd_script], &[]);
-        assert!(dash_ref.status.success());
         assert!(osh_dash.status.success());
+        if has_dash() {
+            let dash_ref = run_bin(DASH_BIN, &["-c", cmd_script], &[]);
+            assert!(dash_ref.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&osh_dash.stdout),
+                String::from_utf8_lossy(&dash_ref.stdout),
+                "`command` prefix must suppress abort for {cmd_script}"
+            );
+        }
         assert_eq!(
             String::from_utf8_lossy(&osh_dash.stdout),
-            String::from_utf8_lossy(&dash_ref.stdout),
+            "AFTER\n",
             "`command` prefix must suppress abort for {cmd_script}"
         );
     }

@@ -21,12 +21,20 @@ fn run_osh(dialect: &str, script: &str) -> Output {
 }
 
 fn run_osh_memcap(dialect: &str, script: &str, limit_kb: u64) -> Output {
-    let shell_cmd = format!("ulimit -v {limit_kb} && exec \"$0\" \"$@\"");
-    Command::new("/bin/sh")
-        .args(["-c", &shell_cmd, OSH_BIN, dialect, "-c", script])
-        .env("OSH_NO_CACHE", "1")
-        .output()
-        .expect("run osh under ulimit -v")
+    #[cfg(target_os = "linux")]
+    {
+        let shell_cmd = format!("ulimit -v {limit_kb} && exec \"$0\" \"$@\"");
+        Command::new("/bin/sh")
+            .args(["-c", &shell_cmd, OSH_BIN, dialect, "-c", script])
+            .env("OSH_NO_CACHE", "1")
+            .output()
+            .expect("run osh under ulimit -v")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = limit_kb;
+        run_osh(dialect, script)
+    }
 }
 
 fn assert_clean_failure(out: &Output, label: &str) {
