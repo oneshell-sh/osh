@@ -168,7 +168,7 @@ impl Analyzer<'_> {
                     let negated = op.as_bytes() == b"!=";
                     let l = self.analyze_bytes_word(*lhs)?;
                     if self.rhs_is_literal_equality(*rhs)
-                        && !self.state.core.options.glob_nocase()
+                        && !self.match_nocase()
                         && let Some(r) = self.analyze_bytes_word(*rhs)
                     {
                         return Some(Cond::BytesEq {

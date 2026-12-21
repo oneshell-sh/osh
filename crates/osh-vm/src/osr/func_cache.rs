@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use osh_core::{ExitStatus, NulPolicy, SmallBytes};
+use osh_core::{DialectId, ExitStatus, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_jit::osr::array_access::array_slot_allows_osr;
 use osh_jit::osr::inline_args::unquoted_args_allow_osr;
@@ -10,7 +10,7 @@ use osh_jit::osr::inline_call::{inlined_funcs_allow_osr, inlined_funcs_ids_match
 use osh_jit::osr::int_text::int_text_is_exact;
 use osh_jit::osr::layout::SlotLayout;
 use osh_jit::osr::plan::{BytesOrigin, IntOrigin};
-use osh_state::{JitProtectorKey, OptId, ShellState, Value};
+use osh_state::{JitProtectorKey, OptId, ShellState, Value, VarFlags};
 use smallvec::SmallVec;
 
 use crate::arith::store::creates_number;
@@ -38,6 +38,45 @@ pub(crate) struct EntryGuardCache {
     bytes_slots: SmallVec<[CachedGlobalSlot; 8]>,
     array_slots: SmallVec<[CachedContainerSlot; 4]>,
     assoc_slots: SmallVec<[CachedContainerSlot; 4]>,
+    bash_local_syms: SmallVec<[Symbol; 4]>,
+}
+
+fn collect_bash_local_syms(state: &ShellState, layout: &SlotLayout) -> SmallVec<[Symbol; 4]> {
+    let mut syms = SmallVec::new();
+    if state.core.options.dialect != DialectId::Bash || !layout.footprint.has_local_decl {
+        return syms;
+    }
+    for var in &layout.footprint.int_vars {
+        if let IntOrigin::Local(sym) = var.origin
+            && !syms.contains(&sym)
+        {
+            syms.push(sym);
+        }
+    }
+    for var in &layout.footprint.bytes_vars {
+        if let BytesOrigin::Local(sym) | BytesOrigin::Lent(sym) = var.origin
+            && !syms.contains(&sym)
+        {
+            syms.push(sym);
+        }
+    }
+    syms
+}
+
+fn bash_local_syms_allow_entry(state: &ShellState, syms: &[Symbol]) -> bool {
+    for &sym in syms {
+        match state.core.scopes.try_get(sym) {
+            Ok(Some(outer))
+                if outer.flags.contains(VarFlags::READONLY)
+                    && !outer.flags.contains(VarFlags::LOCAL) =>
+            {
+                return false;
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 #[expect(
@@ -151,6 +190,10 @@ impl EntryGuardCache {
             collect_container_slots(state, footprint.array_vars.iter().map(|v| v.sym))?;
         let assoc_slots =
             collect_container_slots(state, footprint.assoc_vars.iter().map(|v| v.sym))?;
+        let bash_local_syms = collect_bash_local_syms(state, layout);
+        if !bash_local_syms_allow_entry(state, &bash_local_syms) {
+            return None;
+        }
 
         Some(Self {
             key,
@@ -163,6 +206,7 @@ impl EntryGuardCache {
             bytes_slots,
             array_slots,
             assoc_slots,
+            bash_local_syms,
         })
     }
 
@@ -207,6 +251,11 @@ impl EntryGuardCache {
             return CachedLoadStatus::ValueRejected;
         }
         if self.check_ifs && !unquoted_args_allow_osr(layout.footprint.unquoted_args, state) {
+            return CachedLoadStatus::ValueRejected;
+        }
+        if !self.bash_local_syms.is_empty()
+            && !bash_local_syms_allow_entry(state, &self.bash_local_syms)
+        {
             return CachedLoadStatus::ValueRejected;
         }
         CachedLoadStatus::Loaded
@@ -304,6 +353,12 @@ pub(super) fn load_frame_cached<'a>(
             return CachedLoadStatus::Stale;
         }
         if !array_slot_allows_osr(slot, var.written, cache.needs_ascii) {
+            return CachedLoadStatus::ValueRejected;
+        }
+        if state.core.options.array_base() != osh_core::ArrayBase::OneBased
+            && !footprint.has_fallible_arith
+            && matches!(slot.value, Some(Value::SparseArray(_)))
+        {
             return CachedLoadStatus::ValueRejected;
         }
         frame.array_locs.push(meta.loc);

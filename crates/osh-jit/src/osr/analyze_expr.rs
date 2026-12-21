@@ -382,7 +382,8 @@ impl Analyzer<'_> {
                     key: Box::new(key),
                 })
             }
-            Value::DenseArray(_) | Value::SparseArray(_) => {
+            kind @ (Value::DenseArray(_) | Value::SparseArray(_)) => {
+                let is_sparse = matches!(kind, Value::SparseArray(_));
                 let index = match sub {
                     Subscript::Index(id) | Subscript::IndexOrKey { arith: id, .. } => {
                         self.check_arith(*id)?;
@@ -395,6 +396,9 @@ impl Analyzer<'_> {
                 };
                 let arr_slot = self.use_array_var(sym, false)?;
                 self.footprint.has_array_index_get = true;
+                if is_sparse && self.state.core.options.array_base() != ArrayBase::OneBased {
+                    self.footprint.has_fallible_arith = true;
+                }
                 Some(BytesExpr::ArrayGet {
                     arr_slot,
                     index: Box::new(index),

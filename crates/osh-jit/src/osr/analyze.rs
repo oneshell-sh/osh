@@ -1,8 +1,8 @@
 //! Decides whether a hot loop or shell function can run natively and records the variables it uses.
 
-use osh_core::Symbol;
+use osh_core::{DialectId, Symbol};
 use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
-use osh_state::{ShellState, Value};
+use osh_state::{ShellState, Value, VarFlags};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -256,12 +256,34 @@ impl<'a> Analyzer<'a> {
         })
     }
 
+    pub(super) fn match_nocase(&self) -> bool {
+        self.state.core.options.glob_nocase()
+            || (self.state.core.options.dialect == DialectId::Bash
+                && self.state.core.options.bash_nocasematch())
+    }
+
+    pub(super) fn local_blocked_by_outer_readonly(&self, sym: Symbol) -> bool {
+        if self.state.core.options.dialect != DialectId::Bash {
+            return false;
+        }
+        match self.state.core.scopes.try_get(sym) {
+            Ok(Some(outer)) => {
+                outer.flags.contains(VarFlags::READONLY) && !outer.flags.contains(VarFlags::LOCAL)
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
     pub fn declare_local_int(&mut self, sym: Symbol) -> Option<usize> {
         if !self.can_be_int(sym) {
             return None;
         }
         if let Some(&idx) = self.int_index.get(&sym) {
             return self.is_local_sym(sym).then_some(idx);
+        }
+        if self.local_blocked_by_outer_readonly(sym) {
+            return None;
         }
         self.local_syms.insert(sym);
         self.footprint.has_local_decl = true;
@@ -277,6 +299,9 @@ impl<'a> Analyzer<'a> {
         }
         if let Some(&idx) = self.bytes_index.get(&sym) {
             return self.is_local_sym(sym).then_some(idx);
+        }
+        if self.local_blocked_by_outer_readonly(sym) {
+            return None;
         }
         self.local_syms.insert(sym);
         self.footprint.has_local_decl = true;

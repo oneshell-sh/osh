@@ -1,6 +1,7 @@
 //! Statement lowering.
 
 use crate::mir::CmpOp;
+use osh_core::DialectId;
 
 use crate::osr::inline_call::lower_inline_call;
 use crate::osr::lower_ctx::{LiveState, LowerCtx};
@@ -93,10 +94,14 @@ impl LowerCtx<'_> {
                 Some(live)
             }
             NativeStmt::Return(opt_expr) => {
-                let (ret_status, after) = match opt_expr {
+                let (mut ret_status, after) = match opt_expr {
                     None => (live.status, live),
                     Some(expr) => self.lower_int_expr(expr, live)?,
                 };
+                if opt_expr.is_some() && self.unit.dialect != DialectId::Zsh {
+                    let mask = self.b.const_int(0xff, self.span);
+                    ret_status = self.b.ibit_and(ret_status, mask, self.span);
+                }
                 self.b
                     .jump(self.end_bb, after.to_args_with_status(ret_status, false));
                 None

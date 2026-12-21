@@ -248,7 +248,7 @@ impl Analyzer<'_> {
             _ => false,
         });
         if is_pure_lit
-            && !self.state.core.options.glob_nocase()
+            && !self.match_nocase()
             && let Some(lit) = literal_text(&word.parts)
         {
             return Some(CasePattern::Literal(lit));
