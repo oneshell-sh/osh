@@ -226,7 +226,7 @@ fn try_sort_strxfrm<T>(
 
     for (orig_idx, item) in slice.iter().enumerate() {
         let s = key_of(item);
-        if s.contains(&0) {
+        if s.contains(&0) || (!s.is_ascii() && std::str::from_utf8(s).is_err()) {
             return false;
         }
         src_buf.clear();
@@ -239,6 +239,10 @@ fn try_sort_strxfrm<T>(
             return false;
         };
         keys_buf.resize(end, 0);
+        // SAFETY: `errno_ptr()` returns a valid pointer to the calling thread's `errno`.
+        unsafe {
+            *crate::signal::errno_ptr() = 0;
+        }
         // SAFETY: `keys_buf[start..]` has `avail` writable bytes and `src_buf` is NUL-terminated;
         // `loc` is a valid `locale_t` owned by the caller's `Arc<OwnedLocale>`.
         let written = unsafe {
@@ -249,7 +253,9 @@ fn try_sort_strxfrm<T>(
                 loc,
             )
         };
-        if written == usize::MAX {
+        // SAFETY: `errno_ptr()` returns a valid pointer to the calling thread's `errno`.
+        let err = unsafe { *crate::signal::errno_ptr() };
+        if written == usize::MAX || err != 0 {
             return false;
         }
         let final_len = if written >= avail {
@@ -260,6 +266,10 @@ fn try_sort_strxfrm<T>(
                 return false;
             };
             keys_buf.resize(retry_end, 0);
+            // SAFETY: `errno_ptr()` returns a valid pointer to the calling thread's `errno`.
+            unsafe {
+                *crate::signal::errno_ptr() = 0;
+            }
             // SAFETY: `keys_buf[start..]` has `retry_cap = written + 1` writable bytes,
             // `src_buf` is NUL-terminated, and `loc` is valid.
             let retry = unsafe {
@@ -270,7 +280,9 @@ fn try_sort_strxfrm<T>(
                     loc,
                 )
             };
-            if retry == usize::MAX || retry >= retry_cap {
+            // SAFETY: `errno_ptr()` returns a valid pointer to the calling thread's `errno`.
+            let retry_err = unsafe { *crate::signal::errno_ptr() };
+            if retry == usize::MAX || retry >= retry_cap || retry_err != 0 {
                 return false;
             }
             retry
@@ -456,9 +468,26 @@ mod tests {
 
         let mut expected_desc = base.clone();
         expected_desc.sort_by(|a, b| col.cmp_bytes(&b.0, &a.0));
-        let mut actual_desc = base;
+        let mut actual_desc = base.clone();
         col.sort_by_bytes_desc(&mut actual_desc, |x| &x.0);
         assert_eq!(actual_desc, expected_desc);
+
+        // Valid ASCII/UTF-8 fast path (`strxfrm_l`) parity
+        let valid_only: Vec<(Vec<u8>, usize)> = base
+            .into_iter()
+            .filter(|(s, _)| std::str::from_utf8(s).is_ok())
+            .collect();
+        let mut expected_valid_asc = valid_only.clone();
+        expected_valid_asc.sort_by(|a, b| col.cmp_bytes(&a.0, &b.0));
+        let mut actual_valid_asc = valid_only.clone();
+        col.sort_by_bytes(&mut actual_valid_asc, |x| &x.0);
+        assert_eq!(actual_valid_asc, expected_valid_asc);
+
+        let mut expected_valid_desc = valid_only.clone();
+        expected_valid_desc.sort_by(|a, b| col.cmp_bytes(&b.0, &a.0));
+        let mut actual_valid_desc = valid_only;
+        col.sort_by_bytes_desc(&mut actual_valid_desc, |x| &x.0);
+        assert_eq!(actual_valid_desc, expected_valid_desc);
 
         // Embedded NUL fallback parity
         let mut with_nul: Vec<Vec<u8>> = (0..12u8).rev().map(|i| vec![b'a', 0, b'a' + i]).collect();
