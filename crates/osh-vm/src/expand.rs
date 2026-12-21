@@ -30,7 +30,8 @@ use osh_sys::OsWorld;
 pub(crate) use bash_word::{AtomFragment, append_fragment_scalar, try_combine_fragments};
 use bash_word::{
     append_fragment_pattern, append_fragment_pattern_sep, is_unquoted_bash_array_ref,
-    split_fragment_with_ifs, starts_with_assign_literal,
+    split_fragment_with_ifs, starts_with_assign_literal, synthetic_decl_assign_parts,
+    was_empty_check,
 };
 
 use crate::arith::eval_arith;
@@ -237,12 +238,18 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_mode
         };
 
-    if glob_mode == GlobMode::SuppressOnAssign
-        && ctx.state.core.options.dialect == DialectId::Bash
-        && starts_with_assign_literal(&word.parts)
-    {
-        out.push(bash_ops::expand_bash_word_scalar(ctx, unit, word_id)?);
-        return Ok(());
+    if glob_mode == GlobMode::SuppressOnAssign {
+        let dialect = ctx.state.core.options.dialect;
+        if dialect == DialectId::Bash && starts_with_assign_literal(&word.parts) {
+            out.push(bash_ops::expand_bash_word_scalar(ctx, unit, word_id)?);
+            return Ok(());
+        }
+        if dialect == DialectId::Zsh
+            && let Some(inner) = synthetic_decl_assign_parts(&word.parts)
+        {
+            out.push(expand_parts_scalar(ctx, unit, inner)?);
+            return Ok(());
+        }
     }
 
     if try_fast_word_into(ctx, unit, word, effective_glob, out)? {
@@ -404,7 +411,7 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let bytes = truncate_posix_nul(ctx.state, bytes);
                 return dyn_dir::expand_scalar_literal(ctx, &bytes, *quoted);
             }
-            WordPart::Param(p) => return expand_param_scalar(ctx, unit, p),
+            WordPart::Param(p) => return expand_param_scalar(ctx, unit, p, false),
             WordPart::Arith(a) => {
                 let v = eval_arith(ctx, unit, *a)?;
                 ctx.state.core.last_arith_val = match v {
@@ -422,6 +429,14 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
+    expand_parts_scalar(ctx, unit, &word.parts)
+}
+
+fn expand_parts_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    parts: &[WordPart],
+) -> Result<SmallBytes, VmError> {
     let sep = param::slice_ops::first_ifs_sep(ctx);
     let splice_sep = if ctx.state.core.options.dialect != DialectId::Zsh {
         b" "
@@ -430,9 +445,14 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let mut qualifiers = Vec::new();
     let mut buf = Vec::new();
-    for part in &word.parts {
-        let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-        append_fragment_scalar(&frag, splice_sep, &mut buf);
+    for part in parts {
+        if let WordPart::Param(p) = part {
+            let s = expand_param_scalar(ctx, unit, p, false)?;
+            buf.extend_from_slice(s.as_bytes());
+        } else {
+            let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
+            append_fragment_scalar(&frag, splice_sep, &mut buf);
+        }
     }
     Ok(SmallBytes::from(buf))
 }
@@ -478,28 +498,6 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 #[inline]
-fn was_empty_check(
-    argv: &[SmallBytes],
-    was_empty: bool,
-    dialect: DialectId,
-    state: &osh_state::ShellState,
-) -> bool {
-    if !was_empty || argv.is_empty() || state.core.options.get(osh_core::OptId::GlobAssign) {
-        return false;
-    }
-    let cmd = argv[0].as_bytes();
-    if dialect == DialectId::Bash {
-        matches!(
-            cmd,
-            b"export" | b"typeset" | b"local" | b"declare" | b"readonly"
-        )
-    } else {
-        (dialect == DialectId::Zsh || state.core.options.get(osh_core::OptId::KshTypeset))
-            && crate::vm::exec::is_zsh_decl_builtin(cmd)
-    }
-}
-
-#[inline]
 pub(crate) fn try_expand_double_quoted_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -508,9 +506,9 @@ pub(crate) fn try_expand_double_quoted_scalar<W: OsWorld, B: BuiltinDispatcher<W
     match inner {
         [] => Ok(Some(SmallBytes::empty())),
         [WordPart::Literal { bytes, .. }] => Ok(Some(truncate_posix_nul(ctx.state, bytes))),
-        [WordPart::Param(p)] => Ok(Some(expand_param_scalar(ctx, unit, p)?)),
+        [WordPart::Param(p)] => Ok(Some(expand_param_scalar(ctx, unit, p, true)?)),
         [WordPart::Param(p), WordPart::Literal { bytes, .. }] => {
-            let s = expand_param_scalar(ctx, unit, p)?;
+            let s = expand_param_scalar(ctx, unit, p, true)?;
             let tail = truncate_posix_nul(ctx.state, bytes);
             let mut buf = Vec::with_capacity(s.len() + tail.len());
             buf.extend_from_slice(s.as_bytes());

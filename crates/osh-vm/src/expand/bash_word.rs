@@ -311,3 +311,48 @@ pub(super) fn starts_with_assign_literal(parts: &[osh_hir::WordPart]) -> bool {
         _ => false,
     }
 }
+
+/// Returns the inner parts of a synthetic Zsh declaration-assignment word created by
+/// `parse_assignment_arg` (`[DoubleQuoted([Literal(name), Literal("=" | "+=", quoted: true), ..])]`),
+/// leaving user-quoted whole arguments untouched.
+pub(super) fn synthetic_decl_assign_parts(
+    parts: &[osh_hir::WordPart],
+) -> Option<&[osh_hir::WordPart]> {
+    let [osh_hir::WordPart::DoubleQuoted(inner)] = parts else {
+        return None;
+    };
+    let [
+        osh_hir::WordPart::Literal { .. },
+        osh_hir::WordPart::Literal {
+            bytes: op,
+            quoted: true,
+        },
+        ..,
+    ] = inner.as_slice()
+    else {
+        return None;
+    };
+    matches!(op.as_bytes(), b"=" | b"+=").then_some(inner.as_slice())
+}
+
+#[inline]
+pub(super) fn was_empty_check(
+    argv: &[osh_core::SmallBytes],
+    was_empty: bool,
+    dialect: osh_core::DialectId,
+    state: &osh_state::ShellState,
+) -> bool {
+    if !was_empty || argv.is_empty() || state.core.options.get(osh_core::OptId::GlobAssign) {
+        return false;
+    }
+    let cmd = argv[0].as_bytes();
+    if dialect == osh_core::DialectId::Bash {
+        matches!(
+            cmd,
+            b"export" | b"typeset" | b"local" | b"declare" | b"readonly"
+        )
+    } else {
+        (dialect == osh_core::DialectId::Zsh || state.core.options.get(osh_core::OptId::KshTypeset))
+            && crate::vm::exec::is_zsh_decl_builtin(cmd)
+    }
+}

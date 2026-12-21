@@ -202,8 +202,9 @@ pub(crate) fn expand_param_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     param: &ParamExpand,
+    in_double_quotes: bool,
 ) -> Result<SmallBytes, VmError> {
-    let eval = eval_param_value_full(ctx, unit, param, true, false, false, false)?;
+    let eval = eval_param_value_full(ctx, unit, param, in_double_quotes, false, false, false)?;
     if ctx.state.core.options.dialect == DialectId::Bash
         && (eval.preserve_dquote_arr || keeps_elements_in_dquotes(unit, param))
     {

@@ -347,6 +347,10 @@ fn diff_comp_03_param_flags_and_modifiers() {
                 r#"local -a a=(foo bar baz qux); print -r -- "${(j:,:)${(@)a:#b*}}""#,
             ),
             (
+                "scalar_unquoted_vs_quoted_array_filter_trim",
+                r#"f() { emulate -L zsh; setopt extended_glob; local -a toks=('|' '||' ';' '&' '&&' 'foo'); local -a a=('foo' 'bar' '&&' '|'); local arg='&&' c1=0 c2=0 c3=0; [[ -n ${(M)toks:#"$arg"} ]] && c1=1; arg='|'; [[ -n ${(M)toks:#"$arg"} ]] && c2=1; [[ -n "${(M)a:#'&&'}" ]] && c3=1; local x1=${(M)a:#foo} x2="${(M)a:#foo}" x3=${a:#foo} x4=pre_${(M)a:#foo}_post x5=pre_${a##f*}_post x6="pre_${a##f*}_post" "x7=${(M)a:#foo}"; print -r -- "$c1|$c2|$c3|<$x1>|<$x2>|<$x3>|<$x4>|<$x5>|<$x6>|<$x7>"; }; f"#,
+            ),
+            (
                 "plus_var_states",
                 r#"local s=val e=''; unset u; print -r -- "${+s}|${+e}|${+u}""#,
             ),

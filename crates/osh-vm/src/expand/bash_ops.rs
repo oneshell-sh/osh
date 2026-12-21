@@ -498,7 +498,7 @@ pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if parts.len() == 1
         && let osh_hir::WordPart::Param(p) = &parts[0]
     {
-        let mut res = crate::expand::expand_param_scalar(ctx, unit, p)?;
+        let mut res = crate::expand::expand_param_scalar(ctx, unit, p, false)?;
         if is_unquoted_bash_star_slice(p) && res.as_bytes().contains(&0x7f) {
             res = SmallBytes::from(
                 res.as_bytes()

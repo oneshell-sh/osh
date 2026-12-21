@@ -139,7 +139,7 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         match stored {
             Some(name) => name,
-            None => expand_param_scalar(ctx, unit, inner)?,
+            None => expand_param_scalar(ctx, unit, inner, true)?,
         }
     };
     let found = parse(ctx, name.as_bytes())?;
