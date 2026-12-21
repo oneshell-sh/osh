@@ -230,8 +230,52 @@ pub fn expand_bash_prompt_escapes<W: OsWorld>(
                     out.push(if world.euid() == 0 { b'#' } else { b'$' });
                     i += 2;
                 }
-                b'!' => {
+                b'#' => {
                     out.extend_from_slice((state.session.history.len() + 1).to_string().as_bytes());
+                    i += 2;
+                }
+                b'd' => {
+                    format_bash_prompt_time(state, b"%a %b %d", &mut out);
+                    i += 2;
+                }
+                b't' => {
+                    format_bash_prompt_time(state, b"%H:%M:%S", &mut out);
+                    i += 2;
+                }
+                b'T' => {
+                    format_bash_prompt_time(state, b"%I:%M:%S", &mut out);
+                    i += 2;
+                }
+                b'@' => {
+                    format_bash_prompt_time(state, b"%I:%M %p", &mut out);
+                    i += 2;
+                }
+                b'A' => {
+                    format_bash_prompt_time(state, b"%H:%M", &mut out);
+                    i += 2;
+                }
+                b'D' => {
+                    if input.get(i + 2) == Some(&b'{')
+                        && let Some(rel_end) = input[i + 3..].iter().position(|&b| b == b'}')
+                    {
+                        let fmt = &input[i + 3..i + 3 + rel_end];
+                        let eff_fmt = if fmt.is_empty() { b"%X" } else { fmt };
+                        format_bash_prompt_time(state, eff_fmt, &mut out);
+                        i += 4 + rel_end;
+                    } else {
+                        out.extend_from_slice(b"\\D");
+                        i += 2;
+                    }
+                }
+                b'l' => {
+                    let tty = world.ttyname(osh_core::Fd::STDIN);
+                    let label = tty
+                        .as_ref()
+                        .map(SmallBytes::as_bytes)
+                        .and_then(|b| b.rsplit(|&c| c == b'/').next())
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or(b"tty");
+                    out.extend_from_slice(label);
                     i += 2;
                 }
                 b'j' => {
@@ -319,12 +363,24 @@ pub fn expand_bash_prompt_escapes<W: OsWorld>(
                     }
                     i += 2;
                 }
+                b'!' => {
+                    out.extend_from_slice((state.session.history.len() + 1).to_string().as_bytes());
+                    i += 2;
+                }
                 b'u' => {
-                    if let Some(sym) = state.core.interner.lookup(b"USER")
-                        && let Some(slot) = state.core.scopes.get(sym)
-                        && let Some(ref val) = slot.value
-                    {
-                        out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
+                    let user = state
+                        .core
+                        .interner
+                        .lookup(b"USER")
+                        .and_then(|sym| state.core.scopes.get(sym))
+                        .and_then(|slot| slot.value.as_ref())
+                        .map(|val| val.to_scalar_bytes(b' '))
+                        .filter(|s| !s.is_empty());
+                    match user {
+                        Some(s) => out.extend_from_slice(s.as_bytes()),
+                        None => out.extend_from_slice(
+                            crate::expand::prompt::resolve_uid_username(world.euid()).as_bytes(),
+                        ),
                     }
                     i += 2;
                 }
@@ -348,6 +404,32 @@ pub fn expand_bash_prompt_escapes<W: OsWorld>(
         }
     }
     SmallBytes::from(out)
+}
+
+fn format_bash_prompt_time(state: &ShellState, fmt: &[u8], out: &mut Vec<u8>) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let tz_val = state
+        .core
+        .interner
+        .lookup(b"TZ")
+        .and_then(|sym| state.core.scopes.get(sym))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| val.to_scalar_bytes(b' '));
+    let tz = tz_val.as_ref().map(SmallBytes::as_bytes);
+    let lc_val = state
+        .core
+        .interner
+        .lookup(b"LC_TIME")
+        .and_then(|sym| state.core.scopes.get(sym))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| val.to_scalar_bytes(b' '));
+    let lc_time = lc_val.as_ref().map(SmallBytes::as_bytes);
+    if let Some(rendered) = osh_sys::format_strftime_with_tz(fmt, secs, tz, lc_time) {
+        out.extend_from_slice(&rendered);
+    }
 }
 
 fn resolve_nameref_final_sym<W: OsWorld, B: BuiltinDispatcher<W>>(

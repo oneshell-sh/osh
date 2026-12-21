@@ -597,6 +597,10 @@ pub(crate) fn builtin_help<W: OsWorld>(
             );
             continue;
         }
+        if !has_glob && let Some(exact) = matches.iter().copied().find(|t| t.name.as_bytes() == raw)
+        {
+            matches = vec![exact];
+        }
         if matches.len() > 1 && !has_glob && !short_desc && !manpage && !synopsis_only {
             matches.sort_by_key(|t| t.name);
         }

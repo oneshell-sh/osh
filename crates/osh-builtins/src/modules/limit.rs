@@ -32,14 +32,20 @@ fn rlimit_spec(ch: u8) -> Option<(RlimitKind, u64, &'static str)> {
     match ch {
         b'c' => Some((RlimitKind::Core, 1024, "core file size")),
         b'd' => Some((RlimitKind::Data, 1024, "data seg size")),
+        b'e' => Some((RlimitKind::Nice, 1, "scheduling priority")),
         b'f' => Some((RlimitKind::Fsize, 1024, "file size")),
+        b'i' => Some((RlimitKind::Sigpending, 1, "pending signals")),
         b'l' => Some((RlimitKind::Memlock, 1024, "max locked memory")),
         b'm' => Some((RlimitKind::Rss, 1024, "max memory size")),
         b'n' => Some((RlimitKind::Nofile, 1, "open files")),
+        b'q' => Some((RlimitKind::Msgqueue, 1, "POSIX message queues")),
+        b'r' => Some((RlimitKind::Rtprio, 1, "real-time priority")),
         b's' => Some((RlimitKind::Stack, 1024, "stack size")),
         b't' => Some((RlimitKind::Cpu, 1, "cpu time")),
         b'u' => Some((RlimitKind::Nproc, 1, "max user processes")),
         b'v' => Some((RlimitKind::As, 1024, "virtual memory")),
+        b'x' => Some((RlimitKind::Locks, 1, "file locks")),
+        b'R' => Some((RlimitKind::Rttime, 1, "real-time non-blocking time")),
         _ => None,
     }
 }
@@ -68,8 +74,8 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
             b'a' => show_all = true,
             b'H' => hard_only = true,
             b'S' => soft_only = true,
-            b'c' | b'd' | b'f' | b'k' | b'l' | b'm' | b'n' | b'p' | b's' | b't' | b'u' | b'v'
-            | b'w' => resource = c,
+            b'c' | b'd' | b'e' | b'f' | b'i' | b'k' | b'l' | b'm' | b'n' | b'p' | b'q' | b'r'
+            | b's' | b't' | b'u' | b'v' | b'w' | b'x' | b'R' => resource = c,
             _ => return Ok(fp.bad_option(state, world, "ulimit", c)),
         }
     }

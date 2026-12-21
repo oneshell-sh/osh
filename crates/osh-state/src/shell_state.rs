@@ -541,9 +541,14 @@ impl ShellState {
             .map_or(0, |v| {
                 crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
             });
-        let shlvl = i64::from(cur_shlvl.saturating_add(1));
         let options = self.core.options;
         let is_zsh = options.dialect == DialectId::Zsh;
+        let next_shlvl = cur_shlvl.saturating_add(1);
+        let shlvl = i64::from(if options.dialect == DialectId::Bash {
+            next_shlvl.max(0)
+        } else {
+            next_shlvl
+        });
         if is_zsh {
             self.core.scopes.seed_global_special_int(shlvl_sym, shlvl);
         } else {

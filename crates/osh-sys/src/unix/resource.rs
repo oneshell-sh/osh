@@ -321,6 +321,12 @@ pub enum RlimitKind {
     Rss,
     Stack,
     As,
+    Nice,
+    Sigpending,
+    Msgqueue,
+    Rtprio,
+    Locks,
+    Rttime,
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -328,8 +334,8 @@ type LibcRlimitResource = libc::__rlimit_resource_t;
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 type LibcRlimitResource = libc::c_int;
 
-const fn to_libc_resource(kind: RlimitKind) -> LibcRlimitResource {
-    match kind {
+const fn to_libc_resource(kind: RlimitKind) -> Option<LibcRlimitResource> {
+    let res = match kind {
         RlimitKind::Core => libc::RLIMIT_CORE,
         RlimitKind::Cpu => libc::RLIMIT_CPU,
         RlimitKind::Data => libc::RLIMIT_DATA,
@@ -340,7 +346,27 @@ const fn to_libc_resource(kind: RlimitKind) -> LibcRlimitResource {
         RlimitKind::Rss => libc::RLIMIT_RSS,
         RlimitKind::Stack => libc::RLIMIT_STACK,
         RlimitKind::As => libc::RLIMIT_AS,
-    }
+        #[cfg(target_os = "linux")]
+        RlimitKind::Nice => libc::RLIMIT_NICE,
+        #[cfg(target_os = "linux")]
+        RlimitKind::Sigpending => libc::RLIMIT_SIGPENDING,
+        #[cfg(target_os = "linux")]
+        RlimitKind::Msgqueue => libc::RLIMIT_MSGQUEUE,
+        #[cfg(target_os = "linux")]
+        RlimitKind::Rtprio => libc::RLIMIT_RTPRIO,
+        #[cfg(target_os = "linux")]
+        RlimitKind::Locks => libc::RLIMIT_LOCKS,
+        #[cfg(target_os = "linux")]
+        RlimitKind::Rttime => libc::RLIMIT_RTTIME,
+        #[cfg(not(target_os = "linux"))]
+        RlimitKind::Nice
+        | RlimitKind::Sigpending
+        | RlimitKind::Msgqueue
+        | RlimitKind::Rtprio
+        | RlimitKind::Locks
+        | RlimitKind::Rttime => return None,
+    };
+    Some(res)
 }
 
 #[allow(
@@ -370,11 +396,12 @@ const fn encode_rlim(val: Option<u64>) -> libc::rlim_t {
 ///
 /// # Errors
 ///
-/// Returns [`SysError`] if `getrlimit` fails.
+/// Returns [`SysError`] if `getrlimit` fails or the limit is unsupported on this platform.
 pub fn get_rlimit(kind: RlimitKind) -> Result<(Option<u64>, Option<u64>), SysError> {
+    let res = to_libc_resource(kind).ok_or_else(|| SysError::new(libc::ENOSYS, "getrlimit"))?;
     let mut lim = MaybeUninit::<libc::rlimit>::zeroed();
     // SAFETY: `lim` is valid writable storage for `getrlimit`.
-    let rc = unsafe { libc::getrlimit(to_libc_resource(kind), lim.as_mut_ptr()) };
+    let rc = unsafe { libc::getrlimit(res, lim.as_mut_ptr()) };
     if rc != 0 {
         return Err(SysError::last_os_error("getrlimit"));
     }
@@ -387,13 +414,14 @@ pub fn get_rlimit(kind: RlimitKind) -> Result<(Option<u64>, Option<u64>), SysErr
 ///
 /// # Errors
 ///
-/// Returns [`SysError`] if `getrlimit` or `setrlimit` fails.
+/// Returns [`SysError`] if `getrlimit` or `setrlimit` fails or the limit is unsupported on this
+/// platform.
 pub fn set_rlimit(
     kind: RlimitKind,
     soft: Option<Option<u64>>,
     hard: Option<Option<u64>>,
 ) -> Result<(), SysError> {
-    let res = to_libc_resource(kind);
+    let res = to_libc_resource(kind).ok_or_else(|| SysError::new(libc::ENOSYS, "setrlimit"))?;
     let mut lim = MaybeUninit::<libc::rlimit>::zeroed();
     // SAFETY: `lim` is valid writable storage for `getrlimit`.
     let rc = unsafe { libc::getrlimit(res, lim.as_mut_ptr()) };

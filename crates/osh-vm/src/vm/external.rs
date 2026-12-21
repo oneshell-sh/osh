@@ -52,16 +52,20 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_some_and(|f| matches!(f.kind, ScopeKind::TempEnv) && f.find_slot(ps).is_some())
     });
     let sym = (!has_slash && !path_in_temp_env).then(|| ctx.state.intern(cmd));
+    let execignore = compile_execignore(ctx);
     let checkhash = ctx.state.core.options.dialect == DialectId::Bash
         && ctx.state.get_bash_shopt("checkhash") == Some(true);
     if let Some(s) = sym
         && let Some(entry) = ctx.state.core.path_table.get_mut(&s)
     {
         if !checkhash || is_exec_file(ctx.world, &entry.path) {
-            entry.hits = entry.hits.saturating_add(1);
-            return Some(entry.path.clone());
+            if !is_execignored(&execignore, entry.path.as_bytes()) {
+                entry.hits = entry.hits.saturating_add(1);
+                return Some(entry.path.clone());
+            }
+        } else {
+            ctx.state.core.path_table.remove(&s);
         }
-        ctx.state.core.path_table.remove(&s);
     }
 
     let path_val = ctx
@@ -86,9 +90,12 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         candidate.extend_from_slice(cmd);
         if let Ok(nfb) = NulFreeBytes::new(candidate)
+            && !is_execignored(&execignore, nfb.as_bytes())
             && is_exec_file(ctx.world, &nfb)
         {
-            if let Some(s) = sym {
+            if execignore.is_empty()
+                && let Some(s) = sym
+            {
                 ctx.state.core.path_table.insert(
                     s,
                     osh_state::PathEntry {
@@ -101,6 +108,41 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     None
+}
+
+fn compile_execignore<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+) -> Vec<osh_pattern::Pattern> {
+    if ctx.state.core.options.dialect != DialectId::Bash {
+        return Vec::new();
+    }
+    let Some(val) = ctx
+        .state
+        .core
+        .interner
+        .lookup(b"EXECIGNORE")
+        .and_then(|s| ctx.state.core.scopes.get(s))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b':'))
+    else {
+        return Vec::new();
+    };
+    if val.is_empty() {
+        return Vec::new();
+    }
+    let opts = osh_pattern::PatternOpts::of(
+        &ctx.state.syntax_view(),
+        ctx.state.core.options.glob_nocase(),
+    );
+    val.as_bytes()
+        .split(|&b| b == b':')
+        .filter(|p| !p.is_empty())
+        .map(|p| osh_pattern::compile_pattern_bytes(p, opts))
+        .collect()
+}
+
+fn is_execignored(patterns: &[osh_pattern::Pattern], path: &[u8]) -> bool {
+    patterns.iter().any(|p| p.is_match(path))
 }
 
 pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
