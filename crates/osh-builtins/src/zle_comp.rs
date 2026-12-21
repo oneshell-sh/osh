@@ -120,6 +120,19 @@ fn zle_invoke_widget<W: OsWorld>(
         None => Ok(run_builtin_zle_widget(raw_name, state)),
     };
     ops::restore_invoke_overrides(state, saved);
+    if !parsed.nolast
+        && !state.zle_ref().is_some_and(|z| z.nolast)
+        && matches!(status_res, Ok(s) if s.is_success())
+    {
+        let sym = state.intern(b"LASTWIDGET");
+        let policy = state.core.options;
+        let _ = state.core.scopes.set_var(
+            sym,
+            Value::Scalar(parsed.widget.clone()),
+            AssignScope::Default,
+            &policy,
+        );
+    }
     status_res
 }
 

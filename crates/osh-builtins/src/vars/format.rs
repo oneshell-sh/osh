@@ -565,7 +565,8 @@ fn format_typeset_p_line(
     } else {
         out.extend_from_slice(b"typeset ");
     }
-    if in_fn && !is_local && !use_export_kw {
+    let is_zle_local = state.zle_ref().is_some_and(|z| z.active) && name == b"region_highlight";
+    if in_fn && !is_local && !use_export_kw && !is_zle_local {
         out.extend_from_slice(b"-g ");
     }
     if !flag_str.is_empty() {

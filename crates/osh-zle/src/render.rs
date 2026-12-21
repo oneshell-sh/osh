@@ -268,6 +268,21 @@ impl ScreenRenderer {
         let cols = frame.term_cols.max(1);
         let prompt_clean = strip_zsh_zero_width_markers(frame.prompt);
         let rprompt_clean = strip_zsh_zero_width_markers(frame.rprompt);
+        if prompt_clean.is_empty()
+            && rprompt_clean.is_empty()
+            && frame.predisplay.is_empty()
+            && frame.buffer.is_empty()
+            && frame.postdisplay.is_empty()
+            && frame.status_line.is_none()
+            && frame.menu_rows.is_empty()
+            && !frame.clear_screen
+            && self.prev_cursor_row == 0
+            && self.prev_end_row == 0
+            && !self.prev_had_overlay
+        {
+            self.last_prompt = Some(prompt_clean);
+            return;
+        }
         let (prompt_rows, prompt_tail_cols) = measure_ansi_text(frame.prompt, cols);
 
         let mut out = Vec::with_capacity(
