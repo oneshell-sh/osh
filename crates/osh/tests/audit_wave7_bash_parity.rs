@@ -144,3 +144,30 @@ echo "$BASH_ARGV0|${!BASH_ARGV0*}"
         "42|42|RANDOM\n42|42\nsame0\nfoo|BASH_ARGV0\n"
     );
 }
+
+#[test]
+fn bash_loadables_path_seeded_and_preserves_env() {
+    let out = run_bash_c(
+        r#"
+echo "$BASH_LOADABLES_PATH"
+echo "${!BASH_LOAD*}"
+compgen -v BASH_LOAD
+"#,
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "/usr/local/lib/bash:/usr/lib/bash:/opt/local/lib/bash:/usr/pkg/lib/bash:/opt/pkg/lib/bash:.\nBASH_LOADABLES_PATH\nBASH_LOADABLES_PATH\n"
+    );
+
+    let inherited = Command::new(OSH_BIN)
+        .env("BASH_LOADABLES_PATH", "/custom/bash/loadables")
+        .args(["bash", "-c", "echo \"$BASH_LOADABLES_PATH\""])
+        .output()
+        .expect("run with inherited BASH_LOADABLES_PATH");
+    assert!(inherited.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&inherited.stdout),
+        "/custom/bash/loadables\n"
+    );
+}

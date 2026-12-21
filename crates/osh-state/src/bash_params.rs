@@ -149,6 +149,9 @@ impl ShellState {
         self.seed_if_unset("HOSTTYPE", || scalar(std::env::consts::ARCH));
         self.seed_if_unset("MACHTYPE", || scalar(&machine_type()));
         self.seed_if_unset("OSTYPE", || scalar(os_type()));
+        self.seed_if_unset("BASH_LOADABLES_PATH", || {
+            scalar("/usr/local/lib/bash:/usr/lib/bash:/opt/local/lib/bash:/usr/pkg/lib/bash:/opt/pkg/lib/bash:.")
+        });
         self.seed_if_unset("SHELL", || Value::Scalar(login_shell(host.uid)));
         self.seed_if_unset("TERM", || scalar("dumb"));
     }
