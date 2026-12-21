@@ -1,7 +1,7 @@
-//! Bash-specific dynamic variable assignment semantics (`BASH_ARGV0`, `noassign`, `BASH_XTRACEFD`).
+//! Bash-specific dynamic variable assignment semantics (`BASH_ARGV0`, `noassign`, `BASH_XTRACEFD`, `BASH_COMPAT`).
 
 use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes, Symbol};
-use osh_state::{ShellState, Value};
+use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::traits::BuiltinDispatcher;
@@ -15,7 +15,8 @@ pub(super) fn is_bash_noassign_var(name: &[u8]) -> bool {
     )
 }
 
-/// Emits Bash's diagnostic when `BASH_XTRACEFD` is assigned a non-numeric or closed FD.
+/// Emits Bash's diagnostic when `BASH_XTRACEFD` is assigned a non-numeric or closed FD,
+/// or when `BASH_COMPAT` is assigned an out-of-range value.
 ///
 /// Matches GNU Bash 5.3: the assignment still succeeds with exit status 0 and stores the value.
 pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
@@ -24,7 +25,27 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
     name: &[u8],
     val: &Value,
 ) {
-    if state.core.options.dialect != DialectId::Bash || name != b"BASH_XTRACEFD" {
+    if state.core.options.dialect != DialectId::Bash {
+        return;
+    }
+    if name == b"BASH_COMPAT" {
+        if let Some(sym) = state.core.interner.lookup(b"BASH_COMPAT")
+            && state
+                .core
+                .scopes
+                .get(sym)
+                .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
+        {
+            return;
+        }
+        let scalar = val.to_scalar_bytes(b' ');
+        if let Err(err) = ShellState::parse_bash_compat(scalar.as_bytes()) {
+            let msg = format!("BASH_COMPAT: {err}");
+            crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
+        }
+        return;
+    }
+    if name != b"BASH_XTRACEFD" {
         return;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -46,8 +67,7 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
     }
 }
 
-/// Turns on `set -o ignoreeof` when `IGNOREEOF` is assigned, and enables `dotglob` when a
-/// non-empty `GLOBIGNORE` is assigned in Bash.
+/// Synchronizes Bash side effects after assigning `IGNOREEOF`, `GLOBIGNORE`, or `BASH_COMPAT`.
 pub(super) fn sync_bash_ignoreeof(state: &mut ShellState, sym: Symbol, env_prefix: bool) {
     if !env_prefix && state.core.options.dialect == DialectId::Bash {
         match state.core.interner.try_resolve(sym) {
@@ -63,6 +83,12 @@ pub(super) fn sync_bash_ignoreeof(state: &mut ShellState, sym: Symbol, env_prefi
                     .is_some_and(|v| !v.to_scalar_bytes(b' ').is_empty());
                 if non_empty {
                     let _ = state.set_bash_shopt("dotglob", true);
+                }
+            }
+            Some(b"BASH_COMPAT") => {
+                if let Some(val) = state.core.scopes.get(sym).and_then(|s| s.value.as_ref()) {
+                    let scalar = val.to_scalar_bytes(b' ');
+                    let _ = state.set_bash_compat_from_str(scalar.as_bytes());
                 }
             }
             _ => {}

@@ -2,7 +2,7 @@
 
 use osh_core::{ArrayBase, ExitStatus, Fd, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
-use osh_state::{InPlaceOutcome, ShellState, Value, VarFlags};
+use osh_state::{InPlaceOutcome, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, VmError, element_text};
 
@@ -57,6 +57,7 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
     }
 
     let mut status = ExitStatus::SUCCESS;
+    let mut shopt_changed = false;
     for raw_name in names {
         let Ok(name) = std::str::from_utf8(raw_name.as_bytes()) else {
             write_builtin_stderr(state, world, "shopt", "invalid shell option name");
@@ -65,6 +66,11 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
         };
         if set_mode || unset_mode {
             let val = set_mode;
+            let prev = if use_set_o {
+                None
+            } else {
+                state.get_bash_shopt(name)
+            };
             let res = if !use_set_o {
                 state.set_bash_shopt(name, val)
             } else if state.set_bash_option(name, val) {
@@ -72,9 +78,18 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
             } else {
                 Err(format!("{name}: invalid option name"))
             };
-            if let Err(msg) = res {
-                write_builtin_stderr(state, world, "shopt", &msg);
-                status = ExitStatus::FAILURE;
+            match res {
+                Ok(()) if !use_set_o => {
+                    if prev != Some(val) {
+                        shopt_changed = true;
+                    }
+                    sync_bash_compat_var(state, world, name, val);
+                }
+                Ok(()) => {}
+                Err(msg) => {
+                    write_builtin_stderr(state, world, "shopt", &msg);
+                    status = ExitStatus::FAILURE;
+                }
             }
         } else {
             let cur = if use_set_o {
@@ -100,7 +115,84 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
             }
         }
     }
+    if shopt_changed {
+        refresh_bashopts_var(state);
+    }
     Ok(status)
+}
+
+fn compat_code(name: &str) -> Option<&'static str> {
+    match name {
+        "compat31" => Some("31"),
+        "compat32" => Some("32"),
+        "compat40" => Some("40"),
+        "compat41" => Some("41"),
+        "compat42" => Some("42"),
+        "compat43" => Some("43"),
+        "compat44" => Some("44"),
+        _ => None,
+    }
+}
+
+fn sync_bash_compat_var<W: OsWorld>(state: &mut ShellState, world: &mut W, name: &str, on: bool) {
+    let Some(code) = compat_code(name) else {
+        return;
+    };
+    let next = if on {
+        code
+    } else if [
+        "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44",
+    ]
+    .into_iter()
+    .any(|opt| state.get_bash_shopt(opt) == Some(true))
+    {
+        return;
+    } else {
+        "53"
+    };
+    let sym = state.intern(b"BASH_COMPAT");
+    if state
+        .core
+        .scopes
+        .get(sym)
+        .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
+    {
+        crate::util::write_shell_stderr(state, world, "BASH_COMPAT: readonly variable");
+        return;
+    }
+    let policy = state.core.options;
+    let _ = state.core.scopes.set_var(
+        sym,
+        Value::Scalar(SmallBytes::from(next)),
+        AssignScope::Default,
+        &policy,
+    );
+}
+
+fn refresh_bashopts_var(state: &mut ShellState) {
+    let Some(sym) = state.core.interner.lookup(b"BASHOPTS") else {
+        return;
+    };
+    let loc = (0..state.core.scopes.frames.len()).rev().find_map(|fi| {
+        state.core.scopes.frames[fi].find_slot(sym).and_then(|si| {
+            matches!(state.core.scopes.frames[fi].slots[si], ScopeCell::Slot(_)).then_some((fi, si))
+        })
+    });
+    let Some((fi, si)) = loc else {
+        return;
+    };
+    let joined: String = state
+        .list_bash_shopts()
+        .into_iter()
+        .filter_map(|(n, on)| on.then_some(n))
+        .collect::<Vec<_>>()
+        .join(":");
+    if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
+        slot.value = Some(Value::Scalar(SmallBytes::from(joined)));
+        if slot.flags.contains(VarFlags::EXPORT) {
+            state.core.scopes.mark_export_change(fi);
+        }
+    }
 }
 
 fn list_shopts<W: OsWorld>(

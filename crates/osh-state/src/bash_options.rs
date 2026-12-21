@@ -251,6 +251,17 @@ const BASH_SHOPT_SPECS: &[ShoptSpec] = &[
     },
 ];
 
+/// Mutually exclusive Bash compatibility-level `shopt` options (`compat31..compat44`).
+const BASH_COMPAT_OPTS: &[OptId] = &[
+    OptId::ShoptCompat31,
+    OptId::ShoptCompat32,
+    OptId::ShoptCompat40,
+    OptId::ShoptCompat41,
+    OptId::ShoptCompat42,
+    OptId::ShoptCompat43,
+    OptId::ShoptCompat44,
+];
+
 fn lookup_shopt(name: &str) -> Option<&'static ShoptSpec> {
     BASH_SHOPT_SPECS
         .binary_search_by_key(&name, |s| s.name)
@@ -259,6 +270,53 @@ fn lookup_shopt(name: &str) -> Option<&'static ShoptSpec> {
 }
 
 impl ShellState {
+    fn clear_bash_compat_opts(&mut self) {
+        for &opt in BASH_COMPAT_OPTS {
+            self.core.options.set_explicit(opt, false);
+        }
+    }
+
+    /// Parses a `BASH_COMPAT` value into its corresponding `compat31..44` option,
+    /// `None` for `5.0..5.3` or empty string, or an error message if out of range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when `raw` is not empty or a recognized version in `3.1..=5.3`.
+    pub fn parse_bash_compat(raw: &[u8]) -> Result<Option<OptId>, String> {
+        match raw {
+            b"" | b"5.0" | b"50" | b"5.1" | b"51" | b"5.2" | b"52" | b"5.3" | b"53" => Ok(None),
+            b"3.1" | b"31" => Ok(Some(OptId::ShoptCompat31)),
+            b"3.2" | b"32" => Ok(Some(OptId::ShoptCompat32)),
+            b"4.0" | b"40" => Ok(Some(OptId::ShoptCompat40)),
+            b"4.1" | b"41" => Ok(Some(OptId::ShoptCompat41)),
+            b"4.2" | b"42" => Ok(Some(OptId::ShoptCompat42)),
+            b"4.3" | b"43" => Ok(Some(OptId::ShoptCompat43)),
+            b"4.4" | b"44" => Ok(Some(OptId::ShoptCompat44)),
+            _ => Err(format!(
+                "{}: compatibility value out of range",
+                String::from_utf8_lossy(raw)
+            )),
+        }
+    }
+
+    /// Synchronizes `compat31..44` options from a `BASH_COMPAT` string value.
+    ///
+    /// Accepts dotted and undotted forms from `3.1`/`31` through `5.3`/`53`, plus empty string.
+    /// Versions `3.1..=4.4` enable the matching `compat*` bit and clear all others;
+    /// versions `5.0..=5.3` and empty string clear all `compat31..44` bits.
+    /// Invalid values leave the existing `compat31..44` bits unchanged and return an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when `raw` is invalid or out of range.
+    pub fn set_bash_compat_from_str(&mut self, raw: &[u8]) -> Result<(), String> {
+        let target = Self::parse_bash_compat(raw)?;
+        self.clear_bash_compat_opts();
+        if let Some(opt) = target {
+            self.core.options.set_explicit(opt, true);
+        }
+        Ok(())
+    }
     /// Returns `true` when Bash `shopt -s nocasematch` is enabled.
     #[inline]
     #[must_use]
@@ -312,6 +370,12 @@ impl ShellState {
                 self.core.options.set_explicit(OptId::ShoptExtdebug, value);
                 self.core.options.set_explicit(OptId::BashErrTrace, value);
                 self.core.options.set_explicit(OptId::BashFuncTrace, value);
+            }
+            opt if BASH_COMPAT_OPTS.contains(&opt) => {
+                if value {
+                    self.clear_bash_compat_opts();
+                }
+                self.core.options.set_explicit(opt, value);
             }
             opt => self.core.options.set_explicit(opt, value),
         }
@@ -378,5 +442,38 @@ mod tests {
         assert!(st.bash_nocasematch());
         assert!(!st.core.options.get(OptId::CaseMatch));
         assert!(st.set_bash_shopt("not_a_real_opt", true).is_err());
+    }
+
+    #[test]
+    fn compat_opts_are_mutually_exclusive_and_parse_bash_compat() {
+        let mut st = ShellState::new(DialectId::Bash, false);
+        st.set_bash_shopt("compat42", true).unwrap();
+        assert_eq!(st.get_bash_shopt("compat42"), Some(true));
+        st.set_bash_shopt("compat32", true).unwrap();
+        assert_eq!(st.get_bash_shopt("compat42"), Some(false));
+        assert_eq!(st.get_bash_shopt("compat32"), Some(true));
+
+        // Disabling a non-active compat option leaves the active one enabled.
+        st.set_bash_shopt("compat42", false).unwrap();
+        assert_eq!(st.get_bash_shopt("compat32"), Some(true));
+
+        st.set_bash_compat_from_str(b"4.4").unwrap();
+        assert_eq!(st.get_bash_shopt("compat32"), Some(false));
+        assert_eq!(st.get_bash_shopt("compat44"), Some(true));
+
+        // Invalid value returns error and preserves previous compat bits.
+        assert!(st.set_bash_compat_from_str(b"bad").is_err());
+        assert_eq!(st.get_bash_shopt("compat44"), Some(true));
+        assert!(st.set_bash_compat_from_str(b"5.4").is_err());
+        assert!(st.set_bash_compat_from_str(b"3.0").is_err());
+        assert_eq!(st.get_bash_shopt("compat44"), Some(true));
+
+        // 5.x and empty string clear all compat31..44 bits.
+        st.set_bash_compat_from_str(b"5.3").unwrap();
+        assert_eq!(st.get_bash_shopt("compat44"), Some(false));
+        st.set_bash_compat_from_str(b"41").unwrap();
+        assert_eq!(st.get_bash_shopt("compat41"), Some(true));
+        st.set_bash_compat_from_str(b"").unwrap();
+        assert_eq!(st.get_bash_shopt("compat41"), Some(false));
     }
 }
