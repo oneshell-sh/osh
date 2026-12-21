@@ -541,28 +541,16 @@ impl HistFileTracker {
             Ok(_) => world.stat(path).ok(),
             Err(_) => None,
         };
-        if let Some(m) = meta {
-            let fid = Some((m.dev, m.ino));
-            if !m.is_file {
-                self.record_unreadable(fid, path.as_bytes());
-                return false;
-            }
-            if self.is_write_protected(fid, path.as_bytes()) {
-                return false;
-            }
-        } else if self.is_write_protected(None, path.as_bytes()) {
+        if let Some(m) = meta
+            && !m.is_file
+        {
+            self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
             return false;
         }
         match open_append_regular_checked(world, path) {
-            Ok((fd, fid)) if !self.is_write_protected(fid, path.as_bytes()) => {
-                write_fd_all(world, fd, payload)
-                    .and(world.close_fd(fd))
-                    .is_ok()
-            }
-            Ok((fd, _)) => {
-                let _ = world.close_fd(fd);
-                false
-            }
+            Ok((fd, _)) => write_fd_all(world, fd, payload)
+                .and(world.close_fd(fd))
+                .is_ok(),
             Err(fid) => {
                 if fid.is_some() && world.stat(path).is_ok_and(|m| !m.is_file) {
                     self.record_unreadable(fid, path.as_bytes());
