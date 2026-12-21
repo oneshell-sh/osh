@@ -46,13 +46,27 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
     }
 }
 
-/// Turns on `set -o ignoreeof` when `IGNOREEOF` is assigned in Bash.
+/// Turns on `set -o ignoreeof` when `IGNOREEOF` is assigned, and enables `dotglob` when a
+/// non-empty `GLOBIGNORE` is assigned in Bash.
 pub(super) fn sync_bash_ignoreeof(state: &mut ShellState, sym: Symbol, env_prefix: bool) {
-    if !env_prefix
-        && state.core.options.dialect == DialectId::Bash
-        && state.core.interner.try_resolve(sym) == Some(b"IGNOREEOF")
-    {
-        state.set_bash_option("ignoreeof", true);
+    if !env_prefix && state.core.options.dialect == DialectId::Bash {
+        match state.core.interner.try_resolve(sym) {
+            Some(b"IGNOREEOF") => {
+                let _ = state.set_bash_option("ignoreeof", true);
+            }
+            Some(b"GLOBIGNORE") => {
+                let non_empty = state
+                    .core
+                    .scopes
+                    .get(sym)
+                    .and_then(|s| s.value.as_ref())
+                    .is_some_and(|v| !v.to_scalar_bytes(b' ').is_empty());
+                if non_empty {
+                    let _ = state.set_bash_shopt("dotglob", true);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -137,6 +137,7 @@ impl ShellState {
                 .join(":");
             self.seed("BASHOPTS", scalar(&bashopts), VarFlags::READONLY);
             self.seed("SHELLOPTS", scalar(&shellopts), VarFlags::READONLY);
+            self.seed_if_unset("COMP_WORDBREAKS", || scalar(" \t\n\"'@><=;|&(:"));
         }
         self.seed("IFS", scalar(" \t\n"), VarFlags::empty());
         self.seed("OPTIND", int(1), VarFlags::INTEGER);

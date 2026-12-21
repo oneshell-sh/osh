@@ -75,6 +75,13 @@ pub(super) fn sort_bash_glob(
         return matches;
     }
     match sort {
+        Some((b'u', reverse)) => {
+            matches.sort_by(|a, b| {
+                let ord = cmp_bash_numeric(a.as_bytes(), b.as_bytes(), collate);
+                if reverse { ord.reverse() } else { ord }
+            });
+            matches
+        }
         Some((b'L', reverse)) => {
             let mut keyed: Vec<_> = matches
                 .into_iter()
@@ -86,6 +93,23 @@ pub(super) fn sort_bash_glob(
             keyed.sort_by(|(a, sa), (b, sb)| {
                 let ord = sa
                     .cmp(sb)
+                    .then_with(|| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
+                if reverse { ord.reverse() } else { ord }
+            });
+            keyed.into_iter().map(|(m, _)| m).collect()
+        }
+        Some((b'b', reverse)) => {
+            let mut keyed: Vec<_> = matches
+                .into_iter()
+                .map(|m| {
+                    let b = lstat_trimmed(world, m.as_bytes())
+                        .map_or(0, |meta| meta.size.div_ceil(512));
+                    (m, b)
+                })
+                .collect();
+            keyed.sort_by(|(a, ba), (b, bb)| {
+                let ord = ba
+                    .cmp(bb)
                     .then_with(|| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 if reverse { ord.reverse() } else { ord }
             });
@@ -119,6 +143,29 @@ pub(super) fn sort_bash_glob(
             matches.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
             matches
         }
+    }
+}
+
+fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let idx = bytes.iter().position(|&b| b != b'0').unwrap_or(bytes.len());
+    &bytes[idx..]
+}
+
+fn cmp_bash_numeric(a: &[u8], b: &[u8], collate: &CollateLocale) -> std::cmp::Ordering {
+    let a_num = !a.is_empty() && a.iter().all(u8::is_ascii_digit);
+    let b_num = !b.is_empty() && b.iter().all(u8::is_ascii_digit);
+    match (a_num, b_num) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => {
+            let sa = strip_leading_zeros(a);
+            let sb = strip_leading_zeros(b);
+            sa.len()
+                .cmp(&sb.len())
+                .then_with(|| sa.cmp(sb))
+                .then_with(|| collate.cmp_bytes(a, b))
+        }
+        (false, false) => collate.cmp_bytes(a, b),
     }
 }
 

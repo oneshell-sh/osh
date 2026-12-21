@@ -102,7 +102,16 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     no_assign = true;
                 }
             }
-            b'E' => echo_output = true,
+            b'E' => {
+                if !bash {
+                    echo_output = true;
+                }
+            }
+            b'i' if bash => {
+                if fp.take_arg_or_err(state, world, "read", b'i').is_err() {
+                    return Ok(ExitStatus::MISUSE);
+                }
+            }
             b'p' if state.core.options.dialect == DialectId::Bash => {
                 match fp.take_arg_or_err(state, world, "read", b'p') {
                     Ok(prompt) => {

@@ -101,8 +101,10 @@ pub(super) fn parse_bash_globsort(state: &ShellState) -> Option<(u8, bool)> {
         _ => (false, bytes),
     };
     match key {
-        b"name" => Some((b'n', reverse)),
+        b"" | b"name" => Some((b'n', reverse)),
+        b"numeric" => Some((b'u', reverse)),
         b"size" => Some((b'L', reverse)),
+        b"blocks" => Some((b'b', reverse)),
         b"mtime" => Some((b'm', reverse)),
         b"atime" => Some((b'a', reverse)),
         b"ctime" => Some((b'c', reverse)),

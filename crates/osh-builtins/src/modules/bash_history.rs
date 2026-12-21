@@ -374,6 +374,10 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
     };
 
     let tfmt = get_var_scalar(state, b"HISTTIMEFORMAT");
+    let tz = get_var_scalar(state, b"TZ");
+    let lc_time = [b"LC_ALL".as_slice(), b"LC_TIME", b"LANG"]
+        .into_iter()
+        .find_map(|name| get_var_scalar(state, name).filter(|v| !v.is_empty()));
     let start = entries.len().saturating_sub(count);
     let mut out = Vec::new();
     for entry in &entries[start..] {
@@ -381,7 +385,17 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
         if let Some(ref fmt) = tfmt
             && !fmt.is_empty()
         {
-            out.extend_from_slice(format_epoch_utc(fmt.as_bytes(), entry.timestamp).as_bytes());
+            let formatted = osh_sys::format_strftime_with_tz(
+                fmt.as_bytes(),
+                entry.timestamp,
+                tz.as_ref().map(SmallBytes::as_bytes),
+                lc_time.as_ref().map(SmallBytes::as_bytes),
+            );
+            if let Some(bytes) = formatted {
+                out.extend_from_slice(&bytes);
+            } else {
+                out.extend_from_slice(format_epoch_utc(fmt.as_bytes(), entry.timestamp).as_bytes());
+            }
         }
         out.extend_from_slice(entry.command.as_bytes());
         out.push(b'\n');
@@ -418,16 +432,26 @@ pub fn save_bash_histfile_on_exit<W: OsWorld>(state: &ShellState, world: &mut W)
         return;
     };
     let entries = state.session.history.entries();
+    let histappend = state.get_bash_shopt("histappend") == Some(true);
+    let base = if histappend {
+        let cur = state.bash_hist_cursor().min(entries.len());
+        &entries[cur..]
+    } else {
+        entries
+    };
     let slice = match get_var_scalar(state, b"HISTFILESIZE") {
         Some(raw) => match parse_int_arg(raw.as_bytes()) {
-            Some(n) if n <= 0 => &entries[entries.len()..],
-            Some(n) => &entries[entries.len().saturating_sub(n as usize)..],
-            None => entries,
+            Some(n) if n <= 0 => &base[base.len()..],
+            Some(n) => &base[base.len().saturating_sub(n as usize)..],
+            None => base,
         },
-        None => entries,
+        None => base,
     };
+    if histappend && slice.is_empty() {
+        return;
+    }
     let with_ts = get_var_scalar(state, b"HISTTIMEFORMAT").is_some();
-    let _ = append_bash_histfile_entries(path.as_bytes(), slice, false, with_ts, world);
+    let _ = append_bash_histfile_entries(path.as_bytes(), slice, histappend, with_ts, world);
 }
 
 fn parse_bash_histfile_entries(bytes: &[u8]) -> Vec<(i64, Vec<u8>)> {

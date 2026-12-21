@@ -144,6 +144,11 @@ impl ShellVm {
                                     state, world, &name_s, limit,
                                 );
                                 state.core.last_status = ExitStatus::FAILURE;
+                                if state.core.options.dialect == osh_core::DialectId::Bash
+                                    || func_dialect == osh_core::DialectId::Bash
+                                {
+                                    return Err(VmError::Aborted(ExitStatus::FAILURE));
+                                }
                                 return Ok(ControlFlow::Normal);
                             }
                             let compiled = match self.get_or_compile_function(&entry) {
@@ -585,7 +590,10 @@ impl ShellVm {
             .and_then(|f| f.case_stack.last())
             .map(|c| c.scrutinee.clone())
             .unwrap_or_default();
-        let opts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
+        let nocase = state.core.options.glob_nocase()
+            || (state.core.options.dialect == osh_core::DialectId::Bash
+                && state.core.options.bash_nocasematch());
+        let opts = PatternOpts::of(&state.syntax_view(), nocase);
         let mut matched = false;
         {
             let mut ctx = ExecCtx::new(state, world, builtins, host, self);
