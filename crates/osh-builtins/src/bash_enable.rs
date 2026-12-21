@@ -270,7 +270,29 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
             }
             return Ok(ExitStatus::SUCCESS);
         }
-        let mut names: Vec<&[u8]> = if reswords {
+        let mut names: Vec<&[u8]> = if functions {
+            state
+                .core
+                .disabled_functions
+                .keys()
+                .filter_map(|s| state.core.interner.try_resolve(*s))
+                .collect()
+        } else if aliases {
+            state
+                .core
+                .disabled_aliases
+                .keys()
+                .chain(state.core.disabled_galiases.keys())
+                .filter_map(|s| state.core.interner.try_resolve(*s))
+                .collect()
+        } else if suffix_aliases {
+            state
+                .core
+                .disabled_saliases
+                .keys()
+                .filter_map(|s| state.core.interner.try_resolve(*s))
+                .collect()
+        } else if reswords {
             state
                 .core
                 .disabled_reswords
@@ -286,6 +308,7 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
                 .collect()
         };
         names.sort_unstable();
+        names.dedup();
         let mut out = Vec::new();
         for n in names {
             out.extend_from_slice(n);
@@ -306,32 +329,15 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
     if functions || aliases || suffix_aliases {
         for name in rest {
             let bytes = name.as_bytes();
-            let exists = if match_pats {
+            let found = if match_pats {
                 let pat = compile_pattern_bytes(bytes, popts);
-                let sym_matches =
-                    |sym: &osh_core::Symbol| pat.is_match(state.core.interner.resolve(*sym));
-                (functions && state.core.functions.iter().any(|(s, _)| sym_matches(s)))
-                    || (aliases
-                        && state
-                            .core
-                            .aliases
-                            .normal
-                            .keys()
-                            .chain(state.core.aliases.global.keys())
-                            .any(sym_matches))
-                    || (suffix_aliases && state.core.aliases.suffix.keys().any(sym_matches))
-            } else {
-                state.core.interner.lookup(bytes).is_some_and(|sym| {
-                    (functions
-                        && (state.core.functions.contains(sym)
-                            || state.session.autoloads.get(sym).is_some()))
-                        || (aliases
-                            && (state.core.aliases.normal.contains_key(&sym)
-                                || state.core.aliases.global.contains_key(&sym)))
-                        || (suffix_aliases && state.core.aliases.suffix.contains_key(&sym))
+                toggle_matching_tables(state, disable, functions, aliases, suffix_aliases, |n| {
+                    pat.is_match(n)
                 })
+            } else {
+                toggle_one_table_entry(state, disable, functions, aliases, suffix_aliases, bytes)
             };
-            if !exists {
+            if !found {
                 if !match_pats {
                     write_builtin_stderr(
                         state,
@@ -416,4 +422,212 @@ pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
         }
     }
     Ok(status)
+}
+
+fn toggle_one_table_entry(
+    state: &mut ShellState,
+    disable: bool,
+    functions: bool,
+    aliases: bool,
+    suffix_aliases: bool,
+    bytes: &[u8],
+) -> bool {
+    let Some(sym) = state.core.interner.lookup(bytes) else {
+        return false;
+    };
+    let mut found = false;
+    if functions {
+        if disable {
+            if let Some(entry) = state.functions_mut().remove(sym) {
+                state.core.disabled_functions.insert(sym, entry);
+                found = true;
+            } else if state.core.disabled_functions.contains_key(&sym)
+                || state.session.autoloads.get(sym).is_some()
+            {
+                found = true;
+            }
+        } else if let Some(entry) = state.core.disabled_functions.remove(&sym) {
+            state.functions_mut().insert_entry(sym, entry);
+            found = true;
+        } else if state.core.functions.contains(sym) || state.session.autoloads.get(sym).is_some() {
+            found = true;
+        }
+    }
+    if aliases {
+        if disable {
+            if let Some(val) = state.aliases_mut().remove_normal(sym) {
+                state.core.disabled_aliases.insert(sym, val);
+                found = true;
+            } else if state.core.disabled_aliases.contains_key(&sym) {
+                found = true;
+            }
+            if let Some(val) = state.aliases_mut().remove_global(sym) {
+                state.core.disabled_galiases.insert(sym, val);
+                found = true;
+            } else if state.core.disabled_galiases.contains_key(&sym) {
+                found = true;
+            }
+        } else {
+            if let Some(val) = state.core.disabled_aliases.remove(&sym) {
+                state.aliases_mut().set_normal(sym, val);
+                found = true;
+            } else if state.core.aliases.normal.contains_key(&sym) {
+                found = true;
+            }
+            if let Some(val) = state.core.disabled_galiases.remove(&sym) {
+                state.aliases_mut().set_global(sym, val);
+                found = true;
+            } else if state.core.aliases.global.contains_key(&sym) {
+                found = true;
+            }
+        }
+    }
+    if suffix_aliases {
+        if disable {
+            if let Some(val) = state.aliases_mut().remove_suffix(sym) {
+                state.core.disabled_saliases.insert(sym, val);
+                found = true;
+            } else if state.core.disabled_saliases.contains_key(&sym) {
+                found = true;
+            }
+        } else if let Some(val) = state.core.disabled_saliases.remove(&sym) {
+            state.aliases_mut().set_suffix(sym, val);
+            found = true;
+        } else if state.core.aliases.suffix.contains_key(&sym) {
+            found = true;
+        }
+    }
+    found
+}
+
+fn toggle_matching_tables(
+    state: &mut ShellState,
+    disable: bool,
+    functions: bool,
+    aliases: bool,
+    suffix_aliases: bool,
+    name_matches: impl Fn(&[u8]) -> bool,
+) -> bool {
+    let mut found = false;
+    let interner = std::sync::Arc::clone(&state.core.interner);
+    let sym_matches = |s: &osh_core::Symbol| interner.try_resolve(*s).is_some_and(&name_matches);
+    if functions {
+        let syms: Vec<osh_core::Symbol> = if disable {
+            state
+                .core
+                .functions
+                .iter()
+                .map(|(s, _)| *s)
+                .filter(|s| sym_matches(s))
+                .collect()
+        } else {
+            state
+                .core
+                .disabled_functions
+                .keys()
+                .copied()
+                .filter(|s| sym_matches(s))
+                .collect()
+        };
+        for sym in syms {
+            found = true;
+            if disable {
+                if let Some(entry) = state.functions_mut().remove(sym) {
+                    state.core.disabled_functions.insert(sym, entry);
+                }
+            } else if let Some(entry) = state.core.disabled_functions.remove(&sym) {
+                state.functions_mut().insert_entry(sym, entry);
+            }
+        }
+    }
+    if aliases {
+        let (norm_syms, glob_syms): (Vec<osh_core::Symbol>, Vec<osh_core::Symbol>) = if disable {
+            (
+                state
+                    .core
+                    .aliases
+                    .normal
+                    .keys()
+                    .copied()
+                    .filter(|s| sym_matches(s))
+                    .collect(),
+                state
+                    .core
+                    .aliases
+                    .global
+                    .keys()
+                    .copied()
+                    .filter(|s| sym_matches(s))
+                    .collect(),
+            )
+        } else {
+            (
+                state
+                    .core
+                    .disabled_aliases
+                    .keys()
+                    .copied()
+                    .filter(|s| sym_matches(s))
+                    .collect(),
+                state
+                    .core
+                    .disabled_galiases
+                    .keys()
+                    .copied()
+                    .filter(|s| sym_matches(s))
+                    .collect(),
+            )
+        };
+        for sym in norm_syms {
+            found = true;
+            if disable {
+                if let Some(val) = state.aliases_mut().remove_normal(sym) {
+                    state.core.disabled_aliases.insert(sym, val);
+                }
+            } else if let Some(val) = state.core.disabled_aliases.remove(&sym) {
+                state.aliases_mut().set_normal(sym, val);
+            }
+        }
+        for sym in glob_syms {
+            found = true;
+            if disable {
+                if let Some(val) = state.aliases_mut().remove_global(sym) {
+                    state.core.disabled_galiases.insert(sym, val);
+                }
+            } else if let Some(val) = state.core.disabled_galiases.remove(&sym) {
+                state.aliases_mut().set_global(sym, val);
+            }
+        }
+    }
+    if suffix_aliases {
+        let syms: Vec<osh_core::Symbol> = if disable {
+            state
+                .core
+                .aliases
+                .suffix
+                .keys()
+                .copied()
+                .filter(|s| sym_matches(s))
+                .collect()
+        } else {
+            state
+                .core
+                .disabled_saliases
+                .keys()
+                .copied()
+                .filter(|s| sym_matches(s))
+                .collect()
+        };
+        for sym in syms {
+            found = true;
+            if disable {
+                if let Some(val) = state.aliases_mut().remove_suffix(sym) {
+                    state.core.disabled_saliases.insert(sym, val);
+                }
+            } else if let Some(val) = state.core.disabled_saliases.remove(&sym) {
+                state.aliases_mut().set_suffix(sym, val);
+            }
+        }
+    }
+    found
 }

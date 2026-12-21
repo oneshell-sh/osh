@@ -1,5 +1,6 @@
 //! `zsh/files` safe `std::fs` builtin wrappers:
-//! `zf_rm`, `zf_mv`, `zf_mkdir`, `zf_rmdir`, `zf_ln`, and `zf_chmod`.
+//! `zf_rm`, `zf_mv`, `zf_mkdir`, `zf_rmdir`, `zf_ln`, `zf_chmod`, `zf_chown`, `zf_chgrp`,
+//! and `zf_sync`.
 
 use std::fs;
 use std::path::Path;
@@ -224,4 +225,285 @@ pub(crate) fn builtin_zf_chmod<W: OsWorld>(
         }
     }
     Ok(status)
+}
+
+#[cfg(unix)]
+fn lookup_passwd_user(name: &str) -> Option<(u32, u32)> {
+    let text = fs::read_to_string("/etc/passwd").ok()?;
+    for line in text.lines() {
+        let mut fields = line.split(':');
+        let uname = fields.next()?;
+        let _pw = fields.next();
+        let uid = fields.next()?.parse::<u32>().ok()?;
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        if uname == name {
+            return Some((uid, gid));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn lookup_group_gid(name: &str) -> Option<u32> {
+    let text = fs::read_to_string("/etc/group").ok()?;
+    for line in text.lines() {
+        let mut fields = line.split(':');
+        let gname = fields.next()?;
+        let _pw = fields.next();
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        if gname == name {
+            return Some(gid);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn parse_uid_spec(spec: &str) -> Result<(u32, Option<u32>), String> {
+    if let Ok(uid) = spec.parse::<u32>() {
+        return Ok((uid, None));
+    }
+    lookup_passwd_user(spec)
+        .map(|(uid, gid)| (uid, Some(gid)))
+        .ok_or_else(|| format!("invalid user: {spec}"))
+}
+
+#[cfg(unix)]
+fn parse_gid_spec(spec: &str) -> Result<u32, String> {
+    if let Ok(gid) = spec.parse::<u32>() {
+        return Ok(gid);
+    }
+    lookup_group_gid(spec).ok_or_else(|| format!("invalid group: {spec}"))
+}
+
+#[cfg(unix)]
+fn parse_owner_group(spec: &str) -> Result<(Option<u32>, Option<u32>), String> {
+    if let Some((owner, group)) = spec.split_once(':') {
+        let (uid, owner_gid) = if owner.is_empty() {
+            (None, None)
+        } else {
+            let (u, g) = parse_uid_spec(owner)?;
+            (Some(u), g)
+        };
+        let gid = if group.is_empty() {
+            owner_gid
+        } else {
+            Some(parse_gid_spec(group)?)
+        };
+        Ok((uid, gid))
+    } else if spec.is_empty() {
+        Err("empty owner specification".to_owned())
+    } else {
+        let (uid, _) = parse_uid_spec(spec)?;
+        Ok((Some(uid), None))
+    }
+}
+
+#[cfg(unix)]
+#[derive(Copy, Clone)]
+struct ChownOpts {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    no_deref: bool,
+    recursive: bool,
+}
+
+#[cfg(unix)]
+fn apply_chown_recursive<W: OsWorld>(
+    cmd_name: &str,
+    path: &Path,
+    opts: ChownOpts,
+    state: &ShellState,
+    world: &mut W,
+) -> ExitStatus {
+    let res = if opts.no_deref {
+        std::os::unix::fs::lchown(path, opts.uid, opts.gid)
+    } else {
+        std::os::unix::fs::chown(path, opts.uid, opts.gid)
+    };
+    let mut status = ExitStatus::SUCCESS;
+    if let Err(err) = res {
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!("{}: {err}", path.display()),
+        );
+        status = ExitStatus::FAILURE;
+    }
+    if opts.recursive && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(ent) => {
+                            let child_st =
+                                apply_chown_recursive(cmd_name, &ent.path(), opts, state, world);
+                            if child_st != ExitStatus::SUCCESS {
+                                status = ExitStatus::FAILURE;
+                            }
+                        }
+                        Err(err) => {
+                            write_builtin_stderr(
+                                state,
+                                world,
+                                cmd_name,
+                                &format!("{}: {err}", path.display()),
+                            );
+                            status = ExitStatus::FAILURE;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    cmd_name,
+                    &format!("{}: {err}", path.display()),
+                );
+                status = ExitStatus::FAILURE;
+            }
+        }
+    }
+    status
+}
+
+/// `zf_chown [-hRs] owner[:group] file...`
+pub(crate) fn builtin_zf_chown<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut no_deref = false;
+    let mut recursive = false;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'h' => no_deref = true,
+            b'R' => recursive = true,
+            b's' => {}
+            _ => return Ok(fp.bad_option(state, world, "zf_chown", c)),
+        }
+    }
+    let rest = fp.rest();
+    if rest.len() < 2 {
+        write_builtin_stderr(state, world, "zf_chown", "not enough arguments");
+        return Ok(ExitStatus::FAILURE);
+    }
+    #[cfg(unix)]
+    {
+        let spec = String::from_utf8_lossy(rest[0].as_bytes());
+        let (uid, gid) = match parse_owner_group(spec.as_ref()) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                write_builtin_stderr(state, world, "zf_chown", &msg);
+                return Ok(ExitStatus::FAILURE);
+            }
+        };
+        let opts = ChownOpts {
+            uid,
+            gid,
+            no_deref,
+            recursive,
+        };
+        let mut status = ExitStatus::SUCCESS;
+        for arg in &rest[1..] {
+            let path_s = String::from_utf8_lossy(arg.as_bytes());
+            let st =
+                apply_chown_recursive("zf_chown", Path::new(path_s.as_ref()), opts, state, world);
+            if st != ExitStatus::SUCCESS {
+                status = ExitStatus::FAILURE;
+            }
+        }
+        Ok(status)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (no_deref, recursive, rest);
+        Ok(ExitStatus::SUCCESS)
+    }
+}
+
+/// `zf_chgrp [-hRs] group file...`
+pub(crate) fn builtin_zf_chgrp<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut no_deref = false;
+    let mut recursive = false;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'h' => no_deref = true,
+            b'R' => recursive = true,
+            b's' => {}
+            _ => return Ok(fp.bad_option(state, world, "zf_chgrp", c)),
+        }
+    }
+    let rest = fp.rest();
+    if rest.len() < 2 {
+        write_builtin_stderr(state, world, "zf_chgrp", "not enough arguments");
+        return Ok(ExitStatus::FAILURE);
+    }
+    #[cfg(unix)]
+    {
+        let spec = String::from_utf8_lossy(rest[0].as_bytes());
+        let gid = match parse_gid_spec(spec.as_ref()) {
+            Ok(g) => g,
+            Err(msg) => {
+                write_builtin_stderr(state, world, "zf_chgrp", &msg);
+                return Ok(ExitStatus::FAILURE);
+            }
+        };
+        let opts = ChownOpts {
+            uid: None,
+            gid: Some(gid),
+            no_deref,
+            recursive,
+        };
+        let mut status = ExitStatus::SUCCESS;
+        for arg in &rest[1..] {
+            let path_s = String::from_utf8_lossy(arg.as_bytes());
+            let st =
+                apply_chown_recursive("zf_chgrp", Path::new(path_s.as_ref()), opts, state, world);
+            if st != ExitStatus::SUCCESS {
+                status = ExitStatus::FAILURE;
+            }
+        }
+        Ok(status)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (no_deref, recursive, rest);
+        Ok(ExitStatus::SUCCESS)
+    }
+}
+
+/// `zf_sync [file...]`
+pub(crate) fn builtin_zf_sync<W: OsWorld>(
+    args: &[SmallBytes],
+    _state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut fp = FlagParser::new(args);
+    while fp.next_flag().is_some() {}
+    let rest = fp.rest();
+    if rest.is_empty() {
+        if let Ok(file) = fs::File::open(".") {
+            let _ = file.sync_all();
+        }
+    } else {
+        for arg in rest {
+            let path_s = String::from_utf8_lossy(arg.as_bytes());
+            if let Ok(file) = fs::File::open(path_s.as_ref()) {
+                let _ = file.sync_all();
+            }
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
 }

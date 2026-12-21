@@ -381,6 +381,20 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 set_option_entry(ctx.state, ctx.world, key.as_bytes(), rhs_scalar.as_bytes());
                 return Ok(());
             }
+            if !env_prefix
+                && ctx.state.core.options.dialect == DialectId::Zsh
+                && ctx
+                    .state
+                    .session
+                    .modules
+                    .is_param_feature_enabled(b"mapfile")
+                && ctx.state.core.interner.try_resolve(var) == Some(b"mapfile")
+            {
+                let key = index.assoc_key(ctx, unit)?;
+                let rhs_scalar = rhs.into_scalar();
+                write_mapfile_entry(ctx.world, key.as_bytes(), rhs_scalar.as_bytes(), append)?;
+                return Ok(());
+            }
         }
         let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
         match existing_slot.and_then(|s| s.value.as_ref()) {
@@ -707,4 +721,25 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.core.path_table.clear();
     }
     Ok(())
+}
+
+fn write_mapfile_entry<W: OsWorld>(
+    world: &mut W,
+    path: &[u8],
+    data: &[u8],
+    append: bool,
+) -> Result<(), VmError> {
+    let nfb = osh_core::NulFreeBytes::new(path.to_vec())
+        .map_err(|_| VmError::Runtime("mapfile: path contains NUL byte".to_owned()))?;
+    let flags = if append {
+        osh_sys::OpenFlags::WRITE_APPEND
+    } else {
+        osh_sys::OpenFlags::WRITE_TRUNC
+    };
+    let fd = world.open_fd(&nfb, flags, 0o666).map_err(|e| {
+        VmError::Runtime(format!("mapfile: {}: {e}", String::from_utf8_lossy(path)))
+    })?;
+    let res = osh_sys::write_all_fd(world, fd, data);
+    let _ = world.close_fd(fd);
+    res.map_err(|e| VmError::Runtime(format!("mapfile: {}: {e}", String::from_utf8_lossy(path))))
 }

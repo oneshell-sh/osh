@@ -132,6 +132,13 @@ pub(super) fn unset_array_element<W: OsWorld>(
             _ => {}
         }
     }
+    if !is_bash
+        && state.core.options.dialect == DialectId::Zsh
+        && state.session.modules.is_param_feature_enabled(b"mapfile")
+        && state.core.interner.try_resolve(sym) == Some(b"mapfile")
+    {
+        return Ok(unlink_mapfile_entry(state, world, key));
+    }
     let Some((is_readonly, mut val)) = state.core.scopes.get(sym).and_then(|s| {
         let v = s.value.clone().or_else(|| {
             (is_bash && s.flags.contains(VarFlags::ARRAY))
@@ -453,4 +460,49 @@ pub(super) fn unset_func_arg<W: OsWorld>(
         return false;
     }
     true
+}
+
+fn unlink_mapfile_entry<W: OsWorld>(state: &ShellState, world: &mut W, path: &[u8]) -> bool {
+    let (dir, base) = match path.iter().rposition(|&b| b == b'/') {
+        Some(0) => (b"/".as_slice(), &path[1..]),
+        Some(pos) => (&path[..pos], &path[pos + 1..]),
+        None => (b".".as_slice(), path),
+    };
+    if base.is_empty() || base == b"." || base == b".." {
+        return true;
+    }
+    let (Ok(dir_nfb), Ok(base_nfb)) = (
+        osh_core::NulFreeBytes::new(dir.to_vec()),
+        osh_core::NulFreeBytes::new(base.to_vec()),
+    ) else {
+        return true;
+    };
+    let dirfd = match world.open_dir_fd(&dir_nfb) {
+        Ok(fd) => fd,
+        Err(err) if err.is_not_found() => return true,
+        Err(err) => {
+            write_builtin_stderr(
+                state,
+                world,
+                "unset",
+                &format!("mapfile: {}: {err}", String::from_utf8_lossy(path)),
+            );
+            return false;
+        }
+    };
+    let res = world.unlink_at(dirfd, &base_nfb);
+    let _ = world.close_fd(dirfd);
+    match res {
+        Ok(()) => true,
+        Err(err) if err.is_not_found() => true,
+        Err(err) => {
+            write_builtin_stderr(
+                state,
+                world,
+                "unset",
+                &format!("mapfile: {}: {err}", String::from_utf8_lossy(path)),
+            );
+            false
+        }
+    }
 }

@@ -25,8 +25,8 @@ pub use bash_history::{
 pub(crate) use bash_jobs::builtin_suspend;
 pub(crate) use datetime::builtin_strftime;
 pub(crate) use files::{
-    builtin_zf_chmod, builtin_zf_ln, builtin_zf_mkdir, builtin_zf_mv, builtin_zf_rm,
-    builtin_zf_rmdir,
+    builtin_zf_chgrp, builtin_zf_chmod, builtin_zf_chown, builtin_zf_ln, builtin_zf_mkdir,
+    builtin_zf_mv, builtin_zf_rm, builtin_zf_rmdir, builtin_zf_sync,
 };
 pub(crate) use getopts::builtin_getopts;
 pub(crate) use history::{builtin_fc, builtin_history};

@@ -13,7 +13,7 @@ use crate::epoch_set::EpochSet;
 use crate::private_fd::{PrivateFdTable, TraceSink};
 use crate::rng::RngState;
 use crate::scope::{FuncExitTrap, ScopeStack};
-use crate::tables::{AliasTable, FuncTable, TrapTable};
+use crate::tables::{AliasTable, FuncTable, FunctionEntry, TrapTable};
 use crate::trap_run::TrapRun;
 
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
@@ -98,6 +98,10 @@ pub struct CoreState {
     pub disabled_builtins: EpochSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub disabled_patterns: EpochSet<SmallBytes>,
+    pub disabled_functions: FxHashMap<Symbol, Arc<FunctionEntry>>,
+    pub disabled_aliases: FxHashMap<Symbol, SmallBytes>,
+    pub disabled_galiases: FxHashMap<Symbol, SmallBytes>,
+    pub disabled_saliases: FxHashMap<Symbol, SmallBytes>,
     pub active_sticky: Option<Box<StickyEmulation>>,
     pub seconds_start: Instant,
     pub stdin_from_pipeline: bool,
@@ -165,6 +169,10 @@ impl CoreState {
             disabled_builtins: EpochSet::new(),
             disabled_reswords: FxHashSet::default(),
             disabled_patterns: EpochSet::new(),
+            disabled_functions: FxHashMap::default(),
+            disabled_aliases: FxHashMap::default(),
+            disabled_galiases: FxHashMap::default(),
+            disabled_saliases: FxHashMap::default(),
             active_sticky: None,
             seconds_start: Instant::now(),
             stdin_from_pipeline: false,

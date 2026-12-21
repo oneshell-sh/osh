@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(super) mod history;
+#[path = "lazy_mapfile.rs"]
+mod lazy_mapfile;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
@@ -401,9 +403,16 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"aliases" => build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.aliases.normal),
         b"galiases" => build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.aliases.global),
         b"saliases" => build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.aliases.suffix),
-        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" | b"dis_functions" => {
-            ParamVal::Assoc(Vec::new())
+        b"dis_aliases" => {
+            build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.disabled_aliases)
         }
+        b"dis_galiases" => {
+            build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.disabled_galiases)
+        }
+        b"dis_saliases" => {
+            build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.disabled_saliases)
+        }
+        b"dis_functions" => lazy_mapfile::build_dis_functions_assoc(ctx)?,
         b"builtins" => ParamVal::Assoc(
             ZSH_BUILTINS
                 .iter()
@@ -505,7 +514,10 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-    if ctx.state.core.scopes.try_get(sym)?.is_some() || !is_lazy_assoc_table(&name) {
+    let is_extra_lazy = matches!(name.as_slice(), b"mapfile" | b"dis_functions");
+    if ctx.state.core.scopes.try_get(sym)?.is_some()
+        || (!is_lazy_assoc_table(&name) && !is_extra_lazy)
+    {
         return Ok(None);
     }
     if try_autoload_module_feature(ctx, ModuleFeatureKind::Param, &name)?
@@ -605,7 +617,11 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => ctx.state.core.aliases.get_suffix(s),
             })
             .map_or(ParamVal::Unset, |v| ParamVal::Scalar(v.clone())),
-        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" | b"dis_functions" => ParamVal::Unset,
+        b"mapfile" => lazy_mapfile::read_mapfile_entry(ctx.world, k),
+        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" => {
+            lazy_mapfile::lookup_dis_alias_entry(ctx.state, table, k)
+        }
+        b"dis_functions" => lazy_mapfile::lookup_dis_function_entry(ctx, k)?,
         b"options" => std::str::from_utf8(k)
             .ok()
             .and_then(|s| ctx.state.get_zsh_option(s))
@@ -718,7 +734,7 @@ const ZSH_BUILTINS: &[&[u8]] = &[
     b"set", b"setopt", b"shift", b"source", b"stat", b"strftime", b"sysopen", b"sysread",
     b"syswrite", b"test", b"times", b"trap", b"true", b"type", b"typeset", b"ulimit", b"umask",
     b"unalias", b"unfunction", b"unhash", b"unlimit", b"unset", b"unsetopt", b"vared", b"wait",
-    b"whence", b"which", b"zcompile", b"zf_chmod", b"zf_ln", b"zf_mkdir", b"zf_mv", b"zf_rm",
-    b"zf_rmdir", b"zformat", b"zle", b"zmodload", b"zparseopts", b"zpty", b"zregexparse",
-    b"zselect", b"zstat", b"zstyle", b"zsystem",
+    b"whence", b"which", b"zcompile", b"zf_chgrp", b"zf_chmod", b"zf_chown", b"zf_ln", b"zf_mkdir",
+    b"zf_mv", b"zf_rm", b"zf_rmdir", b"zf_sync", b"zformat", b"zle", b"zmodload", b"zparseopts",
+    b"zpty", b"zregexparse", b"zselect", b"zstat", b"zstyle", b"zsystem",
 ];

@@ -333,8 +333,18 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (
+        b"zf_chgrp",
+        modules::builtin_zf_chgrp,
+        DialectMask::ZSH_ONLY
+    ),
+    (
         b"zf_chmod",
         modules::builtin_zf_chmod,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"zf_chown",
+        modules::builtin_zf_chown,
         DialectMask::ZSH_ONLY
     ),
     (b"zf_ln", modules::builtin_zf_ln, DialectMask::ZSH_ONLY),
@@ -350,6 +360,7 @@ define_builtins![
         modules::builtin_zf_rmdir,
         DialectMask::ZSH_ONLY
     ),
+    (b"zf_sync", modules::builtin_zf_sync, DialectMask::ZSH_ONLY),
     (b"zformat", zutil::builtin_zformat, DialectMask::ZSH_ONLY),
     (b"zle", zle_comp::builtin_zle, DialectMask::ZSH_ONLY),
     (
