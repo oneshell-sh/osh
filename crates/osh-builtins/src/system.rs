@@ -232,12 +232,15 @@ pub(super) fn change_directory_as<W: OsWorld>(
             && is_valid_ident(target.as_bytes())
             && let Some(var_path) = get_var_scalar(state, target.as_bytes())
             && !var_path.is_empty()
+            && (is_bash || var_path.as_bytes().starts_with(b"/"))
             && let Ok(var_nfb) = NulFreeBytes::new(var_path.as_bytes())
             && world.stat(&var_nfb).is_ok_and(|m| m.is_dir)
             && world.chdir(&var_nfb).is_ok()
         {
             resolved_target = var_path;
-            opts.print_dir = true;
+            if is_bash {
+                opts.print_dir = true;
+            }
             recovered = true;
         }
         if !recovered
