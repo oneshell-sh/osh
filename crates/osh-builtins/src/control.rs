@@ -303,7 +303,9 @@ pub(crate) fn builtin_eval<W: OsWorld>(
             } else {
                 write_shell_stderr(state, world, &msg);
             }
-            if !state.core.interactive && state.core.options.posix_builtins() {
+            let o = state.core.options;
+            let sh = o.emulation == osh_state::EmulationMode::Sh;
+            if !state.core.interactive && (o.posix_mode() || sh) {
                 state.core.last_status = ExitStatus::MISUSE;
                 Err(VmError::Exit(ExitStatus::MISUSE))
             } else {
