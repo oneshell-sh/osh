@@ -35,12 +35,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut visited_dirs: Vec<String> = Vec::new();
     for &rel_dir in PARSER_SCHEMA_DIRS {
-        collect_rs_files(
-            &manifest_dir.join(rel_dir),
-            rel_dir,
-            &mut visited_dirs,
-            &mut files,
-        )?;
+        let full_dir = manifest_dir.join(rel_dir);
+        if full_dir.is_dir() {
+            collect_rs_files(&full_dir, rel_dir, &mut visited_dirs, &mut files)?;
+        }
     }
 
     visited_dirs.sort();
@@ -53,12 +51,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     files.dedup_by(|a, b| a.0 == b.0);
 
     let mut hash = FNV_OFFSET_BASIS;
-    let lock_path = manifest_dir.join(CARGO_LOCK_REL);
-    if lock_path.is_file() {
-        println!("cargo:rerun-if-changed={CARGO_LOCK_REL}");
-        if let Ok(lock_text) = fs::read_to_string(&lock_path) {
-            for entry in extract_lock_pkg_versions(&lock_text, "rkyv") {
-                hash = fnv1a_record(hash, b"cargo-lock:rkyv", entry.as_bytes());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    hash = fnv1a_record(hash, b"pkg-version", pkg_ver.as_bytes());
+    let local_lock = manifest_dir.join("Cargo.lock");
+    let lock_path = if local_lock.is_file() {
+        println!("cargo:rerun-if-changed=Cargo.lock");
+        local_lock
+    } else {
+        let ws_lock = manifest_dir.join(CARGO_LOCK_REL);
+        if ws_lock.is_file() {
+            println!("cargo:rerun-if-changed={CARGO_LOCK_REL}");
+        }
+        ws_lock
+    };
+    if lock_path.is_file()
+        && let Ok(lock_text) = fs::read_to_string(&lock_path)
+    {
+        for pkg in ["rkyv", "osh-parse"] {
+            let key = format!("cargo-lock:{pkg}");
+            for entry in extract_lock_pkg_versions(&lock_text, pkg) {
+                hash = fnv1a_record(hash, key.as_bytes(), entry.as_bytes());
             }
         }
     }

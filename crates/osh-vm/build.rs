@@ -39,17 +39,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for &rel in FIXED_SCHEMA_FILES {
         let full = manifest_dir.join(rel);
-        files.push((rel.to_owned(), full));
+        if full.is_file() {
+            files.push((rel.to_owned(), full));
+        }
     }
 
     let mut visited_dirs: Vec<String> = Vec::new();
     for &rel_dir in SCHEMA_DIRS {
-        collect_rs_files(
-            &manifest_dir.join(rel_dir),
-            rel_dir,
-            &mut visited_dirs,
-            &mut files,
-        )?;
+        let full_dir = manifest_dir.join(rel_dir);
+        if full_dir.is_dir() {
+            collect_rs_files(&full_dir, rel_dir, &mut visited_dirs, &mut files)?;
+        }
     }
 
     visited_dirs.sort();
@@ -62,6 +62,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     files.dedup_by(|a, b| a.0 == b.0);
 
     let mut hash = FNV_OFFSET_BASIS;
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    hash = fnv1a_record(hash, b"pkg-version", pkg_ver.as_bytes());
     for &key in TARGET_ENV_KEYS {
         println!("cargo:rerun-if-env-changed={key}");
         let val = env::var(key).unwrap_or_default();

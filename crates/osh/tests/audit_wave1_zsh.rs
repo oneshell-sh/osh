@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Wave 1 Zsh Core & Completion audit regression tests:
-//! 1. Interactive `<TAB>` completion routing for `WidgetKind::Completion` via PTY (`compinit -D`).
+//! 1. Interactive `<TAB>` completion routing for `WidgetKind::Completion` via PTY (`compinit -u -D`).
 //! 2. Zsh glob qualifiers (`p`, `=`, `L`, `a`/`m`/`c`, `l`, `d`, `+func`) matching `/usr/bin/zsh`.
 //! 3. Gating `stat`/`zstat` on `zsh/stat` and `zsh/system` builtins on `zsh/system`.
 
@@ -62,7 +62,7 @@ fn pty_compinit_tab_completes_widget_kind_completion_without_errors() {
         r#"
 PROMPT='W1> '
 autoload -Uz compinit
-compinit -D
+compinit -u -D
 _mytool() { compadd -- alpha beta; }
 compdef _mytool mytool
 mytool() { print -r -- "CALLED:$1:"; }
