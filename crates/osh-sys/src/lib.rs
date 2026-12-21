@@ -60,6 +60,18 @@ pub use types::{
 pub use unix::dl::{BashStrmatchFn, LoadedBuiltins, register_bash_strmatch};
 pub use unix::{UnixWorld, os_environ_count, stack_bounds, visit_os_environ};
 #[cfg(unix)]
+pub use unix::{user_home_for_name, username_for_uid};
+#[cfg(not(unix))]
+#[must_use]
+pub fn username_for_uid(_uid: u32) -> Option<Vec<u8>> {
+    None
+}
+#[cfg(not(unix))]
+#[must_use]
+pub fn user_home_for_name(_name: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+#[cfg(unix)]
 pub use util::{absolutize_path, write_all_fd};
 
 #[cfg(test)]

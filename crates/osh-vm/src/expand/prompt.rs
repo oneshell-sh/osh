@@ -539,6 +539,9 @@ fn resolve_prompt_x(state: &ShellState) -> SmallBytes {
 }
 
 pub(crate) fn resolve_uid_username(uid: u32) -> SmallBytes {
+    if let Some(name) = osh_sys::username_for_uid(uid) {
+        return SmallBytes::from(name);
+    }
     let uid = uid.to_string();
     find_passwd_entry(|fields| fields[2] == uid.as_bytes() && !fields[0].is_empty())
         .map_or_else(|| SmallBytes::from(uid.clone()), |[name, _]| name)
@@ -546,6 +549,9 @@ pub(crate) fn resolve_uid_username(uid: u32) -> SmallBytes {
 
 /// Returns the home directory of the user `name`.
 pub(crate) fn user_home(name: &[u8]) -> Option<SmallBytes> {
+    if let Some(home) = osh_sys::user_home_for_name(name) {
+        return Some(SmallBytes::from(home));
+    }
     find_passwd_entry(|fields| fields[0] == name).map(|[_, home]| home)
 }
 

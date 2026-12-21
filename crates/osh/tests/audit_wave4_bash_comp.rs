@@ -85,9 +85,20 @@ def drain_and_close(master, proc):
                 break
         if proc.poll() is not None and not r:
             break
-    if proc.poll() is None:
-        os.killpg(proc.pid, signal.SIGKILL)
+    try:
         proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
     os.close(master)
 "#
 }

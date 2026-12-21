@@ -7,6 +7,7 @@ pub mod dl;
 mod environ;
 mod fork_exec;
 mod net;
+mod passwd;
 mod spawn;
 mod stack;
 mod tty;
@@ -18,6 +19,7 @@ use std::mem::MaybeUninit;
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal};
 
 pub use environ::{os_environ_count, visit_os_environ};
+pub use passwd::{user_home_for_name, username_for_uid};
 pub use stack::stack_bounds;
 
 use crate::signal::{SignalBridge, errno_ptr};
