@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use osh_core::{DialectId, Signal, SmallBytes, Symbol};
 use rustc_hash::FxHashMap;
 
@@ -14,15 +16,69 @@ const ALIAS_KIND_SUFFIX: u8 = 3;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+const MAX_ALIAS_DELTAS: usize = 256;
+static NEXT_ALIAS_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_alias_table_id() -> u64 {
+    NEXT_ALIAS_TABLE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Command, global (`alias -g`), and suffix (`alias -s`) alias tables with an
-/// order-independent deterministic 64-bit fingerprint updated in O(1) on mutation.
-#[derive(Clone, Eq, PartialEq, Default, Debug)]
+/// order-independent deterministic 64-bit fingerprint updated in O(1) on mutation
+/// and a bounded mutation journal for incremental parser snapshot sync.
+#[derive(Debug)]
 pub struct AliasTable {
     pub normal: FxHashMap<Symbol, SmallBytes>,
     pub global: FxHashMap<Symbol, SmallBytes>,
     pub suffix: FxHashMap<Symbol, SmallBytes>,
     pub fingerprint: u64,
+    table_id: u64,
+    mutation_epoch: u64,
+    delta_base_epoch: u64,
+    deltas: Vec<(AliasChangeKind, Symbol)>,
 }
+
+impl Default for AliasTable {
+    fn default() -> Self {
+        Self {
+            normal: FxHashMap::default(),
+            global: FxHashMap::default(),
+            suffix: FxHashMap::default(),
+            fingerprint: 0,
+            table_id: next_alias_table_id(),
+            mutation_epoch: 0,
+            delta_base_epoch: 0,
+            deltas: Vec::new(),
+        }
+    }
+}
+
+impl Clone for AliasTable {
+    fn clone(&self) -> Self {
+        Self {
+            normal: self.normal.clone(),
+            global: self.global.clone(),
+            suffix: self.suffix.clone(),
+            fingerprint: self.fingerprint,
+            table_id: next_alias_table_id(),
+            mutation_epoch: 0,
+            delta_base_epoch: 0,
+            deltas: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for AliasTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+            && self.normal == other.normal
+            && self.global == other.global
+            && self.suffix == other.suffix
+    }
+}
+
+impl Eq for AliasTable {}
 
 /// Alias table kind tag (retained for public API compatibility).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -44,6 +100,49 @@ impl AliasTable {
     #[must_use]
     pub const fn fingerprint(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// Returns the unique identity of this table instance (clones receive a fresh ID).
+    #[inline]
+    #[must_use]
+    pub const fn table_id(&self) -> u64 {
+        self.table_id
+    }
+
+    /// Returns the monotonic mutation counter incremented on every alias mutation or reset.
+    #[inline]
+    #[must_use]
+    pub const fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    /// Returns the recorded mutation deltas since `since_epoch`, or `None` if the caller
+    /// fell behind the bounded journal or passed a future epoch.
+    #[inline]
+    #[must_use]
+    pub fn deltas_since(&self, since_epoch: u64) -> Option<&[(AliasChangeKind, Symbol)]> {
+        if since_epoch < self.delta_base_epoch || since_epoch > self.mutation_epoch {
+            return None;
+        }
+        let offset = usize::try_from(since_epoch - self.delta_base_epoch).ok()?;
+        self.deltas.get(offset..)
+    }
+
+    #[inline]
+    fn record_delta(&mut self, kind: AliasChangeKind, name: Symbol) {
+        if self.deltas.len() >= MAX_ALIAS_DELTAS {
+            self.deltas.clear();
+            self.delta_base_epoch = self.mutation_epoch;
+        }
+        self.deltas.push((kind, name));
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn reset_deltas(&mut self) {
+        self.deltas.clear();
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.delta_base_epoch = self.mutation_epoch;
     }
 
     /// Returns `true` if no aliases of any kind are defined.
@@ -89,73 +188,91 @@ impl AliasTable {
 
     /// Inserts or replaces a command-position alias and updates `fingerprint`.
     pub fn set_normal(&mut self, name: Symbol, expansion: SmallBytes) -> Option<SmallBytes> {
-        Self::set_in(
+        let prev = Self::set_in(
             &mut self.normal,
             &mut self.fingerprint,
             ALIAS_KIND_NORMAL,
             name,
             expansion,
-        )
+        );
+        self.record_delta(AliasChangeKind::Normal, name);
+        prev
     }
 
     /// Inserts or replaces a global alias (`alias -g`) and updates `fingerprint`.
     pub fn set_global(&mut self, name: Symbol, expansion: SmallBytes) -> Option<SmallBytes> {
-        Self::set_in(
+        let prev = Self::set_in(
             &mut self.global,
             &mut self.fingerprint,
             ALIAS_KIND_GLOBAL,
             name,
             expansion,
-        )
+        );
+        self.record_delta(AliasChangeKind::Global, name);
+        prev
     }
 
     /// Inserts or replaces a suffix alias (`alias -s`) and updates `fingerprint`.
     pub fn set_suffix(&mut self, name: Symbol, expansion: SmallBytes) -> Option<SmallBytes> {
-        Self::set_in(
+        let prev = Self::set_in(
             &mut self.suffix,
             &mut self.fingerprint,
             ALIAS_KIND_SUFFIX,
             name,
             expansion,
-        )
+        );
+        self.record_delta(AliasChangeKind::Suffix, name);
+        prev
     }
 
     /// Removes a command-position alias and updates `fingerprint`.
     pub fn remove_normal(&mut self, name: Symbol) -> Option<SmallBytes> {
-        Self::remove_in(
+        let prev = Self::remove_in(
             &mut self.normal,
             &mut self.fingerprint,
             ALIAS_KIND_NORMAL,
             name,
-        )
+        );
+        if prev.is_some() {
+            self.record_delta(AliasChangeKind::Normal, name);
+        }
+        prev
     }
 
     /// Removes all command-position aliases and updates `fingerprint`.
     pub fn clear_normal(&mut self) {
-        let names: Vec<_> = self.normal.keys().copied().collect();
-        for name in names {
-            self.remove_normal(name);
+        if !self.normal.is_empty() {
+            self.normal.clear();
+            self.recompute_fingerprint();
         }
     }
 
     /// Removes a global alias and updates `fingerprint`.
     pub fn remove_global(&mut self, name: Symbol) -> Option<SmallBytes> {
-        Self::remove_in(
+        let prev = Self::remove_in(
             &mut self.global,
             &mut self.fingerprint,
             ALIAS_KIND_GLOBAL,
             name,
-        )
+        );
+        if prev.is_some() {
+            self.record_delta(AliasChangeKind::Global, name);
+        }
+        prev
     }
 
     /// Removes a suffix alias and updates `fingerprint`.
     pub fn remove_suffix(&mut self, name: Symbol) -> Option<SmallBytes> {
-        Self::remove_in(
+        let prev = Self::remove_in(
             &mut self.suffix,
             &mut self.fingerprint,
             ALIAS_KIND_SUFFIX,
             name,
-        )
+        );
+        if prev.is_some() {
+            self.record_delta(AliasChangeKind::Suffix, name);
+        }
+        prev
     }
 
     /// Looks up a command-position alias.
@@ -185,6 +302,7 @@ impl AliasTable {
         self.global.clear();
         self.suffix.clear();
         self.fingerprint = 0;
+        self.reset_deltas();
     }
 
     /// Recomputes `fingerprint` from scratch after direct map mutations.
@@ -200,6 +318,7 @@ impl AliasTable {
             }
         }
         self.fingerprint = fp;
+        self.reset_deltas();
         fp
     }
 }
@@ -473,5 +592,52 @@ impl ZshHookTable {
             ZshHookKind::Periodic => &mut self.periodic,
             ZshHookKind::Zshexit => &mut self.zshexit,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_table_delta_journal_rollover_reset_and_clone_identity() {
+        let mut tbl = AliasTable::new();
+        assert_eq!(tbl.mutation_epoch(), 0);
+        assert_eq!(tbl.deltas_since(0), Some(&[][..]));
+        assert_eq!(tbl.deltas_since(1), None);
+
+        tbl.set_normal(Symbol(1), SmallBytes::from("ls -l"));
+        tbl.set_global(Symbol(2), SmallBytes::from("| rg"));
+        tbl.set_suffix(Symbol(3), SmallBytes::from("nvim"));
+        assert_eq!(tbl.mutation_epoch(), 3);
+        assert_eq!(tbl.deltas_since(1).map(<[_]>::len), Some(2));
+
+        assert!(tbl.remove_normal(Symbol(999)).is_none());
+        assert_eq!(tbl.mutation_epoch(), 3);
+        assert!(tbl.remove_normal(Symbol(1)).is_some());
+        assert_eq!(tbl.mutation_epoch(), 4);
+
+        let cloned = tbl.clone();
+        assert_eq!(cloned, tbl);
+        assert_ne!(cloned.table_id(), tbl.table_id());
+        assert_eq!(cloned.mutation_epoch(), 0);
+
+        // Rollover past MAX_ALIAS_DELTAS preserves deltas from epoch 256 while rejecting stale epochs.
+        for i in 0..MAX_ALIAS_DELTAS {
+            tbl.set_normal(Symbol(100 + i as u32), SmallBytes::from("echo"));
+        }
+        let rollover_epoch = tbl.mutation_epoch();
+        assert_eq!(rollover_epoch, 4 + MAX_ALIAS_DELTAS as u64);
+        assert!(tbl.deltas_since(0).is_none());
+        assert!(tbl.deltas_since(rollover_epoch - 1).is_some());
+
+        tbl.recompute_fingerprint();
+        assert!(tbl.deltas_since(rollover_epoch).is_none());
+        let after_recompute = tbl.mutation_epoch();
+        assert_eq!(tbl.deltas_since(after_recompute), Some(&[][..]));
+
+        tbl.clear();
+        assert!(tbl.deltas_since(after_recompute).is_none());
+        assert_eq!(tbl.fingerprint(), 0);
     }
 }

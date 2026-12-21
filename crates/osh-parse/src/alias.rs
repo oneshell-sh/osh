@@ -1,10 +1,11 @@
 //! Fingerprint-cached [`AliasSnapshot`] for dialect-agnostic parsing without borrowing
 //! runtime state simultaneously with `&mut Interner`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::BuildHasher;
 
 use osh_core::SmallBytes;
+use rustc_hash::FxHashMap;
 
 use crate::AliasLookup;
 
@@ -15,9 +16,9 @@ pub struct AliasSnapshot {
     fingerprint: u64,
     content_fingerprint: u64,
     initialized: bool,
-    normal: HashMap<SmallBytes, SmallBytes>,
-    global: HashMap<SmallBytes, SmallBytes>,
-    suffix: HashMap<SmallBytes, SmallBytes>,
+    normal: FxHashMap<SmallBytes, SmallBytes>,
+    global: FxHashMap<SmallBytes, SmallBytes>,
+    suffix: FxHashMap<SmallBytes, SmallBytes>,
     /// Reserved words currently disabled via `disable -r`.
     pub disabled_reswords: HashSet<SmallBytes>,
 }
@@ -60,6 +61,45 @@ impl AliasSnapshot {
         }
     }
 
+    /// Marks this snapshot stale so the next [`Self::sync_entries`] performs a full rebuild.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.initialized = false;
+    }
+
+    /// Applies one entry mutation (`1` normal, `2` global, `3` suffix) in O(1), keeping
+    /// `content_fingerprint` identical to a full rebuild.
+    pub fn apply_entry_delta(&mut self, kind: u8, name: &[u8], new_val: Option<&SmallBytes>) {
+        let map = match kind {
+            1 => &mut self.normal,
+            2 => &mut self.global,
+            _ => &mut self.suffix,
+        };
+        match new_val {
+            Some(val) => {
+                if map.get(name) == Some(val) {
+                    return;
+                }
+                if let Some(old) = map.insert(SmallBytes::from_slice(name), val.clone()) {
+                    self.content_fingerprint ^= alias_bytes_hash(kind, name, old.as_bytes());
+                }
+                self.content_fingerprint ^= alias_bytes_hash(kind, name, val.as_bytes());
+            }
+            None => {
+                if let Some(old) = map.remove(name) {
+                    self.content_fingerprint ^= alias_bytes_hash(kind, name, old.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Records the source alias-table fingerprint after applying a complete delta batch.
+    #[inline]
+    pub fn finish_delta_sync(&mut self, fingerprint: u64) {
+        self.fingerprint = fingerprint;
+        self.initialized = true;
+    }
+
     /// Rebuilds the snapshot maps from resolved `(name, value)` iterators when `fingerprint`
     /// changes from the cached value.
     pub fn sync_entries<'a>(
@@ -84,7 +124,7 @@ impl AliasSnapshot {
 
 fn rebuild_alias_map<'a>(
     kind: u8,
-    dst: &mut HashMap<SmallBytes, SmallBytes>,
+    dst: &mut FxHashMap<SmallBytes, SmallBytes>,
     entries: impl IntoIterator<Item = (&'a [u8], &'a SmallBytes)>,
 ) -> u64 {
     dst.clear();
