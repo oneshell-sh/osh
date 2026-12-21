@@ -32,10 +32,7 @@ use crate::vm::step::special::{
 };
 use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
-use crate::vm::{
-    ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm,
-    word_is_pure_in_subshell,
-};
+use crate::vm::{ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm};
 
 impl ShellVm {
     #[expect(

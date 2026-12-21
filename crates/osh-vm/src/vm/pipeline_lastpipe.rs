@@ -1,70 +1,23 @@
 //! Zero-fork `posix_spawn` + in-process stage-0 fast path for `lastpipe` pipelines
 //! (such as `alias -g | sort | while read` and `git config | sort | while read`).
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::{HirUnit, StmtId};
 use osh_state::{OptId, TrapTrigger};
 use osh_sys::OsWorld;
-use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
 use crate::redir::SavedFdFrame;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::cmd_subst_fast::MAX_INPROC_BUILTIN_ARG_BYTES;
-use crate::vm::exec::is_safe_print_inproc;
+use crate::vm::inproc::{
+    BuiltinEffect, MAX_INPROC_BUILTIN_ARG_BYTES, classify_builtin, resolve_builtin,
+};
 use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::pipeline_fast::{
     InProcProducer, PipeLayout, PipeSet, Stage0Plan, prepare_stage, prepare_stage0,
     run_inproc_stage0, spawn_prepared_stages, with_subshell_depth,
 };
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum AliasListScope {
-    Default,
-    Normal,
-    Global,
-    Suffix,
-}
-
-fn estimate_alias_map_bytes(
-    map: &FxHashMap<Symbol, SmallBytes>,
-    interner: &osh_core::Interner,
-) -> usize {
-    map.iter().fold(0usize, |acc, (&sym, val)| {
-        let klen = interner.resolve(sym).len();
-        let vlen = val.as_bytes().len().saturating_mul(4);
-        acc.saturating_add(klen)
-            .saturating_add(vlen)
-            .saturating_add(16)
-    })
-}
-
-fn is_safe_zsh_alias_list(state: &osh_state::ShellState, args: &[SmallBytes]) -> bool {
-    if state.core.options.dialect != DialectId::Zsh {
-        return false;
-    }
-    let mut scope = AliasListScope::Default;
-    for arg in args {
-        match arg.as_bytes() {
-            b"-g" | b"+g" => scope = AliasListScope::Global,
-            b"-s" | b"+s" => scope = AliasListScope::Suffix,
-            b"-r" | b"+r" => scope = AliasListScope::Normal,
-            b"-L" => {}
-            _ => return false,
-        }
-    }
-    let aliases = &state.core.aliases;
-    let interner = &state.core.interner;
-    let est = match scope {
-        AliasListScope::Default => estimate_alias_map_bytes(&aliases.normal, interner)
-            .saturating_add(estimate_alias_map_bytes(&aliases.global, interner)),
-        AliasListScope::Normal => estimate_alias_map_bytes(&aliases.normal, interner),
-        AliasListScope::Global => estimate_alias_map_bytes(&aliases.global, interner),
-        AliasListScope::Suffix => estimate_alias_map_bytes(&aliases.suffix, interner),
-    };
-    est <= MAX_INPROC_BUILTIN_ARG_BYTES
-}
 
 /// Matches a pure bounded stage-0 builtin producer (`echo`, `print`, or Zsh read-only `alias`)
 /// whose entire output fits inside the OS pipe buffer without deadlocking on one thread.
@@ -72,45 +25,20 @@ pub(super) fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     argv: &[SmallBytes],
 ) -> Option<InProcProducer> {
-    let (slice, forced_builtin) = if argv[0].as_bytes() == b"builtin" {
-        let ok = crate::vm::assign::special::is_unshadowed_builtin_cmd(ctx.state);
-        (argv.get(1..).filter(|s| ok && !s.is_empty())?, true)
-    } else {
-        (argv, false)
-    };
-    let cmd = slice[0].as_bytes();
-    if !matches!(cmd, b"echo" | b"print" | b"alias")
-        || (!forced_builtin
-            && ctx.state.core.interner.lookup(cmd).is_some_and(|sym| {
-                ctx.state.core.functions.contains(sym) || ctx.state.session.autoloads.contains(sym)
-            }))
-        || ctx.state.core.disabled_builtins.contains(cmd)
-        || !ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
-        || !ctx.state.session.modules.is_builtin_enabled(cmd)
-    {
+    let resolved = resolve_builtin(ctx.state, ctx.builtins, argv)?;
+    let cmd = resolved.name.as_bytes();
+    if !matches!(cmd, b"echo" | b"print" | b"alias") {
         return None;
     }
-    let args = &slice[1..];
-    if cmd == b"alias" {
-        if !is_safe_zsh_alias_list(ctx.state, args) {
-            return None;
-        }
-    } else {
-        let est_bytes: usize = args
-            .iter()
-            .map(|a| a.as_bytes().len())
-            .sum::<usize>()
-            .saturating_add(args.len());
-        if est_bytes > MAX_INPROC_BUILTIN_ARG_BYTES
-            || (cmd == b"print" && !is_safe_print_inproc(args))
-        {
-            return None;
-        }
+    match classify_builtin(ctx.state, ctx.world, cmd, resolved.args) {
+        BuiltinEffect::ReadOnly {
+            max_output_bytes: Some(n),
+        } if n <= MAX_INPROC_BUILTIN_ARG_BYTES => Some(InProcProducer {
+            cmd: resolved.name.clone(),
+            args: resolved.args.to_vec(),
+        }),
+        _ => None,
     }
-    Some(InProcProducer {
-        cmd: slice[0].clone(),
-        args: args.to_vec(),
-    })
 }
 
 pub(super) fn try_exec_pipeline_fast<W: OsWorld, B: BuiltinDispatcher<W>>(

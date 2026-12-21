@@ -8,16 +8,12 @@ use helpers::{
     has_literal_cond_bracket, pcre_cond_enabled, try_eval_simple_cond_pattern,
 };
 use osh_core::{DialectId, ExitStatus, SmallBytes};
-use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
-    RedirKind, Stmt, StmtId, TestBinaryOp, WordId,
-};
+use osh_hir::{CondExpr, CondId, HirUnit, TestBinaryOp, WordId};
 use osh_pattern::{PatternEnv, PatternOpts};
-use osh_state::ShellState;
 use osh_state::{eval_file_binary, eval_file_unary, is_nameref};
 use osh_sys::OsWorld;
 
-use crate::arith::{coerce_scalar_to_arith, pure_builtin_head};
+use crate::arith::coerce_scalar_to_arith;
 use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
 use crate::expand::param::backref::has_backref_or_match_flag;
@@ -197,115 +193,6 @@ fn cond_is_pure_rec(unit: &HirUnit, id: CondId, depth: u8) -> bool {
             ) && pure_w(*lhs)
                 && pure_w(*rhs)
         }
-    }
-}
-
-/// Conservative static purity predicate for zero-fork in-process subshell execution.
-pub(crate) fn is_inproc_pure_subshell(
-    unit: &HirUnit,
-    stmt_id: StmtId,
-    state: &ShellState,
-    depth: u8,
-) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some((stmt, _)) = unit.stmt(stmt_id) else {
-        return false;
-    };
-    let pure_w = |w| crate::vm::word_is_pure_in_subshell(unit, w, state);
-    match stmt {
-        Stmt::Empty => true,
-        Stmt::Simple(sc) => {
-            let assigns_ok = sc.assigns.iter().all(|a| {
-                matches!(a.target, AssignTarget::Var(_))
-                    && match &a.rhs {
-                        AssignRhs::Scalar(w) => pure_w(*w),
-                        AssignRhs::Array(items) => items.iter().all(|it| match it {
-                            ArrayInitItem::Value(w) => pure_w(*w),
-                            ArrayInitItem::Keyed { key, value, .. } => {
-                                pure_w(*key) && pure_w(*value)
-                            }
-                        }),
-                    }
-            });
-            let redirs_ok = sc.redirs.is_empty()
-                || ((sc.redirs.len() == 1 || !state.core.options.multios())
-                    && sc.redirs.iter().all(|&rid| {
-                        unit.redir(rid).is_some_and(|(r, _)| {
-                            !matches!(r.fd, osh_hir::RedirFd::VarAlloc(_))
-                                && match &r.kind {
-                                    RedirKind::Close => true,
-                                    RedirKind::File { target, .. }
-                                    | RedirKind::Dup {
-                                        target,
-                                        move_fd: false,
-                                    } => pure_w(*target),
-                                    _ => false,
-                                }
-                        })
-                    }));
-            if !redirs_ok || !assigns_ok {
-                return false;
-            }
-            if sc.args.is_empty() {
-                return sc.redirs.is_empty()
-                    || state.core.options.dialect != osh_core::DialectId::Zsh
-                    || state.core.options.sh_nullcmd();
-            }
-            if !sc.args.iter().all(|&w| pure_w(w)) {
-                return false;
-            }
-            let Some(head) = pure_builtin_head(unit, &sc.args, state) else {
-                return false;
-            };
-            let cmd = head.name.as_bytes();
-            crate::vm::is_inproc_pure_builtin(cmd)
-                || (cmd == b"let" && state.session.math_funcs.is_empty())
-                || (cmd == b"command"
-                    && head
-                        .args
-                        .first()
-                        .is_some_and(|&w| unit.arg_is(w, b"-v") || unit.arg_is(w, b"-V")))
-        }
-        Stmt::ArithCmd { expr, redirs } => {
-            redirs.is_empty()
-                && state.session.math_funcs.is_empty()
-                && crate::arith::arith_is_pure(unit, *expr)
-        }
-        Stmt::CondCmd { expr, redirs } => redirs.is_empty() && cond_is_pure(unit, *expr),
-        Stmt::Flow(
-            FlowControl::Exit(w)
-            | FlowControl::Return(w)
-            | FlowControl::Break(w)
-            | FlowControl::Continue(w),
-        ) => w.is_none_or(pure_w),
-        Stmt::List { first, op, second } => {
-            matches!(op, ListOp::Seq | ListOp::And | ListOp::Or)
-                && is_inproc_pure_subshell(unit, *first, state, depth + 1)
-                && is_inproc_pure_subshell(unit, *second, state, depth + 1)
-        }
-        Stmt::Pipeline {
-            stages,
-            timed: None,
-            ..
-        } => stages.len() == 1 && is_inproc_pure_subshell(unit, stages[0], state, depth + 1),
-        Stmt::Block { body, redirs, .. } | Stmt::Subshell { body, redirs, .. } => {
-            redirs.is_empty() && is_inproc_pure_subshell(unit, *body, state, depth + 1)
-        }
-        Stmt::If {
-            branches,
-            else_body,
-            redirs,
-        } => {
-            redirs.is_empty()
-                && branches.iter().all(|&(cond, body)| {
-                    is_inproc_pure_subshell(unit, cond, state, depth + 1)
-                        && is_inproc_pure_subshell(unit, body, state, depth + 1)
-                })
-                && else_body.is_none_or(|eb| is_inproc_pure_subshell(unit, eb, state, depth + 1))
-        }
-        _ => false,
     }
 }
 
