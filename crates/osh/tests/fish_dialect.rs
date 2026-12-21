@@ -8,11 +8,11 @@ fn fish_is_rejected_instead_of_running_as_zsh() {
     let osh = || Command::new(env!("CARGO_BIN_EXE_osh"));
     let mut by_name = osh();
     by_name.arg0("/usr/bin/fish");
+    let mut by_applet = osh();
+    by_applet.arg("fish");
     let mut by_option = osh();
-    by_option.args(["--dialect", "fish"]);
-    let mut by_joined_option = osh();
-    by_joined_option.arg("--dialect=fish");
-    for mut command in [by_name, by_option, by_joined_option] {
+    by_option.arg("--dialect=fish");
+    for mut command in [by_name, by_applet, by_option] {
         let out = command.args(["-c", "echo ran"]).output().expect("run osh");
         assert!(!out.status.success(), "{command:?}");
         assert_eq!(out.stdout, b"", "{command:?}");

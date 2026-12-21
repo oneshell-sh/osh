@@ -6,14 +6,17 @@ use std::io::Write;
 use std::process;
 
 use osh::{
-    RunMode, help_text_for, install_shims, parse_args, resolve_shims_dir, run_cli,
+    RunMode, argv0_basename, help_text_for, install_shims, parse_args, resolve_shims_dir, run_cli,
     version_banner_for,
 };
 
 fn prog_name() -> String {
     std::env::args_os()
         .next()
-        .and_then(|s| s.into_string().ok())
+        .map(|s| {
+            let (base, _) = argv0_basename(s.as_encoded_bytes());
+            String::from_utf8_lossy(base).into_owned()
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "osh".to_owned())
 }
@@ -42,7 +45,7 @@ fn main() {
             let _ = std::io::stdout().write_all(help_text_for(&config).as_bytes());
             process::exit(0);
         }
-        RunMode::ShimsDir => match resolve_shims_dir(config.raw_argv0.as_bytes()) {
+        RunMode::ShimsDir => match resolve_shims_dir(config.host_argv0.as_bytes()) {
             Ok(dir) => {
                 let _ = writeln!(std::io::stdout(), "{}", dir.display());
                 process::exit(0);
@@ -53,7 +56,7 @@ fn main() {
             }
         },
         RunMode::InstallShims(ref dir) => {
-            match install_shims(config.raw_argv0.as_bytes(), dir.as_deref()) {
+            match install_shims(config.host_argv0.as_bytes(), dir.as_deref()) {
                 Ok(installed) => {
                     let _ = writeln!(
                         std::io::stdout(),

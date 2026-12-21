@@ -29,7 +29,7 @@ fn unset_variable_on_a_skipped_path_is_an_error_under_nounset() {
                   n=0; while (( n < 40 )); do f 1; st=$?; (( n++ )); done; \
                   unset x; f 0; echo \"y=$y\"";
     common::assert_single_parity("nounset_conditional_write", script);
-    let (out, err, _) = common::run_cmd(common::OSH_BIN, &["-fc", script]);
+    let (out, err, _) = common::run_cmd(common::OSH_BIN, &["zsh", "-fc", script]);
     // The failed call leaves the value of the call before it.
     assert_eq!(out, b"y=2\n");
     assert!(String::from_utf8_lossy(&err).contains("x: parameter not set"));

@@ -14,7 +14,11 @@ const ZSH_BIN: &str = if cfg!(target_os = "macos") {
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 fn run_shell_c(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
-    let out = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    if bin == OSH_BIN {
+        cmd.arg("zsh");
+    }
+    let out = cmd
         .args(["-fc", script])
         .output()
         .unwrap_or_else(|e| panic!("failed to execute {bin}: {e}"));

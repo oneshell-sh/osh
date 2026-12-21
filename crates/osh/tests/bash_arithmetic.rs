@@ -7,7 +7,7 @@ use std::process::Command;
 /// Runs `script` and returns its output, followed by its error messages without their prefix.
 fn run(script: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args(["--dialect=bash", "-c", script])
+        .args(["bash", "-c", script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir(std::env::temp_dir())

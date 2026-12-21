@@ -136,7 +136,7 @@ fn osh_multios_single_thread_and_zero_fd_leak() {
 
     for extra in [&[][..], &["--no-jit"][..]] {
         let mut args = extra.to_vec();
-        args.extend(["-fc", script]);
+        args.extend(["zsh", "-fc", script]);
         let (out, err, code) = run_cmd(OSH_BIN, &args);
         assert_eq!(
             code,
@@ -351,8 +351,8 @@ fn diff_runtime_09_jit_vs_no_jit_and_deopt() {
     ];
 
     for (name, script) in deopt_cases {
-        let (j_out, j_err, j_code) = run_cmd(OSH_BIN, &["-fc", script]);
-        let (n_out, n_err, n_code) = run_cmd(OSH_BIN, &["--no-jit", "-fc", script]);
+        let (j_out, j_err, j_code) = run_cmd(OSH_BIN, &["zsh", "-fc", script]);
+        let (n_out, n_err, n_code) = run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", script]);
         assert_eq!(
             (j_out.as_slice(), j_err.as_slice(), j_code),
             (n_out.as_slice(), n_err.as_slice(), n_code),
@@ -368,7 +368,7 @@ fn diff_runtime_09_jit_vs_no_jit_and_deopt() {
     for extra in [&[][..], &["--no-jit"][..]] {
         let mut child = Command::new(OSH_BIN)
             .args(extra)
-            .args(["-fc", sig_script])
+            .args(["zsh", "-fc", sig_script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -407,7 +407,7 @@ fn diff_runtime_10_proc_sub_argv_and_fd_leak() {
         "b=$(list_fds); cat < <(print hi) >/dev/null; a=$(list_fds)\n",
         "[[ $a == $b ]] && print ok || print -r -- \"leaked:$b -> $a\"\n",
     );
-    let (out, err, code) = run_cmd(OSH_BIN, &["-fc", script]);
+    let (out, err, code) = run_cmd(OSH_BIN, &["zsh", "-fc", script]);
     assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
     assert_eq!(String::from_utf8_lossy(&out), "ok\n");
 }
@@ -686,7 +686,13 @@ fn grammar_lexmode_reswords_and_modifiers_parity() {
 
 #[test]
 fn diff_runtime_w10a_cli_zwc_bg_and_readonly_diags() {
-    let run = |args: &[&str]| Command::new(OSH_BIN).args(args).output().expect("run osh");
+    let run = |args: &[&str]| {
+        Command::new(OSH_BIN)
+            .arg("zsh")
+            .args(args)
+            .output()
+            .expect("run osh")
+    };
 
     let cli = run(&[
         "+Z",

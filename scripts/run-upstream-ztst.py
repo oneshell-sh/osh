@@ -231,6 +231,7 @@ def probe_shell(shell_path: Path) -> ShellProbe:
     loaded: list[str] = []
     deps: dict[str, list[str]] = {}
 
+    base_cmd = [str(resolved), "zsh"] if resolved.name == "osh" else [str(resolved)]
     probe_cmd = (
         'for __d in $module_path; do print -r -- "MP:$__d"; done; '
         'for __m in $(zmodload 2>/dev/null); do print -r -- "LD:$__m"; done; '
@@ -238,7 +239,7 @@ def probe_shell(shell_path: Path) -> ShellProbe:
     )
     try:
         proc = subprocess.run(
-            [str(resolved), "+Z", "-fc", probe_cmd],
+            [*base_cmd, "+Z", "-fc", probe_cmd],
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -281,7 +282,7 @@ def probe_shell(shell_path: Path) -> ShellProbe:
         )
         try:
             proc2 = subprocess.run(
-                [str(resolved), "+Z", "-fc", static_probe],
+                [*base_cmd, "+Z", "-fc", static_probe],
                 capture_output=True,
                 text=True,
                 timeout=5.0,

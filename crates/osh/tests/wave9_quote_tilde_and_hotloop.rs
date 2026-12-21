@@ -47,7 +47,7 @@ echo "TDEFAULTS = ${selvecs:+-DSELECT_VECS="\\$selvecs"}"
 echo "TDEFAULTS = ${selvecs:+-DSELECT_VECS="\$selvecs"}"
 echo "TDEFAULTS = ${selvecs:+-DSELECT_VECS=\'}"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -96,7 +96,7 @@ set +o posix
 eval echo $h
 echo "$HOME"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -136,7 +136,7 @@ true
 echo "single=${PIPESTATUS[*]}"
 (builtin exec /bin/sh -c 'echo exec_ok')
 "#;
-    let out = run_osh_with_stdin(&["--dialect=bash", "-c", bash_script], b"a\nb\nc\n");
+    let out = run_osh_with_stdin(&["bash", "-c", bash_script], b"a\nb\nc\n");
     assert!(
         out.status.success(),
         "stderr={}",
@@ -147,7 +147,7 @@ echo "single=${PIPESTATUS[*]}"
         "c=3 ps=1\npipe=1 0\nsingle=0\nexec_ok\n"
     );
 
-    let zsh_out = run_osh(&["--dialect=zsh", "-c", "--", "- /bin/sh -c 'echo $0'"]);
+    let zsh_out = run_osh(&["zsh", "-c", "--", "- /bin/sh -c 'echo $0'"]);
     assert!(
         zsh_out.status.success(),
         "stderr={}",

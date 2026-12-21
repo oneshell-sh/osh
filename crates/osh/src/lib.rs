@@ -31,7 +31,8 @@ pub use dialect_dispatch::AnyFrontend;
 pub use histfile_trace::{HistDiskKind, HistObserver, HistTraceEvent};
 pub use invocation::{
     EntryKind, InvocationIdentity, argv0_basename, env_disables_jit, env_disables_jit_value,
-    resolve_invocation, resolve_shell_program_path, resolve_shims_dir,
+    resolve_applet, resolve_invocation, resolve_shell_program_path,
+    resolve_shell_program_path_with_host, resolve_shims_dir,
 };
 pub use session::{AliasAdapter, ShellSession};
 pub use shims::{SHIM_NAMES, canonicalize_prospective_dir, install_shims};
@@ -52,8 +53,12 @@ mod tests {
 
     #[test]
     fn cli_parses_clustered_flags_options_and_positionals() {
-        let cfg = parse_args(os_args(&["osh", "-fc", "print hi", "my0", "a", "b"])).unwrap();
+        let cfg = parse_args(os_args(&["osh", "zsh", "-fc", "print hi", "my0", "a", "b"])).unwrap();
         assert!(cfg.no_rcs);
+        assert_eq!(cfg.dialect, DialectId::Zsh);
+        assert_eq!(cfg.invocation.entry, EntryKind::Applet);
+        assert_eq!(cfg.host_argv0, SmallBytes::from("osh"));
+        assert_eq!(cfg.raw_argv0, SmallBytes::from("zsh"));
         assert_eq!(cfg.mode, RunMode::Command(SmallBytes::from("print hi")));
         assert_eq!(cfg.arg0, SmallBytes::from("my0"));
         assert_eq!(
@@ -63,9 +68,8 @@ mod tests {
 
         let cfg2 = parse_args(os_args(&[
             "osh",
-            "--dialect",
-            "posix",
             "--no-jit",
+            "dash",
             "-o",
             "pipefail",
             "script.sh",
@@ -73,6 +77,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cfg2.dialect, DialectId::Posix);
+        assert_eq!(cfg2.invocation.entry, EntryKind::Applet);
         assert!(!cfg2.jit_enabled);
         assert_eq!(
             cfg2.cli_opts,
@@ -89,11 +94,15 @@ mod tests {
         assert_eq!(cfg_login_sh.dialect, DialectId::Posix);
         assert!(cfg_login_sh.login);
 
-        let cfg_zsh = parse_args(os_args(&["osh", "--dialect", "zsh", "-c", ":"])).unwrap();
-        assert_eq!(cfg_zsh.dialect, DialectId::Zsh);
-
         let err_bash = parse_args(os_args(&["-bash", "--dialect", "zsh", "-c", ":"])).unwrap_err();
         assert_eq!(err_bash.exit_code, 2);
+
+        let cfg_help = parse_args(os_args(&["osh"])).unwrap();
+        assert_eq!(cfg_help.mode, RunMode::Help);
+        assert_eq!(cfg_help.invocation.entry, EntryKind::MulticallHost);
+
+        let err_bare = parse_args(os_args(&["osh", "-fc", ":"])).unwrap_err();
+        assert_eq!(err_bare.exit_code, 2);
     }
 
     #[test]

@@ -44,7 +44,7 @@ set -- $((10 + 12))
 printf '%s|%s\n' "$1" "$2"
 printf '%s\n' '*.rs'
 "#;
-    for dialect in ["--dialect=posix", "--dialect=bash"] {
+    for dialect in ["dash", "bash"] {
         let out = run_osh(&[dialect, "-c", script]);
         assert!(
             out.status.success(),
@@ -70,9 +70,9 @@ while IFS= read -r line; do
 done
 "#;
     for args in [
-        vec!["-c", script],
-        vec!["--dialect=posix", "-c", script],
-        vec!["--dialect=bash", "-c", script],
+        vec!["zsh", "-c", script],
+        vec!["dash", "-c", script],
+        vec!["bash", "-c", script],
     ] {
         let out = run_osh_with_stdin(&args, input.as_bytes());
         assert!(
@@ -91,7 +91,7 @@ done
 #[test]
 fn bash_single_apostrophe_quotes_with_backslash() {
     let out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         r#"SQUOTE="'"; printf "q=%s\n" "${SQUOTE@Q}"; set | grep '^SQUOTE='"#,
     ]);
@@ -106,7 +106,7 @@ fn bash_single_apostrophe_quotes_with_backslash() {
 #[test]
 fn bash_posix_mode_persists_prefix_assign_on_special_builtin() {
     let out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "set -o posix; x=a:b:c:d:e; IFS=: export x; echo $x",
     ]);
@@ -121,7 +121,7 @@ fn bash_posix_mode_persists_prefix_assign_on_special_builtin() {
 #[test]
 fn bash_cmd_subst_errexit_respects_posix_and_inherit_errexit() {
     let non_posix = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "set -e; z=$(false; echo non-posix ok); echo \"$z\"",
     ]);
@@ -129,7 +129,7 @@ fn bash_cmd_subst_errexit_respects_posix_and_inherit_errexit() {
     assert_eq!(String::from_utf8_lossy(&non_posix.stdout), "non-posix ok\n");
 
     let posix = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "set -o posix; set -e; z=$(false; echo posix foo); echo \"$z\"",
     ]);
@@ -137,7 +137,7 @@ fn bash_cmd_subst_errexit_respects_posix_and_inherit_errexit() {
     assert_eq!(String::from_utf8_lossy(&posix.stdout), "");
 
     let inherit = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "shopt -s inherit_errexit; set -e; z=$(false; echo inherit foo); echo \"$z\"",
     ]);

@@ -21,7 +21,7 @@ rc3=$?
 echo \"rc1=$rc1 rc2=$rc2 rc3=$rc3\"
 ";
     let out = Command::new(OSH_BIN)
-        .args(["--dialect", "bash", "-f", "-c", script])
+        .args(["bash", "-f", "-c", script])
         .output()
         .expect("run osh");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -54,7 +54,7 @@ wait_rc=$?
 echo \"read_rc=$read_rc wait_rc=$wait_rc r=$r\"
 ";
     let out = Command::new(OSH_BIN)
-        .args(["--dialect", "bash", "-f", "-c", script])
+        .args(["bash", "-f", "-c", script])
         .output()
         .expect("run osh");
     let stdout = String::from_utf8_lossy(&out.stdout);

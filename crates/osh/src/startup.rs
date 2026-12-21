@@ -64,6 +64,7 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
     let is_bash = session_dialect == DialectId::Bash;
     let env_bash = import_process_env(&mut session, verified_pwd.as_deref(), is_zsh, is_bash);
 
+    session.set_host_argv0(config.host_argv0.clone());
     session.set_raw_argv0(config.raw_argv0.clone());
     session.init_params_with_pwd(verified_pwd.as_deref());
     if interactive {
@@ -376,11 +377,8 @@ fn dispatch_mode(
 /// Resolves effective dialect and emulation mode from `argv[0]` when not overridden by flags.
 #[must_use]
 pub fn resolve_argv0_emulation(config: &CliConfig) -> (DialectId, Option<EmulationMode>) {
-    let argv0_emul = (!config.dialect_explicit && config.emulate.is_none())
-        .then_some(config.invocation.argv0_emulate)
-        .flatten();
-    let effective_emulate = config.emulate.or(argv0_emul);
-    let session_dialect = if argv0_emul.is_some() {
+    let effective_emulate = config.emulate.or(config.invocation.argv0_emulate);
+    let session_dialect = if config.emulate.is_none() && config.invocation.argv0_emulate.is_some() {
         DialectId::Zsh
     } else {
         config.dialect

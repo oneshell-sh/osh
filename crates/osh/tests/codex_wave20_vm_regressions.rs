@@ -75,7 +75,7 @@ outer_fn() {{
 outer_fn =(print -n OUTER_PAYLOAD)
 "#
     );
-    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &nested_script]);
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &nested_script]);
     assert_eq!(
         rc,
         0,
@@ -127,7 +127,7 @@ print -r -- "p1=$(cat "$p1")"
 "#,
         sym = sym_target.display()
     );
-    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &collision_script]);
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &collision_script]);
     assert_eq!(
         rc,
         0,
@@ -175,7 +175,7 @@ f() {{
 f =(print -n "REAL_TEMP")
 "#
         );
-        let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+        let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &script]);
         assert_eq!(
             rc,
             0,
@@ -225,7 +225,7 @@ fn wave20_high5_argv0_gated_strictly_on_zsh_dialect() {
     ];
     for script in bash_cases {
         let (b_out, _b_err, b_rc) = run_shell(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
-        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["bash", "-c", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (b_out.clone(), b_rc),
@@ -257,7 +257,7 @@ fn wave20_high5_argv0_gated_strictly_on_zsh_dialect() {
         ),
     ];
     for (script, expected) in posix_cases {
-        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["--dialect", "posix", "-c", script]);
+        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["dash", "-c", script]);
         assert_eq!(
             (String::from_utf8_lossy(&o_out).as_ref(), o_rc),
             (expected, 0),
@@ -277,7 +277,9 @@ fn wave20_high5_argv0_gated_strictly_on_zsh_dialect() {
             let mut z_args = flags.to_vec();
             z_args.push(script);
             let (z_out, _z_err, z_rc) = run_shell(ZSH_BIN, &z_args);
-            let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &z_args);
+            let mut o_args = vec!["zsh"];
+            o_args.extend_from_slice(&z_args);
+            let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &o_args);
             assert_eq!(
                 (o_out.clone(), o_rc),
                 (z_out.clone(), z_rc),
@@ -309,7 +311,7 @@ fn wave20_medium7_nested_getopts_cluster_and_eow_cursor_isolation() {
 
     for script in cases {
         let (z_out, _z_err, z_rc) = run_shell(ZSH_BIN, &["-fc", script]);
-        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["-fc", script]);
+        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["zsh", "-fc", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (z_out.clone(), z_rc),
@@ -323,7 +325,7 @@ fn wave20_medium7_nested_getopts_cluster_and_eow_cursor_isolation() {
     // Verify internal `__osh_getopts_off` preserves `VarFlags::HIDE` after restore (omitted from
     // `set` and value-hidden in `typeset`).
     let hide_script = r#"f() { while getopts xy o -xy; do :; done; }; while getopts ab o -ab; do f; done; { set | grep __osh_getopts_off; typeset | grep '__osh_getopts_off='; } || echo clean"#;
-    let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["-fc", hide_script]);
+    let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["zsh", "-fc", hide_script]);
     assert_eq!(
         (String::from_utf8_lossy(&o_out).as_ref(), o_rc),
         ("clean\n", 0),
@@ -358,7 +360,7 @@ f() {{
 f =(echo hi)
 "#
     );
-    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &script]);
     assert_eq!(
         rc,
         0,
@@ -410,7 +412,7 @@ f() {{
 f =(echo dot_ok)
 "#
     );
-    let (stdout2, stderr2, rc2) = run_shell(OSH_BIN, &["-fc", &script2]);
+    let (stdout2, stderr2, rc2) = run_shell(OSH_BIN, &["zsh", "-fc", &script2]);
     assert_eq!(
         rc2,
         0,
@@ -499,7 +501,7 @@ TMPPREFIX={d}/rd_
 "#
     );
 
-    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &script]);
     assert_eq!(
         rc,
         0,
@@ -587,7 +589,7 @@ f() {{ cat "$1"; }}
 f =(echo write-only-ok)
 "#
     );
-    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &script]);
 
     // Always restore 0700 before asserting so temp cleanup succeeds even on test failure.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
@@ -650,7 +652,7 @@ run_zpty() {{
 run_zpty =(print -n ZPTY_ARG_OK)
 "#
     );
-    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &zpty_script]);
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["zsh", "-fc", &zpty_script]);
     assert_eq!(
         rc,
         0,
@@ -706,7 +708,8 @@ run_hd =(print -n HEREDOC_ARG_OK) <<'BIGEOF'
     let script_dir = fresh_temp_dir("zpty-heredoc-script");
     let script_file = script_dir.join("hd.zsh");
     std::fs::write(&script_file, &heredoc_script).expect("write heredoc script");
-    let (h_out, h_err, h_rc) = run_shell(OSH_BIN, &["-f", script_file.to_str().expect("utf8")]);
+    let (h_out, h_err, h_rc) =
+        run_shell(OSH_BIN, &["zsh", "-f", script_file.to_str().expect("utf8")]);
     let _ = std::fs::remove_dir_all(&script_dir);
     assert_eq!(
         h_rc,

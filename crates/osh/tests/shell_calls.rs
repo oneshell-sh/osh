@@ -23,11 +23,11 @@ exit 1"#,
 0
 chpwd 0
 chpwd 0
-+osh:1> cd /usr
++zsh:1> cd /usr
 +chpwd:0> echo 'chpwd 0'
 +chpwd:0> return 3
-+osh:1> alias 'chpwd=echo AL'
-+osh:1> cd /
++zsh:1> alias 'chpwd=echo AL'
++zsh:1> cd /
 +chpwd:0> echo 'chpwd 0'
 +chpwd:0> return 3
 exit 0"#,
@@ -35,7 +35,7 @@ exit 0"#,
             (
                 r#"TRAPEXIT() { echo "bye $? $1" }; set -x; false"#,
                 r#"bye 1 0
-+osh:1> false
++zsh:1> false
 +TRAPEXIT:0> echo 'bye 1 0'
 exit 1"#,
             ),
@@ -43,16 +43,16 @@ exit 1"#,
                 r#"TRAPZERR() { echo "zerr $? $1 $funcstack" }; false; set -x; false; true"#,
                 r#"zerr 1 32 TRAPZERR
 zerr 1 32 TRAPZERR
-+osh:1> false
++zsh:1> false
 +TRAPZERR:0> echo 'zerr 1 32 TRAPZERR'
-+osh:1> true
++zsh:1> true
 exit 0"#,
             ),
             (
                 r#"zshexit() { echo "zshexit $? $#" }; set -x; echo z"#,
                 r#"z
 zshexit 0 0
-+osh:1> echo z
++zsh:1> echo z
 +zshexit:0> echo 'zshexit 0 0'
 exit 0"#,
             ),

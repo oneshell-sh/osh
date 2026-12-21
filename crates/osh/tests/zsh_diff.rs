@@ -9,23 +9,23 @@ use std::time::Duration;
 
 #[allow(dead_code, reason = "shared test harness helpers")]
 mod common;
-use common::{OSH_BIN, ZSH_BIN};
-
-fn run_shell_args(bin: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
-    let out = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|e| panic!("failed to execute {bin}: {e}"));
-    (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
-}
+use common::{OSH_BIN, ZSH_BIN, run_cmd as run_shell_args};
 
 fn run_shell_c(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
-    run_shell_args(bin, &["-fc", script])
+    let args: &[&str] = if bin == OSH_BIN {
+        &["zsh", "-fc", script]
+    } else {
+        &["-fc", script]
+    };
+    run_shell_args(bin, args)
 }
 
 fn run_shell_stdin(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    if bin == OSH_BIN {
+        cmd.arg("zsh");
+    }
+    let mut child = cmd
         .arg("-f")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -42,11 +42,13 @@ fn run_shell_stdin(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
     (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
 }
 
-fn assert_zsh_parity(category: &str, cases: &[(&str, &str)]) {
+type ShellRunner = fn(&str, &str) -> (Vec<u8>, Vec<u8>, i32);
+
+fn assert_parity_with(category: &str, cases: &[(&str, &str)], runner: ShellRunner) {
     let mut failures = Vec::new();
     for &(name, script) in cases {
-        let (z_out, z_err, z_code) = run_shell_c(ZSH_BIN, script);
-        let (o_out, o_err, o_code) = run_shell_c(OSH_BIN, script);
+        let (z_out, z_err, z_code) = runner(ZSH_BIN, script);
+        let (o_out, o_err, o_code) = runner(OSH_BIN, script);
         if z_out != o_out || z_code != o_code {
             failures.push(format!(
                 "[{category}/{name}]\n  script: {script:?}\n  zsh: code={z_code} stdout={:?} stderr={:?}\n  osh: code={o_code} stdout={:?} stderr={:?}",
@@ -65,27 +67,12 @@ fn assert_zsh_parity(category: &str, cases: &[(&str, &str)]) {
     );
 }
 
+fn assert_zsh_parity(category: &str, cases: &[(&str, &str)]) {
+    assert_parity_with(category, cases, run_shell_c);
+}
+
 fn assert_zsh_stdin_parity(category: &str, cases: &[(&str, &str)]) {
-    let mut failures = Vec::new();
-    for &(name, script) in cases {
-        let (z_out, z_err, z_code) = run_shell_stdin(ZSH_BIN, script);
-        let (o_out, o_err, o_code) = run_shell_stdin(OSH_BIN, script);
-        if z_out != o_out || z_code != o_code {
-            failures.push(format!(
-                "[{category}/{name}]\n  script: {script:?}\n  zsh: code={z_code} stdout={:?} stderr={:?}\n  osh: code={o_code} stdout={:?} stderr={:?}",
-                String::from_utf8_lossy(&z_out),
-                String::from_utf8_lossy(&z_err),
-                String::from_utf8_lossy(&o_out),
-                String::from_utf8_lossy(&o_err),
-            ));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "{} stdin differential failure(s) in {category}:\n\n{}",
-        failures.len(),
-        failures.join("\n\n")
-    );
+    assert_parity_with(category, cases, run_shell_stdin);
 }
 
 #[test]
@@ -698,7 +685,7 @@ fn jit_vs_no_jit_parity_and_deopt() {
 
     for (name, script) in cases {
         let (j_out, j_err, j_code) = run_shell_c(OSH_BIN, script);
-        let (n_out, n_err, n_code) = run_shell_args(OSH_BIN, &["--no-jit", "-fc", script]);
+        let (n_out, n_err, n_code) = run_shell_args(OSH_BIN, &["--no-jit", "zsh", "-fc", script]);
         assert_eq!(
             (j_out.as_slice(), j_err.as_slice(), j_code),
             (n_out.as_slice(), n_err.as_slice(), n_code),
@@ -719,7 +706,7 @@ fn jit_vs_no_jit_parity_and_deopt() {
     for extra_args in [&[][..], &["--no-jit"][..]] {
         let mut child = Command::new(OSH_BIN)
             .args(extra_args)
-            .args(["-fc", sig_script])
+            .args(["zsh", "-fc", sig_script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

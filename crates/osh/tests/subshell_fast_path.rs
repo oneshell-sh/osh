@@ -6,7 +6,7 @@ use std::process::Command;
 
 fn run_osh(dialect: &str, script: &str) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .arg(format!("--dialect={dialect}"))
+        .arg(dialect)
         .arg("-c")
         .arg(script)
         .output()

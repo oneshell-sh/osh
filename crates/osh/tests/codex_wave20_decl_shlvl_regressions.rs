@@ -33,7 +33,6 @@ fn wave20_bash_decl_negative_subscript_validation() {
     let (o_out, o_err, o_rc) = run_shell_full(
         OSH_BIN,
         &[
-            "--dialect",
             "bash",
             "-c",
             "declare -a a=([-1]=x)\necho \"rc=$? len=${#a[@]} a0=${a[0]-unset}\"",
@@ -52,7 +51,6 @@ fn wave20_bash_decl_negative_subscript_validation() {
     let (o_out, o_err, o_rc) = run_shell_full(
         OSH_BIN,
         &[
-            "--dialect",
             "bash",
             "-c",
             "declare -a a=(one two)\ndeclare -a a=([-1]=z)\necho \"rc=$? a0=${a[0]}\"",
@@ -81,8 +79,7 @@ fn wave20_bash_decl_negative_subscript_validation() {
     let append_oob = "declare -a a=(one two)\ndeclare -a a+=([-3]=z)\necho \"rc=$? all=(${a[*]})\"";
     let (b_out, _, b_rc) =
         run_shell_full(BASH_BIN, &["--norc", "--noprofile", "-c", append_oob], &[]);
-    let (o_out, o_err, o_rc) =
-        run_shell_full(OSH_BIN, &["--dialect", "bash", "-c", append_oob], &[]);
+    let (o_out, o_err, o_rc) = run_shell_full(OSH_BIN, &["bash", "-c", append_oob], &[]);
     assert_eq!((o_out, o_rc), (b_out, b_rc));
     assert!(
         String::from_utf8_lossy(&o_err).contains("bad array subscript"),
@@ -94,7 +91,6 @@ fn wave20_bash_decl_negative_subscript_validation() {
     let (o_out, o_err, o_rc) = run_shell_full(
         OSH_BIN,
         &[
-            "--dialect",
             "bash",
             "-c",
             "declare -a a=([-9223372036854775808]=x)\necho \"rc=$? len=${#a[@]}\"",
@@ -121,8 +117,7 @@ fn wave20_bash_decl_negative_subscript_validation() {
     for script in valid_cases {
         let (b_out, _, b_rc) =
             run_shell_full(BASH_BIN, &["--norc", "--noprofile", "-c", script], &[]);
-        let (o_out, o_err, o_rc) =
-            run_shell_full(OSH_BIN, &["--dialect", "bash", "-c", script], &[]);
+        let (o_out, o_err, o_rc) = run_shell_full(OSH_BIN, &["bash", "-c", script], &[]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (b_out.clone(), b_rc),
@@ -158,8 +153,7 @@ fn wave20_bash_decl_huge_sparse_index_bounded() {
     ];
 
     for (script, expected) in huge_cases {
-        let (o_out, o_err, o_rc) =
-            run_shell_full(OSH_BIN, &["--dialect", "bash", "-c", script], &[]);
+        let (o_out, o_err, o_rc) = run_shell_full(OSH_BIN, &["bash", "-c", script], &[]);
         assert_eq!(o_rc, 0, "shell crashed or aborted on `{script}`");
         assert_eq!(
             String::from_utf8_lossy(&o_out),
@@ -194,7 +188,8 @@ fn wave20_zsh_multiline_c_shlvl_decrement() {
 
     for script in cases {
         let (z_out, z_err, z_rc) = run_shell_full(ZSH_BIN, &["-fc", script], &[("SHLVL", "7")]);
-        let (o_out, o_err, o_rc) = run_shell_full(OSH_BIN, &["-fc", script], &[("SHLVL", "7")]);
+        let (o_out, o_err, o_rc) =
+            run_shell_full(OSH_BIN, &["zsh", "-fc", script], &[("SHLVL", "7")]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (z_out.clone(), z_rc),

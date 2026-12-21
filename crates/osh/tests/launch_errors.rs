@@ -48,7 +48,12 @@ fn check(dir: &Path, args: &[&str], cases: &[(&str, &str)]) {
         let text = String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = text
             .lines()
-            .map(|line| line.trim_start_matches("osh: "))
+            .map(|line| {
+                line.strip_prefix("zsh:1: ")
+                    .or_else(|| line.strip_prefix("zsh: "))
+                    .or_else(|| line.strip_prefix("osh: "))
+                    .unwrap_or(line)
+            })
             .map(|line| line.split_once(": line 1: ").map_or(line, |(_, rest)| rest))
             .collect();
         assert_eq!(lines.join("\n"), *expected, "{script}");
@@ -72,10 +77,10 @@ const PLAIN_SCRIPTS: &[(&str, &str)] = &[
 #[test]
 fn zsh() {
     let dir = TempDir::with_programs("launch-zsh");
-    check(&dir.0, &["-fc"], PLAIN_SCRIPTS);
+    check(&dir.0, &["zsh", "-fc"], PLAIN_SCRIPTS);
     check(
         &dir.0,
-        &["-fc"],
+        &["zsh", "-fc"],
         &[
             ("./binary", "exec format error: ./binary\n126"),
             (
@@ -98,7 +103,7 @@ fn zsh() {
 #[test]
 fn bash() {
     let dir = TempDir::with_programs("launch-bash");
-    let args = ["--dialect=bash", "-c"];
+    let args = ["bash", "-c"];
     check(&dir.0, &args, PLAIN_SCRIPTS);
     check(
         &dir.0,

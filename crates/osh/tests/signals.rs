@@ -55,9 +55,9 @@ const COMMON: &[(&str, &str)] = &[
 
 #[test]
 fn zsh() {
-    check(&["-fc"], COMMON);
+    check(&["zsh", "-fc"], COMMON);
     check(
-        &["-fc"],
+        &["zsh", "-fc"],
         &[
             // An unknown signal must not turn into the default one.
             (
@@ -80,7 +80,7 @@ fn zsh() {
 
 #[test]
 fn bash() {
-    let args = ["--dialect=bash", "-c"];
+    let args = ["bash", "-c"];
     check(&args, COMMON);
     check(
         &args,

@@ -27,18 +27,16 @@ pub struct ShellSession<W: OsWorld> {
     pub(crate) builtins: BuiltinRegistry,
     pub(crate) host: SessionHost,
     raw_argv0: SmallBytes,
+    host_argv0: SmallBytes,
     exit_requested: bool,
 }
 
 impl<W: OsWorld> ShellSession<W> {
-    /// Creates a fast, minimal session with no environment scan and lazy JIT initialization.
-    #[must_use]
-    pub fn new_fast(world: W, dialect: DialectId, interactive: bool) -> Self {
+    fn from_state(world: W, mut state: ShellState, dialect: DialectId) -> Self {
         let host = SessionHost::for_dialect(dialect);
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
         vm.set_shared_jit_runtime(&host.shared_jit);
-        let mut state = ShellState::new(dialect, interactive);
         state.core.shell_pid = Some(world.pid());
         Self {
             state,
@@ -47,8 +45,15 @@ impl<W: OsWorld> ShellSession<W> {
             builtins: BuiltinRegistry::new(),
             host,
             raw_argv0: SmallBytes::from("osh"),
+            host_argv0: SmallBytes::empty(),
             exit_requested: false,
         }
+    }
+
+    /// Creates a fast, minimal session with no environment scan and lazy JIT initialization.
+    #[must_use]
+    pub fn new_fast(world: W, dialect: DialectId, interactive: bool) -> Self {
+        Self::from_state(world, ShellState::new(dialect, interactive), dialect)
     }
 
     /// Creates a session seeded with exported `(key, value)` environment pairs.
@@ -60,21 +65,8 @@ impl<W: OsWorld> ShellSession<W> {
         pairs: &[(SmallBytes, SmallBytes)],
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
-        init_session_params(&mut state, &world, b"osh", None);
-        state.core.shell_pid = Some(world.pid());
-        let host = SessionHost::for_dialect(dialect);
-        let mut vm = ShellVm::new_lazy_jit(true);
-        vm.set_runtime_parser(AnyFrontend::runtime_parser);
-        vm.set_shared_jit_runtime(&host.shared_jit);
-        Self {
-            state,
-            world,
-            vm,
-            builtins: BuiltinRegistry::new(),
-            host,
-            raw_argv0: SmallBytes::from("osh"),
-            exit_requested: false,
-        }
+        init_session_params(&mut state, &world, b"osh", None, None);
+        Self::from_state(world, state, dialect)
     }
 
     /// Seeds dialect startup parameters after the environment has been imported.
@@ -84,12 +76,19 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Seeds dialect startup parameters using `verified_pwd` for symlink-preserving `$BASH`.
     pub fn init_params_with_pwd(&mut self, verified_pwd: Option<&[u8]>) {
+        let host = (!self.host_argv0.is_empty()).then_some(self.host_argv0.as_bytes());
         init_session_params(
             &mut self.state,
             &self.world,
             self.raw_argv0.as_bytes(),
+            host,
             verified_pwd,
         );
+    }
+
+    /// Records the multicall host `argv[0]` for shims-directory lookup.
+    pub fn set_host_argv0(&mut self, argv0: SmallBytes) {
+        self.host_argv0 = argv0;
     }
 
     /// Records the original process `argv[0]` before script-name substitution and updates `$ZSH_NAME`.

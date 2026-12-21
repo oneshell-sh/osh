@@ -51,7 +51,7 @@ fn integer_locals_read_as_text_match_tier1() {
     let copy = "f() { local a=$1; (( j = a )); r=$a; }";
     let chain = "f() { local a=$1; local c=$a; (( j = c )); r=$c; }";
     assert_loops(
-        &["-f"],
+        &["zsh", "-f"],
         &[
             (
                 "f() { local a=$1; local b=$((a+1)); r=$b; }",
@@ -107,7 +107,7 @@ fn integer_locals_read_as_text_match_tier1() {
 #[test]
 fn integer_globals_read_as_text_match_tier1() {
     assert_loops(
-        &["-f"],
+        &["zsh", "-f"],
         &[
             ("b=007", "r=$b; (( j = b ))", "$r $j", "007 7"),
             ("b=", "r=$b; (( j = b ))", "[$r] $j", "[] 0"),
@@ -143,7 +143,7 @@ fn integer_globals_read_as_text_match_tier1() {
 fn unquoted_inline_arguments_expand_like_tier1_in_zsh() {
     let first = "f() { r=$1; n=$#; }";
     assert_loops(
-        &["-f"],
+        &["zsh", "-f"],
         &[
             (&format!("{first}; e="), "f $e q", "$r $n", "q 1"),
             (&format!("{first}; e="), "f \"$e\" q", "[$r] $n", "[] 2"),
@@ -193,7 +193,7 @@ fn unquoted_inline_arguments_expand_like_tier1_in_zsh() {
 fn unquoted_inline_arguments_expand_like_tier1_in_bash() {
     let first = "f() { r=$1; n=$#; }";
     assert_loops(
-        &["--dialect", "bash"],
+        &["bash"],
         &[
             (
                 "f() { local a=$1; local b=$((a+1)); r=$b; }",
@@ -217,8 +217,8 @@ fn unquoted_for_in_items_expand_like_tier1() {
     for (dialect, expected) in [("zsh", "z 1 84"), ("bash", "z 1 85")] {
         let script = "f() { r=$1; c=$#; n=$((n + $#)); }; n=0; \
                       for x in {1..40} '' 'a b' ''; do f $x z; done; echo $r $c $n";
-        let args = ["--dialect", dialect, "-c"];
-        let no_jit = ["--no-jit", "--dialect", dialect, "-c"];
+        let args = [dialect, "-c"];
+        let no_jit = ["--no-jit", dialect, "-c"];
         assert_eq!(run(&args, script), run(&no_jit, script), "{dialect}");
         let (_, out) = run(&args, script);
         assert_eq!(out.trim_end(), expected, "{dialect}");

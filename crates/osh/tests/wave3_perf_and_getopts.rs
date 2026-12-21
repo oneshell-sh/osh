@@ -53,7 +53,7 @@ f() {
 }
 f -xyz
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -70,8 +70,8 @@ OPTIND=1
 getopts "xy" a; echo "2:$a:$OPTIND"
 getopts "xy" a; echo "3:$a:$OPTIND"
 "#;
-    for dialect in ["bash", "posix", "zsh"] {
-        let out = run_osh(&["--dialect", dialect, "-c", script]);
+    for dialect in ["bash", "dash", "zsh"] {
+        let out = run_osh(&[dialect, "-c", script]);
         assert!(
             out.status.success(),
             "dialect={dialect} stderr={:?}",
@@ -104,7 +104,7 @@ fn buffered_read_interleaves_with_cat_dup2_and_pipe() {
   cat
 }} < "{path_s}""#
     );
-    let out = run_osh(&["--dialect=posix", "-c", &script]);
+    let out = run_osh(&["dash", "-c", &script]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines();
@@ -124,7 +124,7 @@ IFS= read -r -u 4 second
 exec 3<&- 4<&-
 printf '%s|%s\n' "$first" "$second""#
     );
-    let out = run_osh(&["-fc", &cont]);
+    let out = run_osh(&["zsh", "-fc", &cont]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -134,7 +134,7 @@ printf '%s|%s\n' "$first" "$second""#
     // 3. Pipe stdin (non-seekable) still works cleanly.
     let mut child = osh()
         .args([
-            "--dialect=posix",
+            "dash",
             "-c",
             r#"n=0; while IFS= read -r line; do n=$((n+1)); last="$line"; done; printf '%s:%s\n' "$n" "$last""#,
         ])
@@ -167,13 +167,13 @@ fn child_buffered_read_flushes_inherited_stdin_offset_on_exit() {
         b"IFS= read -r line\nprintf 'child=%s\\n' \"$line\"\n",
     );
     let parent_content = format!(
-        "echo before\nOSH_NO_CACHE=1 \"{osh_bin}\" --dialect=bash \"{}\"\nfor_child_line\necho after\n",
+        "echo before\nOSH_NO_CACHE=1 \"{osh_bin}\" bash \"{}\"\nfor_child_line\necho after\n",
         child_script.to_str().expect("utf8 path")
     );
     let parent_script = temp_file("parent.sh", parent_content.as_bytes());
     let file = fs::File::open(&parent_script).expect("open parent script");
     let out = osh()
-        .args(["--dialect=bash"])
+        .args(["bash"])
         .stdin(Stdio::from(file))
         .output()
         .expect("run parent osh");

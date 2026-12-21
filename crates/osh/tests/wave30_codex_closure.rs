@@ -39,7 +39,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 
 fn run_osh_bounded(script: &str, timeout: Duration) -> (bool, String, String) {
     let mut child = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

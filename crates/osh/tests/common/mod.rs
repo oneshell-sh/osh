@@ -78,8 +78,8 @@ pub fn assert_batched_parity(category: &str, cases: &[(&str, &str)]) {
         script.push_str("}\nprint -r -- \"@@RC:$?@@\"\n");
     }
     let (z_out, z_err, z_code) = run_cmd(ZSH_BIN, &["-fc", &script]);
-    let (o_out, o_err, o_code) = run_cmd(OSH_BIN, &["-fc", &script]);
-    let (n_out, n_err, n_code) = run_cmd(OSH_BIN, &["--no-jit", "-fc", &script]);
+    let (o_out, o_err, o_code) = run_cmd(OSH_BIN, &["zsh", "-fc", &script]);
+    let (n_out, n_err, n_code) = run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", &script]);
 
     assert_eq!(
         (o_out.as_slice(), o_err.as_slice(), o_code),
@@ -105,8 +105,8 @@ pub fn assert_batched_parity(category: &str, cases: &[(&str, &str)]) {
 
 pub fn assert_single_parity(name: &str, script: &str) {
     let (z_out, z_err, z_code) = run_cmd(ZSH_BIN, &["-fc", script]);
-    let (o_out, o_err, o_code) = run_cmd(OSH_BIN, &["-fc", script]);
-    let (n_out, n_err, n_code) = run_cmd(OSH_BIN, &["--no-jit", "-fc", script]);
+    let (o_out, o_err, o_code) = run_cmd(OSH_BIN, &["zsh", "-fc", script]);
+    let (n_out, n_err, n_code) = run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", script]);
 
     assert_eq!(
         (o_out.as_slice(), o_err.as_slice(), o_code),

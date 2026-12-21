@@ -25,7 +25,7 @@ fn osh(args: &[&str]) -> String {
 fn positional_brace_descriptor_closes_the_stored_fd() {
     let script = "f() { exec {1}<&-; echo rc=$?; }; exec 7</dev/null; f 7; \
                   { true <&7 } 2>/dev/null || echo closed; echo {1} {a}";
-    assert_eq!(osh(&["-fc", script]), "rc=0\nclosed\n{1} {a}\n");
+    assert_eq!(osh(&["zsh", "-fc", script]), "rc=0\nclosed\n{1} {a}\n");
 }
 
 #[test]
@@ -36,14 +36,17 @@ outer() { local s=o n=1; local -a arr; local -A map; set1; print -r -- "$s $n $#
 s=G; outer; print -r -- "$s ${n-unset} ${#arr} ${map[k]-unset}"
 set1; print -r -- "$s $n $#arr ${map[k]}"
 "#;
-    assert_eq!(osh(&["-fc", script]), "v 7 2 v\nG unset 0 unset\nv 7 2 v\n");
+    assert_eq!(
+        osh(&["zsh", "-fc", script]),
+        "v 7 2 v\nG unset 0 unset\nv 7 2 v\n"
+    );
 }
 
 #[test]
 fn bash_declare_g_still_targets_the_global_scope() {
     let script = "g() { declare -g s=v; declare -ga a=(1 2); }; \
                   f() { local s=o; local -a a=(z); g; echo \"$s ${a[*]}\"; }; f; echo \"$s ${a[*]}\"";
-    assert_eq!(osh(&["--dialect=bash", "-c", script]), "o z\nv 1 2\n");
+    assert_eq!(osh(&["bash", "-c", script]), "o z\nv 1 2\n");
 }
 
 #[test]
@@ -55,7 +58,7 @@ fn history_parameters_list_past_events_newest_first() {
          print -r -- \"$historywords\"; print -r -- \"${{history[(r)ec*]}}|${{history[3]}}\"",
         dir.display()
     );
-    let out = osh(&["-fc", &script]);
+    let out = osh(&["zsh", "-fc", &script]);
     let _ = std::fs::remove_file(&dir);
     assert_eq!(out, "3 2 2 1\n-la ls two one echo\necho one two|last\n");
 }
@@ -79,7 +82,7 @@ def run(steps, rc=""):
     open(d + "/hist", "w").write("print -r old\nprint -r new\n")
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvpe(sys.argv[1], [sys.argv[1], "-i"], dict(os.environ, ZDOTDIR=d, TERM="xterm"))
+        os.execvpe(sys.argv[1], [sys.argv[1], "zsh", "-i"], dict(os.environ, ZDOTDIR=d, TERM="xterm"))
     seen = bytearray()
     def wait(pred, limit):
         end = time.monotonic() + limit

@@ -20,7 +20,11 @@ emit() { local k; for k in "${K[@]}"; do print -r -- "$k=${options[$k]}"; done; 
 "#;
 
 fn run(shell: &str, script: &str) -> (String, String, Option<i32>) {
-    let out = Command::new(shell)
+    let mut cmd = Command::new(shell);
+    if shell == OSH_BIN {
+        cmd.arg("zsh");
+    }
+    let out = cmd
         .args(["-fc", script])
         .stdin(Stdio::null())
         .output()

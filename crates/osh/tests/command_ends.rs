@@ -165,7 +165,7 @@ exit 0",
         ),
     ];
     for (text, expected) in cases {
-        assert_eq!(run_stdin(&["--dialect=bash"], text), expected, "{text}");
+        assert_eq!(run_stdin(&["bash"], text), expected, "{text}");
     }
 }
 
@@ -244,7 +244,7 @@ exit 2",
         ),
     ];
     for (text, expected) in cases {
-        assert_eq!(run_stdin(&["--dialect=bash"], text), expected, "{text}");
+        assert_eq!(run_stdin(&["bash"], text), expected, "{text}");
     }
 }
 
@@ -359,7 +359,7 @@ exit 0",
         ),
     ];
     for (text, expected) in cases {
-        assert_eq!(run_text(&["--dialect=bash"], text), expected, "{text}");
+        assert_eq!(run_text(&["bash"], text), expected, "{text}");
     }
 }
 
@@ -422,7 +422,7 @@ exit 0",
         ),
     ];
     for (text, expected) in cases {
-        assert_eq!(run_stdin(&["-f"], text), expected, "{text}");
+        assert_eq!(run_stdin(&["zsh", "-f"], text), expected, "{text}");
     }
 }
 
@@ -445,7 +445,7 @@ exit 0",
         ),
     ];
     for (text, expected) in cases {
-        assert_eq!(run_text(&["--dialect=bash"], text), expected, "{text}");
+        assert_eq!(run_text(&["bash"], text), expected, "{text}");
     }
 }
 
@@ -458,6 +458,6 @@ fn zsh_goes_on_after_a_failed_read() {
 exit 0",
     )];
     for (text, expected) in cases {
-        assert_eq!(run_text(&["-f"], text), expected, "{text}");
+        assert_eq!(run_text(&["zsh", "-f"], text), expected, "{text}");
     }
 }

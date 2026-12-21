@@ -16,10 +16,7 @@ fn check(dialect: &str, cases: &[(&str, &str)]) {
         if !jit {
             cmd.arg("--no-jit");
         }
-        let out = cmd
-            .args(["--dialect", dialect, "-c", script])
-            .output()
-            .expect("run osh");
+        let out = cmd.args([dialect, "-c", script]).output().expect("run osh");
         (
             String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -227,7 +224,7 @@ fn bash_tests_match_tier1() {
 fn test_operands_are_decimal_and_follow_the_dialect() {
     let status = |dialect, expr: &str| {
         Command::new(env!("CARGO_BIN_EXE_osh"))
-            .args(["--dialect", dialect, "-c", &format!("[ {expr} ]")])
+            .args([dialect, "-c", &format!("[ {expr} ]")])
             .status()
             .expect("run osh")
             .code()

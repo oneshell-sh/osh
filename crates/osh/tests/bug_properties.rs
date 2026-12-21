@@ -74,7 +74,7 @@ fn assert_zsh_batch_parity_env(
 ) -> Result<(), TestCaseError> {
     let script = build_batch_script(snippets);
     let (z_out, z_err, z_rc) = run_shell_args_env(ZSH_BIN, &["-fc", &script], envs);
-    let (o_out, o_err, o_rc) = run_shell_args_env(OSH_BIN, &["-fc", &script], envs);
+    let (o_out, o_err, o_rc) = run_shell_args_env(OSH_BIN, &["zsh", "-fc", &script], envs);
     prop_assert_eq!(
         (o_rc, o_out.as_slice()),
         (z_rc, z_out.as_slice()),
@@ -97,7 +97,9 @@ fn assert_zsh_batch_parity(tag: &str, snippets: &[String]) -> Result<(), TestCas
 
 fn assert_zsh_single_parity(tag: &str, args: &[&str]) -> Result<(), TestCaseError> {
     let (z_out, z_err, z_rc) = run_shell_args(ZSH_BIN, args);
-    let (o_out, o_err, o_rc) = run_shell_args(OSH_BIN, args);
+    let mut osh_args = vec!["zsh"];
+    osh_args.extend_from_slice(args);
+    let (o_out, o_err, o_rc) = run_shell_args(OSH_BIN, &osh_args);
     prop_assert_eq!(
         (o_rc, o_out.as_slice()),
         (z_rc, z_out.as_slice()),
@@ -708,7 +710,7 @@ proptest! {
 fn known_gap_join_before_filter_and_replace() {
     let script = "local -a a=('a' 'a0') b=('' ''); print -r -- \"${(j:,:)a:#*0*}|${(j:,:)b:/?/X}\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
-    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["-fc", script]);
+    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", script]);
     assert_eq!((o_rc, o_out), (z_rc, z_out));
 }
 
@@ -716,7 +718,7 @@ fn known_gap_join_before_filter_and_replace() {
 fn known_gap_utf8_qmark_pattern() {
     let script = "local s='é'; print -r -- \"${#s}|${s#?}|${s%?}|${s/?/X}|${s//?/X}\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
-    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["-fc", script]);
+    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", script]);
     assert_eq!((o_rc, o_out), (z_rc, z_out));
 }
 
@@ -725,14 +727,17 @@ fn known_gap_locale_collate_sort() {
     let script = "typeset -A m=( 'x_' '-' 'x0' '0' ); print -r -- \"${(j:,:)${(@ok)m}}\"";
     let (z_out, _, z_rc) =
         run_shell_args_env(ZSH_BIN, &["-fc", script], &[("LC_ALL", "en_US.UTF-8")]);
-    let (o_out, _, o_rc) =
-        run_shell_args_env(OSH_BIN, &["-fc", script], &[("LC_ALL", "en_US.UTF-8")]);
+    let (o_out, _, o_rc) = run_shell_args_env(
+        OSH_BIN,
+        &["zsh", "-fc", script],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
     assert_eq!((o_rc, o_out), (z_rc, z_out));
 }
 
 #[test]
 fn known_gap_unbraced_colon_p_modifier() {
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", "print -r -- \"$0:p\"", "my0"]);
-    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["-fc", "print -r -- \"$0:p\"", "my0"]);
+    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", "print -r -- \"$0:p\"", "my0"]);
     assert_eq!((o_rc, o_out), (z_rc, z_out));
 }

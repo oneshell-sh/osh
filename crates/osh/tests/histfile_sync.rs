@@ -60,7 +60,7 @@ def spawn_osh_pty(osh_bin, zdotdir, histfile, rows=24, cols=80):
         os.environ["HISTFILE"] = histfile
         os.environ["TERM"] = "xterm-256color"
         os.environ.pop("ALACRITTY_SOCKET", None)
-        os.execv(osh_bin, [osh_bin])
+        os.execv(osh_bin, [osh_bin, "zsh"])
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     return pid, master
 

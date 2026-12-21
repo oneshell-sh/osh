@@ -70,7 +70,7 @@ env["ZDOTDIR"] = zdotdir
 env["TERM"] = "xterm-256color"
 
 proc = subprocess.Popen(
-    [osh_bin],
+    [osh_bin, "zsh"],
     stdin=slave,
     stdout=slave,
     stderr=slave,
@@ -250,7 +250,7 @@ env.pop("ALACRITTY_SOCKET", None)
 env["DISABLE_AUTO_UPDATE"] = "true"
 
 proc = subprocess.Popen(
-    [osh_bin, "-i"],
+    [osh_bin, "zsh", "-i"],
     stdin=slave,
     stdout=slave,
     stderr=slave,

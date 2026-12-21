@@ -42,7 +42,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 
 fn run_osh(script: &str) -> (bool, String, String) {
     let out = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .output()
         .expect("run osh");
     (
@@ -143,7 +143,7 @@ python3 -c '
 import os, resource, subprocess, sys
 def set_lim():
     resource.setrlimit(resource.RLIMIT_NOFILE, (7, 7))
-cmd = [sys.argv[1], "-fc", "f() {{ coproc {{ print -r -- RAN >{m}; }}; }}; f 3>&- 4>&- 5>&- 6>&-"]
+cmd = [sys.argv[1], "zsh", "-fc", "f() {{ coproc {{ print -r -- RAN >{m}; }}; }}; f 3>&- 4>&- 5>&- 6>&-"]
 p = subprocess.run(cmd, preexec_fn=set_lim, capture_output=True, text=True)
 print(f"rc={{p.returncode}}")
 ' {OSH_BIN}

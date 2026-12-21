@@ -49,7 +49,7 @@ fn assert_loops(dialect: &[&str], cases: &[(&str, &str, &str, &str)]) {
 #[test]
 fn zsh_array_writes_match_tier1() {
     assert_loops(
-        &["-f"],
+        &["zsh", "-f"],
         &[
             ("", "a[i%7+1]=$i", "${#a} $a", "7 56 57 58 59 53 54 55"),
             (
@@ -138,7 +138,7 @@ fn zsh_array_writes_match_tier1() {
 #[test]
 fn bash_array_writes_match_tier1() {
     assert_loops(
-        &["--dialect=bash"],
+        &["bash"],
         &[
             (
                 "",
@@ -180,7 +180,7 @@ fn bash_array_writes_match_tier1() {
 fn deopt_after_a_write_replays_the_iteration_once() {
     // `a[1]` is incremented natively before `a[2]` turns out not to be an integer.
     assert_loops(
-        &["-f"],
+        &["zsh", "-f"],
         &[(
             "a=(0 0); n=0",
             "(( a[1]++ )); (( n += a[2] )); (( i == 45 )) && a[2]=1.5; (( i == 46 )) && a[2]=0",
@@ -193,7 +193,7 @@ fn deopt_after_a_write_replays_the_iteration_once() {
 #[test]
 fn loop_condition_side_effects_survive_an_immediate_exit() {
     for limit in [31, 32, 33, 34] {
-        for flags in [&["-fc"][..], &["--no-jit", "-fc"]] {
+        for flags in [&["zsh", "-fc"][..], &["--no-jit", "zsh", "-fc"]] {
             let script = format!("i=0; while (( i++ < {limit} )); do x=1; done; echo $i $x");
             assert_eq!(run(flags, &script), (0, format!("{} 1\n", limit + 1)));
         }

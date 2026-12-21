@@ -598,11 +598,11 @@ fn diff_posix_strict_mode_and_sh_parity() {
 #[test]
 fn bash_special_version_and_argv0_symlink_dispatch() {
     let script = r#"echo "$BASH_VERSION|${BASH_VERSINFO[0]}|${BASH_VERSINFO[1]}""#;
-    let (out, _, code) = run_ref_shell(OSH_BIN, &["--dialect=bash", "-fc", script], None);
+    let (out, _, code) = run_ref_shell(OSH_BIN, &["bash", "-fc", script], None);
     assert_eq!(code, 0);
     assert_eq!(out, b"5.3.0(1)-osh|5|3\n");
 
-    // Verify BusyBox-style `argv[0]` symlink dispatch (`bash` and `sh`) and `--dialect`.
+    // Verify BusyBox-style `argv[0]` symlink dispatch (`bash` and `sh`) and multicall `bash`.
     let dir = make_temp_dir("argv0");
     let bash_link = dir.join("bash");
     let sh_link = dir.join("sh");
@@ -624,9 +624,9 @@ fn bash_special_version_and_argv0_symlink_dispatch() {
     assert_eq!(sh_out.stdout, b"[a][b]\n{a,b}\n");
 
     let cli_dialect = Command::new(OSH_BIN)
-        .args(["--dialect", "bash", "-c", "a=(zero one); echo ${a[0]}"])
+        .args(["bash", "-c", "a=(zero one); echo ${a[0]}"])
         .output()
-        .expect("run osh --dialect bash");
+        .expect("run osh bash");
     assert_eq!(cli_dialect.status.code(), Some(0));
     assert_eq!(cli_dialect.stdout, b"zero\n");
 
@@ -641,6 +641,7 @@ fn bash_only_builtins_isolated_from_zsh_and_posix() {
     let zsh_probe = Command::new(OSH_BIN)
         .env("PATH", "/nonexistent_osh_probe_dir")
         .args([
+            "zsh",
             "-fc",
             "whence shopt; r1=$?; type mapfile >/dev/null; r2=$?; command -v readarray; r3=$?; \
              builtin shopt 2>/dev/null; r4=$?; print \"$r1:$r2:$r3:$r4\"",
@@ -663,7 +664,7 @@ fn bash_only_builtins_isolated_from_zsh_and_posix() {
 
     let zsh_ext = Command::new(OSH_BIN)
         .env("PATH", &path_env)
-        .args(["-fc", "shopt a; mapfile b; readarray c"])
+        .args(["zsh", "-fc", "shopt a; mapfile b; readarray c"])
         .output()
         .expect("run zsh external fallback");
     assert_eq!(zsh_ext.status.code(), Some(0));
@@ -674,12 +675,7 @@ fn bash_only_builtins_isolated_from_zsh_and_posix() {
 
     let posix_ext = Command::new(OSH_BIN)
         .env("PATH", &path_env)
-        .args([
-            "--dialect",
-            "posix",
-            "-c",
-            "shopt x; mapfile y; readarray z",
-        ])
+        .args(["dash", "-c", "shopt x; mapfile y; readarray z"])
         .output()
         .expect("run posix external fallback");
     assert_eq!(posix_ext.status.code(), Some(0));
@@ -692,7 +688,6 @@ fn bash_only_builtins_isolated_from_zsh_and_posix() {
     let bash_bi = Command::new(OSH_BIN)
         .env("PATH", &path_env)
         .args([
-            "--dialect",
             "bash",
             "-c",
             "type -t shopt; type -t mapfile; type -t readarray",

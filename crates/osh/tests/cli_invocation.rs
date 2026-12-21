@@ -1,7 +1,7 @@
-//! Integration tests for `argv[0]` identity, retired alias rejection, login detection,
-//! two-phase ordered CLI parsing, Bash `--dump-strings` refusal, `dash -f` glob suppression,
-//! symlink-verified `$BASH`, `ENOEXEC` fallback, `osh --shims-dir` / `--install-shims`, and
-//! strengthened `OSH_NO_JIT` checks.
+//! Integration tests for BusyBox-like multicall dispatch, retired alias rejection,
+//! login detection, strict applet isolation, Bash `--dump-strings` refusal, ordered
+//! `errexit`, `dash -f` glob suppression, symlink-verified `$BASH`, `ENOEXEC` fallback,
+//! `osh shims-dir` / `osh install-shims`, and strengthened `OSH_NO_JIT` checks.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -11,7 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh::{
-    CliOption, EntryKind, ShellSession, env_disables_jit_value, parse_args, resolve_invocation,
+    CliOption, EntryKind, ShellSession, env_disables_jit_value, parse_args, resolve_applet,
+    resolve_invocation,
 };
 use osh_core::DialectId;
 use osh_state::EmulationMode;
@@ -40,34 +41,42 @@ fn link_to(target: &Path, dir: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
-fn resolve_invocation_handles_native_shims_fallback_retired_and_login_paths() {
-    let native = resolve_invocation(b"osh").expect("osh");
-    assert_eq!(native.entry, EntryKind::NativeOsh);
-    assert_eq!(native.dialect, DialectId::Zsh);
-    assert!(!native.login);
-    assert!(!native.restricted);
-    assert!(!native.sh_letters);
+fn resolve_invocation_handles_multicall_applets_unknown_retired_and_login_paths() {
+    let host = resolve_invocation(b"osh").expect("osh");
+    assert_eq!(host.entry, EntryKind::MulticallHost);
+    assert_eq!(host.dialect, DialectId::Zsh);
+    assert!(!host.login);
+    assert!(!host.restricted);
+    assert!(!host.sh_letters);
 
-    let win_native = resolve_invocation(br"C:\bin\OSH.EXE").expect("windows osh");
-    assert_eq!(win_native.entry, EntryKind::NativeOsh);
-    assert_eq!(win_native.dialect, DialectId::Zsh);
-    assert!(!win_native.login);
+    let win_host = resolve_invocation(br"C:\bin\OSH.EXE").expect("windows osh");
+    assert_eq!(win_host.entry, EntryKind::MulticallHost);
+    assert_eq!(win_host.dialect, DialectId::Zsh);
+    assert!(!win_host.login);
 
-    // Arbitrary unrecognized binary names fall back to Zsh WITHOUT `NativeOsh` privileges.
-    let custom = resolve_invocation(b"mycustom-shell").expect("custom name");
-    assert_eq!(custom.entry, EntryKind::FallbackZsh);
+    // Arbitrary unrecognized `argv[0]` labels (e.g. `exec -a specialname "$BASH"`) run as a
+    // plain Zsh applet with zero `MulticallHost` privileges, while `osh <unknown>` stays rejected.
+    let custom = resolve_invocation(b"mycustom-shell").expect("custom argv[0] applet fallback");
+    assert_eq!(custom.entry, EntryKind::Applet);
     assert_eq!(custom.dialect, DialectId::Zsh);
+    assert!(!custom.login);
     for args in [
-        &["mycustom", "--dialect=bash", "-c", ":"][..],
-        &["mycustom", "--no-jit", "-c", ":"][..],
-        &["mycustom", "--shims-dir"][..],
-        &["mycustom", "--install-shims"][..],
+        &["mycustom-shell", "--dialect=bash", "-c", ":"][..],
+        &["mycustom-shell", "--no-jit", "-c", ":"][..],
+        &["mycustom-shell", "--shims-dir"][..],
+        &["mycustom-shell", "--install-shims"][..],
     ] {
         let err = parse_args(os_args(args)).expect_err(&format!("expected error for {args:?}"));
         assert_eq!(err.exit_code, 1, "wrong exit code for {args:?}: {err}");
     }
+    assert_eq!(
+        resolve_applet(b"mycustom-shell")
+            .expect_err("osh mycustom-shell must remain rejected")
+            .exit_code,
+        2
+    );
 
-    let shim_cases = [
+    let applet_cases = [
         (b"zsh".as_slice(), DialectId::Zsh, None, false, false),
         (b"bash".as_slice(), DialectId::Bash, None, false, false),
         (b"rbash".as_slice(), DialectId::Bash, None, true, false),
@@ -87,13 +96,20 @@ fn resolve_invocation_handles_native_shims_fallback_retired_and_login_paths() {
             true,
         ),
     ];
-    for (name, dialect, emul, restricted, sh_letters) in shim_cases {
-        let id = resolve_invocation(name).expect("shim invocation");
-        assert_eq!(id.entry, EntryKind::CompatShim, "{name:?}");
+    for (name, dialect, emul, restricted, sh_letters) in applet_cases {
+        let id = resolve_invocation(name).expect("applet invocation");
+        assert_eq!(id.entry, EntryKind::Applet, "{name:?}");
         assert_eq!(id.dialect, dialect, "{name:?}");
         assert_eq!(id.argv0_emulate, emul, "{name:?}");
         assert_eq!(id.restricted, restricted, "{name:?}");
         assert_eq!(id.sh_letters, sh_letters, "{name:?}");
+
+        let via_subcmd = resolve_applet(name).expect("resolve_applet");
+        assert_eq!(via_subcmd.entry, EntryKind::Applet, "{name:?}");
+        assert_eq!(via_subcmd.dialect, dialect, "{name:?}");
+        assert_eq!(via_subcmd.argv0_emulate, emul, "{name:?}");
+        assert_eq!(via_subcmd.restricted, restricted, "{name:?}");
+        assert_eq!(via_subcmd.sh_letters, sh_letters, "{name:?}");
     }
 
     // Retired prefixed aliases fail explicitly with exit 2 instead of falling back to Zsh.
@@ -118,6 +134,12 @@ fn resolve_invocation_handles_native_shims_fallback_retired_and_login_paths() {
         let err = resolve_invocation(fish).expect_err("fish unsupported");
         assert_eq!(err.exit_code, 2);
     }
+    assert_eq!(
+        resolve_applet(b"fish")
+            .expect_err("osh fish unsupported")
+            .exit_code,
+        2
+    );
 
     // Login detection inspects raw `argv[0]` before basename splitting.
     let login_short = resolve_invocation(b"-bash").expect("-bash");
@@ -128,44 +150,107 @@ fn resolve_invocation_handles_native_shims_fallback_retired_and_login_paths() {
     assert!(login_abs.login);
     assert_eq!(login_abs.dialect, DialectId::Bash);
 
-    let not_login_dash_name = resolve_invocation(b"/tmp/-bash").expect("/tmp/-bash");
-    assert!(!not_login_dash_name.login);
-    assert_eq!(not_login_dash_name.entry, EntryKind::FallbackZsh);
+    let not_login = resolve_invocation(b"/tmp/-bash").expect("/tmp/-bash fallback");
+    assert_eq!(not_login.entry, EntryKind::Applet);
+    assert_eq!(not_login.dialect, DialectId::Zsh);
+    assert!(!not_login.login);
 }
 
 #[test]
-fn login_abs_path_sets_bash_login_shell_option() {
-    let out = Command::new(OSH_BIN)
-        .arg0("-/tmp/bash")
-        .args(["-c", "shopt -q login_shell"])
-        .output()
-        .expect("run -/tmp/bash");
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "expected login_shell on for -/tmp/bash, stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn multicall_host_dispatch_help_version_no_jit_and_rejections() {
+    for args in [&[][..], &["help"][..], &["--help"][..], &["-h"][..]] {
+        let out = Command::new(OSH_BIN)
+            .args(args)
+            .output()
+            .expect("run osh help");
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        assert!(!out.stdout.is_empty(), "expected help output for {args:?}");
+    }
 
-    let out_short = Command::new(OSH_BIN)
-        .arg0("-bash")
-        .args(["-c", "shopt -q login_shell"])
+    for args in [&["version"][..], &["--version"][..], &["-V"][..]] {
+        let out = Command::new(OSH_BIN)
+            .args(args)
+            .output()
+            .expect("run osh version");
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("multicall"),
+            "expected multicall in version output for {args:?}: {stdout:?}"
+        );
+    }
+
+    for args in [
+        &["-fc", ":"][..],
+        &["-c", ":"][..],
+        &["script.sh"][..],
+        &["--dialect=bash", "-c", ":"][..],
+        &["--no-jit"][..],
+    ] {
+        let out = Command::new(OSH_BIN)
+            .args(args)
+            .output()
+            .expect("run rejected osh invocation");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let no_jit_ok = Command::new(OSH_BIN)
+        .args(["--no-jit", "zsh", "-fc", "print ok"])
         .output()
-        .expect("run -bash");
-    assert_eq!(out_short.status.code(), Some(0));
+        .expect("run osh --no-jit zsh");
+    assert_eq!(no_jit_ok.status.code(), Some(0));
+    assert_eq!(no_jit_ok.stdout, b"ok\n");
+
+    let exec_a = Command::new(OSH_BIN)
+        .arg0("specialname")
+        .args(["-c", "echo $0"])
+        .output()
+        .expect("run exec -a specialname");
+    assert_eq!(exec_a.status.code(), Some(0));
+    assert_eq!(exec_a.stdout, b"specialname\n");
+
+    let exec_a_shims = Command::new(OSH_BIN)
+        .arg0("specialname")
+        .arg("--shims-dir")
+        .output()
+        .expect("run exec -a specialname --shims-dir");
+    assert_eq!(exec_a_shims.status.code(), Some(1));
+
+    let host_unknown = Command::new(OSH_BIN)
+        .args(["mycustom-shell", "-c", ":"])
+        .output()
+        .expect("run osh mycustom-shell");
+    assert_eq!(host_unknown.status.code(), Some(2));
 }
 
 #[test]
-fn two_phase_cli_ordering_shim_isolation_and_dump_strings_refusal() {
-    // `osh -f --dialect=bash` must fail rather than misparsing `-f` as `no_rcs`.
-    let err = parse_args(os_args(&["osh", "-f", "--dialect=bash", "-c", "echo *"])).unwrap_err();
-    assert_eq!(err.exit_code, 1);
+fn login_abs_path_and_multicall_login_set_bash_login_shell_option() {
+    for (arg0, args) in [
+        ("-/tmp/bash", &["-c", "shopt -q login_shell"][..]),
+        ("-bash", &["-c", "shopt -q login_shell"][..]),
+        ("osh", &["-bash", "-c", "shopt -q login_shell"][..]),
+    ] {
+        let out = Command::new(OSH_BIN)
+            .arg0(arg0)
+            .args(args)
+            .output()
+            .expect("run login bash check");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected login_shell on for {arg0} {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
 
-    // `osh --dialect=posix --bad-opt` exits 2 (POSIX), not 1 (Zsh).
-    let posix_err = parse_args(os_args(&["osh", "--dialect=posix", "--bad-opt"])).unwrap_err();
-    assert_eq!(posix_err.exit_code, 2);
-
-    // Strict compat shims reject `osh`-private flags and preserve long-opt ordering rules.
+#[test]
+fn strict_applet_isolation_and_dump_strings_refusal() {
     for args in [
         &["bash", "--dialect=zsh", "-c", ":"][..],
         &["bash", "--no-jit", "-c", ":"][..],
@@ -180,6 +265,19 @@ fn two_phase_cli_ordering_shim_isolation_and_dump_strings_refusal() {
         let e = parse_args(os_args(args)).expect_err(&format!("expected failure for {args:?}"));
         assert_eq!(e.exit_code, 2, "wrong exit code for {args:?}: {e}");
     }
+
+    // `bash shims-dir` treats `shims-dir` as a script path, not a management command.
+    let bash_script = Command::new(OSH_BIN)
+        .arg0("bash")
+        .arg("shims-dir")
+        .output()
+        .expect("run bash shims-dir");
+    assert_ne!(bash_script.status.code(), Some(0));
+    assert!(
+        bash_script.stdout.is_empty(),
+        "bash shims-dir must not print shims dir: {:?}",
+        String::from_utf8_lossy(&bash_script.stdout)
+    );
 
     for args in [
         &["zsh", "--dialect=bash", "-c", ":"][..],
@@ -240,12 +338,11 @@ fn ordered_errexit_and_dash_noglob_work_end_to_end() {
     assert_eq!(off.status.code(), Some(0));
     assert_eq!(off.stdout, b"continued\n");
 
-    // `dash -fc 'echo *'`, `sh -fc 'echo *'`, and `osh --dialect=posix -fc 'echo *'` suppress globs.
     for (arg0, args) in [
         ("dash", vec!["-fc", "echo *"]),
         ("sh", vec!["-fc", "echo *"]),
-        ("osh", vec!["--dialect=posix", "-fc", "echo *"]),
-        ("osh", vec!["--dialect=bash", "-f", "-c", "echo *"]),
+        ("osh", vec!["dash", "-fc", "echo *"]),
+        ("osh", vec!["bash", "-f", "-c", "echo *"]),
     ] {
         let out = Command::new(OSH_BIN)
             .arg0(arg0)
@@ -298,6 +395,21 @@ fn bash_var_verifies_file_identity_and_preserves_matching_symlinks() {
     assert_eq!(
         Path::new(&spoof_bash).canonicalize().ok(),
         osh_path.canonicalize().ok()
+    );
+
+    // `osh bash` resolves `<shims_dir>/bash` when that symlink points to `OSH_BIN`.
+    let shims_dir = dir.join("shims");
+    std::fs::create_dir_all(&shims_dir).expect("mkdir shims");
+    let shim_bash = link_to(osh_path, &shims_dir, "bash");
+    let via_multicall = Command::new(OSH_BIN)
+        .env("OSH_SHIMS_DIR", &shims_dir)
+        .args(["bash", "-c", r#"echo "$BASH""#])
+        .output()
+        .expect("run osh bash with OSH_SHIMS_DIR");
+    assert_eq!(via_multicall.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&via_multicall.stdout).trim(),
+        shim_bash.to_string_lossy()
     );
 
     // Version banners match entry kind and dialect.
@@ -362,7 +474,7 @@ fn enoexec_fallback_works_for_copied_bash_and_cross_named_symlink() {
     );
     assert_eq!(out1.stdout, b"zero|one\n");
 
-    // 2. Physical binary named `zsh`, invoked through a `bash` symlink!
+    // 2. Physical binary named `zsh`, invoked through a `bash` symlink.
     let cross_dir = dir.join("cross");
     std::fs::create_dir_all(&cross_dir).expect("mkdir cross");
     let zsh_phys = cross_dir.join("zsh");
@@ -392,65 +504,71 @@ fn shims_dir_and_install_shims_enforce_safety_and_idempotency() {
     let bin_dir = prefix.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
     let osh_link = link_to(Path::new(OSH_BIN), &bin_dir, "osh");
-
-    // `--shims-dir` is side-effect free and derives `<prefix>/libexec/osh` without canonicalizing.
-    let sd = Command::new(&osh_link)
-        .env_remove("OSH_SHIMS_DIR")
-        .arg("--shims-dir")
-        .output()
-        .expect("run --shims-dir");
-    assert_eq!(sd.status.code(), Some(0));
     let expected_shims = prefix.join("libexec").join("osh");
-    assert_eq!(
-        String::from_utf8_lossy(&sd.stdout).trim(),
-        expected_shims.to_string_lossy()
-    );
-    assert!(!expected_shims.exists(), "--shims-dir must not create dirs");
+
+    // `osh shims-dir` and `osh --shims-dir` are side-effect free and avoid canonicalizing.
+    for cmd in ["shims-dir", "--shims-dir"] {
+        let sd = Command::new(&osh_link)
+            .env_remove("OSH_SHIMS_DIR")
+            .arg(cmd)
+            .output()
+            .expect("run shims-dir");
+        assert_eq!(sd.status.code(), Some(0), "cmd={cmd}");
+        assert_eq!(
+            String::from_utf8_lossy(&sd.stdout).trim(),
+            expected_shims.to_string_lossy()
+        );
+        assert!(!expected_shims.exists(), "{cmd} must not create dirs");
+    }
 
     // `OSH_SHIMS_DIR` overrides derived path.
     let custom_dir = dir.join("custom-shims");
-    let sd_env = Command::new(&osh_link)
-        .env("OSH_SHIMS_DIR", &custom_dir)
-        .arg("--shims-dir")
-        .output()
-        .expect("run --shims-dir with env");
-    assert_eq!(sd_env.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&sd_env.stdout).trim(),
-        custom_dir.to_string_lossy()
-    );
-
-    // Reject trailing args on `--install-shims`.
-    let bad_extra = Command::new(&osh_link)
-        .args(["--install-shims", &custom_dir.to_string_lossy(), "-c"])
-        .output()
-        .expect("run --install-shims extra");
-    assert_eq!(bad_extra.status.code(), Some(2));
-
-    // Refuse system dirs and `osh`'s own `bin` dir.
-    for blocked in ["/bin", "/usr/bin", &bin_dir.to_string_lossy()] {
-        let out = Command::new(&osh_link)
-            .args(["--install-shims", blocked])
+    for cmd in ["shims-dir", "--shims-dir"] {
+        let sd_env = Command::new(&osh_link)
+            .env("OSH_SHIMS_DIR", &custom_dir)
+            .arg(cmd)
             .output()
-            .expect("run blocked --install-shims");
+            .expect("run shims-dir with env");
+        assert_eq!(sd_env.status.code(), Some(0), "cmd={cmd}");
         assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected refusal for {blocked}, stdout={:?} stderr={:?}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&sd_env.stdout).trim(),
+            custom_dir.to_string_lossy()
         );
     }
 
-    // Refuse overwriting unrelated regular file or unrelated symlink (without touching them).
+    for cmd in ["install-shims", "--install-shims"] {
+        // Reject trailing args.
+        let bad_extra = Command::new(&osh_link)
+            .args([cmd, &custom_dir.to_string_lossy(), "-c"])
+            .output()
+            .expect("run install-shims extra");
+        assert_eq!(bad_extra.status.code(), Some(2), "cmd={cmd}");
+
+        // Refuse system dirs and `osh`'s own `bin` dir.
+        for blocked in ["/bin", "/usr/bin", &bin_dir.to_string_lossy()] {
+            let out = Command::new(&osh_link)
+                .args([cmd, blocked])
+                .output()
+                .expect("run blocked install-shims");
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "expected refusal for {cmd} {blocked}, stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // Refuse overwriting unrelated regular file without touching it.
     let conflict_dir = dir.join("conflict");
     std::fs::create_dir_all(&conflict_dir).expect("mkdir conflict");
     let fake_bash = conflict_dir.join("bash");
     std::fs::write(&fake_bash, b"keep-me").expect("seed fake bash");
     let conf_out = Command::new(&osh_link)
-        .args(["--install-shims", &conflict_dir.to_string_lossy()])
+        .args(["install-shims", &conflict_dir.to_string_lossy()])
         .output()
-        .expect("run conflicting --install-shims");
+        .expect("run conflicting install-shims");
     assert_eq!(conf_out.status.code(), Some(2));
     assert_eq!(
         std::fs::read(&fake_bash).expect("read fake bash"),
@@ -462,15 +580,15 @@ fn shims_dir_and_install_shims_enforce_safety_and_idempotency() {
     );
 
     // Successful install creates all 5 shims pointing to `osh_link` and is idempotent on rerun.
-    for _ in 0..2 {
+    for cmd in ["install-shims", "--install-shims"] {
         let ok = Command::new(&osh_link)
-            .args(["--install-shims", &custom_dir.to_string_lossy()])
+            .args([cmd, &custom_dir.to_string_lossy()])
             .output()
-            .expect("run --install-shims");
+            .expect("run install-shims");
         assert_eq!(
             ok.status.code(),
             Some(0),
-            "stderr: {}",
+            "cmd={cmd} stderr: {}",
             String::from_utf8_lossy(&ok.stderr)
         );
     }

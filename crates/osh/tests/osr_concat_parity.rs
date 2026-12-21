@@ -44,7 +44,7 @@ fn assert_parity(dialect: &[&str], cases: &[(&str, &str)]) {
 #[test]
 fn osr_concat_and_int_to_string_match_tier1_in_zsh() {
     assert_parity(
-        &["-f"],
+        &["zsh", "-f"],
         &[
             (
                 r#"i=0; while (( i < 50 )); do k=key_$((i % 256)); (( i++ )); done; echo "[$k]""#,
@@ -102,7 +102,7 @@ fn osr_concat_and_int_to_string_match_tier1_in_zsh() {
 #[test]
 fn osr_concat_and_int_to_string_match_tier1_in_bash() {
     assert_parity(
-        &["--dialect", "bash"],
+        &["bash"],
         &[
             (
                 r#"declare -A m; i=0; while (( i < 200 )); do k=key_$((i % 16)); m[$k]=$i; (( i++ )); done; echo ${#m[@]} ${m[key_3]}"#,

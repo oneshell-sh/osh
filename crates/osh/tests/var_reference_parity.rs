@@ -22,7 +22,7 @@ fn check(args: &[&str], cases: &[(&str, &str)]) {
 #[test]
 fn zsh_references() {
     check(
-        &["-fc"],
+        &["zsh", "-fc"],
         &[
             ("x='a[1,2]'; a=(q r); echo ${(P)x}", "q r"),
             ("x='a[(r)r]'; a=(q r); echo ${(P)x}", "r"),
@@ -332,7 +332,7 @@ typeset",
 #[test]
 fn bash_references() {
     check(
-        &["--dialect=bash", "-c"],
+        &["bash", "-c"],
         &[
             (r#"r='a[1]'; a=(q r s); echo "${!r}""#, "r"),
             (
@@ -579,17 +579,17 @@ v"#,
 fn references_that_fail() {
     for (args, script, message) in [
         (
-            &["-fc"][..],
+            &["zsh", "-fc"][..],
             "a=(u v); u=1; print ${${(P)a}}",
             "parameter name reference used with array",
         ),
         (
-            &["--dialect=bash", "-c"][..],
+            &["bash", "-c"][..],
             "r='a b'; echo ${!r}",
             "a b: invalid variable name",
         ),
         (
-            &["--dialect=bash", "-c"][..],
+            &["bash", "-c"][..],
             "echo ${!r}",
             "r: invalid indirect expansion",
         ),

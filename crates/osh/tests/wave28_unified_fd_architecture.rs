@@ -33,7 +33,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 
 fn run_osh(script: &str) -> (bool, String, String) {
     let out = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .output()
         .expect("run osh");
     (

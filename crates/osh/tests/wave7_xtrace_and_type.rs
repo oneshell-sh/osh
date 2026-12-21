@@ -37,7 +37,7 @@ fn run_osh_with_stdin(args: &[&str], input: &[u8]) -> Output {
 #[test]
 fn bash_xtrace_formats_ansi_c_array_elements_as_single_quoted_literals() {
     let out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "declare -a metas; set -x; metas=(\\| \\& $' ' $'\\t' $'\\n'); set +x",
     ]);
@@ -65,7 +65,7 @@ fn bash_type_p_uses_physical_cwd_when_path_is_unset_and_dot_when_empty() {
         "cd '{}' || exit 1\nPATH=\necho \"empty=$(type -p probe_bin)\"\nunset PATH\necho \"unset=$(type -p probe_bin)\"\n",
         dir.display()
     );
-    let out = run_osh(&["--dialect=bash", "-c", &script]);
+    let out = run_osh(&["bash", "-c", &script]);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),
@@ -103,7 +103,7 @@ OPTIND=1
 getopts "ab" opt; echo "opt2=$opt"
 getopts "ab" opt; echo "opt3=$opt"
 "#;
-    let out = run_osh_with_stdin(&["--dialect=bash", "-c", script], b"hi\nworld\n2+3\nno\n");
+    let out = run_osh_with_stdin(&["bash", "-c", script], b"hi\nworld\n2+3\nno\n");
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),

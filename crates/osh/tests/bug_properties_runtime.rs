@@ -77,7 +77,7 @@ fn build_batch_script(snippets: &[String]) -> String {
 fn assert_zsh_batch_parity(tag: &str, snippets: &[String]) -> Result<(), TestCaseError> {
     let script = build_batch_script(snippets);
     let (z_out, z_err, z_rc) = run_shell_args(ZSH_BIN, &["-fc", &script]);
-    let (o_out, o_err, o_rc) = run_shell_args(OSH_BIN, &["-fc", &script]);
+    let (o_out, o_err, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", &script]);
     prop_assert_eq!(
         (o_rc, o_out.as_slice()),
         (z_rc, z_out.as_slice()),
@@ -142,7 +142,7 @@ proptest! {
         );
         let start = Instant::now();
         let (z_out, z_err, z_rc) = run_shell_args(ZSH_BIN, &["-fc", &script]);
-        let (o_out, o_err, o_rc) = run_shell_args(OSH_BIN, &["-fc", &script]);
+        let (o_out, o_err, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", &script]);
         prop_assert!(start.elapsed() < Duration::from_secs(5), "exec proc-subst hung");
         prop_assert_eq!(
             (o_rc, o_out.as_slice()),
@@ -289,8 +289,8 @@ proptest! {
         }
 
         // 2. Subprocess 3-way check: Tier-1 (`osh --no-jit`) == Tier-2 (`osh`) == `/usr/bin/zsh`.
-        let (j_out, j_err, j_rc) = run_shell_args(OSH_BIN, &["-fc", &script]);
-        let (t1_out, t1_err, t1_rc) = run_shell_args(OSH_BIN, &["--no-jit", "-fc", &script]);
+        let (j_out, j_err, j_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", &script]);
+        let (t1_out, t1_err, t1_rc) = run_shell_args(OSH_BIN, &["--no-jit", "zsh", "-fc", &script]);
         prop_assert_eq!(
             (j_rc, j_out.as_slice(), j_err.as_slice()),
             (t1_rc, t1_out.as_slice(), t1_err.as_slice()),
@@ -679,7 +679,7 @@ proptest! {
         if is_interactive { args.push("-i"); }
         args.extend(["-c", &cmd_str]);
 
-        let osh_out = run_login_shell(OSH_BIN, if is_login { "-osh" } else { "osh" }, &home, &args);
+        let osh_out = run_login_shell(OSH_BIN, if is_login { "-zsh" } else { "zsh" }, &home, &args);
         let zsh_out = run_login_shell(ZSH_BIN, if is_login { "-zsh" } else { "zsh" }, &home, &args);
         let _ = fs::remove_dir_all(&root);
 
@@ -703,7 +703,7 @@ proptest! {
 fn known_gap_arith_assign_preserves_scalar_type() {
     let script = "typeset sc='042'; (( sc = 9 )); print -r -- \"$sc|${(t)sc}\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
-    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["-fc", script]);
+    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", script]);
     assert_eq!((o_rc, o_out), (z_rc, z_out));
 }
 
@@ -711,7 +711,7 @@ fn known_gap_arith_assign_preserves_scalar_type() {
 fn known_gap_float_17g_formatting() {
     let script = "zmodload zsh/mathfunc; s=aa0a0aaaaaaa; print -r -- \"$(( rand48(s) ))|$s\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
-    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["-fc", script]);
+    let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["zsh", "-fc", script]);
     assert_eq!((o_rc, o_out), (z_rc, z_out));
 }
 
@@ -722,7 +722,7 @@ fn known_gap_noninteractive_login_c_zlogout() {
     fs::write(root.join(".zprofile"), "echo prof\n").expect("write");
     fs::write(root.join(".zlogin"), "echo login\n").expect("write");
     fs::write(root.join(".zlogout"), "echo logout\n").expect("write");
-    let osh_out = run_login_shell(OSH_BIN, "-osh", &root, &["-c", "echo cmd"]);
+    let osh_out = run_login_shell(OSH_BIN, "-zsh", &root, &["-c", "echo cmd"]);
     let zsh_out = run_login_shell(ZSH_BIN, "-zsh", &root, &["-c", "echo cmd"]);
     let _ = fs::remove_dir_all(&root);
     assert_eq!(osh_out.stdout, zsh_out.stdout);

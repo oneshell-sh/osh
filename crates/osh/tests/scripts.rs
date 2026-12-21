@@ -5,6 +5,7 @@
 //! To record one again, run `env -i PATH=/usr/bin:/bin bash --norc NAME.bash </dev/null >NAME.bash.out
 //! 2>&1` in that directory, or the same with `zsh -f`.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -13,16 +14,22 @@ fn check(dialect: &str, name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts");
     let expected = std::fs::read_to_string(dir.join(format!("{script}.out"))).expect("recorded");
     let no_rc = if dialect == "bash" { "--norc" } else { "-f" };
-    let output = Command::new("/bin/sh")
-        .args(["-c", "exec \"$@\" 2>&1", "sh", env!("CARGO_BIN_EXE_osh")])
-        .args([&format!("--dialect={dialect}"), no_rc, &script])
+    let (mut reader, writer) = std::io::pipe().expect("pipe");
+    let writer_err = writer.try_clone().expect("clone pipe writer");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osh"))
+        .args([dialect, no_rc, &script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir(&dir)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(writer_err))
+        .spawn()
         .expect("run osh");
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).expect("read output");
+    let _ = child.wait().expect("wait osh");
+    let text = String::from_utf8_lossy(&bytes);
     for (number, (line, wanted)) in text.lines().zip(expected.lines()).enumerate() {
         assert_eq!(
             line,

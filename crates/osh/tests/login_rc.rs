@@ -53,7 +53,7 @@ fn login_argv0_dynamic_zdotdir_runs_full_rc_lifecycle_matching_zsh() {
     fs::write(zdot.join(".zlogin"), "echo zlogin\n").expect("write .zlogin");
     fs::write(zdot.join(".zlogout"), "echo zlogout\n").expect("write .zlogout");
 
-    let osh_out = run_shell(OSH_BIN, "-osh", &home, &["-i", "-c", "echo cmd"]);
+    let osh_out = run_shell(OSH_BIN, "-zsh", &home, &["-i", "-c", "echo cmd"]);
     assert!(
         osh_out.status.success(),
         "osh failed: stderr={}",
@@ -75,7 +75,7 @@ fn login_argv0_dynamic_zdotdir_runs_full_rc_lifecycle_matching_zsh() {
 
     // `.zlogout` failing command must not clobber the shell's exit code.
     fs::write(zdot.join(".zlogout"), "echo zlogout\nfalse\n").expect("write failing .zlogout");
-    let exit_out = run_shell(OSH_BIN, "-osh", &home, &["-i", "-c", "echo cmd; exit 7"]);
+    let exit_out = run_shell(OSH_BIN, "-zsh", &home, &["-i", "-c", "echo cmd; exit 7"]);
     assert_eq!(exit_out.status.code(), Some(7));
     assert_eq!(String::from_utf8_lossy(&exit_out.stdout), expected);
 
@@ -103,7 +103,7 @@ fn setopt_no_rcs_in_zshenv_skips_remaining_startup_and_zlogout() {
     fs::write(zdot.join(".zlogin"), "echo zlogin\n").expect("write .zlogin");
     fs::write(zdot.join(".zlogout"), "echo zlogout\n").expect("write .zlogout");
 
-    let osh_out = run_shell(OSH_BIN, "-osh", &home, &["-i", "-c", "echo cmd"]);
+    let osh_out = run_shell(OSH_BIN, "-zsh", &home, &["-i", "-c", "echo cmd"]);
     assert!(
         osh_out.status.success(),
         "osh failed: stderr={}",
@@ -127,7 +127,7 @@ fn no_rcs_flags_skip_all_rc_files_including_zshenv_and_zlogout() {
     for flag in ["-f", "--no-rcs"] {
         let out = run_shell(
             OSH_BIN,
-            "-osh",
+            "-zsh",
             &home,
             &[flag, "-i", "-c", "[[ -o rcs ]] && echo rcs_on || echo cmd"],
         );

@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 fn osh(dialect: &str, script: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args(["--dialect", dialect, "-c", script])
+        .args([dialect, "-c", script])
         .output()
         .expect("run osh")
 }

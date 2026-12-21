@@ -297,11 +297,11 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
         printf 'RUSTFLAGS="-C target-cpu=native -C profile-generate=%s"' "$PGO_DIR"
         printf ' %q' "${BUILD_CMD[@]}"
         printf '\n'
-        printf '%q -fc %q\n' "$BIN_SRC" ':'
-        printf '%q -fc %q\n' "$BIN_SRC" "$TRAIN_ARITH"
-        printf '%q -fc %q\n' "$BIN_SRC" "$TRAIN_TRIM"
+        printf '%q zsh -fc %q\n' "$BIN_SRC" ':'
+        printf '%q zsh -fc %q\n' "$BIN_SRC" "$TRAIN_ARITH"
+        printf '%q zsh -fc %q\n' "$BIN_SRC" "$TRAIN_TRIM"
         if [[ -f "${HOME}/.zshrc" ]]; then
-            printf '%q -ic %q\n' "$BIN_SRC" 'exit'
+            printf '%q zsh -ic %q\n' "$BIN_SRC" 'exit'
         fi
         printf '%q merge -o %q %q\n' "$LLVM_PROFDATA" "${PGO_DIR}/merged.profdata" "$PGO_DIR"
         printf 'CARGO_PROFILE_RELEASE_LTO=fat RUSTFLAGS="-C target-cpu=native -C profile-use=%s -C llvm-args=-pgo-warn-missing-function"' "${PGO_DIR}/merged.profdata"
@@ -343,12 +343,12 @@ if [[ "$PGO" -eq 1 ]]; then
     RUSTFLAGS="-C target-cpu=native -C profile-generate=${PGO_DIR}" \
         "${BUILD_CMD[@]}"
 
-    LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" "$BIN_SRC" -fc ':'
-    LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" "$BIN_SRC" -fc "$TRAIN_ARITH"
-    LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" "$BIN_SRC" -fc "$TRAIN_TRIM"
+    LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" "$BIN_SRC" zsh -fc ':'
+    LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" "$BIN_SRC" zsh -fc "$TRAIN_ARITH"
+    LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" "$BIN_SRC" zsh -fc "$TRAIN_TRIM"
     if [[ -f "${HOME}/.zshrc" ]]; then
         LLVM_PROFILE_FILE="${PGO_DIR}/osh-%p-%m.profraw" \
-            "$BIN_SRC" -ic 'exit' </dev/null >/dev/null 2>&1 || true
+            "$BIN_SRC" zsh -ic 'exit' </dev/null >/dev/null 2>&1 || true
     fi
 
     "$LLVM_PROFDATA" merge -o "${PGO_DIR}/merged.profdata" "$PGO_DIR"

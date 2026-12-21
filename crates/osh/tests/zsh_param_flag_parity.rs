@@ -24,23 +24,23 @@ fn flags_match_zsh() {
         ),
         (
             "a=x; print -r -- ${(l:3:)(U)a}; echo no",
-            "osh: bad substitution",
+            "zsh:1: bad substitution",
         ),
         (
             "print -r -- ${(y)a}",
-            "osh: error in flags near position 4 in '${(y)a}'",
+            "zsh:1: error in flags near position 4 in '${(y)a}'",
         ),
         (
             "print -r -- ${(j)a}",
-            "osh: error in flags near position 5 in '${(j)a}'",
+            "zsh:1: error in flags near position 5 in '${(j)a}'",
         ),
         (
             "a=abc; print -r -- ${(qqqqq)a}",
-            "osh: error in flags near position 8 in '${(qqqqq)a}'",
+            "zsh:1: error in flags near position 8 in '${(qqqqq)a}'",
         ),
         (
             "a=abc; print -r -- ${(q-q)a}",
-            "osh: error in flags near position 6 in '${(q-q)a}'",
+            "zsh:1: error in flags near position 6 in '${(q-q)a}'",
         ),
         (
             "a='x:y'; print -rl -- ${(Us.:.)a} ${(s.:.U)a} ${(s.:.j.-.)a} ${(j.-.s.:.)a}",
@@ -138,7 +138,7 @@ b",
         ),
         (
             "setopt nounset; print -r -- ${(l:3:)unset}X",
-            "osh: unset: parameter not set",
+            "zsh:1: unset: parameter not set",
         ),
         (
             "a=(1 2); print -r -- ${(t)a} ${(tU)a} ${(tl:8:)a}X",
@@ -296,7 +296,7 @@ fn check(cases: &[(&str, &str)]) {
     let mut failures = Vec::new();
     for &(script, expected) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_osh"))
-            .args(["-fc", script])
+            .args(["zsh", "-fc", script])
             .current_dir("/")
             .output()
             .expect("run osh");

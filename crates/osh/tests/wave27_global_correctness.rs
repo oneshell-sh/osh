@@ -60,7 +60,11 @@ fn b1_interactive_sigint_aborts_loop_and_preserves_trap_ignore() {
 #[test]
 fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
     let res = Command::new(OSH_BIN)
-        .args(["-fc", "FUNCNEST=5; f() { eval f; }; f; print -r -- rc=$?"])
+        .args([
+            "zsh",
+            "-fc",
+            "FUNCNEST=5; f() { eval f; }; f; print -r -- rc=$?",
+        ])
         .output()
         .expect("run FUNCNEST eval test");
     let stdout = String::from_utf8_lossy(&res.stdout);
@@ -72,7 +76,11 @@ fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
     );
 
     let anon = Command::new(OSH_BIN)
-        .args(["-fc", "FUNCNEST=4; f() { () { f; }; }; f; print -r -- done"])
+        .args([
+            "zsh",
+            "-fc",
+            "FUNCNEST=4; f() { () { f; }; }; f; print -r -- done",
+        ])
         .output()
         .expect("run FUNCNEST anon test");
     assert!(
@@ -85,7 +93,7 @@ fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
         let eval_rec = Command::new("/bin/sh")
             .args([
                 "-c",
-                "ulimit -s \"$1\" && exec \"$2\" -fc 'x=\"eval \\\"\\$x\\\"\"; eval \"$x\"'",
+                "ulimit -s \"$1\" && exec \"$2\" zsh -fc 'x=\"eval \\\"\\$x\\\"\"; eval \"$x\"'",
             ])
             .args(["sh", &stack_kib.to_string(), OSH_BIN])
             .output()
@@ -124,7 +132,7 @@ typeset expected_uid=$(( 64 * ($(id -u) + 1) ))
 print -r -- "uid_match=$(( uid_sum == expected_uid ))|opt=$opt_sum|ver=$ver_ok|fn=$fn_ok"
 "#;
     let res = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .output()
         .expect("run JIT lazy specials test");
     let stdout = String::from_utf8_lossy(&res.stdout);
@@ -168,7 +176,7 @@ done
 print -r -- "e=$e_bad|w=$w_bad|u=$u_bad"
 "#;
     let res = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .output()
         .expect("run func JIT status test");
     let stdout = String::from_utf8_lossy(&res.stdout);
@@ -202,7 +210,7 @@ done
 print -r -- "bad=$bad"
 "#;
     let res = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .output()
         .expect("run OSR stale owned trim test");
     let stdout = String::from_utf8_lossy(&res.stdout);

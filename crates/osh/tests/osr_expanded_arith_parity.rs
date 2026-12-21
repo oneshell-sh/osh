@@ -49,7 +49,7 @@ fn assert_loops(dialect: &[&str], cases: &[(&str, &str, &str, &str)]) {
 #[test]
 fn zsh_element_expansions_match_tier1() {
     assert_loops(
-        &["-f"],
+        &["zsh", "-f"],
         &[
             ("a=({1..60}); s=0", "(( s += ${a[i+1]} ))", "$s", "1830"),
             (
@@ -73,7 +73,7 @@ fn zsh_element_expansions_match_tier1() {
 #[test]
 fn bash_expansions_match_tier1() {
     assert_loops(
-        &["--dialect=bash"],
+        &["bash"],
         &[
             ("s=0", "(( s += $i ))", "$s", "1770"),
             ("", "x=$(( $i + 1 )); y=$(( $x * $i ))", "$x $y", "60 3540"),
@@ -109,10 +109,7 @@ fn bash_expansions_match_tier1() {
 fn negative_text_after_minus_is_still_a_syntax_error() {
     // `n-$n` expands to `n--3`.
     let script = "n=-3; i=0; while (( i < 60 )); do x=$(( n-$n )); (( i++ )); done; echo $x";
-    for flags in [
-        &["--dialect=bash", "-c"][..],
-        &["--no-jit", "--dialect=bash", "-c"],
-    ] {
+    for flags in [&["bash", "-c"][..], &["--no-jit", "bash", "-c"]] {
         let (_, out) = run(flags, script);
         assert_eq!(out.trim(), "");
     }

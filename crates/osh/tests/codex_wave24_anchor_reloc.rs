@@ -57,7 +57,7 @@ f =(print -n ARG_Z) 10>{oz}
 "#
     );
     let res = Command::new(OSH_BIN)
-        .args(["-fc", &zpty_script])
+        .args(["zsh", "-fc", &zpty_script])
         .output()
         .expect("run osh zpty");
     assert!(
@@ -122,7 +122,7 @@ g =(print -n ARG_H) 10>{oh} <<'BIGEOF'
     let hd_file = out_dir.join("hd.zsh");
     std::fs::write(&hd_file, &hd_script).expect("write hd.zsh");
     let hres = Command::new(OSH_BIN)
-        .args(["-f", hd_file.to_str().expect("utf8")])
+        .args(["zsh", "-f", hd_file.to_str().expect("utf8")])
         .output()
         .expect("run osh hd");
     assert!(
@@ -187,7 +187,7 @@ outer =(print -n REV_OK)
 "#
     );
     let r1a = Command::new(OSH_BIN)
-        .args(["-fc", &consec_rev_script])
+        .args(["zsh", "-fc", &consec_rev_script])
         .output()
         .expect("run reverse consecutive close");
     let s1a = String::from_utf8_lossy(&r1a.stdout);
@@ -209,7 +209,7 @@ outer =(print -n FWD_OK)
 "#
     );
     let r1b = Command::new(OSH_BIN)
-        .args(["-fc", &consec_fwd_script])
+        .args(["zsh", "-fc", &consec_fwd_script])
         .output()
         .expect("run forward consecutive close");
     assert!(
@@ -268,7 +268,7 @@ check_va =(print -n VARALLOC_OK)
 "#
     );
     let r2 = Command::new(OSH_BIN)
-        .args(["-fc", &var_script])
+        .args(["zsh", "-fc", &var_script])
         .output()
         .expect("run var_alloc");
     assert!(
@@ -314,7 +314,7 @@ read_mi =(print -n MI_OK) 10<{w}/in1 10<{w}/in2
 "#
     );
     let r3 = Command::new(OSH_BIN)
-        .args(["-fc", &multio_in_script])
+        .args(["zsh", "-fc", &multio_in_script])
         .output()
         .expect("run multio in");
     assert!(
@@ -342,7 +342,7 @@ write_mo =(print -n MO_OK) 10>{w}/out1 10>{w}/out2
 "#
     );
     let r4 = Command::new(OSH_BIN)
-        .args(["-fc", &multio_out_script])
+        .args(["zsh", "-fc", &multio_out_script])
         .output()
         .expect("run multio out");
     assert!(
@@ -400,7 +400,7 @@ outer =(print -n OUTER_ARG)
 "#
     );
     let r1 = Command::new(OSH_BIN)
-        .args(["-fc", &nested_script])
+        .args(["zsh", "-fc", &nested_script])
         .output()
         .expect("run nested saved backup collision");
     assert!(
@@ -434,7 +434,7 @@ print -r -- "rc11=$rc11|rc_new11=$rc_new11"
 "#
     );
     let r2 = Command::new(OSH_BIN)
-        .args(["-fc", &same_frame_script])
+        .args(["zsh", "-fc", &same_frame_script])
         .output()
         .expect("run same-frame saved backup");
     assert!(
@@ -468,7 +468,7 @@ print -r -- "ext=$rc_ext|after=$rc_after"
 "#
     );
     let r3 = Command::new(OSH_BIN)
-        .args(["-fc", &direct_fd3_script])
+        .args(["zsh", "-fc", &direct_fd3_script])
         .output()
         .expect("run direct fd3");
     assert!(

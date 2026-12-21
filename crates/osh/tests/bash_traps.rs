@@ -26,7 +26,7 @@ fn run_pair(script: &str) -> ((String, String, i32), (String, String, i32)) {
         )
     };
     let bash = run(BASH_BIN, &["--norc", "--noprofile"]);
-    let osh = run(OSH_BIN, &["--dialect=bash"]);
+    let osh = run(OSH_BIN, &["bash"]);
     (bash, osh)
 }
 

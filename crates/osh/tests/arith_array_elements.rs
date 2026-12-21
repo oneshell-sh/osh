@@ -9,7 +9,7 @@ fn check(dialect: &str, cases: &[(&str, &str)]) {
     let mut failures = Vec::new();
     for &(script, expected) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_osh"))
-            .args(["--dialect", dialect, "-c", script])
+            .args([dialect, "-c", script])
             .output()
             .expect("run osh");
         let got = String::from_utf8_lossy(&out.stdout);

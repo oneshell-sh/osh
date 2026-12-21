@@ -367,6 +367,17 @@ def run_file_suite(
         z_dir.mkdir(parents=True)
         o_dir.mkdir(parents=True)
 
+        if osh_name == "osh":
+            o_bin_dir = Path(tmp) / "bin"
+            o_bin_dir.mkdir()
+            o_exec_path = o_bin_dir / "zsh"
+            o_exec_path.symlink_to(osh_bin)
+            osh_exec = str(o_exec_path)
+            osh_exec_name = "zsh"
+        else:
+            osh_exec = osh_bin
+            osh_exec_name = osh_name
+
         env = os.environ.copy()
         if needs_utf8:
             env.pop("LC_ALL", None)
@@ -413,7 +424,7 @@ def run_file_suite(
             subprocess.run(
                 [zsh_bin, "-fc", prep_script_o],
                 cwd=o_dir,
-                env={**env, "ZTST_exe": osh_bin},
+                env={**env, "ZTST_exe": osh_exec},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout_s,
@@ -473,9 +484,9 @@ def run_file_suite(
 
             try:
                 orr = subprocess.run(
-                    [osh_bin, "-fc", run_code],
+                    [osh_exec, "-fc", run_code],
                     cwd=o_cwd,
-                    env={**env, "ZTST_exe": osh_bin},
+                    env={**env, "ZTST_exe": osh_exec},
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -488,7 +499,7 @@ def run_file_suite(
                 continue
 
             z_out_norm = normalize_output(zr.stdout, z_dir, zsh_bin, zsh_name)
-            o_out_norm = normalize_output(orr.stdout, o_dir, osh_bin, osh_name)
+            o_out_norm = normalize_output(orr.stdout, o_dir, osh_exec, osh_exec_name)
             rc_ok = orr.returncode == zr.returncode
             if "d" in case.flags or o_out_norm == z_out_norm:
                 out_ok = True
@@ -506,7 +517,7 @@ def run_file_suite(
                 out_ok = False
 
             z_err_norm = normalize_stderr(zr.stderr, z_dir, zsh_bin, zsh_name)
-            o_err_norm = normalize_stderr(orr.stderr, o_dir, osh_bin, osh_name)
+            o_err_norm = normalize_stderr(orr.stderr, o_dir, osh_exec, osh_exec_name)
             if "D" in case.flags:
                 err_ok = True
             elif o_err_norm == z_err_norm:

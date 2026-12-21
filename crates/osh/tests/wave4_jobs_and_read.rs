@@ -19,7 +19,7 @@ fn run_osh(args: &[&str]) -> Output {
 fn bg_simple_cmd_exec_replaces_so_kill_reaps_immediately() {
     let start = Instant::now();
     let out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "set -m\nsleep 60 &\npid=$!\nkill -9 \"$pid\" 2>/dev/null\nwait \"$pid\" 2>/dev/null\necho killed",
     ]);
@@ -36,7 +36,7 @@ fn bg_simple_cmd_exec_replaces_so_kill_reaps_immediately() {
 #[test]
 fn bash_fg_and_bg_reject_jobs_started_without_job_control() {
     let out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "set +o monitor\nsleep 30 &\npid=$!\nset -m\nfg %1\necho fg_rc=$?\nkill -9 \"$pid\" 2>/dev/null\nwait \"$pid\" 2>/dev/null || true",
     ]);
@@ -78,7 +78,7 @@ wait -f "$c1"
 echo "f_rc=$?"
 wait "$c2"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("n_rc=12 match=yes\n"), "stdout={stdout:?}");
@@ -89,7 +89,7 @@ wait "$c2"
 
 #[test]
 fn prefix_ps4_does_not_leak_into_its_own_xtrace_line() {
-    let out = run_osh(&["--dialect=bash", "-c", "set -x; PS4='>> ' echo hi"]);
+    let out = run_osh(&["bash", "-c", "set -x; PS4='>> ' echo hi"]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -104,6 +104,7 @@ fn prefix_ps4_does_not_leak_into_its_own_xtrace_line() {
 #[test]
 fn bg_function_keeps_term_trap_without_direct_exec_leak() {
     let out = run_osh(&[
+        "zsh",
         "-c",
         "fn2() { trap 'print TERM2; return 1' TERM; sleep 2; }; fn2 & sleep 0.2; kill -TERM $!; wait",
     ]);

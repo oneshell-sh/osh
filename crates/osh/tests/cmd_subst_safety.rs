@@ -137,7 +137,7 @@ fds=(/proc/$$/fd/*)
 after=${#fds}
 print -r -- "$before|$after"
 "#;
-    let (stdout, stderr, code) = run_cmd(OSH_BIN, &["-fc", script]);
+    let (stdout, stderr, code) = run_cmd(OSH_BIN, &["zsh", "-fc", script]);
     assert_eq!(
         code,
         0,
@@ -268,7 +268,7 @@ env["ZDOTDIR"] = zdotdir
 env["TERM"] = "xterm-256color"
 
 proc = subprocess.Popen(
-    [osh_bin],
+    [osh_bin, "zsh"],
     stdin=slave,
     stdout=slave,
     stderr=slave,
@@ -389,7 +389,7 @@ fn printf_merge_stderr_large_diag_no_pipe_deadlock() {
     // must bypass the in-process single-threaded pipe capture and complete well within 5s.
     let script = r#"bad=$(printf 'a%.0s' {1..2000}); fmt=$(printf '%%1$d%.0s' {1..100}); r=$(printf "$fmt" "$bad" 2>&1); print -r -- $(( ${#r} > 100000 ))"#;
     let mut child = Command::new(OSH_BIN)
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -453,7 +453,7 @@ def attach_ctty():
     fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
 proc = subprocess.Popen(
-    [osh_bin, "-fi"],
+    [osh_bin, "zsh", "-fi"],
     stdin=slave,
     stdout=slave,
     stderr=slave,
@@ -575,7 +575,7 @@ env["ZDOTDIR"] = zdotdir
 env["TERM"] = "xterm-256color"
 
 proc = subprocess.Popen(
-    [osh_bin],
+    [osh_bin, "zsh"],
     stdin=slave,
     stdout=slave,
     stderr=slave,

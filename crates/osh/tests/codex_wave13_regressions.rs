@@ -30,10 +30,10 @@ fn run_bash(script: &str) -> (Vec<u8>, i32) {
 
 fn run_osh_bash(script: &str) -> (Vec<u8>, i32) {
     let out = Command::new(OSH_BIN)
-        .args(["--dialect", "bash", "-c", script])
+        .args(["bash", "-c", script])
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("run osh --dialect bash");
+        .expect("run osh bash");
     (out.stdout, out.status.code().unwrap_or(-1))
 }
 
@@ -101,8 +101,9 @@ fn finding2_in_loop_funcnest_mutation_blocks_bypass_of_inlined_calls() {
         "print -r -- \"acc=$acc\"\n",
     );
     let (_, z_err, _) = common::run_cmd(common::ZSH_BIN, &["-fc", script]);
-    let (o_out, o_err, o_rc) = common::run_cmd(OSH_BIN, &["-fc", script]);
-    let (nojit_out, nojit_err, nojit_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", script]);
+    let (o_out, o_err, o_rc) = common::run_cmd(OSH_BIN, &["zsh", "-fc", script]);
+    let (nojit_out, nojit_err, nojit_rc) =
+        common::run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", script]);
 
     assert_eq!(o_out, b"acc=40\n", "f must not execute once FUNCNEST=0");
     assert_eq!(o_out, nojit_out, "JIT must match --no-jit stdout");
@@ -141,8 +142,8 @@ fn finding3_loop_backedge_does_not_leak_previous_body_status_into_inlined_bare_r
     assert_eq!(sess.world.stdout_bytes(), b"0|7\n");
 
     let (z_out, _, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", while_script]);
-    let (o_out, _, o_rc) = common::run_cmd(OSH_BIN, &["-fc", while_script]);
-    let (n_out, _, n_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", while_script]);
+    let (o_out, _, o_rc) = common::run_cmd(OSH_BIN, &["zsh", "-fc", while_script]);
+    let (n_out, _, n_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", while_script]);
     assert_eq!((o_out, o_rc), (z_out, z_rc));
     assert_eq!(n_out, b"0|7\n");
     assert_eq!(n_rc, 0);
@@ -167,8 +168,9 @@ fn finding3_loop_backedge_does_not_leak_previous_body_status_into_inlined_bare_r
         "print -r -- \"cfor:$chits|$?\"\n",
     );
     let (z_out2, _, z_rc2) = common::run_cmd(common::ZSH_BIN, &["-fc", until_cfor_script]);
-    let (o_out2, _, o_rc2) = common::run_cmd(OSH_BIN, &["-fc", until_cfor_script]);
-    let (n_out2, _, n_rc2) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", until_cfor_script]);
+    let (o_out2, _, o_rc2) = common::run_cmd(OSH_BIN, &["zsh", "-fc", until_cfor_script]);
+    let (n_out2, _, n_rc2) =
+        common::run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", until_cfor_script]);
     assert_eq!((o_out2, o_rc2), (z_out2.clone(), z_rc2));
     assert_eq!((n_out2, n_rc2), (z_out2, z_rc2));
 }
@@ -356,12 +358,13 @@ fn finding_cfor_first_entry_and_subsequent_status_parity_across_bash_and_zsh() {
     assert_eq!(
         (ob_out, ob_rc),
         (b_out, b_rc),
-        "osh --dialect bash CFor must match /usr/bin/bash"
+        "osh bash CFor must match /usr/bin/bash"
     );
 
     let (z_out, _, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", script]);
-    let (oz_out, _, oz_rc) = common::run_cmd(OSH_BIN, &["-fc", script]);
-    let (oz_nojit_out, _, oz_nojit_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", script]);
+    let (oz_out, _, oz_rc) = common::run_cmd(OSH_BIN, &["zsh", "-fc", script]);
+    let (oz_nojit_out, _, oz_nojit_rc) =
+        common::run_cmd(OSH_BIN, &["--no-jit", "zsh", "-fc", script]);
     assert_eq!(
         (oz_out, oz_rc),
         (z_out.clone(), z_rc),
@@ -396,7 +399,7 @@ fn finding_mapfile_readonly_destination_preserves_entire_stdin_stream() {
             })
             .expect("run bash piped mapfile");
         let osh_out = Command::new(OSH_BIN)
-            .args(["--dialect", "bash", "-c", script])
+            .args(["bash", "-c", script])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -549,7 +552,7 @@ fn wave15_mapfile_assoc_array_target_preserves_entire_stdin_stream() {
                 .expect("run piped mapfile assoc test")
         };
         let bash_out = run_piped(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
-        let osh_out = run_piped(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        let osh_out = run_piped(OSH_BIN, &["bash", "-c", script]);
         assert_eq!(
             (osh_out.stdout.clone(), osh_out.status.code()),
             (bash_out.stdout.clone(), bash_out.status.code()),
@@ -590,7 +593,7 @@ fn wave16_push_redirs_failure_honors_errexit_err_trap_and_suppression() {
     ];
     for script in zsh_cases {
         let (z_out, _, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", script]);
-        let (oz_out, _, oz_rc) = common::run_cmd(OSH_BIN, &["-fc", script]);
+        let (oz_out, _, oz_rc) = common::run_cmd(OSH_BIN, &["zsh", "-fc", script]);
         assert_eq!(
             (oz_out.clone(), oz_rc),
             (z_out.clone(), z_rc),

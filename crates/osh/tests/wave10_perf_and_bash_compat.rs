@@ -27,7 +27,7 @@ for e in '${#:}' '${#/}' '${#%}' '${#=}' '${#+}'; do
 done
 echo "slice=$(eval 'echo ${#:%}' 2>&1)"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("bang=posparams\n"), "stdout={stdout:?}");
@@ -56,7 +56,7 @@ cat <(exit 123) >/dev/null
 wait "$!"
 echo "wait=$?"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -80,7 +80,7 @@ fn bash_trap_inherits_sig_ign_into_shebangless_script() {
     std::fs::set_permissions(&sub, perms).expect("chmod");
 
     let script = format!("trap '' USR2\n'{}'\ntrap - USR2\n", sub.display());
-    let out = run_osh(&["--dialect=bash", "-c", &script]);
+    let out = run_osh(&["bash", "-c", &script]);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         out.status.success(),
@@ -93,7 +93,7 @@ fn bash_trap_inherits_sig_ign_into_shebangless_script() {
 #[test]
 fn bash_cli_dash_o_posix_and_fast_arith_assign_semantics() {
     let posix_out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-o",
         "posix",
         "-c",
@@ -109,7 +109,7 @@ fn bash_cli_dash_o_posix_and_fast_arith_assign_semantics() {
         "posix          \ton\n"
     );
 
-    let bad_out = run_osh(&["--dialect=bash", "-o", "no_such_opt", "-c", ":"]);
+    let bad_out = run_osh(&["bash", "-o", "no_such_opt", "-c", ":"]);
     assert_eq!(bad_out.status.code(), Some(2));
 
     let arith_script = r#"
@@ -128,7 +128,7 @@ side=10
 side=$(((side=3) + 4))
 echo "side=$side"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", arith_script]);
+    let out = run_osh(&["bash", "-c", arith_script]);
     assert!(
         out.status.success(),
         "stderr={}",

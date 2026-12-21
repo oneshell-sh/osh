@@ -13,16 +13,12 @@ use crate::cli::CliError;
 /// Classification of how the shell binary was invoked via `argv[0]`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum EntryKind {
-    /// Exact `osh` binary name.
-    /// Accepts leading `osh`-private options (`--dialect`, `--no-jit`) and exclusive
-    /// shim commands (`--shims-dir`, `--install-shims`).
-    NativeOsh,
-    /// Strict drop-in compatibility names (`zsh`, `bash`, `rbash`, `sh`, `dash`, `ksh`).
-    /// Rejects all `osh`-private flags.
-    CompatShim,
-    /// Any other unrecognized custom binary name (e.g. `osh-dev`, test binaries).
-    /// Runs in Zsh dialect without `osh`-private or shim-management flags.
-    FallbackZsh,
+    /// Exact `osh` multicall host binary name.
+    /// Acts strictly as dispatcher and shim manager (never executes shell flags directly).
+    MulticallHost,
+    /// Shell applet invoked directly (`zsh`, `bash`, `rbash`, `sh`, `dash`, `ksh`)
+    /// or dispatched via `osh [--no-jit] <applet> ...`.
+    Applet,
 }
 
 /// Resolved startup identity derived from `argv[0]`.
@@ -59,113 +55,125 @@ pub fn argv0_basename(raw_argv0: &[u8]) -> (&[u8], bool) {
     (clean, login)
 }
 
-/// Resolves the [`InvocationIdentity`] from raw `argv[0]`.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when invoked as `fish`, `osh-fish`, or a retired `osh-*` alias.
-pub fn resolve_invocation(raw_argv0: &[u8]) -> Result<InvocationIdentity, CliError> {
-    let (clean, login) = argv0_basename(raw_argv0);
-    let make = |entry, dialect, argv0_emulate, restricted, sh_letters| InvocationIdentity {
-        entry,
+fn normalize_name<'a>(clean: &[u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
+    if clean.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(clean.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(&buf[..clean.len()])
+}
+
+fn match_applet(name: &[u8], login: bool) -> Option<InvocationIdentity> {
+    let make = |dialect, argv0_emulate, restricted, sh_letters| InvocationIdentity {
+        entry: EntryKind::Applet,
         dialect,
         argv0_emulate,
         login,
         restricted,
         sh_letters,
     };
-
-    if clean.len() > 32 {
-        return Ok(make(
-            EntryKind::FallbackZsh,
-            DialectId::Zsh,
-            None,
-            false,
-            false,
-        ));
+    match name {
+        b"sh" => Some(make(DialectId::Posix, Some(EmulationMode::Sh), false, true)),
+        b"dash" => Some(make(DialectId::Posix, None, false, true)),
+        b"bash" => Some(make(DialectId::Bash, None, false, false)),
+        b"rbash" => Some(make(DialectId::Bash, None, true, false)),
+        b"zsh" => Some(make(DialectId::Zsh, None, false, false)),
+        b"ksh" => Some(make(DialectId::Zsh, Some(EmulationMode::Ksh), false, true)),
+        _ => None,
     }
+}
 
+/// Resolves a shell applet name (`zsh`, `bash`, `rbash`, `sh`, `dash`, `ksh`) into an
+/// [`EntryKind::Applet`] identity. Accepts login `-<applet>`, path prefixes, `.exe`, and
+/// ASCII case-insensitivity via [`argv0_basename`].
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code 2 for `fish` or any unknown applet name.
+pub fn resolve_applet(raw_applet: &[u8]) -> Result<InvocationIdentity, CliError> {
+    let (clean, login) = argv0_basename(raw_applet);
     let mut lower = [0u8; 32];
-    for (dst, &src) in lower.iter_mut().zip(clean.iter()) {
-        *dst = src.to_ascii_lowercase();
+    let Some(name) = normalize_name(clean, &mut lower) else {
+        let display = String::from_utf8_lossy(clean);
+        return Err(CliError {
+            message: format!(
+                "{display}: unknown applet (expected zsh, bash, rbash, sh, dash, or ksh)"
+            ),
+            exit_code: 2,
+        });
+    };
+    if let Some(id) = match_applet(name, login) {
+        return Ok(id);
     }
-    let name = &lower[..clean.len()];
-    let retired = |dialect: &str, shell: &str| {
+    if name == b"fish" {
+        return Err(CliError {
+            message: "the fish dialect is not supported".to_owned(),
+            exit_code: 2,
+        });
+    }
+    let display = String::from_utf8_lossy(name);
+    Err(CliError {
+        message: format!("{display}: unknown applet (expected zsh, bash, rbash, sh, dash, or ksh)"),
+        exit_code: 2,
+    })
+}
+
+/// Resolves the [`InvocationIdentity`] from raw `argv[0]`.
+///
+/// Exact `osh` enters [`EntryKind::MulticallHost`]. Known applet names select their matching
+/// dialect under [`EntryKind::Applet`]. Arbitrary unrecognized `argv[0]` labels (such as
+/// `exec -a specialname "$BASH"`) also run as [`EntryKind::Applet`] defaulting to Zsh with no
+/// host-management privileges.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with exit code 2 when invoked as `fish`, `osh-fish`, or a retired
+/// `osh-*` alias.
+pub fn resolve_invocation(raw_argv0: &[u8]) -> Result<InvocationIdentity, CliError> {
+    let (clean, login) = argv0_basename(raw_argv0);
+    let fallback_applet = || InvocationIdentity {
+        entry: EntryKind::Applet,
+        dialect: DialectId::Zsh,
+        argv0_emulate: None,
+        login,
+        restricted: false,
+        sh_letters: false,
+    };
+    let mut lower = [0u8; 32];
+    let Some(name) = normalize_name(clean, &mut lower) else {
+        return Ok(fallback_applet());
+    };
+    let retired = |applet: &str, shell: &str| {
         let display = String::from_utf8_lossy(name);
         Err(CliError {
             message: format!(
-                "{display}: retired alias; use `osh --dialect={dialect}` or `$(osh --shims-dir)/{shell}`"
+                "{display}: retired alias; use 'osh {applet} ...' or '$(osh shims-dir)/{shell}'"
             ),
             exit_code: 2,
         })
     };
 
     match name {
-        b"osh" => Ok(make(
-            EntryKind::NativeOsh,
-            DialectId::Zsh,
-            None,
-            false,
-            false,
-        )),
+        b"osh" => Ok(InvocationIdentity {
+            entry: EntryKind::MulticallHost,
+            dialect: DialectId::Zsh,
+            argv0_emulate: None,
+            login: false,
+            restricted: false,
+            sh_letters: false,
+        }),
         b"fish" | b"osh-fish" => Err(CliError {
             message: "the fish dialect is not supported".to_owned(),
             exit_code: 2,
         }),
-        b"sh" => Ok(make(
-            EntryKind::CompatShim,
-            DialectId::Posix,
-            Some(EmulationMode::Sh),
-            false,
-            true,
-        )),
-        b"dash" => Ok(make(
-            EntryKind::CompatShim,
-            DialectId::Posix,
-            None,
-            false,
-            true,
-        )),
-        b"bash" => Ok(make(
-            EntryKind::CompatShim,
-            DialectId::Bash,
-            None,
-            false,
-            false,
-        )),
-        b"rbash" => Ok(make(
-            EntryKind::CompatShim,
-            DialectId::Bash,
-            None,
-            true,
-            false,
-        )),
-        b"zsh" => Ok(make(
-            EntryKind::CompatShim,
-            DialectId::Zsh,
-            None,
-            false,
-            false,
-        )),
-        b"ksh" => Ok(make(
-            EntryKind::CompatShim,
-            DialectId::Zsh,
-            Some(EmulationMode::Ksh),
-            false,
-            true,
-        )),
         b"osh-zsh" => retired("zsh", "zsh"),
         b"osh-bash" => retired("bash", "bash"),
         b"osh-rbash" => retired("rbash", "rbash"),
-        b"osh-sh" | b"osh-posix" => retired("posix", "sh"),
+        b"osh-sh" | b"osh-posix" => retired("sh", "sh"),
         b"osh-ksh" => retired("ksh", "ksh"),
-        _ => Ok(make(
-            EntryKind::FallbackZsh,
-            DialectId::Zsh,
-            None,
-            false,
-            false,
-        )),
+        _ => Ok(match_applet(name, login).unwrap_or_else(fallback_applet)),
     }
 }
 
@@ -190,6 +198,18 @@ pub fn env_disables_jit() -> bool {
 #[must_use]
 pub fn resolve_shell_program_path(
     raw_argv0: &[u8],
+    cwd: Option<&[u8]>,
+    path_env: Option<&[u8]>,
+) -> SmallBytes {
+    resolve_shell_program_path_with_host(raw_argv0, None, cwd, path_env)
+}
+
+/// Resolves the shell executable path while preserving symlink names, checking
+/// `<resolve_shims_dir(host_argv0)>/<clean_basename>` when `raw_argv0` does not match directly.
+#[must_use]
+pub fn resolve_shell_program_path_with_host(
+    raw_argv0: &[u8],
+    host_argv0: Option<&[u8]>,
     cwd: Option<&[u8]>,
     path_env: Option<&[u8]>,
 ) -> SmallBytes {
@@ -264,7 +284,27 @@ pub fn resolve_shell_program_path(
         }
     }
 
-    // Case C: fallback to `current_exe()`.
+    // Case C: check `<shims_dir>/<clean_basename>` when dispatched via multicall host.
+    if let Some(host) = host_argv0
+        && let Ok(shims_dir) = resolve_shims_dir(host)
+    {
+        let (clean, _) = argv0_basename(raw_argv0);
+        if !clean.is_empty() {
+            let joined = join_unix_bytes(shims_dir.as_os_str().as_encoded_bytes(), clean);
+            let abs = if joined.starts_with(b"/") {
+                joined
+            } else if let Some(base) = current_dir_bytes(cwd) {
+                join_unix_bytes(&base, &joined)
+            } else {
+                joined
+            };
+            if let Some(resolved) = accept_candidate(&abs, false) {
+                return resolved;
+            }
+        }
+    }
+
+    // Case D: fallback to `current_exe()`.
     let exe = current_exe.unwrap_or_default();
     SmallBytes::from_slice(exe.as_os_str().as_encoded_bytes())
 }
@@ -416,6 +456,7 @@ pub(crate) fn init_session_params<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
     raw_argv0: &[u8],
+    host_argv0: Option<&[u8]>,
     verified_pwd: Option<&[u8]>,
 ) {
     state.init_defaults();
@@ -433,7 +474,8 @@ pub(crate) fn init_session_params<W: OsWorld>(
             None
         };
         let path_bytes = state_path.as_deref().or(env_path.as_deref());
-        let shell = resolve_shell_program_path(raw_argv0, verified_pwd, path_bytes);
+        let shell =
+            resolve_shell_program_path_with_host(raw_argv0, host_argv0, verified_pwd, path_bytes);
         state.init_bash_params(&HostFacts {
             shell,
             hostname: world.hostname(),

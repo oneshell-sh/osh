@@ -58,7 +58,7 @@ fn wave17_bash_decl_cmd_empty_expansions_recoverable_errors_and_cmdsubst() {
 
     for script in cases {
         let (b_out, b_rc) = run_shell(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["bash", "-c", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (b_out.clone(), b_rc),
@@ -80,7 +80,7 @@ fn wave17_consecutive_redirs_and_commands_fire_err_trap_while_nested_dedups() {
     ];
     for script in bash_cases {
         let (b_out, b_rc) = run_shell(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["bash", "-c", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (b_out.clone(), b_rc),
@@ -99,7 +99,7 @@ fn wave17_consecutive_redirs_and_commands_fire_err_trap_while_nested_dedups() {
     ];
     for script in zsh_cases {
         let (z_out, z_rc) = run_shell(ZSH_BIN, &["-fc", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["-fc", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["zsh", "-fc", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (z_out.clone(), z_rc),
@@ -148,7 +148,7 @@ fn wave18_bash_array_only_decl_cmd_and_two_phase_expansion() {
 
     for script in cases {
         let (b_out, b_rc) = run_shell(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["bash", "-c", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (b_out.clone(), b_rc),
@@ -174,7 +174,7 @@ fn wave18_bash_and_zsh_explicit_return_err_trap_scope_and_redirs() {
 
     for script in bash_cases {
         let (b_out, b_rc) = run_shell(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["bash", "-c", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (b_out.clone(), b_rc),
@@ -188,7 +188,7 @@ fn wave18_bash_and_zsh_explicit_return_err_trap_scope_and_redirs() {
     let stderr_script = "x=outer; f(){ local x=inner; return 7; }; trap 'echo \"ERR:$x:$?\" >&2' ERR; f 2>/dev/null";
     let (b_out, b_err, b_rc) =
         run_shell_both(BASH_BIN, &["--norc", "--noprofile", "-c", stderr_script]);
-    let (o_out, o_err, o_rc) = run_shell_both(OSH_BIN, &["--dialect", "bash", "-c", stderr_script]);
+    let (o_out, o_err, o_rc) = run_shell_both(OSH_BIN, &["bash", "-c", stderr_script]);
     assert_eq!((o_out, o_err, o_rc), (b_out, b_err, b_rc));
 
     let zsh_cases = [
@@ -199,7 +199,7 @@ fn wave18_bash_and_zsh_explicit_return_err_trap_scope_and_redirs() {
 
     for script in zsh_cases {
         let (z_out, z_rc) = run_shell(ZSH_BIN, &["-fc", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["-fc", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["zsh", "-fc", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (z_out.clone(), z_rc),
@@ -235,7 +235,7 @@ fn wave18_zsh_csh_null_glob_respects_explicit_nullglob_qualifier() {
 
     for script in &cases {
         let (z_out, z_rc) = run_shell(ZSH_BIN, &["-fc", script]);
-        let (o_out, o_rc) = run_shell(OSH_BIN, &["-fc", script]);
+        let (o_out, o_rc) = run_shell(OSH_BIN, &["zsh", "-fc", script]);
         assert_eq!(
             (o_out.clone(), o_rc),
             (z_out.clone(), z_rc),

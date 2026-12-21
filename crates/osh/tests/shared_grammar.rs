@@ -259,9 +259,9 @@ exit 0"#,
             (
                 r#"set -x; case a in [!x]) echo 1;; esac; [[ a == [!x] ]]"#,
                 r#"1
-+osh:1> case a ([!x])
-+osh:1> echo 1
-+osh:1> [[ a == [!x] ]]
++zsh:1> case a ([!x])
++zsh:1> echo 1
++zsh:1> [[ a == [!x] ]]
 exit 0"#,
             ),
             (

@@ -58,7 +58,7 @@ getopts ab opt-var; echo "badvar=$? ind=$OPTIND"
 shift $((OPTIND - 1))
 echo "rem=$*"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script, "myscript"]);
+    let out = run_osh(&["bash", "-c", script, "myscript"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -104,7 +104,7 @@ hash
 hash -d env
 hash
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -140,7 +140,7 @@ declare -u UP=init
 UP=abc echo "up_ok=1"
 echo "up_after=$UP"
 "#;
-    let out = run_osh_with_stdin(&["--dialect=bash", "-c", script], b"  a:b  \n");
+    let out = run_osh_with_stdin(&["bash", "-c", script], b"  a:b  \n");
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),

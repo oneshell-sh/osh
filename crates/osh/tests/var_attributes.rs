@@ -32,7 +32,7 @@ fn check(dialect: &str, cases: &[(&str, &str)]) {
 #[test]
 fn every_command_evaluates_integers() {
     check(
-        "--dialect=bash",
+        "bash",
         &[
             (
                 r#"declare -i x; for x in 3+3 4; do echo $x; done"#,
@@ -82,7 +82,7 @@ exit 0"#,
 #[test]
 fn integer_arrays() {
     check(
-        "--dialect=bash",
+        "bash",
         &[
             (
                 r#"declare -ai a=(1+1 2*3); declare -p a; a[2]+=4; a[2]+=4; a+=(3+3); declare -p a"#,
@@ -139,7 +139,7 @@ exit 0"#,
 #[test]
 fn case_attributes() {
     check(
-        "--dialect=bash",
+        "bash",
         &[
             (
                 r#"x=ab; declare -u x; echo $x; x=cd; echo $x; x+=ef; declare -p x; declare +u x; echo $x"#,
@@ -174,7 +174,7 @@ exit 0"#,
 #[test]
 fn array_kinds_do_not_change() {
     check(
-        "--dialect=bash",
+        "bash",
         &[
             (
                 r#"a=(1 2); declare -A a; echo $?; declare -p a"#,
@@ -210,7 +210,7 @@ exit 0"#,
 #[test]
 fn zsh_evaluates_numbers_and_leaves_arrays_alone() {
     check(
-        "--dialect=zsh",
+        "zsh",
         &[
             (
                 r#"integer i; for i in 3+3 4; do echo $i; done; read i <<< 1+1; echo $i; printf -v i 2+3; echo $i; print -v i 1+1; echo $i"#,

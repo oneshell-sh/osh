@@ -25,7 +25,7 @@ printf '2:%s|%s\n' "$0" "$BASH_ARGV0"
 BASH_ARGV0+=_ext
 printf '3:%s|%s\n' "$0" "$BASH_ARGV0"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -46,7 +46,7 @@ GROUPS[0]=-1
 echo "grp_rc=$?"
 [[ ${GROUPS[0]} != -1 ]] && echo "grp_ok"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -60,7 +60,7 @@ echo "grp_rc=$?"
 
 #[test]
 fn bash_xtracefd_warns_on_closed_fd_and_accepts_open_fd() {
-    let bad = run_osh(&["--dialect=bash", "-c", "BASH_XTRACEFD=4; echo rc=$?"]);
+    let bad = run_osh(&["bash", "-c", "BASH_XTRACEFD=4; echo rc=$?"]);
     assert!(bad.status.success());
     assert_eq!(String::from_utf8_lossy(&bad.stdout), "rc=0\n");
     let bad_err = String::from_utf8_lossy(&bad.stderr);
@@ -70,7 +70,7 @@ fn bash_xtracefd_warns_on_closed_fd_and_accepts_open_fd() {
     );
 
     let ok = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "exec 4>/dev/null; BASH_XTRACEFD=4; echo rc=$?",
     ]);
@@ -82,6 +82,7 @@ fn bash_xtracefd_warns_on_closed_fd_and_accepts_open_fd() {
 #[test]
 fn zsh_invalid_non_ascii_ifs_still_warns_and_resets() {
     let out = run_osh(&[
+        "zsh",
         "-c",
         "LC_ALL=C; IFS=$'\\xff'; printf 'len=%s\\n' \"${#IFS}\"",
     ]);

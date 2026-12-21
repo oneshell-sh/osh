@@ -84,7 +84,7 @@ env["ZDOTDIR"] = zdotdir
 env["TERM"] = "xterm-256color"
 
 proc = subprocess.Popen(
-    [osh_bin],
+    [osh_bin, "zsh"],
     stdin=slave,
     stdout=slave,
     stderr=slave,

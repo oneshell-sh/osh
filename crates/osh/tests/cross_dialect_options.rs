@@ -26,7 +26,7 @@ impl Drop for Script {
 
 fn run_zsh(script: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args(["-fc", script])
+        .args(["zsh", "-fc", script])
         .output()
         .expect("run osh")
 }

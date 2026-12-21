@@ -470,6 +470,7 @@ fn cross_dialect_interop_and_bash_only_isolation() {
     // Zsh session sourcing a Bash script via `source --dialect=bash` and calling its Bash function.
     let zsh_calls_bash = Command::new(OSH_BIN)
         .args([
+            "zsh",
             "-fc",
             &format!(
                 "source --dialect=bash '{}'; bash_fn; z=(one two); print \"zsh_after:${{z[1]}}\"",
@@ -487,7 +488,6 @@ fn cross_dialect_interop_and_bash_only_isolation() {
     // Bash session sourcing a Zsh script via `source --dialect=zsh` and calling its Zsh function.
     let bash_calls_zsh = Command::new(OSH_BIN)
         .args([
-            "--dialect",
             "bash",
             "-c",
             &format!(
@@ -507,6 +507,7 @@ fn cross_dialect_interop_and_bash_only_isolation() {
     let zsh_iso = Command::new(OSH_BIN)
         .env("PATH", "/nonexistent_osh_probe_dir")
         .args([
+            "zsh",
             "-fc",
             "whence caller; r1=$?; whence compgen; r2=$?; print \"$r1:$r2\"",
         ])
@@ -518,8 +519,7 @@ fn cross_dialect_interop_and_bash_only_isolation() {
     let posix_iso = Command::new(OSH_BIN)
         .env("PATH", "/nonexistent_osh_probe_dir")
         .args([
-            "--dialect",
-            "posix",
+            "dash",
             "-c",
             "command -v caller; r1=$?; command -v compgen; r2=$?; echo \"$r1:$r2\"",
         ])

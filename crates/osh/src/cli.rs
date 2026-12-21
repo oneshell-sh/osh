@@ -1,9 +1,10 @@
-//! Zero-dependency multi-dialect CLI argument parser for `osh`.
+//! Zero-dependency multicall CLI argument parser for `osh`.
 //!
 //! Parsing runs in two phases:
-//! 1. Lock [`InvocationIdentity`] from `argv[0]` and consume leading `osh`-private options
-//!    (`--dialect`, `--no-jit`) only when permitted by [`EntryKind`].
-//! 2. Parse shell flags strictly according to the locked dialect (`zsh`, `bash`, or `posix`).
+//! 1. Resolve [`InvocationIdentity`] from `argv[0]`. When invoked as [`EntryKind::MulticallHost`]
+//!    (`osh`), handle management commands (`help`, `version`, `shims-dir`, `install-shims`) or
+//!    dispatch `[--no-jit] <applet>`.
+//! 2. Parse shell flags strictly according to the locked [`EntryKind::Applet`] dialect.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use osh_core::{DialectId, OptId, SmallBytes};
 use osh_state::EmulationMode;
 
-use crate::invocation::{EntryKind, InvocationIdentity, resolve_invocation};
+use crate::invocation::{EntryKind, InvocationIdentity, resolve_applet, resolve_invocation};
 
 /// Primary execution mode selected by CLI arguments.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -95,7 +96,6 @@ pub struct CliConfig {
     pub mode: RunMode,
     pub invocation: InvocationIdentity,
     pub dialect: DialectId,
-    pub dialect_explicit: bool,
     pub emulate: Option<EmulationMode>,
     pub no_rcs: bool,
     pub no_profile: bool,
@@ -108,6 +108,7 @@ pub struct CliConfig {
     pub interactive_explicit: Option<bool>,
     pub login: bool,
     pub jit_enabled: bool,
+    pub host_argv0: SmallBytes,
     pub raw_argv0: SmallBytes,
     pub arg0: SmallBytes,
     pub positional: Vec<SmallBytes>,
@@ -147,7 +148,6 @@ impl std::error::Error for CliError {}
 struct ParserState {
     invocation: InvocationIdentity,
     dialect: DialectId,
-    dialect_explicit: bool,
     emulate: Option<EmulationMode>,
     sh_letters: bool,
     err_code: i32,
@@ -165,6 +165,7 @@ struct ParserState {
     cmd_flag: bool,
     cli_opts: Vec<CliOption>,
     bash_shopts: Vec<(String, bool)>,
+    host_argv0: SmallBytes,
     raw_arg0: SmallBytes,
 }
 
@@ -178,7 +179,6 @@ impl ParserState {
             mode,
             invocation: self.invocation,
             dialect: self.dialect,
-            dialect_explicit: self.dialect_explicit,
             emulate: self.emulate,
             no_rcs: self.no_rcs || is_info,
             no_profile: self.no_profile,
@@ -194,6 +194,7 @@ impl ParserState {
             },
             login: if is_info { false } else { self.login },
             jit_enabled: self.jit_enabled,
+            host_argv0: self.host_argv0,
             raw_argv0: self.raw_arg0,
             arg0,
             positional,
@@ -202,6 +203,11 @@ impl ParserState {
             bash_shopts: self.bash_shopts,
         }
     }
+}
+
+enum HostDispatch {
+    Command(RunMode),
+    Applet(usize),
 }
 
 enum LongOptOutcome {
@@ -213,9 +219,8 @@ enum LongOptOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] on unknown options, disallowed `osh`-private flags in strict
-/// compatibility shim mode, or missing option arguments (`-c`, `-o`, `-O`, `--dialect`,
-/// `--emulate`, `--init-file`, `--rcfile`).
+/// Returns [`CliError`] on unknown applets/options, removed `--dialect` flags, disallowed
+/// `osh`-private flags in applet mode, or missing option arguments.
 pub fn parse_args<I>(args: I) -> Result<CliConfig, CliError>
 where
     I: IntoIterator<Item = OsString>,
@@ -225,16 +230,15 @@ where
         .map(|s| SmallBytes::from_slice(s.as_bytes()))
         .collect();
 
-    let raw_arg0 = raw_args
+    let host_argv0 = raw_args
         .first()
         .cloned()
         .unwrap_or_else(|| SmallBytes::from("osh"));
-    let invocation = resolve_invocation(raw_arg0.as_bytes())?;
+    let invocation = resolve_invocation(host_argv0.as_bytes())?;
 
     let mut st = ParserState {
         invocation,
         dialect: invocation.dialect,
-        dialect_explicit: false,
         emulate: None,
         sh_letters: invocation.sh_letters,
         err_code: 1,
@@ -252,19 +256,26 @@ where
         cmd_flag: false,
         cli_opts: Vec::new(),
         bash_shopts: Vec::new(),
-        raw_arg0,
+        host_argv0: host_argv0.clone(),
+        raw_arg0: host_argv0,
     };
 
-    // Phase 1: handle exclusive shim commands and leading `osh`-private flags (NativeOsh only).
-    if let Some(mode) = parse_exclusive_shim_cmd(st.invocation.entry, &raw_args)? {
-        let arg0 = st.raw_arg0.clone();
-        return Ok(st.finish(mode, arg0, Vec::new()));
-    }
-    let mut idx = parse_private_prefix(&mut st, &raw_args)?;
+    // Phase 1: multicall host commands or applet dispatch; direct symlinks start at idx = 1.
+    let mut idx = if st.invocation.entry == EntryKind::MulticallHost {
+        match parse_host_dispatch(&mut st, &raw_args)? {
+            HostDispatch::Command(mode) => {
+                let arg0 = st.raw_arg0.clone();
+                return Ok(st.finish(mode, arg0, Vec::new()));
+            }
+            HostDispatch::Applet(next_idx) => next_idx,
+        }
+    } else {
+        1
+    };
     let shell_opt_start = idx;
     st.err_code = if st.dialect == DialectId::Zsh { 1 } else { 2 };
 
-    // Phase 2: parse shell options strictly for the locked dialect.
+    // Phase 2: parse shell options strictly for the locked applet dialect.
     let mut seen_short_opt = false;
     while idx < raw_args.len() {
         let bytes = raw_args[idx].as_bytes();
@@ -275,7 +286,7 @@ where
         if bytes.starts_with(b"--") {
             let outcome = match st.dialect {
                 DialectId::Bash => parse_bash_long_opt(&mut st, &raw_args, idx, seen_short_opt)?,
-                DialectId::Posix => parse_posix_long_opt(&st, bytes)?,
+                DialectId::Posix => parse_posix_long_opt(bytes)?,
                 DialectId::Zsh => parse_zsh_long_opt(&mut st, &raw_args, idx, shell_opt_start)?,
             };
             match outcome {
@@ -335,44 +346,54 @@ where
     Ok(st.finish(RunMode::Stdin, arg0, raw_args[idx..].to_vec()))
 }
 
-fn parse_exclusive_shim_cmd(
-    entry: EntryKind,
+fn parse_host_dispatch(
+    st: &mut ParserState,
     raw_args: &[SmallBytes],
-) -> Result<Option<RunMode>, CliError> {
-    if entry != EntryKind::NativeOsh {
-        return Ok(None);
-    }
+) -> Result<HostDispatch, CliError> {
     let Some(first) = raw_args.get(1) else {
-        return Ok(None);
+        return Ok(HostDispatch::Command(RunMode::Help));
     };
     let bytes = first.as_bytes();
-    if bytes == b"--shims-dir" {
-        if raw_args.len() != 2 {
-            return Err(CliError {
-                message: "--shims-dir takes no arguments".to_owned(),
+    let flag_cmd = |mode, msg: &str| {
+        if raw_args.len() > 2 {
+            Err(CliError {
+                message: msg.to_owned(),
                 exit_code: 2,
-            });
+            })
+        } else {
+            Ok(HostDispatch::Command(mode))
         }
-        return Ok(Some(RunMode::ShimsDir));
-    }
-    if bytes == b"--install-shims" {
-        if raw_args.len() > 3 {
-            return Err(CliError {
-                message: "--install-shims accepts at most one directory argument".to_owned(),
-                exit_code: 2,
-            });
+    };
+    match bytes {
+        b"help" | b"--help" | b"-h" => {
+            return flag_cmd(RunMode::Help, "help takes no arguments");
         }
-        let target = match raw_args.get(2) {
-            Some(arg) if arg.is_empty() => {
+        b"version" | b"--version" | b"-V" => {
+            return flag_cmd(RunMode::Version, "version takes no arguments");
+        }
+        b"shims-dir" | b"--shims-dir" => {
+            return flag_cmd(RunMode::ShimsDir, "shims-dir takes no arguments");
+        }
+        b"install-shims" | b"--install-shims" => {
+            if raw_args.len() > 3 {
                 return Err(CliError {
-                    message: "--install-shims: directory argument cannot be empty".to_owned(),
+                    message: "install-shims accepts at most one directory argument".to_owned(),
                     exit_code: 2,
                 });
             }
-            Some(arg) => Some(PathBuf::from(OsStr::from_bytes(arg.as_bytes()))),
-            None => None,
-        };
-        return Ok(Some(RunMode::InstallShims(target)));
+            let target = match raw_args.get(2) {
+                Some(arg) if arg.is_empty() => {
+                    return Err(CliError {
+                        message: "install-shims: directory argument cannot be empty".to_owned(),
+                        exit_code: 2,
+                    });
+                }
+                Some(arg) => Some(PathBuf::from(OsStr::from_bytes(arg.as_bytes()))),
+                None => None,
+            };
+            return Ok(HostDispatch::Command(RunMode::InstallShims(target)));
+        }
+        _ => {}
     }
     if let Some(rest) = bytes.strip_prefix(b"--install-shims=") {
         if raw_args.len() > 2 {
@@ -387,48 +408,38 @@ fn parse_exclusive_shim_cmd(
                 exit_code: 2,
             });
         }
-        return Ok(Some(RunMode::InstallShims(Some(PathBuf::from(
-            OsStr::from_bytes(rest),
-        )))));
+        return Ok(HostDispatch::Command(RunMode::InstallShims(Some(
+            PathBuf::from(OsStr::from_bytes(rest)),
+        ))));
     }
-    Ok(None)
-}
 
-fn parse_private_prefix(st: &mut ParserState, raw_args: &[SmallBytes]) -> Result<usize, CliError> {
     let mut idx = 1usize;
-    if st.invocation.entry == EntryKind::NativeOsh {
-        while idx < raw_args.len() {
-            let bytes = raw_args[idx].as_bytes();
-            if bytes == b"--no-jit" {
-                st.jit_enabled = false;
-                idx += 1;
-                continue;
-            }
-            if bytes == b"--dialect" {
-                idx += 1;
-                let Some(val) = raw_args.get(idx) else {
-                    return Err(CliError {
-                        message: "option requires an argument: --dialect".to_owned(),
-                        exit_code: 1,
-                    });
-                };
-                st.dialect = parse_dialect(val.as_bytes(), 1)?;
-                st.dialect_explicit = true;
-                st.sh_letters = st.dialect == DialectId::Posix;
-                idx += 1;
-                continue;
-            }
-            if let Some(rest) = bytes.strip_prefix(b"--dialect=") {
-                st.dialect = parse_dialect(rest, 1)?;
-                st.dialect_explicit = true;
-                st.sh_letters = st.dialect == DialectId::Posix;
-                idx += 1;
-                continue;
-            }
-            break;
+    if bytes == b"--no-jit" {
+        st.jit_enabled = false;
+        idx = 2;
+        if idx >= raw_args.len() {
+            return Err(CliError {
+                message: "--no-jit: expected applet name (zsh, bash, rbash, sh, dash, or ksh)"
+                    .to_owned(),
+                exit_code: 2,
+            });
         }
     }
-    Ok(idx)
+    let applet_bytes = raw_args[idx].as_bytes();
+    if applet_bytes == b"--dialect" || applet_bytes.starts_with(b"--dialect=") {
+        return Err(CliError {
+            message: "--dialect is removed; use 'osh zsh ...', 'osh bash ...', 'osh sh ...', or symlinks in $(osh shims-dir)".to_owned(),
+            exit_code: 2,
+        });
+    }
+    let applet_id = resolve_applet(applet_bytes)?;
+    st.invocation = applet_id;
+    st.dialect = applet_id.dialect;
+    st.sh_letters = applet_id.sh_letters;
+    st.login = applet_id.login;
+    st.restricted = applet_id.restricted;
+    st.raw_arg0 = raw_args[idx].clone();
+    Ok(HostDispatch::Applet(idx + 1))
 }
 
 fn parse_bash_long_opt(
@@ -507,14 +518,7 @@ fn parse_bash_long_opt(
     })
 }
 
-fn parse_posix_long_opt(st: &ParserState, bytes: &[u8]) -> Result<LongOptOutcome, CliError> {
-    if st.invocation.entry != EntryKind::CompatShim {
-        match bytes {
-            b"--version" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Version)),
-            b"--help" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Help)),
-            _ => {}
-        }
-    }
+fn parse_posix_long_opt(bytes: &[u8]) -> Result<LongOptOutcome, CliError> {
     Err(CliError {
         message: format!("unknown option: {}", String::from_utf8_lossy(bytes)),
         exit_code: 2,
@@ -563,9 +567,6 @@ fn parse_zsh_long_opt(
 
     let rest = bytes.strip_prefix(b"--").unwrap_or(bytes);
     if !rest.is_empty()
-        && rest != b"dialect"
-        && !rest.starts_with(b"dialect=")
-        && rest != b"no-jit"
         && rest
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
@@ -686,60 +687,44 @@ fn parse_short_cluster(
     Ok((idx + if consumed_next { 2 } else { 1 }, end_options))
 }
 
-fn parse_dialect(raw: &[u8], exit_code: i32) -> Result<DialectId, CliError> {
-    match raw {
-        b"zsh" => Ok(DialectId::Zsh),
-        b"posix" | b"sh" => Ok(DialectId::Posix),
-        b"bash" => Ok(DialectId::Bash),
-        _ => Err(CliError {
-            message: format!("unknown dialect: {}", String::from_utf8_lossy(raw)),
-            exit_code,
-        }),
-    }
-}
-
-/// Returns the formatted `osh --version` banner.
+/// Returns the formatted `osh version` banner.
 #[must_use]
 pub const fn version_banner() -> &'static str {
-    "osh 0.1.0 (zsh 5.9.2 compatible)\n"
+    "osh 0.1.0 (multicall: zsh 5.9.2, bash 5.3, posix sh)\n"
 }
 
 /// Returns the `--version` banner matching the invocation's entry kind and dialect.
 #[must_use]
 pub const fn version_banner_for(config: &CliConfig) -> &'static str {
     match (config.invocation.entry, config.dialect) {
-        (EntryKind::CompatShim, DialectId::Bash) => "GNU bash, version 5.3.0(1)-osh\n",
-        (EntryKind::CompatShim, DialectId::Zsh) => "zsh 5.9.2 (osh 0.1.0)\n",
+        (EntryKind::Applet, DialectId::Bash) => "GNU bash, version 5.3.0(1)-osh\n",
+        (EntryKind::Applet, DialectId::Zsh) => "zsh 5.9.2 (osh 0.1.0)\n",
         _ => version_banner(),
     }
 }
 
-/// Returns a concise `osh --help` usage summary.
+/// Returns a concise BusyBox-style `osh help` usage summary.
 #[must_use]
 pub const fn help_text() -> &'static str {
-    "Usage: osh [--dialect <name>] [--no-jit] [options] [script [args...]]\n\
+    "Usage: osh [--no-jit] <applet> [args...]\n\
+     \x20      osh <command> [args...]\n\
+     \n\
+     Applets:\n\
+       zsh, bash, rbash, sh, dash, ksh\n\
+       --no-jit <applet>      Disable Tier-2 JIT (or set OSH_NO_JIT=1)\n\
+     \n\
      Commands:\n\
-       --shims-dir            Print the compatibility shims directory (OSH_SHIMS_DIR override)\n\
-       --install-shims [dir]  Install zsh, bash, rbash, sh, dash symlinks into [dir]\n\
-     Options:\n\
-       --dialect <name>       Select dialect before shell options (zsh|posix|bash)\n\
-       --no-jit               Disable Tier-2 JIT before shell options (or set OSH_NO_JIT=1)\n\
-       -c <cmd>               Execute command string\n\
-       -f, --no-rcs           Skip startup RC files\n\
-       -i                     Interactive shell\n\
-       -l, --login            Login shell\n\
-       -s                     Read commands from stdin\n\
-       -e / +e                Enable/disable errexit\n\
-       -u / +u                Enable/disable nounset\n\
-       -o <opt> / +o <opt>    Enable/disable named shell option\n\
-       --version              Show version\n"
+       shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n\
+       install-shims [dir]    Install shell symlinks into [dir]\n\
+       version                Show version\n\
+       help                   Show this help\n"
 }
 
 /// Returns the `--help` output matching the invocation's entry kind and dialect.
 #[must_use]
 pub const fn help_text_for(config: &CliConfig) -> &'static str {
     match (config.invocation.entry, config.dialect) {
-        (EntryKind::CompatShim, DialectId::Bash) => BASH_HELP_TEXT,
+        (EntryKind::Applet, DialectId::Bash) => BASH_HELP_TEXT,
         _ => help_text(),
     }
 }

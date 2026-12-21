@@ -4,8 +4,15 @@ use std::process::{Command, Stdio};
 
 /// Runs `script` and returns its output, followed by its error messages without their prefix.
 fn run(dialect: &str, script: &str) -> String {
+    let applet = match dialect {
+        "--dialect=bash" | "bash" => "bash",
+        "--dialect=zsh" | "zsh" => "zsh",
+        "--dialect=posix" | "posix" | "dash" => "dash",
+        "--dialect=sh" | "sh" => "sh",
+        other => panic!("unsupported recorded test dialect: {other}"),
+    };
     let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args([dialect, "-f", "-c", script])
+        .args([applet, "-f", "-c", script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir("/tmp")
@@ -20,16 +27,25 @@ fn run(dialect: &str, script: &str) -> String {
     text + &format!("exit {}", output.status.code().unwrap_or(-1))
 }
 
-/// Drops `osh: line 1: ` or `osh: ` from an error message.
+/// Drops `<shell>: line <n>: `, `<shell>: `, or `<shell>:1: ` from an error message.
 fn without_prefix(line: &str) -> &str {
-    if let Some((shell, rest)) = line.split_once(": line ")
-        && (shell.contains('/') || shell.starts_with("osh"))
-    {
-        return rest.split_once(": ").map_or(rest, |(_, message)| message);
+    const SHELLS: &[&str] = &["osh", "zsh", "bash", "sh", "dash", "rbash"];
+    if let Some((shell, rest)) = line.split_once(": line ") {
+        let base = shell.split_once(": ").map_or(shell, |(s, _)| s);
+        if base.contains('/') || SHELLS.contains(&base) {
+            return rest.split_once(": ").map_or(rest, |(_, message)| message);
+        }
     }
-    line.strip_prefix("osh: ")
-        .or_else(|| line.strip_prefix("osh:1: "))
-        .unwrap_or(line)
+    for shell in SHELLS {
+        if let Some(rest) = line.strip_prefix(shell)
+            && let Some(msg) = rest
+                .strip_prefix(": ")
+                .or_else(|| rest.strip_prefix(":1: "))
+        {
+            return msg;
+        }
+    }
+    line
 }
 
 /// Runs each script and compares what it did with the recorded result.

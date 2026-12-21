@@ -614,15 +614,15 @@ exit 0"#,
             ),
             (
                 r#"set -x; a=(1 'b c'); b=(); typeset -A m; m=(k v); a+=(x); x=1; x+=2; a[1]=q; m[k]=2"#,
-                r#"+osh:1> a=( 1 'b c' ) 
-+osh:1> b=( ) 
-+osh:1> typeset -A m
-+osh:1> m=( k v ) 
-+osh:1> a+=( x ) 
-+osh:1> x=1 
-+osh:1> x+=2 
-+osh:1> a[1]=q 
-+osh:1> m[k]=2 
+                r#"+zsh:1> a=( 1 'b c' ) 
++zsh:1> b=( ) 
++zsh:1> typeset -A m
++zsh:1> m=( k v ) 
++zsh:1> a+=( x ) 
++zsh:1> x=1 
++zsh:1> x+=2 
++zsh:1> a[1]=q 
++zsh:1> m[k]=2 
 exit 0"#,
             ),
         ],

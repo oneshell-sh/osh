@@ -698,7 +698,7 @@ fn inlined_call_revalidates_functions_trace_and_funcnest() {
         .count();
     assert_eq!(traced_lines, 50, "expected all 50 traced calls on stderr");
     let (z_out, z_err, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", trace_script]);
-    let (o_out, o_err, o_rc) = common::run_cmd(common::OSH_BIN, &["-fc", trace_script]);
+    let (o_out, o_err, o_rc) = common::run_cmd(common::OSH_BIN, &["zsh", "-fc", trace_script]);
     assert_eq!((o_out, o_rc), (z_out, z_rc));
     assert_eq!(
         String::from_utf8_lossy(&o_err)

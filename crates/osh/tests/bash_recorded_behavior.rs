@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 /// Runs `script` from standard input. Error messages are shortened to the line that they name.
 fn run(script: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .arg("--dialect=bash")
+        .arg("bash")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir(std::env::temp_dir())

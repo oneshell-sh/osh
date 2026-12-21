@@ -71,7 +71,7 @@ fn run_osh_script(
 ) -> (i32, String, String) {
     let bin = env!("CARGO_BIN_EXE_osh");
     let mut cmd = Command::new(bin);
-    cmd.arg("-f")
+    cmd.args(["zsh", "-f"])
         .arg(script)
         .env("OSH_CACHE_DIR", cache_dir)
         .env_remove("OSH_NO_CACHE");
@@ -157,7 +157,7 @@ fn dynamic_eval_and_dash_c_never_pollute_disk_cache() {
         );
         let cmd_str = format!("eval '{dynamic_payload}'");
         let out = Command::new(bin)
-            .args(["-fc", &cmd_str])
+            .args(["zsh", "-fc", &cmd_str])
             .env("OSH_CACHE_DIR", &cache_dir)
             .env_remove("OSH_NO_CACHE")
             .output()
@@ -204,7 +204,7 @@ static_eval_fn 6
 
     let run_eval = || {
         let out = Command::new(bin)
-            .args(["-fc", "eval \"$OSH_STATIC_PAYLOAD\""])
+            .args(["zsh", "-fc", "eval \"$OSH_STATIC_PAYLOAD\""])
             .env("OSH_STATIC_PAYLOAD", &static_payload)
             .env("OSH_CACHE_DIR", &cache_dir)
             .env_remove("OSH_NO_CACHE")
@@ -324,7 +324,7 @@ ZCOMP_LOADED=yes
         zwc = zwc.display()
     );
     let out = Command::new(bin)
-        .args(["-fc", &compile_cmd])
+        .args(["zsh", "-fc", &compile_cmd])
         .env("OSH_CACHE_DIR", &cache_dir)
         .env_remove("OSH_NO_CACHE")
         .output()
@@ -345,7 +345,7 @@ ZCOMP_LOADED=yes
         lib = lib.display()
     );
     let out2 = Command::new(bin)
-        .args(["-fc", &use_cmd])
+        .args(["zsh", "-fc", &use_cmd])
         .env("OSH_CACHE_DIR", &cache_dir)
         .env_remove("OSH_NO_CACHE")
         .output()

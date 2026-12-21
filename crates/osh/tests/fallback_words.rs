@@ -32,7 +32,7 @@ fn check(dialect: &str, cases: &[(&str, &str)]) {
 #[test]
 fn fallback_words_test_the_selected_element() {
     check(
-        "--dialect=bash",
+        "bash",
         &[
             (
                 r#"a=([3]=x [5]=yy); i=5; echo ${a[3]:-u} ${a[4]:-u} ${a[i]:-u} ${a[-1]-u} ${a[3]:+s} ${a[0]+s}."#,
@@ -73,7 +73,7 @@ exit 0"#,
 #[test]
 fn zsh_fallback_words_test_the_selected_element() {
     check(
-        "--dialect=zsh",
+        "zsh",
         &[
             (
                 r#"i=1; a=(p q r); echo ${a[i++]:-u} $i; echo "${a[i++]:+s}" $i"#,

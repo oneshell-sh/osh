@@ -58,7 +58,7 @@ while [ "$n" -lt 5 ] && IFS= read -r line; do
 done < "{path_s}"
 "#
     );
-    let out = run_osh(&["--dialect=posix", "-c", &script]);
+    let out = run_osh(&["dash", "-c", &script]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.lines().count(), 5);
@@ -76,7 +76,7 @@ done < "{path_s}"
   cat
 }} < "{path_s}""#
     );
-    let out = run_osh(&["--dialect=posix", "-c", &handoff]);
+    let out = run_osh(&["dash", "-c", &handoff]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines();
@@ -93,7 +93,7 @@ while read -r a b; do
 done < "{path_s}"
 printf '%s %s\n' "$count" "$last""#
     );
-    let out = run_osh(&["--dialect=posix", "-c", &split]);
+    let out = run_osh(&["dash", "-c", &split]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -104,7 +104,7 @@ printf '%s %s\n' "$count" "$last""#
     let custom = temp_file("custom.txt", b"alpha:be\\\nta:gamma\nnext");
     let custom_s = custom.to_str().expect("utf8 path");
     let out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         &format!(
             r#"{{ read -d : a; read -d : b; read -d '' c; printf '<%s>|<%s>|<%s>\n' "$a" "$b" "$c"; }} < "{custom_s}""#
@@ -124,7 +124,7 @@ printf '%s %s\n' "$count" "$last""#
 fn read_non_seekable_pipe_stdin() {
     let mut child = osh()
         .args([
-            "--dialect=posix",
+            "dash",
             "-c",
             r#"while IFS= read -r line; do printf '[%s]\n' "$line"; done"#,
         ])
@@ -149,6 +149,7 @@ fn read_non_seekable_pipe_stdin() {
 #[test]
 fn zsh_spaced_var_alloc_redir_matches_dialect_rules() {
     let out = run_osh(&[
+        "zsh",
         "-fc",
         r#"exec {_fd} </dev/null; print "ok=$_fd"; exec {_fd}>&-; echo {a} >/dev/null; print "out=$a""#,
     ]);
@@ -171,7 +172,7 @@ fn zsh_spaced_var_alloc_redir_matches_dialect_rules() {
         .expect("numeric fd");
     assert!(fd2 >= 10, "expected allocated fd >= 10, got {fd2}");
 
-    let bash_out = run_osh(&["--dialect=bash", "-c", "exec {_fd} </dev/null"]);
+    let bash_out = run_osh(&["bash", "-c", "exec {_fd} </dev/null"]);
     assert!(
         !bash_out.status.success(),
         "bash must reject spaced {{_fd}} </dev/null"
@@ -180,13 +181,8 @@ fn zsh_spaced_var_alloc_redir_matches_dialect_rules() {
 
 #[test]
 fn eval_option_terminator_and_bash_cli_shopt_flag() {
-    for dialect in ["zsh", "posix", "bash"] {
-        let out = run_osh(&[
-            "--dialect",
-            dialect,
-            "-c",
-            "eval -- 'x=ok'; eval --; echo $x",
-        ]);
+    for dialect in ["zsh", "dash", "bash"] {
+        let out = run_osh(&[dialect, "-c", "eval -- 'x=ok'; eval --; echo $x"]);
         assert!(
             out.status.success(),
             "dialect={dialect} stderr={:?}",
@@ -195,12 +191,12 @@ fn eval_option_terminator_and_bash_cli_shopt_flag() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
     }
 
-    let zsh_dash = run_osh(&["-fc", "eval - 'y=zsh'; eval -; print $y"]);
+    let zsh_dash = run_osh(&["zsh", "-fc", "eval - 'y=zsh'; eval -; print $y"]);
     assert!(zsh_dash.status.success(), "stderr={:?}", zsh_dash.stderr);
     assert_eq!(String::from_utf8_lossy(&zsh_dash.stdout), "zsh\n");
 
     let ok_shopt = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-O",
         "extglob",
         "+O",
@@ -211,7 +207,7 @@ fn eval_option_terminator_and_bash_cli_shopt_flag() {
     assert!(ok_shopt.status.success(), "stderr={:?}", ok_shopt.stderr);
     assert_eq!(String::from_utf8_lossy(&ok_shopt.stdout), "shopt_ok\n");
 
-    let bad_shopt = run_osh(&["--dialect=bash", "-O", "not_a_real_shopt", "-c", ":"]);
+    let bad_shopt = run_osh(&["bash", "-O", "not_a_real_shopt", "-c", ":"]);
     assert_eq!(bad_shopt.status.code(), Some(2));
 }
 
@@ -230,7 +226,7 @@ complete -r bg
 complete -p bg; echo "missing_rc=$?"
 compopt -o invalid_opt foo; echo "bad_opt_rc=$?"
 "#;
-    let out = run_osh(&["--dialect=bash", "-c", script]);
+    let out = run_osh(&["bash", "-c", script]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("complete -o bashdefault -o default -F _my_fn foo\n"));
@@ -253,7 +249,7 @@ fn real_bash_completion_parses_and_sources_cleanly() {
         return;
     }
     let parse_out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-O",
         "extglob",
         "-n",
@@ -271,7 +267,7 @@ fn real_bash_completion_parses_and_sources_cleanly() {
     );
 
     let src_out = run_osh(&[
-        "--dialect=bash",
+        "bash",
         "-c",
         "source /usr/share/bash-completion/bash_completion",
     ]);
@@ -291,7 +287,7 @@ fn real_bash_completion_parses_and_sources_cleanly() {
 fn zsh_prompt_m_prefers_host_env_var() {
     let out = osh()
         .env("HOST", "fakehost.example")
-        .args(["-fc", r#"print -P "%m %M""#])
+        .args(["zsh", "-fc", r#"print -P "%m %M""#])
         .stdin(Stdio::null())
         .output()
         .expect("failed to execute osh");
@@ -304,7 +300,7 @@ fn zsh_prompt_m_prefers_host_env_var() {
 
 #[test]
 fn bash_enable_ps_lists_only_special_builtins() {
-    let out = run_osh(&["--dialect=bash", "-c", "enable -ps"]);
+    let out = run_osh(&["bash", "-c", "enable -ps"]);
     assert!(out.status.success(), "stderr={:?}", out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("enable eval\n"), "stdout={stdout:?}");
