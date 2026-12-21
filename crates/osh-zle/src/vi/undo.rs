@@ -27,9 +27,18 @@ pub(crate) struct ViUndoHistory {
     /// Index of the state where the current insert-mode group started.
     /// `None` when not inside an un-coalesced insert group.
     insert_group_base: Option<usize>,
+    /// Monotonic counter exposed as `$UNDO_CHANGE_NO`.
+    change_no: i64,
 }
 
 impl ViUndoHistory {
+    /// Returns the monotonic undo change counter (`$UNDO_CHANGE_NO`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn change_no(&self) -> i64 {
+        self.change_no
+    }
+
     /// Initializes history with the line's starting buffer state.
     pub(crate) fn reset(&mut self, initial_text: &str, initial_cursor: usize, in_insert: bool) {
         self.entries.clear();
@@ -54,6 +63,7 @@ impl ViUndoHistory {
         if self.insert_group_base.is_some() {
             self.insert_group_base = Some(self.pos);
         }
+        self.change_no = self.change_no.wrapping_add(1);
     }
 
     /// Finalizes the active insert group when leaving insert mode for `vicmd`.
@@ -92,6 +102,7 @@ impl ViUndoHistory {
             cursor_byte,
         });
         self.pos = self.entries.len() - 1;
+        self.change_no = self.change_no.wrapping_add(1);
         if self.entries.len() > MAX_UNDO_ENTRIES {
             let overflow = self.entries.len() - MAX_UNDO_ENTRIES;
             self.entries.drain(..overflow);
@@ -115,6 +126,7 @@ impl ViUndoHistory {
             return None;
         }
         self.pos -= 1;
+        self.change_no = self.change_no.wrapping_add(1);
         if let Some(base) = self.insert_group_base
             && self.pos < base
         {
@@ -135,6 +147,7 @@ impl ViUndoHistory {
             return None;
         }
         self.pos += 1;
+        self.change_no = self.change_no.wrapping_add(1);
         let entry = &self.entries[self.pos];
         let cursor = if in_vicmd {
             clamp_vicmd_cursor(&entry.text, entry.cursor_byte)

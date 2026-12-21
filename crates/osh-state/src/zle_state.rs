@@ -57,6 +57,8 @@ pub struct ZleState {
     pub unread_keys: VecDeque<u8>,
     pub status_msg: Option<SmallBytes>,
     pub display: DisplayRequest,
+    /// `zle -f nolast`: keep the previous `LASTWIDGET` when the running widget ends.
+    pub nolast: bool,
     line_end: Option<LineEnd>,
 }
 
@@ -83,6 +85,7 @@ impl ZleState {
         self.line_end = None;
         self.status_msg = None;
         self.display = DisplayRequest::default();
+        self.nolast = false;
     }
 }
 

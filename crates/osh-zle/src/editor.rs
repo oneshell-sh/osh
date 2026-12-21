@@ -584,6 +584,9 @@ impl ZleEditor {
         } else {
             resolve_widget_kind(state, widget_name.as_bytes())
         };
+        if state.zle_ref().is_some_and(|z| z.nolast) {
+            state.ensure_zle_mut().nolast = false;
+        }
         let action = match kind {
             WidgetKind::User(func_name) => {
                 self.invoke_user_widget(
@@ -623,7 +626,11 @@ impl ZleEditor {
             }
         };
 
-        self.last_widget = widget_name;
+        if state.zle_ref().is_some_and(|z| z.nolast) {
+            state.ensure_zle_mut().nolast = false;
+        } else {
+            self.last_widget = widget_name;
+        }
         action
     }
 

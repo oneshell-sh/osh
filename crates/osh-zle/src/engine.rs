@@ -57,8 +57,13 @@ impl ZleEditor {
             keymap: self.active_keymap.as_bytes(),
             pending: self.decoder.pending_len(),
             keys_queued: state.zle_ref().map_or(0, |z| z.unread_keys.len()),
+            undo_change_no: self
+                .buffer
+                .change_no()
+                .wrapping_add(self.vi.undo.change_no()),
+            histno: self.history_nav.histno(&state.session.history),
         };
-        let snap = push_to_state(&self.buffer, &ctx, state);
+        let snap = push_to_state(&self.buffer, &self.vi.registers, &ctx, state);
         let prev_active = std::mem::replace(&mut state.ensure_zle_mut().active, true);
         let lent = Arc::new(Mutex::new(std::mem::take(self)));
         let prev_engine = state
@@ -83,7 +88,12 @@ impl ZleEditor {
                 *self.editor =
                     std::mem::take(&mut *self.lent.lock().unwrap_or_else(PoisonError::into_inner));
                 if let Some(snap) = self.snap.take() {
-                    pull_from_state(&mut self.editor.buffer, snap, self.state);
+                    pull_from_state(
+                        &mut self.editor.buffer,
+                        &mut self.editor.vi.registers,
+                        snap,
+                        self.state,
+                    );
                 }
             }
         }

@@ -6,6 +6,7 @@ use osh_state::{ShellState, Value, VarFlags, ZleLineVars};
 use osh_sys::OsWorld;
 
 use crate::buffer::EditBuffer;
+use crate::vi::registers::ViRegisters;
 
 /// Editor metadata exposed to ZLE widgets via special shell variables.
 #[derive(Copy, Clone, Debug)]
@@ -16,6 +17,8 @@ pub(crate) struct WidgetContext<'a> {
     pub keymap: &'a [u8],
     pub pending: usize,
     pub keys_queued: usize,
+    pub undo_change_no: i64,
+    pub histno: i64,
 }
 
 /// Pre-invocation values needed to read the line back after a widget function.
@@ -24,21 +27,45 @@ pub(crate) struct SyncSnapshot {
     /// Line published by an enclosing widget, restored once this one finishes.
     outer_line: Option<ZleLineVars>,
     predisplay: String,
+    cutbuffer: String,
+    killring: Vec<SmallBytes>,
+    is_vi: bool,
 }
 
-/// Writes ZLE special variables from `buf` and `ctx` into `state` prior to invoking
+/// Writes ZLE special variables from `buf`, `regs`, and `ctx` into `state` prior to invoking
 /// a user-defined widget function.
 pub(crate) fn push_to_state(
     buf: &EditBuffer,
+    regs: &ViRegisters,
     ctx: &WidgetContext<'_>,
     state: &mut ShellState,
 ) -> SyncSnapshot {
+    let is_vi = matches!(ctx.keymap, b"vicmd" | b"viins" | b"viopp" | b"visual");
+    let use_regs = is_vi
+        || buf.kill_ring.is_empty()
+        || ((!regs.cutbuffer().is_empty() || !regs.killring().is_empty())
+            && buf.kill_ring.last().map(String::as_str) == Some(regs.cutbuffer()));
+    let (cutbuffer, killring) = if use_regs {
+        (regs.cutbuffer().to_owned(), regs.killring())
+    } else {
+        (
+            buf.kill_ring.last().cloned().unwrap_or_default(),
+            buf.kill_ring
+                .iter()
+                .rev()
+                .map(|s| SmallBytes::from_slice(s.as_bytes()))
+                .collect(),
+        )
+    };
     let snap = SyncSnapshot {
         outer_line: state
             .ensure_zle_mut()
             .line
             .replace(ZleLineVars::new(buf.lbuffer(), buf.rbuffer())),
         predisplay: buf.predisplay().to_owned(),
+        cutbuffer,
+        killring,
+        is_vi,
     };
 
     set_scalar(state, "BUFFER", buf.text().as_bytes());
@@ -57,6 +84,10 @@ pub(crate) fn push_to_state(
     set_scalar(state, "KEYMAP", ctx.keymap);
     set_int(state, "PENDING", ctx.pending as i64);
     set_int(state, "KEYS_QUEUED_COUNT", ctx.keys_queued as i64);
+    set_int(state, "UNDO_CHANGE_NO", ctx.undo_change_no);
+    set_int(state, "HISTNO", ctx.histno);
+    set_scalar(state, "CUTBUFFER", snap.cutbuffer.as_bytes());
+    set_array(state, "killring", snap.killring.clone());
     set_array(state, "region_highlight", buf.region_highlight().to_vec());
 
     match buf.numeric() {
@@ -67,9 +98,14 @@ pub(crate) fn push_to_state(
     snap
 }
 
-/// Reads ZLE special variables back from `state` into `buf` after a user-defined
+/// Reads ZLE special variables back from `state` into `buf` and `regs` after a user-defined
 /// widget finishes executing.
-pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &mut ShellState) {
+pub(crate) fn pull_from_state(
+    buf: &mut EditBuffer,
+    regs: &mut ViRegisters,
+    snap: SyncSnapshot,
+    state: &mut ShellState,
+) {
     let (text, cursor) = state.resolve_zle_line();
     buf.set_text_and_cursor_char(text, cursor);
     state.ensure_zle_mut().line = snap.outer_line;
@@ -103,6 +139,49 @@ pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &
 
     let highlights = read_array(state, "region_highlight");
     buf.set_region_highlight(highlights);
+
+    let new_cutbuffer = read_string(state, "CUTBUFFER").unwrap_or_default();
+    let new_killring = read_array(state, "killring");
+    let cut_changed = new_cutbuffer != snap.cutbuffer;
+    let ring_changed = new_killring != snap.killring;
+    if cut_changed {
+        regs.set_cutbuffer(new_cutbuffer.clone());
+    }
+    if ring_changed {
+        regs.set_killring(new_killring.clone());
+    }
+    if !snap.is_vi && (cut_changed || ring_changed) {
+        if ring_changed {
+            buf.kill_ring = new_killring
+                .iter()
+                .rev()
+                .take(64)
+                .map(|sb| String::from_utf8_lossy(sb.as_bytes()).into_owned())
+                .collect();
+            if buf.kill_ring.last().map(String::as_str) != Some(new_cutbuffer.as_str()) {
+                if buf.kill_ring.len() >= 64 {
+                    buf.kill_ring.remove(0);
+                }
+                buf.kill_ring.push(new_cutbuffer.clone());
+            }
+            if !cut_changed {
+                regs.set_cutbuffer(new_cutbuffer);
+            }
+        } else {
+            regs.set_killring(new_killring);
+            if new_cutbuffer.is_empty() {
+                if buf.kill_ring.is_empty() {
+                    buf.kill_ring.push(String::new());
+                } else if let Some(last) = buf.kill_ring.last_mut() {
+                    last.clear();
+                }
+            } else if let Some(last) = buf.kill_ring.last_mut() {
+                *last = new_cutbuffer;
+            } else {
+                buf.kill_ring.push(new_cutbuffer);
+            }
+        }
+    }
 }
 
 /// Reads a scalar shell variable as `SmallBytes`, returning `None` if unset.

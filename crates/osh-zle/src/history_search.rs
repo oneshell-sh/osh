@@ -20,6 +20,20 @@ pub(crate) struct HistoryNavigator {
 }
 
 impl HistoryNavigator {
+    /// Returns the 1-based history event number (`$HISTNO`) for the current line.
+    #[must_use]
+    pub(crate) fn histno(&self, history: &HistoryStore) -> i64 {
+        let entries = history.entries();
+        match self.index.and_then(|i| entries.get(i)) {
+            Some(entry) => i64::try_from(entry.id).unwrap_or(i64::MAX),
+            None => entries
+                .last()
+                .and_then(|e| e.id.checked_add(1))
+                .and_then(|n| i64::try_from(n).ok())
+                .unwrap_or(1),
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         self.index = None;
         self.saved_scratch.clear();

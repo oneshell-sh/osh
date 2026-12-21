@@ -81,7 +81,8 @@ pub(crate) fn builtin_zle<W: OsWorld>(
         b"-R" | b"-Rc" | b"-cR" => ops::zle_redisplay(args, state),
         b"-M" => ops::zle_message(&args[1..], state, world),
         b"-U" => ops::zle_unget(&args[1..], state, world),
-        b"-f" | b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
+        b"-f" => ops::zle_flags(&args[1..], state),
+        b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
         _ => Ok(ExitStatus::FAILURE),
     }
 }
@@ -95,78 +96,31 @@ fn zle_invoke_widget<W: OsWorld>(
     if !state.zle_ref().is_some_and(|z| z.active) {
         return Ok(ExitStatus::FAILURE);
     }
-    let mut fp_pre = FlagParser::new(args);
-    let mut set_widget_name = false;
-    while let Some((_, c)) = fp_pre.next_flag() {
-        if c == b'w' {
-            set_widget_name = true;
-        }
-    }
-    let after_pre = fp_pre.rest();
-    let Some(widget) = after_pre.first() else {
+    let Some(parsed) = ops::parse_invoke_args(args, state, world) else {
         return Ok(ExitStatus::FAILURE);
     };
-    // Parse Zsh post-widget options: `zle widget [-f flag] [-n num] [-K keymap] [-N] [-w] [--] [args...]`
-    let mut fp_post = FlagParser::new(&after_pre[1..]);
-    while let Some((_, c)) = fp_post.next_flag() {
-        match c {
-            b'f' | b'n' | b'K' => {
-                let _ = fp_post.take_arg();
-            }
-            b'w' => set_widget_name = true,
-            _ => {}
-        }
-    }
-    let rest = fp_post.rest();
-
-    let raw_name = widget.as_bytes();
-    match state
+    let saved = ops::apply_invoke_overrides(state, &parsed);
+    let raw_name = parsed.widget.as_bytes();
+    let status_res = match state
         .zle_ref()
         .and_then(|z| z.widgets.get(raw_name).cloned())
     {
         Some(WidgetKind::User(func_name)) => {
-            let saved_widget = if set_widget_name {
-                let sym = state.intern(b"WIDGET");
-                let prev = state.core.scopes.get(sym).and_then(|s| s.value.clone());
-                let policy = state.core.options;
-                let _ = state.core.scopes.set_var(
-                    sym,
-                    Value::Scalar(widget.clone()),
-                    AssignScope::Default,
-                    &policy,
-                );
-                Some((sym, prev))
-            } else {
-                None
-            };
-            let status_res = host.call_function(state, world, func_name.as_bytes(), rest);
-            if let Some((sym, prev)) = saved_widget {
-                let policy = state.core.options;
-                match prev {
-                    Some(val) => {
-                        let _ = state
-                            .core
-                            .scopes
-                            .set_var(sym, val, AssignScope::Default, &policy);
-                    }
-                    None => {
-                        let _ = state.core.scopes.unset_var(sym);
-                    }
-                }
-            }
-            status_res
+            host.call_function(state, world, func_name.as_bytes(), parsed.rest)
         }
         Some(WidgetKind::Builtin(b)) => Ok(run_builtin_zle_widget(b.as_bytes(), state)),
         Some(WidgetKind::Completion { name, builtin }) => crate::comp::invoke_completion_widget(
             builtin.as_bytes(),
             name.as_bytes(),
-            rest,
+            parsed.rest,
             state,
             world,
             host,
         ),
         None => Ok(run_builtin_zle_widget(raw_name, state)),
-    }
+    };
+    ops::restore_invoke_overrides(state, saved);
+    status_res
 }
 
 /// Runs built-in widget `name` on the editor that is executing the current user widget.

@@ -1,6 +1,8 @@
 //! Unified ZLE Vi registers (`""`, `"0`, `"1`..`"9` killring, `"a`..`"z`, `"A`..`"Z`, `"_`),
 //! linewise/characterwise `put` / `put-replace-selection`, and `yank-pop`.
 
+use osh_core::SmallBytes;
+
 use crate::vi::lines::{
     clamp_boundary, clamp_vicmd_cursor, first_non_blank, line_bounds, next_char_byte,
     prev_char_byte,
@@ -91,6 +93,49 @@ pub(crate) struct ViRegisters {
 }
 
 impl ViRegisters {
+    /// Returns the unnamed register (`CUTBUFFER`) text, or `""` when empty.
+    #[must_use]
+    pub(crate) fn cutbuffer(&self) -> &str {
+        self.unnamed.as_ref().map_or("", |e| e.text.as_str())
+    }
+
+    /// Updates the unnamed register (`CUTBUFFER`), preserving `linewise` if text is unchanged.
+    pub(crate) fn set_cutbuffer(&mut self, text: String) {
+        if self.unnamed.as_ref().is_some_and(|e| e.text == text) {
+            return;
+        }
+        if text.is_empty() && self.unnamed.is_none() {
+            return;
+        }
+        self.unnamed = Some(CutEntry::new(text, false));
+    }
+
+    /// Returns the killring entries as `SmallBytes` (most recent first, matching Zsh `$killring`).
+    #[must_use]
+    pub(crate) fn killring(&self) -> Vec<SmallBytes> {
+        self.killring
+            .iter()
+            .map(|e| SmallBytes::from_slice(e.text.as_bytes()))
+            .collect()
+    }
+
+    /// Replaces the killring entries if modified, preserving `linewise` flags when unchanged.
+    pub(crate) fn set_killring(&mut self, entries: Vec<SmallBytes>) {
+        if entries.len() == self.killring.len()
+            && entries
+                .iter()
+                .zip(&self.killring)
+                .all(|(a, b)| a.as_bytes() == b.text.as_bytes())
+        {
+            return;
+        }
+        self.killring = entries
+            .into_iter()
+            .take(MAX_KILLRING)
+            .map(|sb| CutEntry::new(String::from_utf8_lossy(sb.as_bytes()).into_owned(), false))
+            .collect();
+    }
+
     /// Clears transient `yank-pop` state (called after any non-yank/non-put command).
     pub(crate) fn clear_last_yank(&mut self) {
         self.last_yank = None;

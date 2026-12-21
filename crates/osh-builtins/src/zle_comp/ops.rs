@@ -3,13 +3,164 @@
 use std::fmt::Write as _;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::ShellState;
+use osh_hir::AssignScope;
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
 use super::strip_double_dash;
 use crate::flags::FlagParser;
-use crate::util::{shell_quote_zsh, write_all_fd, write_builtin_stderr};
+use crate::util::{parse_int_arg, shell_quote_zsh, write_all_fd, write_builtin_stderr};
+
+pub(super) struct InvokeArgs<'a> {
+    pub widget: &'a SmallBytes,
+    pub rest: &'a [SmallBytes],
+    pub set_widget_name: bool,
+    pub nolast: bool,
+    pub numeric: Option<Option<i64>>,
+}
+
+pub(super) struct SavedInvokeState {
+    widget: Option<(osh_core::Symbol, Option<Value>)>,
+    numeric: Option<(osh_core::Symbol, Option<Value>)>,
+    last_widget: Option<(osh_core::Symbol, Option<Value>)>,
+}
+
+/// `zle -f <flag>...` — sets runtime widget flags (currently `nolast`).
+pub(super) fn zle_flags(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+) -> Result<ExitStatus, VmError> {
+    if !state.zle_ref().is_some_and(|z| z.active) {
+        return Ok(ExitStatus::FAILURE);
+    }
+    for arg in strip_double_dash(args) {
+        if arg.as_bytes() == b"nolast" {
+            state.ensure_zle_mut().nolast = true;
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// Parses pre- and post-widget options for `zle [-w] widget [-f flag] [-n num] [-K keymap] [-N] [-w] [--] [args...]`.
+pub(super) fn parse_invoke_args<'a, W: OsWorld>(
+    args: &'a [SmallBytes],
+    state: &ShellState,
+    world: &mut W,
+) -> Option<InvokeArgs<'a>> {
+    let mut fp_pre = FlagParser::new(args);
+    let mut set_widget_name = false;
+    while let Some((_, c)) = fp_pre.next_flag() {
+        if c == b'w' {
+            set_widget_name = true;
+        }
+    }
+    let after_pre = fp_pre.rest();
+    let widget = after_pre.first()?;
+    let mut nolast = false;
+    let mut numeric: Option<Option<i64>> = None;
+    let mut fp_post = FlagParser::new(&after_pre[1..]);
+    while let Some((_, c)) = fp_post.next_flag() {
+        match c {
+            b'f' => {
+                if let Some(flag_val) = fp_post.take_arg()
+                    && flag_val == b"nolast"
+                {
+                    nolast = true;
+                }
+            }
+            b'n' => {
+                let Some(num_raw) = fp_post.take_arg() else {
+                    write_builtin_stderr(state, world, "zle", "not enough arguments for -n");
+                    return None;
+                };
+                let Some(n) = parse_int_arg(num_raw) else {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "zle",
+                        &format!("number expected: {}", String::from_utf8_lossy(num_raw)),
+                    );
+                    return None;
+                };
+                numeric = Some(Some(n));
+            }
+            b'N' => numeric = Some(None),
+            b'K' => {
+                let _ = fp_post.take_arg();
+            }
+            b'w' => set_widget_name = true,
+            _ => {}
+        }
+    }
+    Some(InvokeArgs {
+        widget,
+        rest: fp_post.rest(),
+        set_widget_name,
+        nolast,
+        numeric,
+    })
+}
+
+pub(super) fn apply_invoke_overrides(
+    state: &mut ShellState,
+    parsed: &InvokeArgs<'_>,
+) -> SavedInvokeState {
+    let widget = parsed
+        .set_widget_name
+        .then(|| save_and_set(state, b"WIDGET", Some(Value::Scalar(parsed.widget.clone()))));
+    let numeric = parsed
+        .numeric
+        .map(|opt_n| save_and_set(state, b"NUMERIC", opt_n.map(Value::Integer)));
+    let last_widget = if parsed.nolast {
+        state.ensure_zle_mut().nolast = true;
+        let sym = state.intern(b"LASTWIDGET");
+        let prev = state.core.scopes.get(sym).and_then(|s| s.value.clone());
+        Some((sym, prev))
+    } else {
+        None
+    };
+    SavedInvokeState {
+        widget,
+        numeric,
+        last_widget,
+    }
+}
+
+pub(super) fn restore_invoke_overrides(state: &mut ShellState, saved: SavedInvokeState) {
+    for entry in [saved.last_widget, saved.numeric, saved.widget]
+        .into_iter()
+        .flatten()
+    {
+        restore_var(state, entry.0, entry.1);
+    }
+}
+
+fn save_and_set(
+    state: &mut ShellState,
+    name: &[u8],
+    new_val: Option<Value>,
+) -> (osh_core::Symbol, Option<Value>) {
+    let sym = state.intern(name);
+    let prev = state.core.scopes.get(sym).and_then(|s| s.value.clone());
+    restore_var(state, sym, new_val);
+    (sym, prev)
+}
+
+fn restore_var(state: &mut ShellState, sym: osh_core::Symbol, val: Option<Value>) {
+    let policy = state.core.options;
+    match val {
+        Some(v) => {
+            let _ = state
+                .core
+                .scopes
+                .set_var(sym, v, AssignScope::Default, &policy);
+        }
+        None => {
+            let _ = state.core.scopes.unset_var(sym);
+        }
+    }
+}
 
 /// `zle -F [-L | -w] [--] [fd [handler]]`
 pub(super) fn zle_fd_handler<W: OsWorld>(

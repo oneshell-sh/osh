@@ -33,9 +33,10 @@ pub struct EditBuffer {
     region_active_mode: u8,
     region_highlight: Vec<SmallBytes>,
     numeric: Option<i64>,
-    kill_ring: Vec<String>,
+    pub(crate) kill_ring: Vec<String>,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
+    change_no: i64,
 }
 
 impl EditBuffer {
@@ -200,7 +201,6 @@ impl EditBuffer {
     }
 
     /// Returns the raw mark byte offset inside [`Self::text`].
-    #[inline]
     #[must_use]
     pub const fn mark_byte(&self) -> usize {
         self.mark_byte
@@ -217,7 +217,6 @@ impl EditBuffer {
     }
 
     /// Returns whether the active selection region (`$REGION_ACTIVE`) is enabled.
-    #[inline]
     #[must_use]
     pub const fn region_active(&self) -> bool {
         self.region_active_mode != 0
@@ -241,7 +240,6 @@ impl EditBuffer {
     }
 
     /// Returns raw Zsh `$region_highlight` specifications.
-    #[inline]
     #[must_use]
     pub fn region_highlight(&self) -> &[SmallBytes] {
         &self.region_highlight
@@ -656,6 +654,12 @@ impl EditBuffer {
         true
     }
 
+    /// Returns the monotonic undo change counter (`$UNDO_CHANGE_NO`).
+    #[must_use]
+    pub const fn change_no(&self) -> i64 {
+        self.change_no
+    }
+
     /// Restores the previous undo snapshot (`^_` / `u`).
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
@@ -666,6 +670,7 @@ impl EditBuffer {
             cursor_byte: std::mem::replace(&mut self.cursor_byte, prev.cursor_byte),
         });
         self.mark_byte = clamp_char_boundary(&self.text, self.mark_byte);
+        self.change_no = self.change_no.wrapping_add(1);
         true
     }
 
@@ -679,6 +684,7 @@ impl EditBuffer {
             cursor_byte: std::mem::replace(&mut self.cursor_byte, next.cursor_byte),
         });
         self.mark_byte = clamp_char_boundary(&self.text, self.mark_byte);
+        self.change_no = self.change_no.wrapping_add(1);
         true
     }
 
@@ -691,6 +697,7 @@ impl EditBuffer {
             cursor_byte: self.cursor_byte,
         });
         self.redo_stack.clear();
+        self.change_no = self.change_no.wrapping_add(1);
     }
 
     fn push_kill(&mut self, text: String) {
