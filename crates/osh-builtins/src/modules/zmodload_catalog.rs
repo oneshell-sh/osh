@@ -63,7 +63,7 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/attr", Some(&[]), false),
     ("zsh/cap", Some(&[]), false),
     ("zsh/clone", Some(&[]), false),
-    ("zsh/compctl", Some(&["b:compctl"]), false),
+    ("zsh/compctl", Some(&["b:compcall", "b:compctl"]), false),
     ("zsh/complete", Some(&["b:compadd", "b:compset"]), false),
     ("zsh/complist", Some(&[]), false),
     ("zsh/computil", Some(COMPUTIL_FEATURES), false),

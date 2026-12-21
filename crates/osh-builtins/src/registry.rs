@@ -155,6 +155,11 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (
+        b"compcall",
+        zle_comp::builtin_comp_noop_ok,
+        DialectMask::ZSH_ONLY
+    ),
+    (
         b"compctl",
         zle_comp::builtin_comp_noop_ok,
         DialectMask::ZSH_ONLY

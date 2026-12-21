@@ -398,7 +398,7 @@ fn run_whence<W: OsWorld>(
     let mut resolve_symlink_final = false;
     let mut resolve_symlink_chain = false;
     let mut tab_spaces: Option<usize> = None;
-    let mut fp = FlagParser::new(args);
+    let mut fp = FlagParser::new(args).with_single_dash();
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'v' => verbose = true,
@@ -418,6 +418,9 @@ fn run_whence<W: OsWorld>(
             }
             _ => return Ok(fp.bad_option(state, world, "whence", c)),
         }
+    }
+    if fp.rest().is_empty() {
+        return Ok(ExitStatus::FAILURE);
     }
 
     let mut status = ExitStatus::SUCCESS;

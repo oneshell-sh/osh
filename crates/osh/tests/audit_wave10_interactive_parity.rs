@@ -155,3 +155,72 @@ fn zsh_sched_due_event_runs_before_prompt_and_clears_entry() {
         "SCHED_FIRED\nleft=0\n"
     );
 }
+
+#[test]
+fn bash_huponexit_delivers_real_sighup_on_login_exit() {
+    let base = std::env::temp_dir().join(format!("osh-wave11-huponexit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let marker = base.join("got_hup");
+    let ready = base.join("ready");
+
+    let py = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+osh_bin, marker, ready = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "TERM": "dumb"}
+proc = subprocess.Popen(
+    ["-bash", "--noprofile", "--norc", "-i"],
+    executable=osh_bin,
+    stdin=slave, stdout=slave, stderr=slave,
+    env=env, close_fds=True, start_new_session=True,
+)
+os.close(slave)
+cmd = (
+    "shopt -s huponexit\n"
+    f"(trap 'echo GOT_HUP > \"{marker}\"; exit 0' HUP; touch \"{ready}\"; sleep 5 & wait) &\n"
+)
+try:
+    os.write(master, cmd.encode())
+    deadline = time.monotonic() + 3.0
+    while not os.path.exists(ready) and time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                os.read(master, 4096)
+            except OSError:
+                break
+    os.write(master, b"exit\n")
+    proc.wait(timeout=3.0)
+    deadline = time.monotonic() + 3.0
+    while not os.path.exists(marker) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert os.path.exists(ready), "background child never became ready"
+    assert os.path.exists(marker), "background child never received SIGHUP on login exit"
+    assert open(marker).read().strip() == "GOT_HUP"
+finally:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    os.close(master)
+"#;
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            py,
+            env!("CARGO_BIN_EXE_osh"),
+            &marker.to_string_lossy(),
+            &ready.to_string_lossy(),
+        ])
+        .output()
+        .expect("run python PTY huponexit test");
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        out.status.success(),
+        "PTY huponexit failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

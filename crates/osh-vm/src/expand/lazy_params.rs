@@ -729,8 +729,8 @@ fn lookup_commands_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
 #[rustfmt::skip]
 const ZSH_BUILTINS: &[&[u8]] = &[
     b"-", b".", b":", b"[", b"alias", b"autoload", b"bg", b"bindkey", b"break", b"builtin", b"bye",
-    b"cd", b"chdir", b"chgrp", b"chmod", b"chown", b"command", b"compadd", b"comparguments", b"compctl",
-    b"compdef", b"compdescribe", b"compfiles", b"compgroups", b"compinit", b"compquote", b"compset",
+    b"cd", b"chdir", b"chgrp", b"chmod", b"chown", b"command", b"compadd", b"comparguments",
+    b"compcall", b"compctl", b"compdef", b"compdescribe", b"compfiles", b"compgroups", b"compinit", b"compquote", b"compset",
     b"comptags", b"comptry", b"compvalues", b"continue", b"declare", b"dirs", b"disable", b"disown",
     b"echo", b"echotc", b"echoti", b"emulate", b"enable", b"eval", b"example", b"exec", b"exit",
     b"export", b"false", b"fc", b"fg", b"float", b"functions", b"getln", b"getopts", b"hash",

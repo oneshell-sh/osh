@@ -130,4 +130,18 @@ builtin noglob print -r -- hi
         out,
         "noglob: builtin\n-: builtin\nnoglob is a shell builtin\nnoglob\ndefined defined\nhi\n"
     );
+
+    let (st, out, err) = run_zsh("whence -w -");
+    assert_eq!(st, ExitStatus::FAILURE, "err={err:?}");
+    assert!(out.is_empty(), "whence -w - out={out:?}");
+
+    let (st, out, err) = run_zsh(
+        r#"
+whence -w - echo
+whence -w compcall
+print -r -- "${builtins[compcall]:-UNSET}"
+"#,
+    );
+    assert_eq!(st, ExitStatus::SUCCESS, "err={err:?}");
+    assert_eq!(out, "echo: builtin\ncompcall: builtin\ndefined\n");
 }
