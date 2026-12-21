@@ -356,6 +356,21 @@ impl ShellState {
                     self.record_trap_fn(sym);
                 }
             }
+            if self.core.options.dialect == DialectId::Bash
+                && !restore_options
+                && let Some(sym) = self.core.interner.lookup(b"BASH_COMPAT")
+                && popped.find_slot(sym).is_some()
+            {
+                let outer = self
+                    .core
+                    .scopes
+                    .get(sym)
+                    .and_then(|s| s.value.as_ref())
+                    .map(|v| v.to_scalar_bytes(b' '));
+                let _ = self.set_bash_compat_from_str(
+                    outer.as_ref().map_or(b"".as_slice(), SmallBytes::as_bytes),
+                );
+            }
         }
         let slots = std::mem::take(&mut popped.slots);
         let index = popped.index.take();

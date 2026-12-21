@@ -714,6 +714,15 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             state.core.path_table.clear();
         } else if is_bash && matches!(name_b, b"BASHOPTS" | b"SHELLOPTS") {
             super::bash_set::refresh_exported_bash_opt_var(state, name_b);
+        } else if is_bash
+            && name_b == b"BASH_COMPAT"
+            && val_opt.is_some()
+            && let Some(val) = state.core.scopes.get(sym).and_then(|s| s.value.as_ref())
+        {
+            let scalar = val.to_scalar_bytes(b' ');
+            if let Err(msg) = state.set_bash_compat_from_str(scalar.as_bytes()) {
+                write_shell_stderr(state, world, &format!("BASH_COMPAT: {msg}"));
+            }
         }
         if is_bash
             && opts.assoc

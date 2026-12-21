@@ -73,36 +73,36 @@ done
     assert_eq!(osh_err, "", "unexpected osh stderr");
 }
 
+fn norm_stderr(s: &str) -> Vec<&str> {
+    s.lines()
+        .map(|l| l.split_once(": ").map_or(l, |(_, rest)| rest))
+        .collect()
+}
+
 #[test]
-fn bash_compat_invalid_value_diags_and_preserves_previous_bits() {
+fn bash_compat_invalid_value_diags_and_clears_compat_bits() {
     let script = r#"
 BASH_COMPAT=4.2
 echo "before=$(shopt -q compat42 && echo on || echo off):$BASH_COMPAT"
 BASH_COMPAT=bad
 echo "bad_rc=$? c42=$(shopt -q compat42 && echo on || echo off) val=$BASH_COMPAT"
+BASH_COMPAT=4.2
 BASH_COMPAT=5.4
 echo "54_rc=$? c42=$(shopt -q compat42 && echo on || echo off) val=$BASH_COMPAT"
+BASH_COMPAT=4.2
 BASH_COMPAT=3.0
 echo "30_rc=$? c42=$(shopt -q compat42 && echo on || echo off) val=$BASH_COMPAT"
 "#;
+    let (bash_out, bash_err, bash_rc) = run_shell(BASH_BIN, script);
     let (osh_out, osh_err, osh_rc) = run_shell(OSH_BIN, script);
-    assert_eq!(osh_rc, 0, "osh stderr: {osh_err}");
+    assert_eq!(bash_rc, 0, "bash stderr: {bash_err}");
+    assert_eq!(osh_rc, bash_rc, "osh stderr: {osh_err}");
+    assert_eq!(osh_out, bash_out, "osh stderr: {osh_err}");
     assert_eq!(
         osh_out,
-        "before=on:4.2\nbad_rc=0 c42=on val=bad\n54_rc=0 c42=on val=5.4\n30_rc=0 c42=on val=3.0\n"
+        "before=on:4.2\nbad_rc=0 c42=off val=bad\n54_rc=0 c42=off val=5.4\n30_rc=0 c42=off val=3.0\n"
     );
-    assert!(
-        osh_err.contains("BASH_COMPAT: bad: compatibility value out of range"),
-        "stderr missing bad diag: {osh_err}"
-    );
-    assert!(
-        osh_err.contains("BASH_COMPAT: 5.4: compatibility value out of range"),
-        "stderr missing 5.4 diag: {osh_err}"
-    );
-    assert!(
-        osh_err.contains("BASH_COMPAT: 3.0: compatibility value out of range"),
-        "stderr missing 3.0 diag: {osh_err}"
-    );
+    assert_eq!(norm_stderr(&osh_err), norm_stderr(&bash_err));
 
     let ro_script = r#"
 readonly BASH_COMPAT=4.2
@@ -121,6 +121,31 @@ echo "ro_shopt_rc=$? val=$BASH_COMPAT c32=$(shopt -q compat32 && echo on || echo
         osh_ro_err.contains("BASH_COMPAT: readonly variable"),
         "unexpected osh stderr: {osh_ro_err}"
     );
+}
+
+#[test]
+fn bash_compat_declare_export_local_match_gnu_bash() {
+    let script = r#"
+declare BASH_COMPAT=4.2
+echo "decl=$(shopt -q compat42 && echo on || echo off):$BASH_COMPAT"
+export BASH_COMPAT=43
+echo "exp43=$(shopt -q compat42 && echo on || echo off):$(shopt -q compat43 && echo on || echo off):$BASH_COMPAT"
+export BASH_COMPAT=bad
+echo "expbad_rc=$? c42=$(shopt -q compat42 && echo on || echo off) c43=$(shopt -q compat43 && echo on || echo off) val=$BASH_COMPAT"
+BASH_COMPAT=4.2
+f() {
+  local BASH_COMPAT=3.2
+  echo "local_in=$(shopt -q compat32 && echo on || echo off):$(shopt -q compat42 && echo on || echo off):$BASH_COMPAT"
+}
+f
+echo "local_out=$(shopt -q compat32 && echo on || echo off):$(shopt -q compat42 && echo on || echo off):$BASH_COMPAT"
+"#;
+    let (bash_out, bash_err, bash_rc) = run_shell(BASH_BIN, script);
+    let (osh_out, osh_err, osh_rc) = run_shell(OSH_BIN, script);
+    assert_eq!(bash_rc, 0, "bash stderr: {bash_err}");
+    assert_eq!(osh_rc, bash_rc, "osh stderr: {osh_err}");
+    assert_eq!(osh_out, bash_out, "osh stderr: {osh_err}");
+    assert_eq!(norm_stderr(&osh_err), norm_stderr(&bash_err));
 }
 
 #[test]

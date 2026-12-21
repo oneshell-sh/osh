@@ -304,15 +304,15 @@ impl ShellState {
     /// Accepts dotted and undotted forms from `3.1`/`31` through `5.3`/`53`, plus empty string.
     /// Versions `3.1..=4.4` enable the matching `compat*` bit and clear all others;
     /// versions `5.0..=5.3` and empty string clear all `compat31..44` bits.
-    /// Invalid values leave the existing `compat31..44` bits unchanged and return an error.
+    /// Invalid values clear all `compat31..44` bits and return an error.
     ///
     /// # Errors
     ///
     /// Returns an error message when `raw` is invalid or out of range.
     pub fn set_bash_compat_from_str(&mut self, raw: &[u8]) -> Result<(), String> {
-        let target = Self::parse_bash_compat(raw)?;
+        let target = Self::parse_bash_compat(raw);
         self.clear_bash_compat_opts();
-        if let Some(opt) = target {
+        if let Some(opt) = target? {
             self.core.options.set_explicit(opt, true);
         }
         Ok(())
@@ -461,12 +461,15 @@ mod tests {
         assert_eq!(st.get_bash_shopt("compat32"), Some(false));
         assert_eq!(st.get_bash_shopt("compat44"), Some(true));
 
-        // Invalid value returns error and preserves previous compat bits.
+        // Invalid values return error and clear all compat31..44 bits (GNU Bash 5.3).
         assert!(st.set_bash_compat_from_str(b"bad").is_err());
-        assert_eq!(st.get_bash_shopt("compat44"), Some(true));
+        assert_eq!(st.get_bash_shopt("compat44"), Some(false));
+        st.set_bash_compat_from_str(b"4.4").unwrap();
         assert!(st.set_bash_compat_from_str(b"5.4").is_err());
+        assert_eq!(st.get_bash_shopt("compat44"), Some(false));
+        st.set_bash_compat_from_str(b"4.4").unwrap();
         assert!(st.set_bash_compat_from_str(b"3.0").is_err());
-        assert_eq!(st.get_bash_shopt("compat44"), Some(true));
+        assert_eq!(st.get_bash_shopt("compat44"), Some(false));
 
         // 5.x and empty string clear all compat31..44 bits.
         st.set_bash_compat_from_str(b"5.3").unwrap();
