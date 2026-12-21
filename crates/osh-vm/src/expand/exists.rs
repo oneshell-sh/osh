@@ -61,13 +61,17 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(k) = key else {
         return if name == b"PATH" {
             lookup_scope_scalar(ctx, b"path").is_some()
+        } else if ctx.state.session.modules.is_param_feature_enabled(name) {
+            crate::expand::lazy_params::ensure_term_module_loaded(ctx.state, name);
+            true
         } else {
-            ctx.state.session.modules.is_param_feature_enabled(name)
+            false
         };
     };
     if !ctx.state.session.modules.is_param_feature_enabled(name) {
         return false;
     }
+    crate::expand::lazy_params::ensure_term_module_loaded(ctx.state, name);
 
     match spec.kind {
         LazyKind::Assoc => match name {

@@ -74,6 +74,7 @@ pub mod session_state;
 pub mod shell_state;
 mod special_vars;
 pub mod tables;
+pub mod terminfo_db;
 mod trap_run;
 pub mod value;
 mod var_attrs;

@@ -137,6 +137,9 @@ define_builtins![
     ),
     (b"cd", system::builtin_cd),
     (b"chdir", system::builtin_cd, DialectMask::ZSH_ONLY),
+    (b"chgrp", modules::builtin_zf_chgrp, DialectMask::ZSH_ONLY),
+    (b"chmod", modules::builtin_zf_chmod, DialectMask::ZSH_ONLY),
+    (b"chown", modules::builtin_zf_chown, DialectMask::ZSH_ONLY),
     (b"command", system::builtin_command),
     (
         b"compadd",
@@ -251,9 +254,12 @@ define_builtins![
     (b"kill", system::builtin_kill),
     (b"let", control::builtin_let),
     (b"limit", modules::builtin_limit, DialectMask::ZSH_ONLY),
+    (b"ln", modules::builtin_zf_ln, DialectMask::ZSH_ONLY),
     (b"local", vars::builtin_local),
     (b"logout", control::builtin_logout, DialectMask::BASH_ONLY),
     (b"mapfile", bash::builtin_mapfile, DialectMask::BASH_ONLY),
+    (b"mkdir", modules::builtin_zf_mkdir, DialectMask::ZSH_ONLY),
+    (b"mv", modules::builtin_zf_mv, DialectMask::ZSH_ONLY),
     (
         b"pcre_compile",
         modules::builtin_pcre_compile,
@@ -280,6 +286,8 @@ define_builtins![
     (b"readonly", vars::builtin_readonly),
     (b"rehash", system::builtin_rehash, DialectMask::ZSH_ONLY),
     (b"return", control::builtin_return),
+    (b"rm", modules::builtin_zf_rm, DialectMask::ZSH_ONLY),
+    (b"rmdir", modules::builtin_zf_rmdir, DialectMask::ZSH_ONLY),
     (b"set", vars::builtin_set),
     (b"setopt", vars::builtin_setopt, DialectMask::ZSH_ONLY),
     (b"shift", vars::builtin_shift),
@@ -292,6 +300,7 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (b"suspend", modules::builtin_suspend, DialectMask::BASH_ONLY),
+    (b"sync", modules::builtin_zf_sync, DialectMask::ZSH_ONLY),
     (
         b"syserror",
         modules::builtin_syserror,

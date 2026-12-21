@@ -88,8 +88,8 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/sched", Some(&["b:sched"]), false),
     ("zsh/stat", Some(&["b:stat", "b:zstat"]), false),
     ("zsh/system", Some(SYSTEM_FEATURES), false),
-    ("zsh/termcap", Some(&["b:echotc", "p:termcap"]), false),
-    ("zsh/terminfo", Some(&["b:echoti", "p:terminfo"]), false),
+    ("zsh/termcap", Some(&["b:echotc", "p:termcap"]), true),
+    ("zsh/terminfo", Some(&["b:echoti", "p:terminfo"]), true),
     ("zsh/watch", Some(&["b:log"]), false),
     ("zsh/zftp", Some(&["b:zftp"]), false),
     ("zsh/zle", Some(&["b:bindkey", "b:vared", "b:zle"]), false),
@@ -134,7 +134,13 @@ pub(crate) const POSIX_ERRNOS: &[&str] = &[
 pub(crate) fn is_vm_lazy_param(name: &[u8]) -> bool {
     matches!(
         name,
-        b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"epochtime" | b"widgets" | b"keymaps"
+        b"EPOCHSECONDS"
+            | b"EPOCHREALTIME"
+            | b"epochtime"
+            | b"termcap"
+            | b"terminfo"
+            | b"widgets"
+            | b"keymaps"
     ) || PARAMETER_FEATURES
         .iter()
         .any(|f| f.as_bytes().strip_prefix(b"p:") == Some(name))

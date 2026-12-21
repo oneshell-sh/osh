@@ -241,8 +241,9 @@ pub(crate) fn module_for_builtin(name: &[u8]) -> Option<(&'static [u8], bool)> {
         }
         b"zformat" | b"zparseopts" | b"zregexparse" | b"zstyle" => Some((b"zsh/zutil", true)),
         b"private" => Some((b"zsh/param/private", true)),
-        b"zf_chgrp" | b"zf_chmod" | b"zf_chown" | b"zf_ln" | b"zf_mkdir" | b"zf_mv" | b"zf_rm"
-        | b"zf_rmdir" | b"zf_sync" => Some((b"zsh/files", false)),
+        b"chgrp" | b"chmod" | b"chown" | b"ln" | b"mkdir" | b"mv" | b"rm" | b"rmdir" | b"sync"
+        | b"zf_chgrp" | b"zf_chmod" | b"zf_chown" | b"zf_ln" | b"zf_mkdir" | b"zf_mv"
+        | b"zf_rm" | b"zf_rmdir" | b"zf_sync" => Some((b"zsh/files", false)),
         b"pcre_compile" | b"pcre_study" | b"pcre_match" => Some((b"zsh/pcre", false)),
         b"zftp" => Some((b"zsh/zftp", false)),
         b"zpty" => Some((b"zsh/zpty", false)),
@@ -260,8 +261,8 @@ pub(crate) fn module_for_param(name: &[u8]) -> Option<(&'static [u8], bool)> {
         b"errnos" | b"sysparams" => Some((b"zsh/system", false)),
         b"mapfile" => Some((b"zsh/mapfile", false)),
         b"langinfo" => Some((b"zsh/langinfo", false)),
-        b"termcap" => Some((b"zsh/termcap", false)),
-        b"terminfo" => Some((b"zsh/terminfo", false)),
+        b"termcap" => Some((b"zsh/termcap", true)),
+        b"terminfo" => Some((b"zsh/terminfo", true)),
         b"widgets" | b"keymaps" => Some((b"zsh/zleparameter", true)),
         b"aliases"
         | b"builtins"

@@ -108,3 +108,54 @@ pub(super) fn lookup_dis_alias_entry(state: &ShellState, table: &[u8], k: &[u8])
         })
         .map_or(ParamVal::Unset, |v| ParamVal::Scalar(v.clone()))
 }
+
+/// Ensures `zsh/termcap` or `zsh/terminfo` is marked loaded when accessed while enabled.
+pub(in crate::expand) fn ensure_term_module_loaded(state: &mut ShellState, name: &[u8]) {
+    let mod_name = match name {
+        b"termcap" => "zsh/termcap",
+        b"terminfo" => "zsh/terminfo",
+        _ => return,
+    };
+    if !state.session.modules.is_loaded(mod_name.as_bytes()) {
+        state.session.modules.load(mod_name);
+    }
+}
+
+/// Builds the sorted `$termcap` or `$terminfo` association respecting current `$TERM`.
+pub(super) fn build_term_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    is_terminfo: bool,
+) -> ParamVal {
+    let name = if is_terminfo {
+        b"terminfo".as_slice()
+    } else {
+        b"termcap".as_slice()
+    };
+    ensure_term_module_loaded(ctx.state, name);
+    let map = if is_terminfo {
+        osh_state::terminfo_db::build_terminfo_assoc(ctx.state, ctx.world)
+    } else {
+        osh_state::terminfo_db::build_termcap_assoc(ctx.state, ctx.world)
+    };
+    sorted_assoc(map)
+}
+
+/// Looks up one capability in `$termcap` or `$terminfo` respecting current `$TERM`.
+pub(super) fn lookup_term_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    is_terminfo: bool,
+    key: &[u8],
+) -> ParamVal {
+    let name = if is_terminfo {
+        b"terminfo".as_slice()
+    } else {
+        b"termcap".as_slice()
+    };
+    ensure_term_module_loaded(ctx.state, name);
+    let val = if is_terminfo {
+        osh_state::terminfo_db::lookup_terminfo_cap(ctx.state, ctx.world, key)
+    } else {
+        osh_state::terminfo_db::lookup_termcap_cap(ctx.state, ctx.world, key)
+    };
+    val.map_or(ParamVal::Unset, ParamVal::Scalar)
+}

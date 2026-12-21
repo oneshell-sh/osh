@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub(super) mod history;
 #[path = "lazy_mapfile.rs"]
 mod lazy_mapfile;
-pub(super) use lazy_mapfile::mapfile_entry_exists;
+pub(super) use lazy_mapfile::{ensure_term_module_loaded, mapfile_entry_exists};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
@@ -459,6 +459,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"jobstates" => build_jobstates_assoc(&ctx.state.session.jobs),
         b"jobtexts" => build_jobtexts_assoc(&ctx.state.session.jobs),
         b"langinfo" => build_langinfo_assoc(ctx),
+        b"termcap" | b"terminfo" => lazy_mapfile::build_term_assoc(ctx, name_bytes == b"terminfo"),
         b"dirstack" => ParamVal::Array(ctx.state.session.dir_stack.clone()),
         b"argv" => ParamVal::Array(ctx.state.core.scopes.positional_params().to_vec()),
         b"path" => ParamVal::Array(build_colon_array(ctx, b"PATH").unwrap_or_default()),
@@ -664,6 +665,7 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
             lookup_job_assoc_entry(&ctx.state.session.jobs, table, k)
         }
         b"langinfo" => lookup_langinfo_entry(ctx, k).map_or(ParamVal::Unset, ParamVal::Scalar),
+        b"termcap" | b"terminfo" => lazy_mapfile::lookup_term_entry(ctx, table == b"terminfo", k),
         b"history" => history::lookup_history_entry(ctx.state, k),
         _ => return Ok(None),
     };
