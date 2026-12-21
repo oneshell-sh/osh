@@ -97,6 +97,9 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
     if config.no_editing {
         let _ = session.state.set_zsh_option("zle", false);
     }
+    if !is_bash && config.login {
+        let _ = session.state.set_zsh_option("login", true);
+    }
     if let Err(code) = apply_cli_options(&mut session, &config, interactive, is_bash) {
         return code;
     }

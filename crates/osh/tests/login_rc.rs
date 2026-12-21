@@ -145,3 +145,43 @@ fn no_rcs_flags_skip_all_rc_files_including_zshenv_and_zlogout() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn login_argv0_sets_zsh_login_option_and_plus_l_clears_it() {
+    let root = make_temp_dir("login-opt");
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("create home");
+
+    let on_out = run_shell(
+        OSH_BIN,
+        "-zsh",
+        &home,
+        &["-f", "-c", "[[ -o login ]] && echo login || echo nologin"],
+    );
+    assert!(
+        on_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&on_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&on_out.stdout), "login\n");
+
+    let off_out = run_shell(
+        OSH_BIN,
+        "-zsh",
+        &home,
+        &[
+            "-f",
+            "+l",
+            "-c",
+            "[[ -o login ]] && echo login || echo nologin",
+        ],
+    );
+    assert!(
+        off_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&off_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&off_out.stdout), "nologin\n");
+
+    let _ = fs::remove_dir_all(&root);
+}

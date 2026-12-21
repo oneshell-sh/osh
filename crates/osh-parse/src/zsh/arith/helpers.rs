@@ -375,6 +375,7 @@ fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
                 _ => break,
             }
         }
+        let saw_prefix = p > pos;
         if input
             .get(p)
             .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
@@ -392,9 +393,9 @@ fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
             {
                 pos = rb + 1;
             }
-        } else if !is_posix && saw_hash && matches!(input.get(p), Some(b'*' | b'@')) {
+        } else if !is_posix && saw_prefix && matches!(input.get(p), Some(b'*' | b'@')) {
             pos = p + 1;
-        } else if !is_posix && saw_hash && input.get(p).is_some_and(u8::is_ascii_digit) {
+        } else if !is_posix && saw_prefix && input.get(p).is_some_and(u8::is_ascii_digit) {
             pos = p;
             while input.get(pos).is_some_and(u8::is_ascii_digit) {
                 pos += 1;

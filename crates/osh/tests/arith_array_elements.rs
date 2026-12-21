@@ -56,6 +56,10 @@ fn zsh_arithmetic_array_elements() {
                 "a=({1..5000}); s=0; for (( i=1; i<=5000; i++ )); do (( a[i]*=2, s+=a[i] )); done; echo $s",
                 "25005000",
             ),
+            (
+                "f() { print \"$(( $+1 )):$(( $+2 )):$(( $+* ))\"; (( $+2 )) && print set || print unset; }; f a; f a b",
+                "1:0:1\nunset\n1:1:1\nset",
+            ),
         ],
     );
 }
