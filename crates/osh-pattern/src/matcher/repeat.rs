@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::compiled::GlobNode;
+use crate::compiled::{GlobNode, node_bounds};
 use crate::matcher::engine::match_node_span;
 use crate::matcher::linear::{MatchFlags, SingleBytePred, at_period_dot, is_utf8_boundary};
 
@@ -59,11 +59,18 @@ pub(super) fn repeat_reachable_ends(
         valid[0] = true;
         return valid;
     }
+    let (min_step, max_step) = node_bounds(inner, multibyte);
+    let hi_offset = max_step.map_or(rem, |m| m.min(rem));
     if max == Some(1) {
         if min_u == 0 {
             valid[0] = true;
         }
-        for (offset, slot) in valid.iter_mut().enumerate() {
+        let lo = if min_u == 0 {
+            min_step.max(1)
+        } else {
+            min_step
+        };
+        for (offset, slot) in valid.iter_mut().enumerate().take(hi_offset + 1).skip(lo) {
             if (!multibyte || is_utf8_boundary(full_text, start + offset))
                 && match_node_span(inner, full_text, start, start + offset, flags)
             {
@@ -73,9 +80,10 @@ pub(super) fn repeat_reachable_ends(
         return valid;
     }
 
+    let step_lo = min_step.max(1);
     // Fast unbounded closure (`min <= 1`, `max == None`): single BFS without step tracking.
     if max.is_none() && min_u <= 1 {
-        if min_u == 0 || match_node_span(inner, full_text, start, start, flags) {
+        if min_u == 0 || (min_step == 0 && match_node_span(inner, full_text, start, start, flags)) {
             valid[0] = true;
         }
         let mut visited = vec![false; rem + 1];
@@ -83,7 +91,12 @@ pub(super) fn repeat_reachable_ends(
         visited[0] = true;
         queue.push_back(0usize);
         while let Some(p) = queue.pop_front() {
-            for next in (p + 1)..=rem {
+            let lo = p.saturating_add(step_lo);
+            let hi = max_step.map_or(rem, |m| p.saturating_add(m).min(rem));
+            if lo > hi {
+                continue;
+            }
+            for next in lo..=hi {
                 if (!multibyte || is_utf8_boundary(full_text, start + next))
                     && !visited[next]
                     && match_node_span(inner, full_text, start + p, start + next, flags)
@@ -104,10 +117,15 @@ pub(super) fn repeat_reachable_ends(
         if multibyte && !is_utf8_boundary(full_text, start + p) {
             continue;
         }
-        if match_node_span(inner, full_text, start + p, start + p, flags) {
+        if min_step == 0 && match_node_span(inner, full_text, start + p, start + p, flags) {
             eps[p] = true;
         }
-        for next in (p + 1)..=rem {
+        let lo = p.saturating_add(step_lo);
+        let hi = max_step.map_or(rem, |m| p.saturating_add(m).min(rem));
+        if lo > hi {
+            continue;
+        }
+        for next in lo..=hi {
             if (!multibyte || is_utf8_boundary(full_text, start + next))
                 && match_node_span(inner, full_text, start + p, start + next, flags)
             {

@@ -2,7 +2,7 @@
 
 use osh_core::{ArrayBase, SmallBytes};
 use osh_hir::{HirUnit, WordId, WordPart, ZshFlags};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_pattern::{PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_cached};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -335,8 +335,15 @@ pub(super) fn find_array_pattern_pos(
     indexing: &StrIndexing,
 ) -> Option<usize> {
     let bad_pat = !exact && is_bad_pattern(pat_rest);
-    let compiled = (!exact && !bad_pat)
-        .then(|| compile_pattern_bytes(pat_rest, opts).with_multibyte(indexing.is_utf8()));
+    let compiled = (!exact && !bad_pat).then(|| {
+        compile_pattern_bytes_cached(
+            pat_rest,
+            opts,
+            PatternEnv::default(),
+            PatternCompileFlags::default(),
+            indexing.is_utf8(),
+        )
+    });
     let matches = |haystack: &[u8]| -> bool {
         if exact {
             haystack == scalar_rest
@@ -392,14 +399,16 @@ pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ParamVal, VmError> {
     let keep_matching = flags.report.matched;
     let pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
-    let pat = compile_pattern_bytes(
+    let pat = compile_pattern_bytes_cached(
         pat_bytes.as_bytes(),
         PatternOpts::of(
             &ctx.state.syntax_view(),
             ctx.state.core.options.glob_nocase(),
         ),
-    )
-    .with_multibyte(active_str_indexing(ctx).is_utf8());
+        PatternEnv::default(),
+        PatternCompileFlags::default(),
+        active_str_indexing(ctx).is_utf8(),
+    );
 
     Ok(match val {
         ParamVal::Unset => ParamVal::Unset,

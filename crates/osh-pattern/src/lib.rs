@@ -39,8 +39,8 @@ pub mod regex;
 
 pub use compiled::{
     CompiledPattern, GlobProgram, Pattern, PatternCompileFlags, PatternEnv, PatternOpts,
-    compile_pattern_bytes, compile_pattern_bytes_full, compile_pattern_bytes_with_env,
-    escape_pattern_bytes, parse_numeric_range, pattern_disable,
+    compile_pattern_bytes, compile_pattern_bytes_cached, compile_pattern_bytes_full,
+    compile_pattern_bytes_with_env, escape_pattern_bytes, parse_numeric_range, pattern_disable,
 };
 pub use glob_fs::{
     GlobFsOpts, Recursion, expand_pathname_glob, expand_pathname_glob_with_eval,

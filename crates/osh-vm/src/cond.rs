@@ -430,8 +430,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 collate_locale: range_loc.as_ref().map(SmallBytes::as_bytes),
             };
             let mb = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-            let pat =
-                osh_pattern::compile_pattern_bytes_full(pb, opts, penv, flags).with_multibyte(mb);
+            let pat = osh_pattern::compile_pattern_bytes_cached(pb, opts, penv, flags, mb);
             let matched = pat.is_match(lhs.as_bytes());
             Ok(to_outcome(if op == b"!=" { !matched } else { matched }))
         }

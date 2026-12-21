@@ -216,6 +216,7 @@ fn approx_costs(
                 multibyte,
                 period: false,
                 pathname: false,
+                has_anchors: true,
             };
             for (off, slot) in costs.iter_mut().enumerate() {
                 if (!multibyte || is_utf8_boundary(slice, off))
@@ -246,6 +247,7 @@ fn approx_costs(
                 multibyte,
                 period: false,
                 pathname: false,
+                has_anchors: true,
             };
             let mut inc = approx_costs(include, full_text, start, end, budget, nocase, multibyte);
             for (off, c) in inc.iter_mut().enumerate() {

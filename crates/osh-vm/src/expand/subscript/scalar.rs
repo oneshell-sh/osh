@@ -3,7 +3,7 @@
 
 use osh_core::{ArrayBase, DialectId, SmallBytes};
 use osh_hir::{HirUnit, Subscript, WordId, WordPart, ZshGlobQualifier};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_pattern::{PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_cached};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -87,7 +87,13 @@ pub(super) fn find_scalar_pattern_span(
     if is_bad_pattern(pat_rest) {
         return None;
     }
-    let compiled = compile_pattern_bytes(pat_rest, opts).with_multibyte(indexing.is_utf8());
+    let compiled = compile_pattern_bytes_cached(
+        pat_rest,
+        opts,
+        PatternEnv::default(),
+        PatternCompileFlags::default(),
+        indexing.is_utf8(),
+    );
     let mut seen = 0usize;
     if forward {
         let start_min = resolve_begin_forward(begin, char_len, base)?;

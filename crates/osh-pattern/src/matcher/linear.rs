@@ -8,6 +8,7 @@ pub(super) struct MatchFlags {
     pub(super) multibyte: bool,
     pub(super) period: bool,
     pub(super) pathname: bool,
+    pub(super) has_anchors: bool,
 }
 
 #[inline]

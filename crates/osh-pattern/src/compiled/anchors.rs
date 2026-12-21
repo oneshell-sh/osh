@@ -103,7 +103,7 @@ pub(crate) fn ends_with_bytes(text: &[u8], suffix: &[u8], nocase: bool) -> bool 
     }
 }
 
-fn node_bounds(node: &GlobNode, multibyte: bool) -> (usize, Option<usize>) {
+pub(crate) fn node_bounds(node: &GlobNode, multibyte: bool) -> (usize, Option<usize>) {
     match node {
         GlobNode::Literal(b) | GlobNode::LiteralCase { bytes: b, .. } => (b.len(), Some(b.len())),
         GlobNode::AnyByte | GlobNode::UnicodeClass(_) => (1, Some(if multibyte { 4 } else { 1 })),

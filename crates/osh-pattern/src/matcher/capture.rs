@@ -1,8 +1,9 @@
 //! Capture-aware glob matching for Zsh `(#b)` backreferences and `(#m)` full-match spans.
 
 use osh_hir::ReplaceMode;
+use smallvec::SmallVec;
 
-use crate::compiled::{GlobNode, GlobProgram, Pattern};
+use crate::compiled::{GlobNode, GlobProgram, Pattern, node_bounds};
 use crate::matcher::approx::match_approx_span;
 use crate::matcher::engine::{match_node_span, matches_numeric_range};
 use crate::matcher::linear::{
@@ -12,6 +13,8 @@ use crate::matcher::linear::{
 use crate::matcher::repeat::{FailMemo, repeat_reachable_ends};
 use crate::matcher::{find_subslice, rfind_subslice};
 use crate::regex::MatchCaptures;
+
+type CapSave = SmallVec<[Option<(usize, usize)>; 8]>;
 
 #[derive(Copy, Clone)]
 struct CapEnv<'a> {
@@ -313,7 +316,21 @@ fn capture_node_span(
     }
     match node {
         GlobNode::Capture { slot, inner } => {
-            let saved = caps.to_vec();
+            if !contains_capture(inner) {
+                let slot_idx = usize::from(*slot);
+                let prev = caps.get(slot_idx).copied().flatten();
+                if match_node_span(inner, env.text, start, end, env.flags) {
+                    if let Some(entry) = caps.get_mut(slot_idx) {
+                        *entry = Some((start, end));
+                    }
+                    return true;
+                }
+                if let Some(entry) = caps.get_mut(slot_idx) {
+                    *entry = prev;
+                }
+                return false;
+            }
+            let saved = CapSave::from_slice(caps);
             if capture_node_span(inner, env, start, end, caps) {
                 if let Some(entry) = caps.get_mut(usize::from(*slot)) {
                     *entry = Some((start, end));
@@ -325,7 +342,7 @@ fn capture_node_span(
             }
         }
         GlobNode::Alt(branches) => {
-            let saved = caps.to_vec();
+            let saved = CapSave::from_slice(caps);
             for b in branches {
                 if capture_node_span(b, env, start, end, caps) {
                     return true;
@@ -335,7 +352,7 @@ fn capture_node_span(
             false
         }
         GlobNode::Exclude { include, excludes } => {
-            let saved = caps.to_vec();
+            let saved = CapSave::from_slice(caps);
             if capture_node_span(include, env, start, end, caps)
                 && !excludes
                     .iter()
@@ -381,25 +398,125 @@ fn capture_repeat(
     end: usize,
     caps: &mut [Option<(usize, usize)>],
 ) -> bool {
-    let min_u = usize::from(min);
-    if max.is_none_or(|m| count < usize::from(m)) {
-        let saved = caps.to_vec();
-        for next in (pos + 1..=end).rev() {
-            if env.flags.multibyte && !is_utf8_boundary(env.text, next) {
-                continue;
+    let (min_step, max_step) = node_bounds(inner, env.flags.multibyte);
+    let simple_cap = match inner {
+        GlobNode::Capture { slot, inner: body } if !contains_capture(body) => {
+            Some((*slot, body.as_ref()))
+        }
+        _ => None,
+    };
+    capture_repeat_bounded(
+        inner,
+        simple_cap,
+        min_step,
+        max_step,
+        usize::from(min),
+        max.map(usize::from),
+        count,
+        env,
+        pos,
+        end,
+        caps,
+    )
+}
+
+#[inline]
+fn try_single_slot<F: FnOnce(&mut [Option<(usize, usize)>]) -> bool>(
+    caps: &mut [Option<(usize, usize)>],
+    slot: u16,
+    span: (usize, usize),
+    f: F,
+) -> bool {
+    let idx = usize::from(slot);
+    let prev = caps.get(idx).copied().flatten();
+    if let Some(entry) = caps.get_mut(idx) {
+        *entry = Some(span);
+    }
+    if f(caps) {
+        return true;
+    }
+    if let Some(entry) = caps.get_mut(idx) {
+        *entry = prev;
+    }
+    false
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded capture repeat caches node_bounds and non-capturing body across recursion"
+)]
+fn capture_repeat_bounded(
+    inner: &GlobNode,
+    simple_cap: Option<(u16, &GlobNode)>,
+    min_step: usize,
+    max_step: Option<usize>,
+    min_u: usize,
+    max_u: Option<usize>,
+    count: usize,
+    env: CapEnv<'_>,
+    pos: usize,
+    end: usize,
+    caps: &mut [Option<(usize, usize)>],
+) -> bool {
+    if pos == end && min_step >= 1 {
+        return count >= min_u;
+    }
+    if max_u.is_none_or(|m| count < m) {
+        let lo = pos.saturating_add(min_step.max(1));
+        let hi = max_step.map_or(end, |m| pos.saturating_add(m).min(end));
+        let step = |caps: &mut [Option<(usize, usize)>], next: usize| {
+            capture_repeat_bounded(
+                inner,
+                simple_cap,
+                min_step,
+                max_step,
+                min_u,
+                max_u,
+                count + 1,
+                env,
+                next,
+                end,
+                caps,
+            )
+        };
+        if let Some((slot, body)) = simple_cap {
+            if lo <= hi {
+                for next in (lo..=hi).rev() {
+                    if (!env.flags.multibyte || is_utf8_boundary(env.text, next))
+                        && match_node_span(body, env.text, pos, next, env.flags)
+                        && try_single_slot(caps, slot, (pos, next), |c| step(c, next))
+                    {
+                        return true;
+                    }
+                }
             }
-            if capture_node_span(inner, env, pos, next, caps)
-                && capture_repeat(inner, min, max, count + 1, env, next, end, caps)
+            if count < min_u
+                && pos == end
+                && min_step == 0
+                && match_node_span(body, env.text, pos, pos, env.flags)
+                && try_single_slot(caps, slot, (pos, pos), |c| step(c, pos))
             {
                 return true;
             }
-            caps.copy_from_slice(&saved);
-        }
-        if count < min_u && pos == end {
-            if capture_node_span(inner, env, pos, pos, caps) {
-                return capture_repeat(inner, min, max, count + 1, env, pos, end, caps);
+        } else {
+            let saved = CapSave::from_slice(caps);
+            if lo <= hi {
+                for next in (lo..=hi).rev() {
+                    if (!env.flags.multibyte || is_utf8_boundary(env.text, next))
+                        && capture_node_span(inner, env, pos, next, caps)
+                        && step(caps, next)
+                    {
+                        return true;
+                    }
+                    caps.copy_from_slice(&saved);
+                }
             }
-            caps.copy_from_slice(&saved);
+            if count < min_u && pos == end && min_step == 0 {
+                if capture_node_span(inner, env, pos, pos, caps) {
+                    return step(caps, pos);
+                }
+                caps.copy_from_slice(&saved);
+            }
         }
     }
     count >= min_u && pos == end
@@ -494,7 +611,7 @@ fn capture_seq(
                     .is_some_and(|step| step_next(pos + step, caps, memo))
         }
         GlobNode::Star => {
-            let saved = caps.to_vec();
+            let saved = CapSave::from_slice(caps);
             if at_period_dot(env.text, pos, env.flags) {
                 try_saved(pos, &saved, caps, memo)
             } else if env.flags.pathname {
@@ -518,7 +635,7 @@ fn capture_seq(
             }
         }
         GlobNode::NumericRange { start: lo, end: hi } => {
-            let saved = caps.to_vec();
+            let saved = CapSave::from_slice(caps);
             let mut k = pos;
             while k < end && env.text[k].is_ascii_digit() {
                 k += 1;
@@ -531,7 +648,7 @@ fn capture_seq(
         GlobNode::StartAnchor => pos == 0 && step_next(pos, caps, memo),
         GlobNode::EndAnchor => pos == env.text.len() && step_next(pos, caps, memo),
         GlobNode::Repeat { inner, min, max } if !contains_capture(inner) => {
-            let saved = caps.to_vec();
+            let saved = CapSave::from_slice(caps);
             if let Some(pred) = SingleBytePred::from_node(inner, multibyte) {
                 let rem = end - pos;
                 let cap = max.map_or(rem, |m| rem.min(usize::from(m)));
@@ -557,18 +674,69 @@ fn capture_seq(
                     .any(|off| valid[off] && try_saved(pos + off, &saved, caps, memo))
             }
         }
+        GlobNode::Capture { slot, inner } => match inner.as_ref() {
+            GlobNode::Repeat {
+                inner: rep_inner,
+                min,
+                max,
+            } if !contains_capture(rep_inner) => {
+                let valid =
+                    repeat_reachable_ends(rep_inner, *min, *max, env.text, pos, end, env.flags);
+                (0..valid.len()).rev().any(|off| {
+                    valid[off]
+                        && try_single_slot(caps, *slot, (pos, pos + off), |c| {
+                            step_next(pos + off, c, memo)
+                        })
+                })
+            }
+            body if !contains_capture(body) => {
+                let (min_len, max_len) = node_bounds(body, multibyte);
+                let lo = pos.saturating_add(min_len);
+                let hi = max_len.map_or(end, |m| pos.saturating_add(m).min(end));
+                lo <= hi
+                    && (lo..=hi).rev().any(|np| {
+                        (!multibyte || is_utf8_boundary(env.text, np))
+                            && match_node_span(body, env.text, pos, np, env.flags)
+                            && try_single_slot(caps, *slot, (pos, np), |c| step_next(np, c, memo))
+                    })
+            }
+            _ => {
+                let (min_len, max_len) = node_bounds(inner, multibyte);
+                let lo = pos.saturating_add(min_len);
+                let hi = max_len.map_or(end, |m| pos.saturating_add(m).min(end));
+                let saved = CapSave::from_slice(caps);
+                lo <= hi
+                    && (lo..=hi).rev().any(|np| {
+                        if (!multibyte || is_utf8_boundary(env.text, np))
+                            && capture_node_span(inner, env, pos, np, caps)
+                            && try_single_slot(caps, *slot, (pos, np), |c| step_next(np, c, memo))
+                        {
+                            return true;
+                        }
+                        caps.copy_from_slice(&saved);
+                        false
+                    })
+            }
+        },
         other => {
-            let saved = caps.to_vec();
-            (pos..=end).rev().any(|np| {
-                if (!multibyte || is_utf8_boundary(env.text, np))
-                    && capture_node_span(other, env, pos, np, caps)
-                    && step_next(np, caps, memo)
-                {
-                    return true;
-                }
-                caps.copy_from_slice(&saved);
+            let (min_len, max_len) = node_bounds(other, multibyte);
+            let lo = pos.saturating_add(min_len);
+            let hi = max_len.map_or(end, |m| pos.saturating_add(m).min(end));
+            if lo > hi {
                 false
-            })
+            } else {
+                let saved = CapSave::from_slice(caps);
+                (lo..=hi).rev().any(|np| {
+                    if (!multibyte || is_utf8_boundary(env.text, np))
+                        && capture_node_span(other, env, pos, np, caps)
+                        && step_next(np, caps, memo)
+                    {
+                        return true;
+                    }
+                    caps.copy_from_slice(&saved);
+                    false
+                })
+            }
         }
     };
     if !matched {

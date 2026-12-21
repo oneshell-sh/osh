@@ -8,7 +8,7 @@ use crate::matcher::linear::{
 };
 use crate::matcher::repeat::{FailMemo, match_repeat_exact, repeat_reachable_ends};
 
-fn contains_anchors(node: &GlobNode) -> bool {
+pub(crate) fn contains_anchors(node: &GlobNode) -> bool {
     match node {
         GlobNode::StartAnchor | GlobNode::EndAnchor => true,
         GlobNode::Seq(ns) | GlobNode::Alt(ns) => ns.iter().any(contains_anchors),
@@ -111,7 +111,7 @@ fn match_seq_root(
     flags: MatchFlags,
 ) -> bool {
     let (nocase, multibyte) = (flags.nocase, flags.multibyte);
-    let has_anchors = nodes.iter().any(contains_anchors);
+    let has_anchors = flags.has_anchors && nodes.iter().any(contains_anchors);
     if !has_anchors {
         while let Some((first, rest)) = nodes.split_first() {
             let text = &full_text[start..end];

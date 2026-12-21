@@ -2,16 +2,20 @@
 
 mod anchors;
 mod bracket;
+mod cache;
 pub(crate) mod char_class;
 mod collsyms;
 mod normalize;
 mod parser;
 
-pub(crate) use anchors::{PatternAnchors, ends_with_bytes, starts_with_bytes};
+use std::sync::Arc;
+
+pub(crate) use anchors::{PatternAnchors, ends_with_bytes, node_bounds, starts_with_bytes};
+pub use cache::compile_pattern_bytes_cached;
 pub(crate) use char_class::UnicodeCharClass;
 pub use parser::parse_numeric_range;
 
-use normalize::{classify_node, extract_linear, normalize_node};
+use normalize::extract_linear;
 
 use osh_core::{DialectId, SmallBytes, SyntaxOptions};
 use osh_hir::ExtGlobKind;
@@ -358,6 +362,7 @@ pub struct GlobProgram {
     pub(crate) multibyte: bool,
     pub(crate) period: bool,
     pub(crate) pathname: bool,
+    pub(crate) has_anchors: bool,
     pub(crate) capture_count: u16,
 }
 
@@ -373,6 +378,7 @@ impl GlobProgram {
     ) -> Self {
         let linear = extract_linear(&root);
         let anchors = Box::new(PatternAnchors::from_node(&root, nocase, false));
+        let has_anchors = crate::matcher::engine::contains_anchors(&root);
         Self {
             root,
             linear,
@@ -381,6 +387,7 @@ impl GlobProgram {
             multibyte: false,
             period: false,
             pathname: false,
+            has_anchors,
             capture_count,
         }
     }
@@ -440,7 +447,7 @@ pub enum Pattern {
     /// Literal substring surrounded by wildcards (`*mid*`).
     Contains(SmallBytes),
     /// General compiled glob program.
-    Glob(GlobProgram),
+    Glob(Arc<GlobProgram>),
 }
 
 /// Alias matching the MIR specification name (`osh_pattern::CompiledPattern`).
@@ -455,27 +462,27 @@ impl Pattern {
         }
         match self {
             Self::Glob(mut prog) => {
-                prog.set_multibyte(true);
+                Arc::make_mut(&mut prog).set_multibyte(true);
                 Self::Glob(prog)
             }
             Self::PrefixWildcard { suffix } if !suffix.as_bytes().is_ascii() => {
                 let root = GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(suffix)]);
                 let mut prog = GlobProgram::from_node(root, false);
                 prog.set_multibyte(true);
-                Self::Glob(prog)
+                Self::Glob(Arc::new(prog))
             }
             Self::SuffixWildcard { prefix } if !prefix.as_bytes().is_ascii() => {
                 let root = GlobNode::Seq(vec![GlobNode::Literal(prefix), GlobNode::Star]);
                 let mut prog = GlobProgram::from_node(root, false);
                 prog.set_multibyte(true);
-                Self::Glob(prog)
+                Self::Glob(Arc::new(prog))
             }
             Self::Contains(mid) if !mid.as_bytes().is_ascii() => {
                 let root =
                     GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]);
                 let mut prog = GlobProgram::from_node(root, false);
                 prog.set_multibyte(true);
-                Self::Glob(prog)
+                Self::Glob(Arc::new(prog))
             }
             other => other,
         }
@@ -489,21 +496,21 @@ impl Pattern {
         }
         let mut prog = match self {
             Self::Literal(_) => return self,
-            Self::PrefixWildcard { suffix } => GlobProgram::from_node(
+            Self::PrefixWildcard { suffix } => Arc::new(GlobProgram::from_node(
                 GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(suffix)]),
                 false,
-            ),
-            Self::SuffixWildcard { prefix } => GlobProgram::from_node(
+            )),
+            Self::SuffixWildcard { prefix } => Arc::new(GlobProgram::from_node(
                 GlobNode::Seq(vec![GlobNode::Literal(prefix), GlobNode::Star]),
                 false,
-            ),
-            Self::Contains(mid) => GlobProgram::from_node(
+            )),
+            Self::Contains(mid) => Arc::new(GlobProgram::from_node(
                 GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]),
                 false,
-            ),
+            )),
             Self::Glob(prog) => prog,
         };
-        prog.set_period(true);
+        Arc::make_mut(&mut prog).set_period(true);
         Self::Glob(prog)
     }
 
@@ -515,21 +522,21 @@ impl Pattern {
         }
         let mut prog = match self {
             Self::Literal(_) => return self,
-            Self::PrefixWildcard { suffix } => GlobProgram::from_node(
+            Self::PrefixWildcard { suffix } => Arc::new(GlobProgram::from_node(
                 GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(suffix)]),
                 false,
-            ),
-            Self::SuffixWildcard { prefix } => GlobProgram::from_node(
+            )),
+            Self::SuffixWildcard { prefix } => Arc::new(GlobProgram::from_node(
                 GlobNode::Seq(vec![GlobNode::Literal(prefix), GlobNode::Star]),
                 false,
-            ),
-            Self::Contains(mid) => GlobProgram::from_node(
+            )),
+            Self::Contains(mid) => Arc::new(GlobProgram::from_node(
                 GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]),
                 false,
-            ),
+            )),
             Self::Glob(prog) => prog,
         };
-        prog.set_pathname(true);
+        Arc::make_mut(&mut prog).set_pathname(true);
         Self::Glob(prog)
     }
 }
@@ -559,9 +566,7 @@ pub fn compile_pattern_bytes_full(
     env: PatternEnv<'_>,
     flags: PatternCompileFlags,
 ) -> Pattern {
-    let (raw_root, capture_count) = parser::parse_pattern_bytes(pat, opts, env, flags);
-    let root = normalize_node(raw_root);
-    classify_node(root, opts.nocase, capture_count)
+    compile_pattern_bytes_cached(pat, opts, env, flags, false)
 }
 
 pub(super) fn wrap_extglob(kind: ExtGlobKind, inner: GlobNode) -> GlobNode {

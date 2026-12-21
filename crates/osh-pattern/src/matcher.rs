@@ -2,7 +2,7 @@
 
 mod approx;
 mod capture;
-mod engine;
+pub(crate) mod engine;
 mod linear;
 mod repeat;
 mod replace;
@@ -205,6 +205,7 @@ impl GlobProgram {
             multibyte: self.multibyte,
             period: self.period,
             pathname: self.pathname,
+            has_anchors: self.has_anchors,
         }
     }
 

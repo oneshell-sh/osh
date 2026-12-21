@@ -3,7 +3,7 @@
 use osh_core::{DialectId, RematchMode, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, WordId, WordPart};
 use osh_pattern::regex::{PcreFlags, translate_ere_anchors};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_pattern::{PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_cached};
 use osh_state::Value;
 use osh_sys::OsWorld;
 
@@ -195,14 +195,16 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<Option<bool>, VmError> {
     let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
     let nocase = ctx.state.core.options.glob_nocase();
-    let pat = compile_pattern_bytes(
+    let pat = compile_pattern_bytes_cached(
         pat_bytes,
         PatternOpts {
             extended_glob: true,
             ..PatternOpts::of(&ctx.state.syntax_view(), nocase)
         },
-    )
-    .with_multibyte(unicode_mode);
+        PatternEnv::default(),
+        PatternCompileFlags::default(),
+        unicode_mode,
+    );
     let Some(caps) = pat.captures_whole(haystack) else {
         return Ok(Some(false));
     };

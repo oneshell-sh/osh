@@ -45,11 +45,11 @@ pub(super) fn classify_node(root: GlobNode, nocase: bool, capture_count: u16) ->
             _ => {}
         }
     }
-    Pattern::Glob(GlobProgram::from_node_with_captures(
+    Pattern::Glob(std::sync::Arc::new(GlobProgram::from_node_with_captures(
         root,
         nocase,
         capture_count,
-    ))
+    )))
 }
 
 fn push_normalized_seq_item(node: GlobNode, lit_buf: &mut Vec<u8>, flat: &mut Vec<GlobNode>) {
