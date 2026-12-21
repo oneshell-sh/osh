@@ -277,3 +277,53 @@ bindkey '^A' f
         "expected ': clear-screen' in stderr: {out:?}"
     );
 }
+
+#[test]
+fn zle_transform_tc_registers_lists_removes_and_suppresses_termcap() {
+    let world = MockWorld::new();
+    let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+    let script = r#"
+tcfunc() { REPLY=""; }
+zle -T tc tcfunc
+zle -T
+zle -TL
+zle -Tr tc
+zle -T
+"#;
+    assert_eq!(sess.eval_source(script.as_bytes()), ExitStatus::SUCCESS);
+    assert_eq!(
+        String::from_utf8_lossy(sess.world.stdout_bytes()),
+        "tc tcfunc\nzle -T tc tcfunc\n"
+    );
+
+    let world = MockWorld::new();
+    let mut bad = ShellSession::new_fast(world, DialectId::Zsh, true);
+    assert_ne!(
+        bad.eval_source(b"zle -T unknown tcfunc"),
+        ExitStatus::SUCCESS
+    );
+    assert_ne!(bad.eval_source(b"zle -Tr unknown"), ExitStatus::SUCCESS);
+
+    let setup = r#"
+PS1=
+tcfunc() { REPLY=""; }
+zle -T tc tcfunc
+zle_highlight=( fg_start_code:"CDE|3" fg_end_code:"|" bg_start_code:"BCDE|4" bg_end_code:"|" )
+bindkey -e
+f() { zle clear-screen; zle g -f nolast; BUFFER=": ${(q)LASTWIDGET}"; }
+g() { }
+zle -N f
+zle -N g
+bindkey '^A' f
+"#;
+    let tc_sess = run_zle_session(setup, b"\x01\r");
+    let out = stderr_str(&tc_sess);
+    assert!(
+        !out.contains("\x1b[J") && !out.contains("\x1b[2J\x1b[H"),
+        "expected termcap clears suppressed under zle -T tc: {out:?}"
+    );
+    assert!(
+        out.contains("\x1b[0m\x1b[27m\x1b[24m\x1b[0m\x1b[27m\x1b[24m: clear-screen"),
+        "expected clean clear-screen output: {out:?}"
+    );
+}

@@ -47,6 +47,8 @@ pub struct ZleState {
     pub keymaps: KeymapTable,
     /// `zle -F` handlers by file descriptor.
     pub fd_handlers: BTreeMap<i32, SmallBytes>,
+    /// Termcap output transformation registered by `zle -T tc <func>`.
+    pub tc_transform: Option<SmallBytes>,
     /// Bash readline bindings, macros, `-x` commands and variables (allocated on first `bind`).
     pub bash_rl: Option<Box<BashReadlineState>>,
     /// A widget function is running.

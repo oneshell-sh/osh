@@ -202,6 +202,7 @@ pub(crate) struct RenderFrame<'a> {
     pub menu_rows: &'a [String],
     pub term_cols: usize,
     pub clear_screen: bool,
+    pub suppress_termcap: bool,
 }
 
 /// Stateful single-frame ANSI renderer tracking previous cursor and bottom row offsets.
@@ -301,7 +302,9 @@ impl ScreenRenderer {
             if has_custom {
                 out.extend_from_slice(SGR_RESET_PREFIX);
             }
-            out.extend_from_slice(b"\x1b[2J\x1b[H");
+            if !frame.suppress_termcap {
+                out.extend_from_slice(b"\x1b[2J\x1b[H");
+            }
             self.prev_cursor_row = 0;
             self.prev_end_row = 0;
         } else {
@@ -313,8 +316,10 @@ impl ScreenRenderer {
                 if prompt_tail_cols > 0 {
                     let _ = write!(ByteWriter(&mut out), "\x1b[{prompt_tail_cols}C");
                 }
-                out.extend_from_slice(b"\x1b[J");
-            } else {
+                if !frame.suppress_termcap {
+                    out.extend_from_slice(b"\x1b[J");
+                }
+            } else if !frame.suppress_termcap {
                 out.extend_from_slice(b"\x1b[J");
             }
         }

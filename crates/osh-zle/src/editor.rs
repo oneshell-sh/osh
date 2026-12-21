@@ -738,6 +738,7 @@ impl ZleEditor {
             menu_rows: &menu_rows,
             term_cols,
             clear_screen,
+            suppress_termcap: state.zle_ref().is_some_and(|z| z.tc_transform.is_some()),
         };
         self.renderer.render(world, out_fd, &frame);
     }

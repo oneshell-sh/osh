@@ -334,6 +334,67 @@ pub(super) fn zle_unget<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
+/// `zle -T [-L | -r] [tc [func]]` — registers, lists, or removes the termcap output transform.
+pub(super) fn zle_transform<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let head = args.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
+    let mut remove = head == b"-Tr" || head == b"-rT";
+    let mut list_cmd = head == b"-TL" || head == b"-LT";
+    let mut rest = &args[1..];
+    while let Some(opt) = rest.first() {
+        match opt.as_bytes() {
+            b"-r" => {
+                remove = true;
+                rest = &rest[1..];
+            }
+            b"-L" => {
+                list_cmd = true;
+                rest = &rest[1..];
+            }
+            b"--" => {
+                rest = &rest[1..];
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if remove {
+        if rest.len() == 1 && rest[0].as_bytes() == b"tc" {
+            state.ensure_zle_mut().tc_transform = None;
+            return Ok(ExitStatus::SUCCESS);
+        }
+        write_builtin_stderr(state, world, "zle", "invalid transformation for -Tr");
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    if rest.is_empty() {
+        if let Some(func) = state.zle_ref().and_then(|z| z.tc_transform.as_ref()) {
+            let mut out = Vec::with_capacity(func.len() + 16);
+            if list_cmd {
+                out.extend_from_slice(b"zle -T tc ");
+            } else {
+                out.extend_from_slice(b"tc ");
+            }
+            out.extend_from_slice(func.as_bytes());
+            out.push(b'\n');
+            write_all_fd(world, Fd::STDOUT, &out)?;
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if rest.len() == 2 && rest[0].as_bytes() == b"tc" {
+        state.ensure_zle_mut().tc_transform = Some(rest[1].clone());
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    write_builtin_stderr(state, world, "zle", "invalid arguments for -T");
+    Ok(ExitStatus::FAILURE)
+}
+
 fn parse_fd_or_err<W: OsWorld>(bytes: &[u8], state: &ShellState, world: &mut W) -> Option<i32> {
     if !bytes.is_empty()
         && bytes.iter().all(u8::is_ascii_digit)

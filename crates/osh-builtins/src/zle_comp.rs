@@ -82,7 +82,8 @@ pub(crate) fn builtin_zle<W: OsWorld>(
         b"-M" => ops::zle_message(&args[1..], state, world),
         b"-U" => ops::zle_unget(&args[1..], state, world),
         b"-f" => ops::zle_flags(&args[1..], state),
-        b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
+        b"-c" => Ok(ExitStatus::SUCCESS),
+        b"-T" | b"-Tr" | b"-rT" | b"-TL" | b"-LT" => ops::zle_transform(args, state, world),
         _ => Ok(ExitStatus::FAILURE),
     }
 }
