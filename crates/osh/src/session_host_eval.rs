@@ -8,8 +8,8 @@ use osh_sys::{FileMeta, OsWorld, stack_bounds};
 use osh_vm::{ArithVal, ControlFlow, EvalHost, FileStamp, VmError};
 
 use crate::bc_cache::{
-    FileCacheCtx, disabled_reswords_fp, encode_recorded_bundle, read_file_with_meta_via_world,
-    write_file_via_world,
+    FileCacheCtx, disabled_reswords_fp, encode_recorded_bundle_with_zwc,
+    read_file_with_meta_via_world, write_file_via_world,
 };
 use crate::session_host::{ParseOrigin, SessionHost};
 
@@ -337,6 +337,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         src_path: &SmallBytes,
         zwc_path: &SmallBytes,
         unaliased: bool,
+        mapped: bool,
+        members: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
         let (bytes, meta_opt) = read_file_with_meta_via_world(world, src_path.as_bytes())?;
         let meta = meta_opt.unwrap_or(FileMeta {
@@ -368,7 +370,13 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             ParseOrigin::Eval,
         )?;
         let stamp = FileStamp::from_meta_and_bytes(meta, &bytes);
-        let encoded = encode_recorded_bundle(stamp, &recorded, &state.core.interner);
+        let encoded = encode_recorded_bundle_with_zwc(
+            stamp,
+            &recorded,
+            &state.core.interner,
+            mapped,
+            members,
+        );
         write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
         Ok(ExitStatus::SUCCESS)
     }

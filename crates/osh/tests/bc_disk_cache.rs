@@ -334,7 +334,13 @@ ZCOMP_LOADED=yes
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "valid\nnot-zwc\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "zwc file (read) for zsh-5.9.3\n{}\nvalid\nnot-zwc\n",
+            lib.display()
+        )
+    );
     assert!(zwc.exists());
     let raw_zwc = fs::read(&zwc).unwrap();
     assert_eq!(&raw_zwc[0..4], &BYTECODE_CACHE_MAGIC);
@@ -622,5 +628,113 @@ fn pinned_dirfd_survives_cache_directory_rename_and_symlink_swap() {
         count_oshbc_files(&decoy_dir),
         0,
         "swapped symlink at original cache path must never receive cache artifacts"
+    );
+}
+
+#[test]
+fn zcompile_t_manifest_flags_multifile_funcs_and_basename_matching() {
+    let tmp = TempDir::new("zcompile-manifest");
+    let cache_dir = tmp.path.join("bc-v1");
+    let file_a = tmp.path.join("alpha.zsh");
+    let file_b = tmp.path.join("beta.zsh");
+    let multi_zwc = tmp.path.join("multi.zwc");
+    let func_zwc = tmp.path.join("funcs.zwc");
+    fs::write(&file_a, "ALPHA=1\n").unwrap();
+    fs::write(&file_b, "BETA=2\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_osh");
+    let cmd = format!(
+        r#"
+zcompile -M -U {a}
+zcompile -t {a}.zwc
+zcompile -R -U {a}
+zcompile -t {a}.zwc
+zcompile {multi} {a} {b}
+zcompile -t {multi}
+zcompile -t {multi} alpha.zsh beta.zsh && print multi-ok
+zcompile -t {multi} alpha.zsh missing.zsh || print multi-missing
+zcompile -t {multi} {a} || print multi-fullpath-rejected
+f1() {{ print one; }}
+f2() {{ print two; }}
+zcompile -c {funcs} f1 f2
+zcompile -t {funcs}
+zcompile -t {funcs} f1 f2 && print funcs-ok
+zcompile -t {funcs} f1 f3 || print funcs-missing
+lines=("${{(@f)$(zcompile -t {a}.zwc)}}")
+print -r -- "hdr:${{lines[1]}}|cnt:$(( ${{#lines}} - 1 ))"
+"#,
+        a = file_a.display(),
+        b = file_b.display(),
+        multi = multi_zwc.display(),
+        funcs = func_zwc.display(),
+    );
+    let out = Command::new(bin)
+        .args(["zsh", "-fc", &cmd])
+        .env("OSH_CACHE_DIR", &cache_dir)
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("spawn osh");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!(
+        "zwc file (mapped) for zsh-5.9.3\n{a}\n\
+         zwc file (read) for zsh-5.9.3\n{a}\n\
+         zwc file (read) for zsh-5.9.3\n{a}\n{b}\n\
+         multi-ok\nmulti-missing\nmulti-fullpath-rejected\n\
+         zwc file (read) for zsh-5.9.3\nf1\nf2\n\
+         funcs-ok\nfuncs-missing\n\
+         hdr:zwc file (read) for zsh-5.9.3|cnt:1\n",
+        a = file_a.display(),
+        b = file_b.display(),
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn zcompile_t_allows_zrecompile_to_skip_warm_zwc() {
+    let zrecompile_path = std::path::Path::new("/usr/share/zsh/functions/Misc/zrecompile");
+    if !zrecompile_path.exists() {
+        return;
+    }
+    let tmp = TempDir::new("zrecompile-skip");
+    let cache_dir = tmp.path.join("bc-v1");
+    let dump = tmp.path.join("zcompdump");
+    let zwc = tmp.path.join("zcompdump.zwc");
+    fs::write(&dump, "#compdef dummy\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_osh");
+    let cmd = format!(
+        "fpath=(/usr/share/zsh/functions/Misc $fpath); autoload -Uz zrecompile; zrecompile -q -p {d}",
+        d = dump.display()
+    );
+    let run = || {
+        Command::new(bin)
+            .args(["zsh", "-fc", &cmd])
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("spawn osh")
+    };
+    let out1 = run();
+    assert!(
+        out1.status.success(),
+        "run1 stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let mtime1 = fs::metadata(&zwc).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let out2 = run();
+    assert!(
+        out2.status.success(),
+        "run2 stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let mtime2 = fs::metadata(&zwc).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime1, mtime2,
+        "zrecompile should skip recompiling a fresh .zwc bundle"
     );
 }

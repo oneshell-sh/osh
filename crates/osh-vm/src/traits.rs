@@ -129,6 +129,10 @@ pub trait EvalHost<W: OsWorld> {
     /// # Errors
     ///
     /// Returns [`VmError`] if the source cannot be read, parsed, compiled, or written.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors zcompile source, target, flags, and manifest metadata"
+    )]
     fn compile_zwc_file(
         &mut self,
         _state: &mut ShellState,
@@ -136,6 +140,8 @@ pub trait EvalHost<W: OsWorld> {
         _src_path: &SmallBytes,
         _zwc_path: &SmallBytes,
         _unaliased: bool,
+        _mapped: bool,
+        _members: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
         Ok(ExitStatus::SUCCESS)
     }

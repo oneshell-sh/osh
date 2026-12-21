@@ -679,6 +679,8 @@ mod tests {
                 }],
             }],
             body_blob_len: body_blob.len() as u64,
+            zwc_mapped: false,
+            zwc_members: Vec::new(),
             sentinel: u32::from_le_bytes(BYTECODE_CACHE_MAGIC),
         };
         let wire = rkyv::to_bytes::<RkyvError>(&bundle).unwrap();
@@ -711,12 +713,9 @@ mod tests {
         let bash_opts = SyntaxOptions::for_dialect(DialectId::Bash, false);
 
         for bytes in [
-            // 1. Corrupted lazy body bytes with valid bundle checksum.
-            pack_custom_lazy_bundle(zsh_opts, body, &[0xFFu8; 64]),
-            // 2. Out-of-bounds body_root with valid archived HirUnit and checksum.
-            pack_custom_lazy_bundle(zsh_opts, StmtId(77), &valid_body),
-            // 3. Mismatched dialect (Bash guard vs Zsh archived HirUnit).
-            pack_custom_lazy_bundle(bash_opts, body, &valid_body),
+            pack_custom_lazy_bundle(zsh_opts, body, &[0xFFu8; 64]), // corrupt body
+            pack_custom_lazy_bundle(zsh_opts, StmtId(77), &valid_body), // OOB body_root
+            pack_custom_lazy_bundle(bash_opts, body, &valid_body),  // dialect mismatch
         ] {
             let aligned = read_aligned_bundle(
                 &mut std::io::Cursor::new(&bytes),

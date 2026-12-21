@@ -25,7 +25,7 @@ use osh_sys::{FileMeta, TrustedDir};
 use osh_vm::bytecode::codec::{CachedEntry, decode_bytecode_bundle_lazy, read_aligned_bundle};
 use osh_vm::{
     BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeChunk, CachedChunkRef, FileStamp,
-    encode_bytecode_bundle, fast_hash64,
+    encode_bytecode_bundle_with_zwc, fast_hash64,
 };
 
 /// Compile-time 64-bit FNV-1a fingerprint over `osh-parse` and locked
@@ -423,6 +423,18 @@ pub(crate) fn encode_recorded_bundle(
     recorded: &[RecordedChunk],
     interner: &Interner,
 ) -> Vec<u8> {
+    encode_recorded_bundle_with_zwc(stamp, recorded, interner, false, &[])
+}
+
+/// Encodes recorded compiled chunks with `zcompile -t` manifest metadata into an `OSHB` vector.
+#[must_use]
+pub(crate) fn encode_recorded_bundle_with_zwc(
+    stamp: FileStamp,
+    recorded: &[RecordedChunk],
+    interner: &Interner,
+    zwc_mapped: bool,
+    zwc_members: &[SmallBytes],
+) -> Vec<u8> {
     let refs: Vec<CachedChunkRef<'_>> = recorded
         .iter()
         .map(|r| CachedChunkRef {
@@ -434,7 +446,7 @@ pub(crate) fn encode_recorded_bundle(
             chunk: &r.chunk,
         })
         .collect();
-    encode_bytecode_bundle(stamp, &refs, interner)
+    encode_bytecode_bundle_with_zwc(stamp, &refs, interner, zwc_mapped, zwc_members)
 }
 
 fn evict_if_needed(dir: &TrustedDir, keep_name: &str, max_files: usize, max_bytes: u64) {

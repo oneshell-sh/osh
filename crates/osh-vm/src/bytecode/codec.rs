@@ -16,9 +16,12 @@
 
 #[path = "codec_lazy.rs"]
 mod lazy;
+#[path = "zwc_manifest.rs"]
+mod zwc_manifest;
 
 pub(crate) use lazy::validate_decoded_chunk;
 pub use lazy::{CachedEntry, CachedLazyFuncGroup, CachedLazyFuncItem, exec_cached_entry};
+pub use zwc_manifest::{ZwcManifest, read_zwc_manifest};
 
 use std::error::Error;
 use std::fmt;
@@ -65,7 +68,7 @@ pub const BYTECODE_SCHEMA_HASH: u64 = parse_hex_u64(env!("OSH_BYTECODE_SCHEMA_HA
 
 /// Fixed 80-byte header size:
 /// `magic(4) + version(4) + schema_hash(8) + checksum(8) + FileStamp(48) + wire_bundle_len(8)`.
-const HEADER_LEN: usize = 80;
+pub(super) const HEADER_LEN: usize = 80;
 
 const fn parse_hex_u64(s: &str) -> u64 {
     let bytes = s.as_bytes();
@@ -247,12 +250,14 @@ enum WireEntryRef {
 
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
-struct WireBundle {
+pub(super) struct WireBundle {
     symbols: Vec<Vec<u8>>,
     order: Vec<WireEntryRef>,
     chunks: Vec<WireChunk>,
     lazy_funcs: Vec<WireLazyFuncGroup>,
     body_blob_len: u64,
+    zwc_mapped: bool,
+    zwc_members: Vec<Vec<u8>>,
     sentinel: u32,
 }
 
@@ -305,12 +310,12 @@ pub fn fast_hash64(bytes: &[u8]) -> u64 {
     acc ^ (acc >> 31)
 }
 
-struct DecodedHeader {
-    stamp: FileStamp,
-    wire_end: usize,
+pub(super) struct DecodedHeader {
+    pub(super) stamp: FileStamp,
+    pub(super) wire_end: usize,
 }
 
-fn parse_and_verify_header(
+pub(super) fn parse_and_verify_header(
     bytes: &[u8],
     expected_stamp: Option<FileStamp>,
 ) -> Result<DecodedHeader, BytecodeCodecError> {
@@ -371,6 +376,18 @@ pub fn encode_bytecode_bundle(
     chunks: &[CachedChunkRef<'_>],
     interner: &Interner,
 ) -> Vec<u8> {
+    encode_bytecode_bundle_with_zwc(stamp, chunks, interner, false, &[])
+}
+
+/// Encodes compiled chunks together with `zcompile -t` manifest metadata into `OSHB` v8.
+#[must_use]
+pub fn encode_bytecode_bundle_with_zwc(
+    stamp: FileStamp,
+    chunks: &[CachedChunkRef<'_>],
+    interner: &Interner,
+    zwc_mapped: bool,
+    zwc_members: &[SmallBytes],
+) -> Vec<u8> {
     let mut remapper = SymbolRemapper::new();
     let mut order = Vec::with_capacity(chunks.len());
     let mut wire_chunks = Vec::new();
@@ -419,6 +436,8 @@ pub fn encode_bytecode_bundle(
         chunks: wire_chunks,
         lazy_funcs,
         body_blob_len,
+        zwc_mapped,
+        zwc_members: zwc_members.iter().map(|m| m.as_bytes().to_vec()).collect(),
         sentinel: WIRE_SENTINEL,
     };
     let payload = rkyv::to_bytes::<RkyvError>(&bundle)
@@ -473,7 +492,7 @@ pub fn read_aligned_bundle(
     Ok(Some(buf))
 }
 
-fn validate_body_blob_bounds(
+pub(super) fn validate_body_blob_bounds(
     bytes: &[u8],
     wire_end: usize,
     archived: &ArchivedWireBundle,
