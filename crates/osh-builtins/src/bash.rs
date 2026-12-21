@@ -427,6 +427,19 @@ fn deliver_mapfile_line<W: OsWorld>(
     quantum: usize,
     item: SmallBytes,
 ) -> Result<(), VmError> {
+    let item = if state.core.options.nul_in_scalar() == NulPolicy::StripSilent
+        && item.as_bytes().contains(&0)
+    {
+        let stripped: Vec<u8> = item
+            .as_bytes()
+            .iter()
+            .copied()
+            .filter(|&b| b != 0)
+            .collect();
+        SmallBytes::from(stripped)
+    } else {
+        item
+    };
     let idx = start_idx + *lines_stored;
     let next_count = *lines_stored + 1;
     if let Some(cb) = callback
@@ -466,17 +479,6 @@ fn store_mapfile_elem(
     item: SmallBytes,
 ) -> Result<(), VmError> {
     let policy = state.core.options;
-    let item = if policy.nul_in_scalar() == NulPolicy::StripSilent && item.as_bytes().contains(&0) {
-        let stripped: Vec<u8> = item
-            .as_bytes()
-            .iter()
-            .copied()
-            .filter(|&b| b != 0)
-            .collect();
-        SmallBytes::from(stripped)
-    } else {
-        item
-    };
     let index = i64::try_from(idx).unwrap_or(i64::MAX);
     let mut stored = Ok(());
     let mut item_opt = Some(item);

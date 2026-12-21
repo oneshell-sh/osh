@@ -74,15 +74,36 @@ while True:
 """.strip()
 
 
+BINARY_DIFF_RE = re.compile(r"^Binary files .+ differ$", re.MULTILINE)
+
+
 @dataclass
 class Result:
     name: str
     diff: str
     timed_out: bool
+    returncode: int = 0
+
+    @property
+    def binary_diff(self) -> bool:
+        return bool(BINARY_DIFF_RE.search(self.diff))
+
+    @property
+    def diff_lines(self) -> int:
+        return len(re.findall(r"^[<>]", self.diff, re.MULTILINE))
 
     @property
     def score(self) -> int:
-        return len(re.findall(r"^[<>]", self.diff, re.MULTILINE))
+        lines = self.diff_lines
+        if lines > 0:
+            return lines
+        if self.binary_diff or self.returncode != 0:
+            return 1
+        return 0
+
+    @property
+    def passed(self) -> bool:
+        return not self.timed_out and not self.binary_diff and self.returncode == 0 and self.diff_lines == 0
 
 
 def configure_and_build(source: Path) -> None:
@@ -221,8 +242,9 @@ def run_test(
         ]
         if locale_archive is not None:
             command.extend(["--ro-bind", str(locale_archive), "/usr/lib/locale/locale-archive"])
+        driver_shell = "/usr/bin/bash" if Path("/usr/bin/bash").is_file() else "bash"
         command.extend(
-            ["--chdir", f"{SANDBOX}/tests", sys.executable, "-c", PTY_HELPER, "sh", f"./{name}"]
+            ["--chdir", f"{SANDBOX}/tests", sys.executable, "-c", PTY_HELPER, driver_shell, f"./{name}"]
         )
         with (scratch / "diff").open("wb") as out:
             process = subprocess.Popen(
@@ -232,14 +254,16 @@ def run_test(
             try:
                 process.wait(timeout)
                 timed_out = False
+                returncode = process.returncode
             except subprocess.TimeoutExpired:
                 # The PID namespace dies with bwrap.
                 process.kill()
                 process.wait()
                 timed_out = True
+                returncode = -1
         diff = (scratch / "diff").read_bytes().decode(errors="replace")
         subprocess.run(["chmod", "-R", "u+rwX", scratch], check=False, stderr=subprocess.DEVNULL)
-        return Result(name.removeprefix("run-"), diff, timed_out)
+        return Result(name.removeprefix("run-"), diff, timed_out, returncode)
 
 
 def check_baseline(results: list[Result], baseline: dict[str, int | None]) -> list[str]:
@@ -254,6 +278,10 @@ def check_baseline(results: list[Result], baseline: dict[str, int | None]) -> li
             continue
         if result.timed_out:
             problems.append(f"{result.name}: timed out")
+        elif result.binary_diff:
+            problems.append(f"{result.name}: binary files differ")
+        elif result.returncode != 0 and result.diff_lines == 0:
+            problems.append(f"{result.name}: exited with status {result.returncode}")
         elif result.score > allowed:
             problems.append(f"{result.name}: {result.score} differing lines, at most {allowed} allowed")
     return problems
@@ -308,12 +336,21 @@ def main() -> int:
         )
 
     for result in results:
-        status = "TIMEOUT" if result.timed_out else "ok" if result.score == 0 else str(result.score)
+        if result.timed_out:
+            status = "TIMEOUT"
+        elif result.binary_diff:
+            status = "BIN"
+        elif result.passed:
+            status = "ok"
+        elif result.diff_lines == 0 and result.returncode != 0:
+            status = f"RC={result.returncode}"
+        else:
+            status = str(result.diff_lines)
         print(f"  {status:>7}  {result.name}")
         if args.diff:
             print(result.diff)
-    passed = sum(not result.timed_out and result.score == 0 for result in results)
-    lines = sum(result.score for result in results)
+    passed = sum(result.passed for result in results)
+    lines = sum(result.diff_lines for result in results)
     print(f"{passed} of {len(results)} tests pass, {lines} differing lines")
 
     if args.write_baseline:

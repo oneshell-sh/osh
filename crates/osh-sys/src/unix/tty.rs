@@ -146,6 +146,15 @@ pub(super) fn raw_mode_enter(fd: Fd) -> Result<SavedTermios, SysError> {
     Ok(SavedTermios::from_unix(orig))
 }
 
+pub(super) fn tty_echo_disable(fd: Fd) -> Result<SavedTermios, SysError> {
+    let orig = tcgetattr_retry(fd)?;
+    let mut tio = orig;
+    // Match GNU Bash `tt_setnoecho`: suppress echo while keeping canonical line editing (`ICANON`).
+    tio.c_lflag &= !(libc::ECHO | libc::ECHOK | libc::ECHONL);
+    tcsetattr_retry(fd, &tio)?;
+    Ok(SavedTermios::from_unix(orig))
+}
+
 pub(super) fn raw_mode_restore(fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
     let SavedTermiosInner::Unix(orig) = &saved.inner else {
         return Err(SysError::new(libc::EINVAL, "tcsetattr"));

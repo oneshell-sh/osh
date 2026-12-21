@@ -234,6 +234,17 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let raw = arg.as_bytes();
     xtrace::cond_term(ctx, None, op, raw);
     if op == b"-o" {
+        if ctx.state.core.options.dialect == DialectId::Bash {
+            let matched = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|name| ctx.state.get_bash_option(name))
+                .unwrap_or(false);
+            return Ok(if matched {
+                CondOutcome::True
+            } else {
+                CondOutcome::False
+            });
+        }
         let opt_val = std::str::from_utf8(raw)
             .ok()
             .and_then(|name| ctx.state.get_zsh_option(name));

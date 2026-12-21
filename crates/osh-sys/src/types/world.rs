@@ -224,6 +224,10 @@ pub trait TtyOps {
     fn raw_mode_enter(&mut self, _fd: Fd) -> Result<SavedTermios, SysError> {
         Err(SysError::new(libc::ENOTTY, "tcgetattr"))
     }
+    /// Disables echo on terminal `fd` while keeping canonical line editing and returns its prior attributes.
+    fn tty_echo_disable(&mut self, _fd: Fd) -> Result<SavedTermios, SysError> {
+        Err(SysError::new(libc::ENOTTY, "tcgetattr"))
+    }
     /// Restores terminal `fd` to the attributes previously captured by [`Self::raw_mode_enter`].
     fn raw_mode_restore(&mut self, _fd: Fd, _saved: &SavedTermios) -> Result<(), SysError> {
         Err(SysError::new(libc::ENOTTY, "tcsetattr"))

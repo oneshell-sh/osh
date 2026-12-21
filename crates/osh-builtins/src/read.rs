@@ -3,7 +3,7 @@
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, StateError, Value, VarFlags};
-use osh_sys::{CtypeLocale, OsWorld, SysError};
+use osh_sys::{CtypeLocale, OsWorld, SavedTermios, SysError};
 use osh_vm::{EvalHost, VmError, element_text, store_text};
 
 use crate::flags::FlagParser;
@@ -16,6 +16,31 @@ use crate::util::{
     is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
 use crate::var_target::{assign_target, check_target};
+
+struct EchoGuard<'a, W: OsWorld> {
+    world: &'a mut W,
+    fd: Fd,
+    saved: Option<SavedTermios>,
+}
+
+impl<'a, W: OsWorld> EchoGuard<'a, W> {
+    fn enter(world: &'a mut W, fd: Fd, silent: bool) -> Self {
+        let saved = if silent && world.isatty(fd) {
+            world.tty_echo_disable(fd).ok()
+        } else {
+            None
+        };
+        Self { world, fd, saved }
+    }
+}
+
+impl<W: OsWorld> Drop for EchoGuard<'_, W> {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            let _ = self.world.raw_mode_restore(self.fd, &saved);
+        }
+    }
+}
 
 /// `read [-rpkqszeEA] [-d delim] [-u fd] [-t [timeout]] [names...]`
 pub(crate) fn builtin_read<W: OsWorld>(
@@ -33,6 +58,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut yes_no_mode = false;
     let mut from_buffer_stack = false;
     let mut echo_output = false;
+    let mut silent = false;
     let mut no_assign = false;
     let mut in_fd = Fd::STDIN;
     let mut timeout_ms: Option<i32> = None;
@@ -100,7 +126,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 };
                 in_fd = read_fd;
             }
-            b's' => {}
+            b's' => silent = true,
             b'k' => {
                 read_chars = match fp.take_opt_arg_if(|b| parse_int_arg(b).is_some()) {
                     Some(raw_n) => parse_int_arg(raw_n).map(|n| n.max(0) as usize),
@@ -178,6 +204,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
             extra_vars.push(name);
         }
     }
+
+    let echo_guard = EchoGuard::enter(world, in_fd, silent && !from_buffer_stack);
+    let world = &mut *echo_guard.world;
 
     if !from_buffer_stack && let Some(ms) = timeout_ms {
         let ready = world.poll_readable(&[in_fd], ms).unwrap_or_default();

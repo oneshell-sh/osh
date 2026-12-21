@@ -143,6 +143,10 @@ impl TtyOps for UnixWorld {
         tty::raw_mode_enter(fd)
     }
 
+    fn tty_echo_disable(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
+        tty::tty_echo_disable(fd)
+    }
+
     fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
         tty::raw_mode_restore(fd, saved)
     }
