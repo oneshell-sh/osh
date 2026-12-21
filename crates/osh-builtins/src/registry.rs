@@ -117,6 +117,7 @@ macro_rules! define_builtins {
 }
 
 define_builtins![
+    (b"-", system::builtin_precommand_mod, DialectMask::ZSH_ONLY),
     (b".", control::builtin_dot),
     (b":", control::builtin_colon),
     (b"[", control::builtin_bracket),
@@ -268,6 +269,11 @@ define_builtins![
     (b"mapfile", bash::builtin_mapfile, DialectMask::BASH_ONLY),
     (b"mkdir", modules::builtin_zf_mkdir, DialectMask::ZSH_ONLY),
     (b"mv", modules::builtin_zf_mv, DialectMask::ZSH_ONLY),
+    (
+        b"noglob",
+        system::builtin_precommand_mod,
+        DialectMask::ZSH_ONLY
+    ),
     (
         b"pcre_compile",
         modules::builtin_pcre_compile,

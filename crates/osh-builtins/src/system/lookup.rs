@@ -352,6 +352,34 @@ pub(crate) fn builtin_where<W: OsWorld>(
     run_whence(args, false, true, true, state, world)
 }
 
+/// Zsh precommand modifiers (`noglob`, `-`) when invoked through `builtin` or lookup tables.
+pub(crate) fn builtin_precommand_mod<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    if args.is_empty() {
+        return Ok(ExitStatus::SUCCESS);
+    }
+    let mut cmd = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            cmd.push(b' ');
+        }
+        cmd.push(b'\'');
+        for &b in arg.as_bytes() {
+            if b == b'\'' {
+                cmd.extend_from_slice(b"'\\''");
+            } else {
+                cmd.push(b);
+            }
+        }
+        cmd.push(b'\'');
+    }
+    host.eval_bytes(state, world, DialectId::Zsh, &cmd)
+}
+
 fn run_whence<W: OsWorld>(
     args: &[SmallBytes],
     default_verbose: bool,

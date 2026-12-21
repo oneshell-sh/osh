@@ -15,8 +15,8 @@ pub(crate) use hash_cmd::{builtin_hash, builtin_rehash, builtin_unhash};
 pub(crate) use jobs::{builtin_jobs, builtin_wait};
 pub(crate) use kill::builtin_kill;
 pub(crate) use lookup::{
-    builtin_builtin, builtin_command, builtin_exec, builtin_type, builtin_whence, builtin_where,
-    builtin_which,
+    builtin_builtin, builtin_command, builtin_exec, builtin_precommand_mod, builtin_type,
+    builtin_whence, builtin_where, builtin_which,
 };
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};

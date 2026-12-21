@@ -112,3 +112,22 @@ print -r -- "${builtins[example]:-UNSET}"
         "UNSET defined defined defined defined defined defined defined defined defined\ndefined\n"
     );
 }
+
+#[test]
+fn zsh_precommand_modifiers_noglob_and_dash_are_builtins() {
+    let (st, out, err) = run_zsh(
+        r#"
+whence -w noglob
+whence -w -- -
+type noglob
+command -v noglob
+print -r -- "${builtins[noglob]:-UNSET}" "${builtins[-]:-UNSET}"
+builtin noglob print -r -- hi
+"#,
+    );
+    assert_eq!(st, ExitStatus::SUCCESS, "err={err:?}");
+    assert_eq!(
+        out,
+        "noglob: builtin\n-: builtin\nnoglob is a shell builtin\nnoglob\ndefined defined\nhi\n"
+    );
+}
