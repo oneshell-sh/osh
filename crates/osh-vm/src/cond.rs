@@ -513,6 +513,47 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             combined.extend_from_slice(rhs.as_bytes());
             Ok(to_outcome(combined == b"example"))
         }
+        b"-regex-match" => {
+            if !regex_cond_enabled(ctx)? {
+                crate::vm::diag::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    b"unknown condition: -regex-match",
+                );
+                return Err(VmError::Control(crate::error::ControlFlow::Return(
+                    osh_core::ExitStatus(2),
+                )));
+            }
+            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
+            let prev = ctx.state.core.options.get(osh_core::OptId::RematchPcre);
+            ctx.state
+                .core
+                .options
+                .set(osh_core::OptId::RematchPcre, false);
+            let res = eval_regex_match(ctx, lhs.as_bytes(), rhs.as_bytes());
+            ctx.state
+                .core
+                .options
+                .set(osh_core::OptId::RematchPcre, prev);
+            match res {
+                Ok(matched) => Ok(to_outcome(matched)),
+                Err(VmError::Runtime(msg))
+                    if ctx.state.core.options.cond_regex_error_is_bad_pattern() =>
+                {
+                    let formatted = format!("[[: {msg}");
+                    crate::vm::diag::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        None,
+                        formatted.as_bytes(),
+                    );
+                    Ok(CondOutcome::BadPattern)
+                }
+                Err(err) => Err(err),
+            }
+        }
         b"-pcre-match" => {
             if !pcre_cond_enabled(ctx)? {
                 crate::vm::diag::write_diag_stderr(
@@ -616,6 +657,38 @@ fn has_misplaced_count_flag(pat: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn regex_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+) -> Result<bool, VmError> {
+    if !ctx.state.session.modules.is_loaded(b"zsh/regex") {
+        match crate::vm::mod_autoload::try_autoload_module_feature(
+            ctx,
+            osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
+            b"regex-match",
+        )? {
+            crate::vm::mod_autoload::ModAutoloadOutcome::Loaded => {}
+            crate::vm::mod_autoload::ModAutoloadOutcome::Failed => {
+                return Err(VmError::Control(crate::error::ControlFlow::Return(
+                    osh_core::ExitStatus(2),
+                )));
+            }
+            crate::vm::mod_autoload::ModAutoloadOutcome::NotRegistered => return Ok(false),
+        }
+    }
+    Ok(ctx
+        .state
+        .session
+        .modules
+        .features
+        .enabled_features(b"zsh/regex")
+        .is_none_or(|feats| {
+            feats.iter().any(|f| {
+                f.kind == osh_state::zsh_ext::ModuleFeatureKind::InfixCond
+                    && f.name.as_bytes() == b"regex-match"
+            })
+        }))
 }
 
 fn is_bash_int(raw: &[u8]) -> bool {

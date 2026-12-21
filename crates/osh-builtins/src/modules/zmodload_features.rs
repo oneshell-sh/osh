@@ -13,7 +13,8 @@ use std::sync::Arc;
 use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr};
 use crate::zmodload::{ZmodloadOpts, is_module_loaded, resolve_module_name};
 use crate::zmodload_catalog::{
-    MODULE_CATALOG, POSIX_ERRNOS, catalog_features, is_vm_lazy_param, lookup_module,
+    MODULE_CATALOG, POSIX_ERRNOS, catalog_features, is_module_available, is_vm_lazy_param,
+    lookup_module,
 };
 
 pub(crate) fn effective_autoloads_for_module(
@@ -284,6 +285,19 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
 
     let mut enabled = if is_module_loaded(state, canon.as_bytes()) {
         current_enabled_features(state, canon.as_bytes()).unwrap_or_default()
+    } else if !is_module_available(canon.as_bytes()) {
+        if !opts.silent {
+            write_builtin_stderr(
+                state,
+                world,
+                "zmodload",
+                &format!(
+                    "no such module: {}",
+                    String::from_utf8_lossy(raw_mod.as_bytes())
+                ),
+            );
+        }
+        return Ok(ExitStatus::FAILURE);
     } else {
         state.session.modules.load(canon.clone());
         if canon.as_bytes() == b"zsh/complist" {
@@ -474,13 +488,6 @@ fn enable_module_param<W: OsWorld>(
                 SmallBytes::from(world.ppid().0.to_string()),
             );
             Value::AssocArray(Arc::new(map))
-        }
-        b"epochtime" => {
-            let (secs, nsecs) = world.realtime_now();
-            Value::DenseArray(vec![
-                SmallBytes::from(secs.to_string()),
-                SmallBytes::from(nsecs.to_string()),
-            ])
         }
         b"terminfo" => {
             Value::AssocArray(Arc::new(crate::modules::build_terminfo_assoc(state, world)))

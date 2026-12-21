@@ -260,7 +260,22 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let val = resolve_lazy_value(ctx, name_bytes)?;
     let type_meta = need_meta
-        .then(|| lazy_special_type_meta(ctx.state, name_bytes))
+        .then(|| {
+            lazy_special_type_meta(ctx.state, name_bytes).or_else(|| {
+                let hhs = VarFlags::HIDE | VarFlags::HIDE_SPECIAL | VarFlags::SPECIAL;
+                let ro_hhs = VarFlags::READONLY | hhs;
+                match name_bytes {
+                    b"dis_aliases" | b"dis_galiases" | b"dis_saliases" | b"dis_functions" => {
+                        Some((Value::AssocArray(Arc::default()), hhs, false))
+                    }
+                    b"widgets" | b"builtins" => {
+                        Some((Value::AssocArray(Arc::default()), ro_hhs, false))
+                    }
+                    b"keymaps" => Some((Value::DenseArray(Vec::new()), ro_hhs, false)),
+                    _ => None,
+                }
+            })
+        })
         .flatten();
     Ok(ResolvedTarget {
         val,
@@ -350,13 +365,25 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .collect(),
         ),
         b"modules" => build_modules_assoc(ctx),
-        b"widgets" => sorted_assoc(
-            ctx.state
-                .zle_ref()
-                .into_iter()
-                .flat_map(|z| z.widgets.iter())
-                .map(|(k, kind)| (k.clone(), format_widget_kind(kind))),
-        ),
+        b"keymaps" => ParamVal::Array(ctx.state.zle_ref().map_or_else(
+            || osh_state::zsh_ext::KeymapTable::new().keymap_names(),
+            |z| z.keymaps.keymap_names(),
+        )),
+        b"widgets" => {
+            let default_widgets;
+            let table = match ctx.state.zle_ref() {
+                Some(z) => &z.widgets,
+                None => {
+                    default_widgets = osh_state::zsh_ext::WidgetTable::new();
+                    &default_widgets
+                }
+            };
+            sorted_assoc(
+                table
+                    .iter()
+                    .map(|(k, kind)| (k.clone(), format_widget_kind(kind))),
+            )
+        }
         b"options" => ParamVal::Assoc(
             ctx.state
                 .list_zsh_options()
@@ -374,9 +401,23 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"aliases" => build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.aliases.normal),
         b"galiases" => build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.aliases.global),
         b"saliases" => build_alias_assoc(&ctx.state.core.interner, &ctx.state.core.aliases.suffix),
-        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" | b"builtins" => {
+        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" | b"dis_functions" => {
             ParamVal::Assoc(Vec::new())
         }
+        b"builtins" => ParamVal::Assoc(
+            ZSH_BUILTINS
+                .iter()
+                .copied()
+                .filter(|&name| {
+                    !ctx.state.core.disabled_builtins.contains(name)
+                        && ctx.state.session.modules.is_builtin_enabled(name)
+                        && ctx
+                            .builtins
+                            .is_builtin(name, ctx.state.core.options.dialect)
+                })
+                .map(|name| (SmallBytes::from_slice(name), SmallBytes::from("defined")))
+                .collect(),
+        ),
         b"reswords" => ParamVal::Array(
             ZSH_RESWORDS
                 .iter()
@@ -564,7 +605,7 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => ctx.state.core.aliases.get_suffix(s),
             })
             .map_or(ParamVal::Unset, |v| ParamVal::Scalar(v.clone())),
-        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" => ParamVal::Unset,
+        b"dis_aliases" | b"dis_galiases" | b"dis_saliases" | b"dis_functions" => ParamVal::Unset,
         b"options" => std::str::from_utf8(k)
             .ok()
             .and_then(|s| ctx.state.get_zsh_option(s))
@@ -582,11 +623,19 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ModuleState::Autoloaded => "autoloaded",
                 }))
             }),
-        b"widgets" => ctx
-            .state
-            .zle_ref()
-            .and_then(|z| z.widgets.get(k))
-            .map_or(ParamVal::Unset, |w| ParamVal::Scalar(format_widget_kind(w))),
+        b"widgets" => {
+            let default_widgets;
+            let table = match ctx.state.zle_ref() {
+                Some(z) => &z.widgets,
+                None => {
+                    default_widgets = osh_state::zsh_ext::WidgetTable::new();
+                    &default_widgets
+                }
+            };
+            table
+                .get(k)
+                .map_or(ParamVal::Unset, |w| ParamVal::Scalar(format_widget_kind(w)))
+        }
         b"nameddirs" => ctx
             .state
             .session
@@ -655,3 +704,21 @@ fn lookup_commands_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ParamVal::Unset
 }
+
+#[rustfmt::skip]
+const ZSH_BUILTINS: &[&[u8]] = &[
+    b".", b":", b"[", b"alias", b"autoload", b"bg", b"bindkey", b"break", b"builtin", b"cd",
+    b"chdir", b"command", b"compadd", b"comparguments", b"compctl", b"compdef", b"compdescribe",
+    b"compfiles", b"compgroups", b"compinit", b"compquote", b"compset", b"comptags", b"comptry",
+    b"compvalues", b"continue", b"declare", b"dirs", b"disable", b"disown", b"echo", b"echotc",
+    b"echoti", b"emulate", b"enable", b"eval", b"example", b"exec", b"exit", b"export", b"false",
+    b"fc", b"fg", b"float", b"functions", b"getopts", b"hash", b"history", b"integer", b"jobs",
+    b"kill", b"let", b"limit", b"local", b"pcre_compile", b"pcre_match", b"pcre_study", b"popd",
+    b"print", b"printf", b"private", b"pushd", b"pwd", b"read", b"readonly", b"rehash", b"return",
+    b"set", b"setopt", b"shift", b"source", b"stat", b"strftime", b"sysopen", b"sysread",
+    b"syswrite", b"test", b"times", b"trap", b"true", b"type", b"typeset", b"ulimit", b"umask",
+    b"unalias", b"unfunction", b"unhash", b"unlimit", b"unset", b"unsetopt", b"vared", b"wait",
+    b"whence", b"which", b"zcompile", b"zf_chmod", b"zf_ln", b"zf_mkdir", b"zf_mv", b"zf_rm",
+    b"zf_rmdir", b"zformat", b"zle", b"zmodload", b"zparseopts", b"zpty", b"zregexparse",
+    b"zselect", b"zstat", b"zstyle", b"zsystem",
+];

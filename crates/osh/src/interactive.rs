@@ -59,94 +59,144 @@ impl<W: OsWorld> ShellSession<W> {
         let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
         sync_terminal_size(&mut self.state, &self.world);
 
-        self.state.session.histfile = HistFileTracker::default();
-        self.state
-            .session
-            .histfile
-            .set_observer(self.host.hist_observer.0.clone());
-        self.state.session.histfile.set_interactive_enabled(true);
+        let is_bash = self.state.core.options.dialect == DialectId::Bash;
+        if is_bash {
+            osh_builtins::modules::load_bash_histfile_on_startup(&mut self.state, &mut self.world);
+        } else {
+            self.state.session.histfile = HistFileTracker::default();
+            self.state
+                .session
+                .histfile
+                .set_observer(self.host.hist_observer.0.clone());
+            self.state.session.histfile.set_interactive_enabled(true);
+        }
+        let mut last_periodic_sec = self.world.realtime_now().0;
+        let mut ephemeral_hist_ids: Vec<u64> = Vec::new();
+        let mut exit_override: Option<ExitStatus> = None;
         let mut editor = ZleEditor::new();
 
         loop {
             osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
-            self.state.session.histfile.on_pre_prompt(
-                &self.state.core,
-                &mut self.state.session.history,
-                &mut self.world,
-            );
-            let is_bash = self.state.core.options.dialect == DialectId::Bash;
+            if !is_bash {
+                self.state.session.histfile.on_pre_prompt(
+                    &self.state.core,
+                    &mut self.state.session.history,
+                    &mut self.world,
+                );
+            }
             let precmd_exit = if is_bash {
                 self.run_bash_prompt_commands()
             } else {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
-                zle_host.run_hook_list(&mut self.state, &mut self.world, b"precmd", &[]);
+                if let Some(period) = read_period_secs(&self.state) {
+                    let now = self.world.realtime_now().0;
+                    if now.saturating_sub(last_periodic_sec) >= period {
+                        last_periodic_sec = now;
+                        zle_host.run_hook_list(&mut self.state, &mut self.world, b"periodic", &[]);
+                    }
+                }
+                if zle_host.exit_requested().is_none() {
+                    zle_host.run_hook_list(&mut self.state, &mut self.world, b"precmd", &[]);
+                }
                 zle_host.exit_requested()
             };
             if let Some(status) = precmd_exit {
                 self.request_exit(status);
-                return status;
+                exit_override = Some(status);
+                break;
             }
-
+            let prev_history = (!is_bash).then(|| self.state.session.history.clone());
             let (read_result, read_exit) = {
-                let mut zle_host =
-                    SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
-                let res = editor.read_line(&mut self.state, &mut self.world, &mut zle_host);
-                (res, zle_host.exit_requested())
+                let mut h = SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
+                (
+                    editor.read_line(&mut self.state, &mut self.world, &mut h),
+                    h.exit_requested(),
+                )
             };
             if let Some(status) = read_exit {
                 self.request_exit(status);
-                return status;
+                exit_override = Some(status);
+                break;
             }
-
             match read_result {
                 ReadLineResult::Line(line) => {
-                    let trimmed = line.as_bytes().trim_ascii();
-                    if !trimmed.is_empty() {
-                        if self.state.core.options.dialect != DialectId::Bash {
-                            let preexec_args = [line.clone(), line.clone(), line.clone()];
-                            let preexec_exit = {
-                                let mut zle_host = SessionZleHost::new(
+                    let mut skip_persist = false;
+                    if !line.as_bytes().trim_ascii().is_empty() {
+                        if !is_bash {
+                            let hist_pushed = prev_history.as_ref().is_some_and(|p| {
+                                self.state.session.history.last_id() > p.last_id()
+                            });
+                            let (addhist_rc, addhist_exit) = {
+                                let mut h = SessionZleHost::new(
                                     &mut self.vm,
                                     &mut self.builtins,
                                     &mut self.host,
                                 );
-                                zle_host.run_hook_list(
+                                (
+                                    h.run_zshaddhistory(&mut self.state, &mut self.world, &line),
+                                    h.exit_requested(),
+                                )
+                            };
+                            if let Some(status) = addhist_exit {
+                                self.request_exit(status);
+                                exit_override = Some(status);
+                                break;
+                            }
+                            if addhist_rc == 2 {
+                                skip_persist = true;
+                                if hist_pushed {
+                                    ephemeral_hist_ids.push(self.state.session.history.last_id());
+                                }
+                            } else if addhist_rc != 0
+                                && hist_pushed
+                                && let Some(mut restored) = prev_history
+                            {
+                                if let Some((l, r)) = self.state.session.history.last_subst() {
+                                    restored.set_last_subst(l.into(), r.into());
+                                }
+                                self.state.session.history = restored;
+                            }
+                            let preexec_args = [line.clone(), line.clone(), line.clone()];
+                            let preexec_exit = {
+                                let mut h = SessionZleHost::new(
+                                    &mut self.vm,
+                                    &mut self.builtins,
+                                    &mut self.host,
+                                );
+                                h.run_hook_list(
                                     &mut self.state,
                                     &mut self.world,
                                     b"preexec",
                                     &preexec_args,
                                 );
-                                zle_host.exit_requested()
+                                h.exit_requested()
                             };
                             if let Some(status) = preexec_exit {
                                 self.request_exit(status);
-                                return status;
+                                exit_override = Some(status);
+                                break;
                             }
                         }
-
                         let _ = self.eval_source(line.as_bytes());
                         self.state.session.jobs.finish_command_turn();
-
-                        // Restore foreground TTY ownership, cooked termios, signal
-                        // dispositions, and current terminal dimensions after any
-                        // external command or full-screen TUI exits.
                         restore_interactive_tty(
                             &mut self.state,
                             &mut self.world,
                             shell_pgid,
                             initial_termios.as_ref(),
                         );
-
                         if self.should_exit() {
                             break;
                         }
                     }
-                    self.state.session.histfile.on_post_command(
-                        &self.state.core,
-                        &mut self.state.session.history,
-                        &mut self.world,
-                    );
+                    if !is_bash && !skip_persist {
+                        self.state.session.histfile.on_post_command(
+                            &self.state.core,
+                            &mut self.state.session.history,
+                            &mut self.world,
+                        );
+                    }
                 }
                 ReadLineResult::Interrupted => {
                     if let Some(saved) = initial_termios.as_ref() {
@@ -169,14 +219,39 @@ impl<W: OsWorld> ShellSession<W> {
         if let Some(saved) = initial_termios.as_ref() {
             let _ = self.world.raw_mode_restore(Fd::STDIN, saved);
         }
-        self.state.session.histfile.on_exit(
-            &self.state.core,
-            &mut self.state.session.history,
-            &mut self.world,
-        );
-        self.state.session.histfile.set_interactive_enabled(false);
-        self.state.core.last_status
+        if is_bash {
+            osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
+        } else {
+            if ephemeral_hist_ids.is_empty() {
+                self.state.session.histfile.on_exit(
+                    &self.state.core,
+                    &mut self.state.session.history,
+                    &mut self.world,
+                );
+            } else {
+                let mut filtered = osh_state::zsh_ext::HistoryStore::new();
+                for entry in self.state.session.history.entries() {
+                    if !ephemeral_hist_ids.contains(&entry.id) {
+                        filtered.push(entry.timestamp, entry.command.clone());
+                    }
+                }
+                self.state.session.histfile.on_exit(
+                    &self.state.core,
+                    &mut filtered,
+                    &mut self.world,
+                );
+            }
+            self.state.session.histfile.set_interactive_enabled(false);
+        }
+        exit_override.unwrap_or(self.state.core.last_status)
     }
+}
+
+fn read_period_secs(state: &ShellState) -> Option<i64> {
+    let sym = state.core.interner.lookup(b"PERIOD")?;
+    let val = state.core.scopes.get(sym)?.value.as_ref()?;
+    let n = val.to_int();
+    (n > 0).then_some(n)
 }
 
 fn collect_bash_prompt_commands(state: &ShellState) -> Vec<SmallBytes> {

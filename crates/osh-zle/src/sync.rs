@@ -1,7 +1,7 @@
 //! Bidirectional synchronization between [`EditBuffer`] and Zsh ZLE special
 //! variables in [`osh_state::ShellState`].
 
-use osh_core::{Fd, SmallBytes};
+use osh_core::{DialectId, Fd, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags, ZleLineVars};
 use osh_sys::OsWorld;
 
@@ -217,19 +217,257 @@ pub(crate) fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line
     if bytes.is_empty() {
         return;
     }
-    if state.get_zsh_option("hist_ignore_space").unwrap_or(false) && bytes.starts_with(b" ") {
+    let is_zsh = state.core.options.dialect == DialectId::Zsh;
+    if is_zsh {
+        if state.get_zsh_option("hist_ignore_space").unwrap_or(false) && bytes.starts_with(b" ") {
+            return;
+        }
+        if let Some(pat) = read_scalar_bytes(state, "HISTORY_IGNORE")
+            && !pat.is_empty()
+            && match_history_ignore(pat.as_bytes(), bytes)
+        {
+            return;
+        }
+    }
+    let entry_line = if is_zsh && state.get_zsh_option("hist_reduce_blanks").unwrap_or(false) {
+        reduce_history_blanks(bytes)
+    } else {
+        line.clone()
+    };
+    if entry_line.is_empty() {
         return;
     }
-    if state.get_zsh_option("hist_ignore_dups").unwrap_or(false)
+    if is_zsh
+        && state
+            .get_zsh_option("hist_ignore_all_dups")
+            .unwrap_or(false)
+    {
+        if state
+            .session
+            .history
+            .entries()
+            .last()
+            .is_some_and(|last| last.command == entry_line)
+        {
+            return;
+        }
+        if state
+            .session
+            .history
+            .entries()
+            .iter()
+            .any(|e| e.command == entry_line)
+        {
+            let kept: Vec<(i64, SmallBytes)> = state
+                .session
+                .history
+                .entries()
+                .iter()
+                .filter(|e| e.command != entry_line)
+                .map(|e| (e.timestamp, e.command.clone()))
+                .collect();
+            let last_subst = state
+                .session
+                .history
+                .last_subst()
+                .map(|(l, r)| (SmallBytes::from_slice(l), SmallBytes::from_slice(r)));
+            state.session.history.clear();
+            if let Some((l, r)) = last_subst {
+                state.session.history.set_last_subst(l, r);
+            }
+            for (ts, cmd) in kept {
+                state.session.history.push(ts, cmd);
+            }
+        }
+    } else if is_zsh
+        && state.get_zsh_option("hist_ignore_dups").unwrap_or(false)
         && state
             .session
             .history
             .entries()
             .last()
-            .is_some_and(|last| last.command == *line)
+            .is_some_and(|last| last.command == entry_line)
     {
         return;
     }
     let timestamp = world.realtime_now().0;
-    state.session.history.push(timestamp, line.clone());
+    state.session.history.push(timestamp, entry_line);
+}
+
+/// Normalizes unquoted horizontal whitespace runs to single spaces and trims outer blanks.
+fn reduce_history_blanks(bytes: &[u8]) -> SmallBytes {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut pending_space = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            out.push(b);
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(b);
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.push(b);
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            if pending_space && !out.is_empty() {
+                out.push(b' ');
+            }
+            pending_space = false;
+            out.push(b);
+            out.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(b' ');
+        }
+        pending_space = false;
+        if b == b'\'' {
+            in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        }
+        out.push(b);
+        i += 1;
+    }
+    SmallBytes::from(out)
+}
+
+/// Bounded Zsh glob matcher for `$HISTORY_IGNORE` (`*`, `?`, `[...]`, `\x`, `(a|b)`).
+fn match_history_ignore(pat: &[u8], text: &[u8]) -> bool {
+    let mut budget = 4096usize;
+    match_pat_seq(pat, text, 0, &mut budget)
+}
+
+fn match_pat_seq(pat: &[u8], text: &[u8], depth: u8, budget: &mut usize) -> bool {
+    if depth > 16 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if pat.is_empty() {
+        return text.is_empty();
+    }
+    if pat[0] == b'('
+        && let Some((alts, rest)) = split_group(pat)
+    {
+        for alt in alts {
+            let mut combined = Vec::with_capacity(alt.len() + rest.len());
+            combined.extend_from_slice(alt);
+            combined.extend_from_slice(rest);
+            if match_pat_seq(&combined, text, depth + 1, budget) {
+                return true;
+            }
+        }
+        return false;
+    }
+    match pat[0] {
+        b'*' => {
+            let mut rest = &pat[1..];
+            while rest.starts_with(b"*") {
+                rest = &rest[1..];
+            }
+            for i in 0..=text.len() {
+                if match_pat_seq(rest, &text[i..], depth + 1, budget) {
+                    return true;
+                }
+            }
+            false
+        }
+        b'?' => !text.is_empty() && match_pat_seq(&pat[1..], &text[1..], depth, budget),
+        b'\\' if pat.len() > 1 => {
+            text.first() == Some(&pat[1]) && match_pat_seq(&pat[2..], &text[1..], depth, budget)
+        }
+        b'[' if let Some((matched, rest)) = match_char_class(pat, text.first().copied()) => {
+            matched && match_pat_seq(rest, &text[1..], depth, budget)
+        }
+        lit => text.first() == Some(&lit) && match_pat_seq(&pat[1..], &text[1..], depth, budget),
+    }
+}
+
+fn split_group(pat: &[u8]) -> Option<(Vec<&[u8]>, &[u8])> {
+    let mut depth = 0usize;
+    let mut start = 1usize;
+    let mut alts = Vec::new();
+    let mut i = 0usize;
+    while i < pat.len() {
+        match pat[i] {
+            b'\\' => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b'|' if depth == 1 => {
+                alts.push(&pat[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    alts.push(&pat[start..i]);
+                    return Some((alts, &pat[i + 1..]));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn match_char_class(pat: &[u8], ch: Option<u8>) -> Option<(bool, &[u8])> {
+    let c = ch?;
+    let mut i = 1usize;
+    let negate = matches!(pat.get(i), Some(b'!' | b'^'));
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let first_idx = i;
+    while i < pat.len() {
+        if pat[i] == b']' && i > first_idx {
+            return Some((matched != negate, &pat[i + 1..]));
+        }
+        let lo = if pat[i] == b'\\' && i + 1 < pat.len() {
+            i += 1;
+            pat[i]
+        } else {
+            pat[i]
+        };
+        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+            let hi = pat[i + 2];
+            if c >= lo && c <= hi {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if c == lo {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
 }

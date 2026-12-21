@@ -10,7 +10,9 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_builtin_stderr};
-use crate::zmodload_catalog::{catalog_features, feature_kind_error_label, lookup_module};
+use crate::zmodload_catalog::{
+    DEFAULT_MODDEPS, catalog_features, feature_kind_error_label, is_module_available, lookup_module,
+};
 use crate::zmodload_features::{
     apply_feature_disable, apply_feature_enable, current_enabled_features,
     handle_feature_autoloads, handle_feature_ops,
@@ -236,18 +238,47 @@ fn handle_remove_aliases<W: OsWorld>(
     Ok(status)
 }
 
+const DEPS_SEEDED_KEY: &[u8] = b"zsh/\0deps_seeded";
+
+fn ensure_default_deps_seeded(state: &mut ShellState) {
+    if state
+        .session
+        .modules
+        .features
+        .all_deps()
+        .any(|(m, _)| m.as_bytes() == DEPS_SEEDED_KEY)
+    {
+        return;
+    }
+    state
+        .session
+        .modules
+        .features
+        .add_deps(SmallBytes::from_slice(DEPS_SEEDED_KEY), &[]);
+    for &(mod_name, deps) in DEFAULT_MODDEPS {
+        let dep_vals: Vec<SmallBytes> = deps.iter().map(|&d| SmallBytes::from(d)).collect();
+        state
+            .session
+            .modules
+            .features
+            .add_deps(SmallBytes::from(mod_name), &dep_vals);
+    }
+}
+
 fn handle_deps<W: OsWorld>(
     opts: &ZmodloadOpts,
     rest: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
+    ensure_default_deps_seeded(state);
     if rest.is_empty() {
         let mut entries: Vec<(&[u8], &[SmallBytes])> = state
             .session
             .modules
             .features
             .all_deps()
+            .filter(|(m, _)| m.as_bytes() != DEPS_SEEDED_KEY)
             .map(|(m, d)| (m.as_bytes(), d))
             .collect();
         entries.sort_unstable_by_key(|&(m, _)| m);
@@ -565,6 +596,18 @@ fn handle_load<W: OsWorld>(
             status = ExitStatus::FAILURE;
             continue;
         };
+        if !opts.autoload && !is_module_available(canon.as_bytes()) {
+            if !opts.silent {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "zmodload",
+                    &format!("no such module: {}", String::from_utf8_lossy(m.as_bytes())),
+                );
+            }
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         if opts.autoload {
             state.session.modules.autoload(canon);
             continue;

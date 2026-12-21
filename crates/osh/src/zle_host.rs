@@ -127,6 +127,36 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         state.core.last_status = saved_status;
     }
 
+    fn run_zshaddhistory(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        line: &SmallBytes,
+    ) -> i32 {
+        let targets = collect_hook_targets(state, b"zshaddhistory");
+        if targets.is_empty() {
+            return 0;
+        }
+        let saved_status = state.core.last_status;
+        let mut arg_bytes = Vec::with_capacity(line.len() + 1);
+        arg_bytes.extend_from_slice(line.as_bytes());
+        arg_bytes.push(b'\n');
+        let args = [SmallBytes::from(arg_bytes)];
+        let mut result = 0;
+        for target in targets {
+            let rc = self.invoke_shell_function(state, world, target.as_bytes(), &args);
+            if self.exit_requested.is_some() {
+                return rc;
+            }
+            if rc != 0 {
+                result = rc;
+                break;
+            }
+        }
+        state.core.last_status = saved_status;
+        result
+    }
+
     fn invoke_widget_fn(
         &mut self,
         state: &mut ShellState,
@@ -238,11 +268,13 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     }
 
     fn on_prompt_rendered(&mut self, state: &mut ShellState, world: &mut W) {
-        state.session.histfile.ensure_started_if_interactive(
-            &state.core,
-            &mut state.session.history,
-            world,
-        );
+        if state.core.options.dialect != DialectId::Bash {
+            state.session.histfile.ensure_started_if_interactive(
+                &state.core,
+                &mut state.session.history,
+                world,
+            );
+        }
     }
 }
 

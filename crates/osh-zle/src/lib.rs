@@ -92,6 +92,19 @@ pub trait ZleHost<W: OsWorld> {
         args: &[SmallBytes],
     );
 
+    /// Runs `zshaddhistory` / `zshaddhistory_functions` for an accepted command line.
+    ///
+    /// Returns `0` to record and persist, `1` (or other non-zero) to skip recording,
+    /// or `2` to keep in memory without persisting.
+    fn run_zshaddhistory(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _line: &SmallBytes,
+    ) -> i32 {
+        0
+    }
+
     /// Invokes a user-defined ZLE widget shell function (for example
     /// `_zsh_highlight_zle_line_pre_redraw` or `_zsh_autosuggest_fetch`) and returns
     /// its integer exit status.

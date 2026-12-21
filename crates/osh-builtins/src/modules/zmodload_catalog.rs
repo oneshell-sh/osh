@@ -134,10 +134,37 @@ pub(crate) const POSIX_ERRNOS: &[&str] = &[
 pub(crate) fn is_vm_lazy_param(name: &[u8]) -> bool {
     matches!(
         name,
-        b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"widgets" | b"keymaps"
+        b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"epochtime" | b"widgets" | b"keymaps"
     ) || PARAMETER_FEATURES
         .iter()
         .any(|f| f.as_bytes().strip_prefix(b"p:") == Some(name))
+}
+
+/// Standard Zsh 5.9 default module dependencies printed by `zmodload -d` / `zmodload -Ld`.
+pub(crate) const DEFAULT_MODDEPS: &[(&str, &[&str])] = &[
+    ("zsh/compctl", &["zsh/complete", "zsh/zle"]),
+    ("zsh/complete", &["zsh/zle"]),
+    ("zsh/complist", &["zsh/complete", "zsh/zle"]),
+    ("zsh/computil", &["zsh/complete", "zsh/zle"]),
+    ("zsh/zftp", &["zsh/net/tcp"]),
+    ("zsh/zleparameter", &["zsh/zle"]),
+];
+
+/// Returns `false` for catalog modules that are unimplemented stubs.
+#[must_use]
+pub(crate) fn is_module_available(name: &[u8]) -> bool {
+    !matches!(
+        name,
+        b"zsh/attr"
+            | b"zsh/clone"
+            | b"zsh/curses"
+            | b"zsh/net/socket"
+            | b"zsh/net/tcp"
+            | b"zsh/sched"
+            | b"zsh/watch"
+            | b"zsh/zftp"
+            | b"zsh/zprof"
+    )
 }
 
 /// Human-readable kind label matching Zsh `zmodload -ub/-uc/-up/-uf` error messages.
