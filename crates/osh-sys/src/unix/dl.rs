@@ -90,7 +90,7 @@ pub unsafe extern "C" fn strmatch(
             CStr::from_ptr(string).to_bytes(),
         )
     };
-    cb(pat_bytes, str_bytes, flags)
+    std::panic::catch_unwind(|| cb(pat_bytes, str_bytes, flags)).unwrap_or(1)
 }
 
 fn last_dlerror() -> String {

@@ -655,8 +655,8 @@ fn format_arg<W: OsWorld>(
                 b'f' | b'F' => format_fixed(abs, prec),
                 b'e' => format_exp(abs, prec, 'e'),
                 b'E' => format_exp(abs, prec, 'E'),
-                b'g' | b'G' => format_general(abs, prec, spec.conv == b'G'),
-                _ => unreachable!(),
+                // Remaining cases in this arm are b'g' | b'G'.
+                _ => format_general(abs, prec, spec.conv == b'G'),
             };
             if state.core.options.dialect != DialectId::Zsh {
                 ext::localize_decimal_point(state, &mut body);

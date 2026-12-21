@@ -99,36 +99,35 @@ pub(crate) fn builtin_cd<W: OsWorld>(
                 }
             }
         }
-        1 if !is_bash && bash_dirstack::parse_stack_offset(rest[0].as_bytes()).is_some() => {
-            let Some((is_plus, n)) = bash_dirstack::parse_stack_offset(rest[0].as_bytes()) else {
-                unreachable!("matched parse_stack_offset.is_some()")
-            };
-            let mut stack = bash_dirstack::build_stack(&current_pwd, state);
-            if n >= stack.len() {
-                write_builtin_stderr(state, world, "cd", "no such entry in dir stack");
-                return Ok(ExitStatus::FAILURE);
-            }
-            let from_left = is_plus ^ state.core.options.get(osh_core::OptId::PushdMinus);
-            let pos = if from_left { n } else { stack.len() - 1 - n };
-            let target = stack.remove(pos);
-            opts.print_dir = true;
-            let status = change_directory(&target, opts, state, world, host)?;
-            if status.is_success() {
-                if state.core.options.get(osh_core::OptId::AutoPushd) {
-                    state.session.dir_stack.clear();
-                    for d in stack.into_iter().rev() {
-                        push_dir_stack(state, d);
-                    }
-                } else if pos > 0 {
-                    state.session.dir_stack.clear();
-                    for d in stack.into_iter().skip(1).rev() {
-                        state.session.dir_stack.push(d);
+        1 => {
+            if !is_bash
+                && let Some((is_plus, n)) = bash_dirstack::parse_stack_offset(rest[0].as_bytes())
+            {
+                let mut stack = bash_dirstack::build_stack(&current_pwd, state);
+                if n >= stack.len() {
+                    write_builtin_stderr(state, world, "cd", "no such entry in dir stack");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                let from_left = is_plus ^ state.core.options.get(osh_core::OptId::PushdMinus);
+                let pos = if from_left { n } else { stack.len() - 1 - n };
+                let target = stack.remove(pos);
+                opts.print_dir = true;
+                let status = change_directory(&target, opts, state, world, host)?;
+                if status.is_success() {
+                    if state.core.options.get(osh_core::OptId::AutoPushd) {
+                        state.session.dir_stack.clear();
+                        for d in stack.into_iter().rev() {
+                            push_dir_stack(state, d);
+                        }
+                    } else if pos > 0 {
+                        state.session.dir_stack.clear();
+                        for d in stack.into_iter().skip(1).rev() {
+                            state.session.dir_stack.push(d);
+                        }
                     }
                 }
+                return Ok(status);
             }
-            return Ok(status);
-        }
-        1 => {
             let raw = rest[0].as_bytes();
             let eligible = !raw.is_empty()
                 && !raw.starts_with(b"/")

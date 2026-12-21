@@ -61,8 +61,9 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
     }
 
     let mut action = None;
-    if trigger_of(&specs[0]).is_none() || specs.len() > 1 {
-        let (first, rest) = specs.split_first().expect("checked above");
+    if let Some((first, rest)) = specs.split_first()
+        && (trigger_of(first).is_none() || !rest.is_empty())
+    {
         // A number in front is a signal to reset, as the other operands are.
         let is_number = first.as_bytes().iter().all(u8::is_ascii_digit) && !first.is_empty();
         if !is_number {

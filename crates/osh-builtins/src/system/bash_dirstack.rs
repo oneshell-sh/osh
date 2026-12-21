@@ -159,41 +159,40 @@ fn bash_pushd<W: OsWorld>(
                 state.session.dir_stack.push(cur);
             }
         }
-        Some(arg) if parse_stack_offset(arg.as_bytes()).is_some() => {
-            let (is_plus, n) = parse_stack_offset(arg.as_bytes()).expect("checked above");
-            let mut stack = build_stack(&cur, state);
-            if n >= stack.len() {
-                let s = String::from_utf8_lossy(arg.as_bytes());
-                write_builtin_stderr(
-                    state,
-                    world,
-                    "pushd",
-                    &format!("{s}: directory stack index out of range"),
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
-            let pos = if is_plus { n } else { stack.len() - 1 - n };
-            stack.rotate_left(pos);
-            let target = stack[0].clone();
-            if !no_chdir {
-                let status = change_directory_as("pushd", &target, cd_opts, state, world, host)?;
-                if !status.is_success() {
-                    return Ok(status);
+        Some(arg) => {
+            if let Some((is_plus, n)) = parse_stack_offset(arg.as_bytes()) {
+                let mut stack = build_stack(&cur, state);
+                if n >= stack.len() {
+                    let s = String::from_utf8_lossy(arg.as_bytes());
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "pushd",
+                        &format!("{s}: directory stack index out of range"),
+                    );
+                    return Ok(ExitStatus::FAILURE);
                 }
-            }
-            state.session.dir_stack.clear();
-            for d in stack.into_iter().skip(1).rev() {
-                state.session.dir_stack.push(d);
-            }
-            if no_chdir {
-                return Ok(ExitStatus::SUCCESS);
-            }
-        }
-        Some(dir) => {
-            if no_chdir {
-                state.session.dir_stack.push(dir.clone());
+                let pos = if is_plus { n } else { stack.len() - 1 - n };
+                stack.rotate_left(pos);
+                let target = stack[0].clone();
+                if !no_chdir {
+                    let status =
+                        change_directory_as("pushd", &target, cd_opts, state, world, host)?;
+                    if !status.is_success() {
+                        return Ok(status);
+                    }
+                }
+                state.session.dir_stack.clear();
+                for d in stack.into_iter().skip(1).rev() {
+                    state.session.dir_stack.push(d);
+                }
+                if no_chdir {
+                    return Ok(ExitStatus::SUCCESS);
+                }
+            } else if no_chdir {
+                state.session.dir_stack.push(arg.clone());
             } else {
-                let status = change_directory_as("pushd", dir, cd_opts, state, world, host)?;
+                let status = change_directory_as("pushd", arg, cd_opts, state, world, host)?;
                 if !status.is_success() {
                     return Ok(status);
                 }
