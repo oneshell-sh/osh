@@ -331,23 +331,6 @@ fn arith_is_pure_rec(unit: &HirUnit, id: ArithId, depth: u8) -> bool {
     }
 }
 
-/// Returns the builtin a command runs when its name is fixed and no function shadows it.
-pub(crate) fn pure_builtin_head<'a>(
-    unit: &HirUnit,
-    args: &'a [WordId],
-    state: &ShellState,
-) -> Option<osh_hir::CommandHead<'a>> {
-    let head = unit.command_head(args)?;
-    let name = head.name.as_bytes();
-    let shadowed = || {
-        state.core.disabled_builtins.contains(name)
-            || state.core.interner.lookup(name).is_some_and(|s| {
-                state.core.functions.contains(s) || state.session.autoloads.contains(s)
-            })
-    };
-    (head.forced_builtin || !shadowed()).then_some(head)
-}
-
 fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,

@@ -9,13 +9,15 @@ use osh_state::{ScopeKind, ShellState};
 use smallvec::SmallVec;
 
 use crate::bytecode::{BytecodeChunk, compile_hir_subroot};
-use crate::cond::is_inproc_pure_subshell;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob};
 use crate::store_attr::store_text;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::special::assign_for_var;
 use crate::vm::diag::{is_subscript_arith_err, report_arith_error};
+use crate::vm::inproc::{
+    finish_inproc_status, is_inproc_pure_subshell, try_exec_readonly_subshell, with_subshell_guard,
+};
 use crate::vm::xtrace::{ArithPlace, eval_traced_arith, trace_loop_head, trace_loop_value};
 use crate::vm::{ExecCtx, ShellVm};
 
@@ -623,35 +625,6 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(())
 }
 
-pub(super) fn with_subshell_vm_guard<W: OsWorld, B: BuiltinDispatcher<W>, T>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    bump_depth: bool,
-    f: impl FnOnce(&mut ExecCtx<'_, W, B>) -> T,
-) -> T {
-    let (c, v) = (&mut ctx.state.core, &mut *ctx.vm);
-    let saved = (
-        c.subshell_depth,
-        v.pipe_multio_in,
-        v.pipe_multio_out,
-        v.cmd_subst_ran,
-        c.rng,
-    );
-    if bump_depth {
-        c.subshell_depth = saved.0.saturating_add(1);
-    }
-    (v.pipe_multio_in, v.pipe_multio_out) = (false, false);
-    let out = f(ctx);
-    let (c, v) = (&mut ctx.state.core, &mut *ctx.vm);
-    (
-        c.subshell_depth,
-        v.pipe_multio_in,
-        v.pipe_multio_out,
-        v.cmd_subst_ran,
-        c.rng,
-    ) = saved;
-    out
-}
-
 /// Runs pure side-effect-free subshells in-process (zero `fork`), preserving full Zsh semantics.
 pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -663,20 +636,18 @@ pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
     if !c.options.get(OptId::Xtrace)
-        && let Some(st) = super::nullcmd::try_exec_readonly_subshell(ctx, unit, body)?
+        && let Some(st) = try_exec_readonly_subshell(ctx, unit, body)?
     {
         return Ok(Some(st));
     }
-    if !is_inproc_pure_subshell(unit, body, ctx.state, 0) {
+    if !is_inproc_pure_subshell(unit, body, ctx.state, ctx.builtins, 0) {
         return Ok(None);
     }
     let chunk = compile_hir_subroot(Arc::clone(unit), body, None, None)?;
     let mut child = ctx.state.fork_logical();
     child.reset_subshell_exit_traps();
-    let res = with_subshell_vm_guard(ctx, false, |c| {
+    let res = with_subshell_guard(ctx, false, |c| {
         c.vm.exec_chunk(&mut child, c.world, c.builtins, c.host, chunk)
     });
-    Ok(Some(super::nullcmd::finish_inproc_status(
-        &child, ctx.world, res,
-    )))
+    Ok(Some(finish_inproc_status(&child, ctx.world, res)))
 }

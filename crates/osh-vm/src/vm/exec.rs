@@ -89,21 +89,6 @@ pub(crate) use crate::vm::external::resolve_command_path;
 pub(crate) use crate::vm::traps::poll_signal_traps;
 pub(crate) use osh_hir::is_zsh_decl_builtin;
 
-/// Returns `true` when `print` arguments use only pure, non-expanding flags.
-pub(crate) fn is_safe_print_inproc(args: &[SmallBytes]) -> bool {
-    const SAFE: &[u8] = b"rRnlNoOimDca";
-    for arg in args {
-        let b = arg.as_bytes();
-        if b == b"--" || b == b"-" || b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
-            break;
-        }
-        if !b[1..].iter().all(|f| SAFE.contains(f)) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Result of executing a [`Stmt::Simple`] command: either completed inline or wants a tail-pushed
 /// shell function call frame on the VM's explicit heap stack.
 pub(crate) enum SimpleOutcome {

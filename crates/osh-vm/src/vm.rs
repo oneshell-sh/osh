@@ -16,6 +16,7 @@ pub(crate) mod exec;
 mod external;
 pub mod fd_ops;
 mod host_calls;
+pub(crate) mod inproc;
 pub(crate) mod mod_autoload;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_fast;

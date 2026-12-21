@@ -17,14 +17,15 @@ use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::SavedFdFrame;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::assign::special::is_unshadowed_builtin_cmd;
-use crate::vm::exec::{build_external_spawn_spec, is_safe_print_inproc};
-use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
+use crate::vm::exec::build_external_spawn_spec;
+use crate::vm::inproc::{
+    BuiltinEffect, MAX_INPROC_BUILTIN_ARG_BYTES, classify_builtin, resolve_builtin,
+    with_subshell_guard,
+};
+use crate::vm::pipeline::{
+    read_all_fd, strip_trailing_newlines, unwrap_isolated_status, wait_for_exit_status,
+};
 use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture_posix_spawn};
-
-/// Upper bound on worst-case output bytes for in-process builtin pipe capture so writes
-/// always fit inside any POSIX/BSD/Linux OS pipe buffer without deadlocking on one thread.
-pub(super) const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 4096;
 
 pub(super) use crate::vm::purity::{cmd_subst_needs_alias_reparse, word_is_pure_in_subshell};
 
@@ -37,13 +38,7 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
-    let saved_depth = ctx.state.core.subshell_depth;
-    let saved_rng = ctx.state.core.rng;
-    ctx.state.core.subshell_depth = saved_depth.saturating_add(1);
-    let res = try_exec_cmd_subst_fast_inner(ctx, unit, body);
-    ctx.state.core.subshell_depth = saved_depth;
-    ctx.state.core.rng = saved_rng;
-    res
+    with_subshell_guard(ctx, true, |c| try_exec_cmd_subst_fast_inner(c, unit, body))
 }
 
 fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -306,28 +301,10 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv: &[SmallBytes],
     redirs: &FastRedirs,
 ) -> Result<Option<SmallBytes>, VmError> {
-    let (slice, forced_builtin) = if argv[0].as_bytes() == b"builtin" {
-        if argv.len() < 2 || !is_unshadowed_builtin_cmd(ctx.state) {
-            return Ok(None);
-        }
-        (&argv[1..], true)
-    } else {
-        (argv, false)
-    };
-    let (cmd, args) = (slice[0].as_bytes(), &slice[1..]);
-
-    // Respect user function / autoload shadowing unless `builtin` prefix was explicit.
-    let shadowed = !forced_builtin
-        && ctx.state.core.interner.lookup(cmd).is_some_and(|s| {
-            ctx.state.core.functions.contains(s) || ctx.state.session.autoloads.contains(s)
-        });
-    if shadowed
-        || ctx.state.core.disabled_builtins.contains(cmd)
-        || !ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
-        || !ctx.state.session.modules.is_builtin_enabled(cmd)
-    {
+    let Some(resolved) = resolve_builtin(ctx.state, ctx.builtins, argv) else {
         return Ok(None);
-    }
+    };
+    let (cmd, args) = (resolved.name.as_bytes(), resolved.args);
 
     // Zero-syscall fast path for `:` / `true` / `false`.
     if redirs.stderr_actions.is_empty() && matches!(cmd, b":" | b"true" | b"false") {
@@ -339,15 +316,15 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(Some(SmallBytes::empty()));
     }
 
-    let est_bytes: usize = args
-        .iter()
-        .map(|a| a.as_bytes().len())
-        .sum::<usize>()
-        .saturating_add(args.len());
-    if est_bytes > MAX_INPROC_BUILTIN_ARG_BYTES
-        || !is_pure_capture_builtin(ctx, cmd, args, !redirs.stderr_actions.is_empty())
-    {
+    let merge_stderr = !redirs.stderr_actions.is_empty();
+    if merge_stderr && !matches!(cmd, b"echo" | b"print") {
         return Ok(None);
+    }
+    match classify_builtin(ctx.state, ctx.world, cmd, args) {
+        BuiltinEffect::ReadOnly {
+            max_output_bytes: Some(n),
+        } if n <= MAX_INPROC_BUILTIN_ARG_BYTES => {}
+        _ => return Ok(None),
     }
 
     let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
@@ -380,17 +357,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let raw = read_all_fd(ctx.world, rfd);
     let _ = ctx.world.close_fd(rfd);
 
-    ctx.state.core.last_status = match res {
-        Ok(st) => st,
-        Err(
-            VmError::Exit(st)
-            | VmError::Aborted(st)
-            | VmError::Control(
-                crate::error::ControlFlow::Exit(st) | crate::error::ControlFlow::Return(st),
-            ),
-        ) => st,
-        Err(err) => return Err(err),
-    };
+    ctx.state.core.last_status = unwrap_isolated_status(res)?;
     Ok(Some(strip_trailing_newlines(raw)))
 }
 
@@ -426,251 +393,6 @@ fn apply_inproc_stderr_actions<W: OsWorld>(world: &mut W, actions: &[FdAction]) 
         }
     }
     true
-}
-
-fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    cmd: &[u8],
-    args: &[SmallBytes],
-    merge_stderr: bool,
-) -> bool {
-    if merge_stderr && !matches!(cmd, b"echo" | b"print") {
-        return false;
-    }
-    match cmd {
-        b"echo" => true,
-        b"pwd" => ctx
-            .world
-            .getcwd()
-            .is_ok_and(|p| p.as_bytes().len() <= MAX_INPROC_BUILTIN_ARG_BYTES),
-        b"print" => is_safe_print_subst_inproc(ctx.state, args),
-        b"printf" => is_safe_printf_inproc(args),
-        b"whence" | b"type" | b"which" => {
-            lookup_args_bounded(ctx.state, args)
-                && args
-                    .iter()
-                    .take_while(|a| a.as_bytes() != b"--" && a.as_bytes().starts_with(b"-"))
-                    .all(|a| !a.as_bytes()[1..].iter().any(|&f| matches!(f, b'f' | b'm')))
-        }
-        b"zstat" | b"stat" => is_safe_zstat_inproc(args),
-        b"command" => {
-            matches!(args.first().map(SmallBytes::as_bytes), Some(b"-v" | b"-V"))
-                && lookup_args_bounded(ctx.state, &args[1..])
-        }
-        _ => false,
-    }
-}
-
-fn is_safe_print_subst_inproc(state: &osh_state::ShellState, args: &[SmallBytes]) -> bool {
-    const SAFE: &[u8] = b"rRnlNoOimDcaP";
-    let mut prompt_expand = false;
-    let mut idx = 0;
-    while let Some(arg) = args.get(idx) {
-        let b = arg.as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"-" || b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
-            break;
-        }
-        if !b[1..].iter().all(|f| SAFE.contains(f)) {
-            return false;
-        }
-        prompt_expand |= b[1..].contains(&b'P');
-        idx += 1;
-    }
-    if !prompt_expand {
-        return is_safe_print_inproc(args);
-    }
-    let has_dyn_dir = state
-        .core
-        .interner
-        .lookup(b"zsh_directory_name")
-        .is_some_and(|s| state.core.functions.get(s).is_some())
-        || state
-            .core
-            .interner
-            .lookup(b"zsh_directory_name_functions")
-            .is_some_and(|s| state.core.scopes.get(s).is_some());
-    if has_dyn_dir {
-        return false;
-    }
-    let rest = &args[idx..];
-    let total: usize = rest.iter().map(|a| a.as_bytes().len()).sum();
-    if total > 512 {
-        return false;
-    }
-    if state.core.options.prompt_subst()
-        && rest
-            .iter()
-            .any(|a| a.as_bytes().iter().any(|&c| c == b'$' || c == b'`'))
-    {
-        return false;
-    }
-    true
-}
-
-fn is_safe_zstat_inproc(args: &[SmallBytes]) -> bool {
-    if args.len() > 8 {
-        return false;
-    }
-    let mut i = 0usize;
-    while let Some(arg) = args.get(i) {
-        let b = arg.as_bytes();
-        if !b.starts_with(b"+") {
-            if b == b"--" || b.len() < 2 || b[0] != b'-' {
-                break;
-            }
-            for (ci, &f) in b[1..].iter().enumerate() {
-                if matches!(f, b'A' | b'H') {
-                    return false;
-                }
-                if f == b'F' {
-                    let fmt_len = if ci + 2 < b.len() {
-                        b.len() - (ci + 2)
-                    } else {
-                        i += 1;
-                        args.get(i).map_or(usize::MAX, |a| a.as_bytes().len())
-                    };
-                    if fmt_len > 32 {
-                        return false;
-                    }
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-    true
-}
-
-fn lookup_args_bounded(state: &osh_state::ShellState, args: &[SmallBytes]) -> bool {
-    args.len() <= 16
-        && args.iter().all(|a| {
-            let b = a.as_bytes();
-            b.starts_with(b"-")
-                || state.core.interner.lookup(b).is_none_or(|sym| {
-                    state
-                        .core
-                        .aliases
-                        .get_normal(sym)
-                        .or_else(|| state.core.aliases.get_global(sym))
-                        .is_none_or(|v| v.as_bytes().len() <= 256)
-                })
-        })
-}
-
-fn take_printf_num(fmt: &[u8], i: &mut usize) -> Option<usize> {
-    if fmt.get(*i) == Some(&b'*') {
-        return None;
-    }
-    let mut val = 0usize;
-    while let Some(&b) = fmt.get(*i).filter(|b| b.is_ascii_digit()) {
-        val = val.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
-        if val > MAX_INPROC_BUILTIN_ARG_BYTES {
-            return None;
-        }
-        *i += 1;
-    }
-    Some(val)
-}
-
-fn scan_printf_spec(fmt: &[u8], i: &mut usize, max_arg: usize) -> Option<(usize, bool)> {
-    let skip_while = |i: &mut usize, pred: fn(u8) -> bool| {
-        while fmt.get(*i).is_some_and(|&b| pred(b)) {
-            *i += 1;
-        }
-    };
-    let pos_start = *i;
-    skip_while(i, |b| b.is_ascii_digit());
-    let has_pos = if *i > pos_start && fmt.get(*i) == Some(&b'$') {
-        if fmt[pos_start..*i].iter().all(|&d| d == b'0') {
-            return None;
-        }
-        *i += 1;
-        true
-    } else {
-        *i = pos_start;
-        false
-    };
-    skip_while(i, |b| matches!(b, b'-' | b'+' | b' ' | b'#' | b'0' | b'\''));
-    let width = take_printf_num(fmt, i)?;
-    let prec = if fmt.get(*i) == Some(&b'.') {
-        *i += 1;
-        take_printf_num(fmt, i)?
-    } else {
-        0
-    };
-    skip_while(i, |b| matches!(b, b'l' | b'h' | b'z' | b'j' | b't'));
-    let &conv = fmt.get(*i)?;
-    *i += 1;
-    // Strict allowlist of pure output conversions; rejects `%n` and unknown directives.
-    let bound = match conv {
-        b's' | b'b' => width.max(max_arg),
-        b'q' => width.max(max_arg.saturating_mul(6)),
-        b'c' => width.max(1),
-        b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => width.max(prec.saturating_add(2)).max(24),
-        b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
-            width.max(prec.saturating_add(320))
-        }
-        _ => return None,
-    };
-    Some((bound, has_pos))
-}
-
-fn is_safe_printf_inproc(args: &[SmallBytes]) -> bool {
-    let idx = match args.first().map(SmallBytes::as_bytes) {
-        Some(b"--") => 1,
-        Some(a) if a.starts_with(b"-v") => return false,
-        Some(_) => 0,
-        None => return false,
-    };
-    let Some(fmt) = args.get(idx).map(SmallBytes::as_bytes) else {
-        return false;
-    };
-    let val_args = &args[idx + 1..];
-    let max_arg = val_args
-        .iter()
-        .map(|a| a.as_bytes().len())
-        .max()
-        .unwrap_or(0);
-    let (mut i, mut lit, mut specs, mut spec_sum, mut has_pos) = (0, 0usize, 0usize, 0usize, false);
-    while i < fmt.len() {
-        match fmt[i] {
-            b'\\' => {
-                i += if i + 1 < fmt.len() { 2 } else { 1 };
-                lit = lit.saturating_add(2);
-            }
-            b'%' => {
-                i += 1;
-                if fmt.get(i) == Some(&b'%') {
-                    i += 1;
-                    lit = lit.saturating_add(1);
-                    continue;
-                }
-                let Some((bound, pos)) = scan_printf_spec(fmt, &mut i, max_arg) else {
-                    return false;
-                };
-                has_pos |= pos;
-                specs += 1;
-                spec_sum = spec_sum.saturating_add(bound);
-            }
-            _ => {
-                i += 1;
-                lit = lit.saturating_add(1);
-            }
-        }
-    }
-    let passes = if specs == 0 || val_args.is_empty() {
-        1
-    } else if has_pos {
-        val_args.len()
-    } else {
-        val_args.len().div_ceil(specs)
-    };
-    let per_pass = lit.saturating_add(spec_sum);
-    passes.saturating_mul(per_pass) <= MAX_INPROC_BUILTIN_ARG_BYTES
 }
 
 fn try_read_file_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
