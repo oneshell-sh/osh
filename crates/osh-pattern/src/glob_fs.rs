@@ -367,18 +367,20 @@ fn finish_glob_matches(
             Some((_, reverse)) => {
                 if qual.numeric_sort {
                     modified.sort_by(|a, b| natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes()));
+                    if reverse {
+                        modified.reverse();
+                    }
+                } else if reverse {
+                    collate.sort_by_bytes_desc(&mut modified, SmallBytes::as_bytes);
                 } else {
-                    modified.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
-                }
-                if reverse {
-                    modified.reverse();
+                    collate.sort_by_bytes(&mut modified, SmallBytes::as_bytes);
                 }
             }
             None => {
                 if qual.numeric_sort {
                     modified.sort_by(|a, b| natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes()));
                 } else {
-                    modified.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
+                    collate.sort_by_bytes(&mut modified, SmallBytes::as_bytes);
                 }
             }
         }

@@ -235,8 +235,11 @@ impl ShellVm {
                         1,
                         slot_target,
                     ) else {
-                        self.jit_runtime
-                            .store_func_slot(entry.id, FuncJitSlot::Ineligible);
+                        self.jit_runtime.store_func_slot(
+                            entry.id,
+                            entry.name,
+                            FuncJitSlot::Ineligible,
+                        );
                         self.func_jit_cache
                             .insert(entry.id, CachedFuncJit::Ineligible);
                         self.func_jit_cache_epoch = self.jit_runtime.func_cache_epoch();
@@ -244,8 +247,11 @@ impl ShellVm {
                         return Ok(None);
                     };
                     let compiled = Arc::new(compiled);
-                    self.jit_runtime
-                        .store_func_slot(entry.id, FuncJitSlot::Compiled(Arc::clone(&compiled)));
+                    self.jit_runtime.store_func_slot(
+                        entry.id,
+                        entry.name,
+                        FuncJitSlot::Compiled(Arc::clone(&compiled)),
+                    );
                     self.func_jit_cache_epoch = self.jit_runtime.func_cache_epoch();
                     compiled
                 }
@@ -339,13 +345,14 @@ impl ShellVm {
                     outcome.exit,
                     outcome.deopt_id,
                 ) {
-                    self.jit_runtime.store_func_slot(entry.id, recompiled);
+                    self.jit_runtime
+                        .store_func_slot(entry.id, entry.name, recompiled);
                 }
             } else if (compiled.feedback.deopted_once && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
                 || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
             {
                 self.jit_runtime
-                    .store_func_slot(entry.id, FuncJitSlot::Ineligible);
+                    .store_func_slot(entry.id, entry.name, FuncJitSlot::Ineligible);
             }
         }
     }

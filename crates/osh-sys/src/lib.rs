@@ -3,6 +3,7 @@
 //! All other crates outside `osh-sys` and `osh-jit` enforce `#![forbid(unsafe_code)]`
 //! and interact with the operating system strictly through [`OsWorld`].
 
+mod collate;
 pub mod dir_trust;
 pub mod locale;
 pub mod mock;

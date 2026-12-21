@@ -99,7 +99,7 @@ struct JitRuntimeInner {
     has_func_slots: AtomicBool,
     func_cache_epoch: AtomicU64,
     last_func_epoch: AtomicU64,
-    func_slots: Mutex<FxHashMap<u64, FuncJitSlot>>,
+    func_slots: Mutex<FxHashMap<u64, (osh_core::Symbol, FuncJitSlot)>>,
     compiler: Mutex<ColdCompiler>,
 }
 
@@ -265,7 +265,7 @@ impl SharedJitRuntime {
         self.0
             .func_slots
             .lock()
-            .is_ok_and(|map| matches!(map.get(&func_id), Some(FuncJitSlot::Compiled(_))))
+            .is_ok_and(|map| matches!(map.get(&func_id), Some((_, FuncJitSlot::Compiled(_)))))
     }
 
     /// Overrides the executable code byte budget on the backend (and future lazy init).
@@ -311,18 +311,18 @@ impl SharedJitRuntime {
             .func_slots
             .lock()
             .ok()
-            .and_then(|map| map.get(&func_id).cloned())
+            .and_then(|map| map.get(&func_id).map(|(_, slot)| slot.clone()))
     }
 
     /// Updates a whole-function JIT slot keyed by `FunctionEntry::id` and keeps
     /// `func_compiled` exact.
-    pub(crate) fn store_func_slot(&self, func_id: u64, next: FuncJitSlot) {
+    pub(crate) fn store_func_slot(&self, func_id: u64, name: osh_core::Symbol, next: FuncJitSlot) {
         let is_compiled = matches!(next, FuncJitSlot::Compiled(_));
         let Ok(mut map) = self.0.func_slots.lock() else {
             return;
         };
-        let prev = map.insert(func_id, next);
-        let was_compiled = matches!(prev, Some(FuncJitSlot::Compiled(_)));
+        let prev = map.insert(func_id, (name, next));
+        let was_compiled = matches!(prev, Some((_, FuncJitSlot::Compiled(_))));
         match (was_compiled, is_compiled) {
             (false, true) => {
                 self.0.func_compiled.fetch_add(1, Ordering::Relaxed);
@@ -341,7 +341,7 @@ impl SharedJitRuntime {
         let Ok(mut map) = self.0.func_slots.lock() else {
             return;
         };
-        if matches!(map.remove(&func_id), Some(FuncJitSlot::Compiled(_))) {
+        if matches!(map.remove(&func_id), Some((_, FuncJitSlot::Compiled(_)))) {
             sub_saturating(&self.0.func_compiled, 1);
         }
         self.0
@@ -355,8 +355,8 @@ impl SharedJitRuntime {
         if !self.0.has_func_slots.load(Ordering::Acquire) {
             return;
         }
-        let tbl_epoch = functions.epoch();
-        if self.0.last_func_epoch.load(Ordering::Acquire) == tbl_epoch {
+        let inv_epoch = functions.invalidation_epoch();
+        if self.0.last_func_epoch.load(Ordering::Acquire) == inv_epoch {
             return;
         }
         let Ok(mut map) = self.0.func_slots.lock() else {
@@ -364,8 +364,8 @@ impl SharedJitRuntime {
         };
         let mut removed_compiled = 0usize;
         let mut changed = false;
-        map.retain(|&id, slot| {
-            let alive = functions.iter().any(|(_, entry)| entry.id == id);
+        map.retain(|&id, (name, slot)| {
+            let alive = functions.get(*name).is_some_and(|entry| entry.id == id);
             if !alive {
                 changed = true;
                 if matches!(slot, FuncJitSlot::Compiled(_)) {
@@ -374,7 +374,7 @@ impl SharedJitRuntime {
             }
             alive
         });
-        self.0.last_func_epoch.store(tbl_epoch, Ordering::Release);
+        self.0.last_func_epoch.store(inv_epoch, Ordering::Release);
         if changed {
             if removed_compiled > 0 {
                 sub_saturating(&self.0.func_compiled, removed_compiled);
@@ -533,7 +533,7 @@ impl SharedJitRuntime {
         if let Ok(mut map) = self.0.func_slots.lock() {
             let cleared_func = map
                 .values()
-                .filter(|s| matches!(s, FuncJitSlot::Compiled(_)))
+                .filter(|(_, s)| matches!(s, FuncJitSlot::Compiled(_)))
                 .count();
             map.clear();
             if cleared_func > 0 {

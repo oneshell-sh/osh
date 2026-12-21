@@ -23,6 +23,16 @@ pub(super) fn sort_zsh_elements<W: OsWorld, B: BuiltinDispatcher<W>>(
         return;
     }
     let (ci, num, signed) = (sort.ignore_case, sort.numeric, sort.signed);
+    if !num && !signed && !ci {
+        let lc = effective_lc_collate(ctx.state);
+        let collate = CollateLocale::new(lc.as_ref().map(SmallBytes::as_bytes));
+        if sort.descending {
+            collate.sort_by_bytes_desc(elems, SmallBytes::as_bytes);
+        } else {
+            collate.sort_by_bytes(elems, SmallBytes::as_bytes);
+        }
+        return;
+    }
     let collate = (!num && !signed).then(|| {
         let lc = effective_lc_collate(ctx.state);
         CollateLocale::new(lc.as_ref().map(SmallBytes::as_bytes))

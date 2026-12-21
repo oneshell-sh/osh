@@ -25,7 +25,7 @@ pub(super) fn sort_and_dedup(
         matches.retain(|m| seen.insert(m.clone()));
         return matches;
     }
-    matches.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
+    collate.sort_by_bytes(&mut matches, SmallBytes::as_bytes);
     matches.dedup();
     match sort {
         Some((b'L', reverse)) => {
@@ -136,11 +136,11 @@ pub(super) fn sort_bash_glob(
             keyed.into_iter().map(|(m, _)| m).collect()
         }
         Some((_, true)) => {
-            matches.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()).reverse());
+            collate.sort_by_bytes_desc(&mut matches, SmallBytes::as_bytes);
             matches
         }
         _ => {
-            matches.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
+            collate.sort_by_bytes(&mut matches, SmallBytes::as_bytes);
             matches
         }
     }

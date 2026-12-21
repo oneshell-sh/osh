@@ -161,6 +161,7 @@ pub struct FuncTable {
     entries: FxHashMap<Symbol, Arc<FunctionEntry>>,
     next_id: u64,
     epoch: u64,
+    invalidation_epoch: u64,
     has_warn_nested: bool,
 }
 
@@ -178,9 +179,21 @@ impl FuncTable {
         self.epoch
     }
 
+    /// Returns the monotonic epoch incremented only when an existing function is redefined or removed.
+    #[inline]
+    #[must_use]
+    pub const fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch
+    }
+
     #[inline]
     fn bump_epoch(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn bump_invalidation_epoch(&mut self) {
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
     }
 
     /// Defines or redefines a shell function, assigning a fresh monotonic `id`.
@@ -266,7 +279,9 @@ impl FuncTable {
         entry.trace_local = trace_local;
         entry.sticky_emulation = sticky_emulation;
         let arc = Arc::new(entry);
-        self.entries.insert(name, Arc::clone(&arc));
+        if self.entries.insert(name, Arc::clone(&arc)).is_some() {
+            self.bump_invalidation_epoch();
+        }
         self.bump_epoch();
         arc
     }
@@ -304,7 +319,9 @@ impl FuncTable {
             warn_nested_var: false,
             sticky_emulation,
         });
-        self.entries.insert(name, Arc::clone(&arc));
+        if self.entries.insert(name, Arc::clone(&arc)).is_some() {
+            self.bump_invalidation_epoch();
+        }
         self.bump_epoch();
         arc
     }
@@ -324,7 +341,9 @@ impl FuncTable {
 
     /// Inserts a pre-built function entry (used for `LOCAL_TRAPS` and `functions -c`).
     pub fn insert_entry(&mut self, name: Symbol, entry: Arc<FunctionEntry>) {
-        self.entries.insert(name, entry);
+        if self.entries.insert(name, entry).is_some() {
+            self.bump_invalidation_epoch();
+        }
         self.bump_epoch();
     }
 
@@ -332,6 +351,7 @@ impl FuncTable {
     pub fn remove(&mut self, name: Symbol) -> Option<Arc<FunctionEntry>> {
         let removed = self.entries.remove(&name);
         if removed.is_some() {
+            self.bump_invalidation_epoch();
             self.bump_epoch();
         }
         removed
@@ -544,5 +564,35 @@ impl ModuleRegistry {
             return *enabled;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidation_epoch_ignores_fresh_defines_and_bumps_on_overwrite_or_remove() {
+        let mut table = FuncTable::new();
+        let (a, b) = (Symbol(1), Symbol(2));
+        let hir = Arc::new(HirUnit::new(DialectId::Zsh));
+        let span = Span::new(osh_core::SourceId(0), 0, 0);
+        assert_eq!(table.epoch(), 0);
+        assert_eq!(table.invalidation_epoch(), 0);
+
+        table.define(a, DialectId::Zsh, Arc::clone(&hir), span, None);
+        table.define(b, DialectId::Zsh, Arc::clone(&hir), span, None);
+        assert_eq!(table.epoch(), 2);
+        assert_eq!(table.invalidation_epoch(), 0);
+
+        table.define(a, DialectId::Zsh, Arc::clone(&hir), span, None);
+        assert_eq!(table.epoch(), 3);
+        assert_eq!(table.invalidation_epoch(), 1);
+
+        assert!(table.remove(b).is_some());
+        assert_eq!(table.epoch(), 4);
+        assert_eq!(table.invalidation_epoch(), 2);
+        assert!(table.remove(b).is_none());
+        assert_eq!(table.invalidation_epoch(), 2);
     }
 }
