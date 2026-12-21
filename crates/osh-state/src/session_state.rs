@@ -12,6 +12,7 @@ use crate::histfile::HistFileTracker;
 use crate::private_fd::PrivateFdHandle;
 use crate::tables::{JobTable, ModuleRegistry, ZshHookTable};
 use crate::zle_state::ZleState;
+use crate::zprof::ZprofState;
 use crate::zpty::ZptyEntry;
 use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
 
@@ -59,6 +60,8 @@ pub struct SessionState {
     pub bash_unset_dynamic: BTreeSet<SmallBytes>,
     /// Scheduled commands registered via `zsh/sched`.
     pub sched_events: Vec<SchedEvent>,
+    /// Function call profiler state, allocated only while `zsh/zprof` is loaded.
+    pub zprof: Option<Box<ZprofState>>,
 }
 
 impl SessionState {

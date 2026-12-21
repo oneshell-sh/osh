@@ -221,6 +221,11 @@ impl ShellVm {
                                 cf.uninherited_traps = state.take_uninherited_traps(entry.traced);
                             }
                             (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
+                            if let Some(ref mut zp) = state.session.zprof {
+                                let name = state.core.interner.resolve_small(func_name).clone();
+                                zp.enter(name, osh_state::monotonic_to_ns(world.monotonic_now()));
+                                cf.zprof_active = true;
+                            }
                             frames.push(cf);
                             Ok(ControlFlow::Normal)
                         }

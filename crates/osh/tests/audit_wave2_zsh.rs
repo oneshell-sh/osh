@@ -422,7 +422,6 @@ zmodload -d zsh/zleparameter zsh/zle
     for stub in [
         "zsh/net/tcp",
         "zsh/net/socket",
-        "zsh/zprof",
         "zsh/zftp",
         "zsh/curses",
         "zsh/attr",

@@ -743,5 +743,5 @@ const ZSH_BUILTINS: &[&[u8]] = &[
     b"unalias", b"unfunction", b"unhash", b"unlimit", b"unset", b"unsetopt", b"vared", b"wait",
     b"whence", b"where", b"which", b"zcompile", b"zf_chgrp", b"zf_chmod", b"zf_chown", b"zf_ln",
     b"zf_mkdir", b"zf_mv", b"zf_rm", b"zf_rmdir", b"zf_sync", b"zformat", b"zle", b"zmodload",
-    b"zparseopts", b"zpty", b"zregexparse", b"zselect", b"zstat", b"zstyle", b"zsystem",
+    b"zparseopts", b"zprof", b"zpty", b"zregexparse", b"zselect", b"zstat", b"zstyle", b"zsystem",
 ];

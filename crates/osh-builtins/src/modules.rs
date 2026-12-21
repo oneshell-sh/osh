@@ -16,6 +16,7 @@ mod stat;
 mod sys;
 mod sys_extra;
 mod terminfo;
+mod zprof;
 mod zpty;
 mod zsh_misc;
 
@@ -42,6 +43,7 @@ pub(crate) use sys_extra::{builtin_syserror, builtin_sysseek};
 pub(crate) use terminfo::{
     build_termcap_assoc, build_terminfo_assoc, builtin_echotc, builtin_echoti,
 };
+pub(crate) use zprof::builtin_zprof;
 pub(crate) use zpty::builtin_zpty;
 pub(crate) use zsh_misc::{
     builtin_bg, builtin_disable, builtin_disown, builtin_enable, builtin_fg, builtin_functions,

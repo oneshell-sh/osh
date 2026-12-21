@@ -79,7 +79,8 @@ mod trap_run;
 pub mod value;
 mod var_attrs;
 mod zle_engine;
-mod zle_state;
+pub mod zle_state;
+pub mod zprof;
 pub mod zpty;
 pub mod zsh_ext;
 pub mod zsh_options;
@@ -135,6 +136,7 @@ pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};
 pub use var_attrs::{CaseMap, adopt_text_base, bash_attribute_letters};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zle_state::{DisplayRequest, LineEnd, ZleState};
+pub use zprof::{ZprofArcStats, ZprofFuncStats, ZprofState, monotonic_to_ns};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeyBinding, KeymapTable,

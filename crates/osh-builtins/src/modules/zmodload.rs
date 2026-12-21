@@ -473,6 +473,9 @@ fn handle_unload<W: OsWorld>(
             }
         }
         state.session.modules.unload(canon.as_bytes());
+        if canon.as_bytes() == b"zsh/zprof" {
+            state.session.zprof = None;
+        }
         state
             .session
             .modules
@@ -526,6 +529,9 @@ pub(crate) fn load_single_module<W: OsWorld>(
     state.session.modules.load(canon.clone());
     if canon.as_bytes() == b"zsh/complist" {
         let _ = state.ensure_zle_mut().keymaps.new_keymap("menuselect");
+    }
+    if canon.as_bytes() == b"zsh/zprof" {
+        state.session.zprof.get_or_insert_with(Default::default);
     }
 
     if let Some(all_feats) = catalog_features(entry) {

@@ -395,6 +395,11 @@ impl ShellVm {
                 state.record_single_pipestatus();
             }
             let _ = state.pop_function_frame();
+            if frame.zprof_active
+                && let Some(ref mut zp) = state.session.zprof
+            {
+                zp.exit(osh_state::monotonic_to_ns(world.monotonic_now()));
+            }
             state
                 .core
                 .traps

@@ -168,7 +168,6 @@ pub(crate) fn is_module_available(name: &[u8]) -> bool {
             | b"zsh/net/tcp"
             | b"zsh/watch"
             | b"zsh/zftp"
-            | b"zsh/zprof"
     )
 }
 

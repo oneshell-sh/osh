@@ -410,6 +410,7 @@ define_builtins![
         zutil::builtin_zparseopts,
         DialectMask::ZSH_ONLY
     ),
+    (b"zprof", modules::builtin_zprof, DialectMask::ZSH_ONLY),
     (b"zpty", modules::builtin_zpty, DialectMask::ZSH_ONLY),
     (
         b"zregexparse",

@@ -123,6 +123,7 @@ impl ShellVm {
             || entry.dialect != state.core.options.dialect
             || state.core.xtrace_local
             || state.core.func_exit_trap.is_some()
+            || state.session.zprof.is_some()
         {
             return Ok(None);
         }

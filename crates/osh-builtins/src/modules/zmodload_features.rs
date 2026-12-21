@@ -303,6 +303,9 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
         if canon.as_bytes() == b"zsh/complist" {
             let _ = state.ensure_zle_mut().keymaps.new_keymap("menuselect");
         }
+        if canon.as_bytes() == b"zsh/zprof" {
+            state.session.zprof.get_or_insert_with(Default::default);
+        }
         for f in &all_feats {
             apply_feature_disable(f, state);
         }

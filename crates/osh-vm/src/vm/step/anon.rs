@@ -82,6 +82,31 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     (cf.caller_temp_files, cf.saved_xtrace, cf.saved_underscore) =
         (temps, saved_xtrace, Some(anon_last_arg));
     (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
+    if let Some(ref mut zp) = state.session.zprof {
+        let label = if state.core.current_lineno > 0 {
+            let src = state
+                .core
+                .current_source_file
+                .as_ref()
+                .map(|s| s.as_bytes())
+                .filter(|b| !b.is_empty())
+                .or_else(|| {
+                    (!state.core.zsh_name.is_empty()).then(|| state.core.zsh_name.as_bytes())
+                })
+                .unwrap_or(b"zsh");
+            let mut buf = Vec::with_capacity(src.len() + 20);
+            buf.extend_from_slice(b"(anon) [");
+            buf.extend_from_slice(src);
+            buf.push(b':');
+            buf.extend_from_slice(state.core.current_lineno.to_string().as_bytes());
+            buf.push(b']');
+            SmallBytes::from(buf)
+        } else {
+            SmallBytes::from("(anon)")
+        };
+        zp.enter(label, osh_state::monotonic_to_ns(world.monotonic_now()));
+        cf.zprof_active = true;
+    }
     frames.push(cf);
     Ok(())
 }
