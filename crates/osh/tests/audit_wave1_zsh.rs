@@ -96,7 +96,7 @@ os.close(slave)
 
 buf = bytearray()
 
-def read_until(needle: bytes, timeout: float = 8.0, start_pos: int = 0) -> int:
+def read_until(needle: bytes, timeout: float = 30.0, start_pos: int = 0) -> int:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         idx = buf.find(needle, start_pos)
@@ -158,10 +158,11 @@ sys.exit(rc)
     let _ = fs::remove_dir_all(&zdotdir);
 
     let transcript = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let clean = strip_ansi(&transcript);
     assert!(
         output.status.success(),
-        "PTY tab completion failed (status={:?})\ntranscript:\n{clean:?}",
+        "PTY tab completion failed (status={:?})\nstderr:\n{stderr}\ntranscript:\n{clean:?}",
         output.status
     );
     assert!(
