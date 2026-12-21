@@ -78,6 +78,23 @@ impl<'a> SessionZleHost<'a> {
 impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     fn expand_prompt(&mut self, state: &mut ShellState, world: &mut W, spec: &[u8]) -> SmallBytes {
         let saved_status = state.core.last_status;
+        if state.core.options.dialect == DialectId::Bash {
+            let escaped = osh_vm::expand_bash_prompt_escapes(state, world, spec);
+            let out = if state.get_bash_shopt("promptvars").unwrap_or(true)
+                && escaped
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'$' | b'`' | b'\\'))
+            {
+                self.host
+                    .expand_text(state, world, escaped.clone())
+                    .unwrap_or(escaped)
+            } else {
+                escaped
+            };
+            state.core.last_status = saved_status;
+            return out;
+        }
         if state.core.options.prompt_subst() && (spec.contains(&b'$') || spec.contains(&b'`')) {
             let subst = self
                 .host

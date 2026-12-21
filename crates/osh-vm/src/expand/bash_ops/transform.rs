@@ -173,7 +173,7 @@ fn read_hex_digits(slice: &[u8], max_digits: usize) -> (u32, usize) {
     (val, n)
 }
 
-pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
+pub fn expand_bash_prompt_escapes<W: OsWorld>(
     state: &ShellState,
     world: &W,
     input: &[u8],
@@ -261,14 +261,18 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     i += 2;
                 }
                 b's' => {
-                    let arg0_os = std::env::args_os().next();
-                    let fallback = state.core.arg0.as_bytes();
-                    let name_bytes = arg0_os
-                        .as_deref()
-                        .map(|s| s.as_encoded_bytes())
-                        .filter(|b| !b.is_empty())
-                        .unwrap_or(fallback);
-                    let base = name_bytes.rsplit(|&b| b == b'/').next().unwrap_or(b"bash");
+                    let base = if !state.core.zsh_name.is_empty() {
+                        state.core.zsh_name.as_bytes()
+                    } else {
+                        state
+                            .core
+                            .arg0
+                            .as_bytes()
+                            .rsplit(|&b| b == b'/')
+                            .next()
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or(b"bash")
+                    };
                     out.extend_from_slice(base);
                     i += 2;
                 }

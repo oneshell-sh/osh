@@ -4,7 +4,8 @@
 use std::io::Write;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, OptId, SmallBytes};
-use osh_state::{CommandSource, EmulationMode, ShellState};
+use osh_hir::AssignScope;
+use osh_state::{CommandSource, EmulationMode, ShellState, Value};
 use osh_sys::{OpenFlags, OsWorld, TtyOps, UnixWorld, os_environ_count, visit_os_environ};
 
 use crate::cli::{CliConfig, CliOption, RunMode};
@@ -214,6 +215,8 @@ fn apply_bash_startup_env(
     if interactive {
         let _ = session.state.set_bash_option("history", true);
         let _ = session.state.set_bash_option("histexpand", true);
+        set_default_bash_prompt(&mut session.state, "PS1", b"\\s-\\v\\$ ");
+        set_default_bash_prompt(&mut session.state, "PS2", b"> ");
     }
     if config.restricted {
         session.state.set_bash_restricted(true);
@@ -238,6 +241,27 @@ fn apply_bash_startup_env(
     for (name, body) in &env_bash.funcs {
         session.import_bash_func(name, body);
     }
+}
+
+fn set_default_bash_prompt(state: &mut ShellState, name: &str, default_val: &[u8]) {
+    let is_set = state
+        .core
+        .interner
+        .lookup(name.as_bytes())
+        .and_then(|sym| state.core.scopes.get(sym))
+        .and_then(|slot| slot.value.as_ref())
+        .is_some();
+    if is_set {
+        return;
+    }
+    let sym = state.intern_str(name);
+    let policy = state.core.options;
+    let _ = state.core.scopes.set_var(
+        sym,
+        Value::Scalar(SmallBytes::from_slice(default_val)),
+        AssignScope::Global,
+        &policy,
+    );
 }
 
 fn apply_cli_options(

@@ -143,7 +143,7 @@ pub fn parse_region_highlight(specs: &[SmallBytes]) -> Vec<HighlightSpan> {
 }
 
 /// Computes the terminal display column width of `bytes`, ignoring ANSI CSI/OSC
-/// escape sequences and Zsh `%{...%}` zero-width prompt wrappers.
+/// escape sequences, Zsh `%{...%}`, and Bash readline `\x01...\x02` zero-width wrappers.
 #[must_use]
 pub fn visible_width(bytes: &[u8]) -> usize {
     let mut width = 0usize;
@@ -151,6 +151,16 @@ pub fn visible_width(bytes: &[u8]) -> usize {
     let mut in_zero_width = false;
 
     while i < bytes.len() {
+        if bytes[i] == 0x01 {
+            in_zero_width = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == 0x02 {
+            in_zero_width = false;
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'{' {
                 in_zero_width = true;
@@ -176,13 +186,17 @@ pub fn visible_width(bytes: &[u8]) -> usize {
     width
 }
 
-/// Strips raw Zsh `%{` and `%}` zero-width delimiters while preserving the escape
-/// sequences inside them.
+/// Strips raw Zsh `%{`/`%}` and Bash readline `\x01`/`\x02` zero-width delimiters
+/// while preserving the escape sequences inside them.
 #[must_use]
 pub(crate) fn strip_zsh_zero_width_markers(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        if matches!(bytes[i], 0x01 | 0x02) {
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'{' | b'}') {
             i += 2;
             continue;
@@ -445,6 +459,16 @@ pub(crate) fn measure_ansi_text(bytes: &[u8], cols: usize) -> (usize, usize) {
     let mut in_zero_width = false;
 
     while i < bytes.len() {
+        if bytes[i] == 0x01 {
+            in_zero_width = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == 0x02 {
+            in_zero_width = false;
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'{' {
                 in_zero_width = true;

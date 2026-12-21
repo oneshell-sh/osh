@@ -64,8 +64,8 @@ pub use bytecode::{
 pub use cond::eval_cond;
 pub use error::{ControlFlow, VmError};
 pub use expand::{
-    Segment, WordFragment, expand_prompt, expand_prompt_with_host, expand_word_fields,
-    expand_word_pattern, expand_word_scalar,
+    Segment, WordFragment, expand_bash_prompt_escapes, expand_prompt, expand_prompt_with_host,
+    expand_word_fields, expand_word_pattern, expand_word_scalar,
 };
 pub use osr::{JitDisableReason, OSR_THRESHOLD, SharedJitRuntime};
 pub use redir::{SavedFdFrame, apply_redirs};

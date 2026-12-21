@@ -1,6 +1,6 @@
 //! Interactive ZLE session driver for [`ShellSession`].
 
-use osh_core::{ExitStatus, Fd, Pgid, Signal};
+use osh_core::{DialectId, ExitStatus, Fd, Pgid, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{HistFileTracker, ShellState, Value};
 use osh_sys::{OsWorld, SavedTermios, SigDisp, SignalSet};
@@ -25,6 +25,26 @@ impl<W: OsWorld> ShellSession<W> {
     /// foreground jobs launched during `.zshrc` can always reclaim the controlling TTY.
     pub fn init_interactive_signals(&mut self) {
         install_interactive_signals(&self.state, &mut self.world);
+    }
+
+    pub(crate) fn run_bash_prompt_commands(&mut self) -> Option<ExitStatus> {
+        if self.state.core.options.dialect != DialectId::Bash {
+            return None;
+        }
+        let commands = collect_bash_prompt_commands(&self.state);
+        if commands.is_empty() {
+            return None;
+        }
+        let saved_status = self.state.core.last_status;
+        for cmd in commands {
+            self.state.core.last_status = saved_status;
+            let _ = self.eval_source(cmd.as_bytes());
+            if self.should_exit() {
+                return Some(self.state.core.last_status);
+            }
+        }
+        self.state.core.last_status = saved_status;
+        None
     }
 
     /// Runs the interactive ZLE REPL loop until `exit`, EOF (`^D`), or fatal read termination.
@@ -54,7 +74,10 @@ impl<W: OsWorld> ShellSession<W> {
                 &mut self.state.session.history,
                 &mut self.world,
             );
-            let precmd_exit = {
+            let is_bash = self.state.core.options.dialect == DialectId::Bash;
+            let precmd_exit = if is_bash {
+                self.run_bash_prompt_commands()
+            } else {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
                 zle_host.run_hook_list(&mut self.state, &mut self.world, b"precmd", &[]);
@@ -80,24 +103,26 @@ impl<W: OsWorld> ShellSession<W> {
                 ReadLineResult::Line(line) => {
                     let trimmed = line.as_bytes().trim_ascii();
                     if !trimmed.is_empty() {
-                        let preexec_args = [line.clone(), line.clone(), line.clone()];
-                        let preexec_exit = {
-                            let mut zle_host = SessionZleHost::new(
-                                &mut self.vm,
-                                &mut self.builtins,
-                                &mut self.host,
-                            );
-                            zle_host.run_hook_list(
-                                &mut self.state,
-                                &mut self.world,
-                                b"preexec",
-                                &preexec_args,
-                            );
-                            zle_host.exit_requested()
-                        };
-                        if let Some(status) = preexec_exit {
-                            self.request_exit(status);
-                            return status;
+                        if self.state.core.options.dialect != DialectId::Bash {
+                            let preexec_args = [line.clone(), line.clone(), line.clone()];
+                            let preexec_exit = {
+                                let mut zle_host = SessionZleHost::new(
+                                    &mut self.vm,
+                                    &mut self.builtins,
+                                    &mut self.host,
+                                );
+                                zle_host.run_hook_list(
+                                    &mut self.state,
+                                    &mut self.world,
+                                    b"preexec",
+                                    &preexec_args,
+                                );
+                                zle_host.exit_requested()
+                            };
+                            if let Some(status) = preexec_exit {
+                                self.request_exit(status);
+                                return status;
+                            }
                         }
 
                         let _ = self.eval_source(line.as_bytes());
@@ -151,6 +176,30 @@ impl<W: OsWorld> ShellSession<W> {
         );
         self.state.session.histfile.set_interactive_enabled(false);
         self.state.core.last_status
+    }
+}
+
+fn collect_bash_prompt_commands(state: &ShellState) -> Vec<SmallBytes> {
+    let Some(sym) = state.core.interner.lookup(b"PROMPT_COMMAND") else {
+        return Vec::new();
+    };
+    let Some(val) = state.core.scopes.get(sym).and_then(|s| s.value.as_ref()) else {
+        return Vec::new();
+    };
+    match val {
+        Value::Scalar(s) => (!s.is_empty()).then(|| s.clone()).into_iter().collect(),
+        Value::Integer(_) | Value::Float(_) => {
+            let s = val.to_scalar_bytes(b' ');
+            (!s.is_empty()).then_some(s).into_iter().collect()
+        }
+        Value::DenseArray(items) => items.iter().filter(|s| !s.is_empty()).cloned().collect(),
+        Value::SparseArray(map) => map.values().filter(|s| !s.is_empty()).cloned().collect(),
+        Value::AssocArray(map) => map
+            .get(&SmallBytes::from("0"))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .into_iter()
+            .collect(),
     }
 }
 

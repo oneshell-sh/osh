@@ -20,6 +20,7 @@ mod var_format;
 pub(crate) mod var_ref;
 pub(crate) mod zsh_flags;
 
+pub use bash_ops::transform::expand_bash_prompt_escapes;
 pub use prompt::{expand_prompt, expand_prompt_with_host};
 
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};

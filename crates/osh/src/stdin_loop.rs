@@ -78,6 +78,11 @@ impl<W: OsWorld> ShellSession<W> {
             }
             if self.state.core.interactive {
                 osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
+                if pending.is_empty()
+                    && let Some(status) = self.run_bash_prompt_commands()
+                {
+                    return status;
+                }
                 self.write_stdin_prompt(pending.is_empty());
             }
 
@@ -159,7 +164,11 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn write_stdin_prompt(&mut self, primary: bool) {
-        let spec = if primary {
+        let is_bash = self.state.core.options.dialect == osh_core::DialectId::Bash;
+        let spec = if is_bash {
+            let name: &[u8] = if primary { b"PS1" } else { b"PS2" };
+            read_prompt_var(&self.state, name).unwrap_or_default()
+        } else if primary {
             read_prompt_var(&self.state, b"PS1")
                 .or_else(|| read_prompt_var(&self.state, b"PROMPT"))
                 .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PS1))
@@ -176,9 +185,27 @@ impl<W: OsWorld> ShellSession<W> {
                 SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
             zle_host.expand_prompt(&mut self.state, &mut self.world, spec.as_bytes())
         };
-        if !expanded.is_empty() {
-            write_stderr_all(&mut self.world, expanded.as_bytes());
+        if expanded.is_empty() {
+            return;
         }
+        if is_bash
+            && expanded
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, 0x01 | 0x02))
+        {
+            let stripped: Vec<u8> = expanded
+                .as_bytes()
+                .iter()
+                .copied()
+                .filter(|&b| !matches!(b, 0x01 | 0x02))
+                .collect();
+            if !stripped.is_empty() {
+                write_stderr_all(&mut self.world, &stripped);
+            }
+            return;
+        }
+        write_stderr_all(&mut self.world, expanded.as_bytes());
     }
 
     fn exec_stdin_unit(&mut self, source: &[u8]) -> ExitStatus {
