@@ -51,10 +51,10 @@ pub use resource::{
     set_rlimit as set_resource_limit,
 };
 pub use types::{
-    CpuTimes, DirEntry, FdAction, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget,
+    CpuTimes, DirEntry, FdAction, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, NetOps,
     OpenFlags, OsWorld, PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet,
-    SignalSetIter, SpawnSpec, SysError, SysErrorKind, TtyOps, WaitOpts, WaitStatus,
-    errno_from_name,
+    SignalSetIter, SpawnSpec, SysError, SysErrorKind, TcpEndpointInfo, TtyOps, WaitOpts,
+    WaitStatus, errno_from_name,
 };
 #[cfg(unix)]
 pub use unix::dl::{BashStrmatchFn, LoadedBuiltins, register_bash_strmatch};

@@ -659,9 +659,10 @@ pub(crate) fn builtin_ttyctl<W: OsWorld>(
 /// Zsh `log` — lists logged-in users matching `WATCH` (no-op without utmp tracking).
 pub(crate) fn builtin_log<W: OsWorld>(
     _args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    state.session.modules.load("zsh/watch");
     Ok(ExitStatus::SUCCESS)
 }

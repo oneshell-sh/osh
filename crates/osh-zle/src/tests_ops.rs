@@ -596,7 +596,6 @@ struct FlakyRestoreWorld {
     fail_restores_remaining: usize,
     restore_attempts: usize,
 }
-
 macro_rules! fwd {
     ($(fn $n:ident(&mut self $(, $a:ident: $t:ty)*) -> $r:ty;)*) => {
         $(fn $n(&mut self $(, $a: $t)*) -> $r { self.inner.$n($($a),*) })*
@@ -638,10 +637,7 @@ impl SignalOps for FlakyRestoreWorld {
     fwd! { fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64; }
 }
 impl FsOps for FlakyRestoreWorld {
-    fwd! {
-        fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
-        fn umask(&mut self, mask: Option<u32>) -> u32;
-    }
+    fwd! { fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>; fn umask(&mut self, mask: Option<u32>) -> u32; }
     fwd! {
         fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
         fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
@@ -670,10 +666,10 @@ impl TtyOps for FlakyRestoreWorld {
         fn term_size(&self, fd: Fd) -> Option<(u16, u16)>;
     }
 }
+impl osh_sys::NetOps for FlakyRestoreWorld {}
 impl HostInfo for FlakyRestoreWorld {
     fwd! { fn pid(&self) -> Pid; }
 }
-
 struct NoopHost;
 
 impl ZleHost<FlakyRestoreWorld> for NoopHost {

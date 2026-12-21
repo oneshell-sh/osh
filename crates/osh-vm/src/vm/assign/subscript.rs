@@ -212,6 +212,26 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
         env_prefix,
         append,
     } = write;
+    if !env_prefix
+        && ctx.state.core.options.dialect == DialectId::Zsh
+        && !ctx.state.session.zgdbm.bindings.is_empty()
+        && ctx
+            .state
+            .core
+            .interner
+            .try_resolve(var)
+            .is_some_and(|name| {
+                let depth = ctx.state.core.scopes.frames.len().saturating_sub(1);
+                ctx.state.session.zgdbm.find_active(name, depth).is_some()
+            })
+    {
+        let key = index.assoc_key(ctx, unit)?;
+        let rhs_scalar = rhs.into_scalar();
+        let _ = crate::vm::assign::special_sync::try_write_zgdbm_subscript(
+            ctx, var, key, rhs_scalar, append,
+        )?;
+        return Ok(());
+    }
     let existing_kind = {
         let existing_slot = ctx.state.core.scopes.try_get(var)?;
         if existing_slot.is_none() {
@@ -392,7 +412,12 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
-                write_mapfile_entry(ctx.world, key.as_bytes(), rhs_scalar.as_bytes(), append)?;
+                crate::vm::assign::special_sync::write_mapfile_entry(
+                    ctx.world,
+                    key.as_bytes(),
+                    rhs_scalar.as_bytes(),
+                    append,
+                )?;
                 return Ok(());
             }
         }
@@ -721,25 +746,4 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.core.path_table.clear();
     }
     Ok(())
-}
-
-fn write_mapfile_entry<W: OsWorld>(
-    world: &mut W,
-    path: &[u8],
-    data: &[u8],
-    append: bool,
-) -> Result<(), VmError> {
-    let nfb = osh_core::NulFreeBytes::new(path.to_vec())
-        .map_err(|_| VmError::Runtime("mapfile: path contains NUL byte".to_owned()))?;
-    let flags = if append {
-        osh_sys::OpenFlags::WRITE_APPEND
-    } else {
-        osh_sys::OpenFlags::WRITE_TRUNC
-    };
-    let fd = world.open_fd(&nfb, flags, 0o666).map_err(|e| {
-        VmError::Runtime(format!("mapfile: {}: {e}", String::from_utf8_lossy(path)))
-    })?;
-    let res = osh_sys::write_all_fd(world, fd, data);
-    let _ = world.close_fd(fd);
-    res.map_err(|e| VmError::Runtime(format!("mapfile: {}: {e}", String::from_utf8_lossy(path))))
 }

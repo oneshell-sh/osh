@@ -143,6 +143,7 @@ define_builtins![
     (b"chgrp", modules::builtin_zf_chgrp, DialectMask::ZSH_ONLY),
     (b"chmod", modules::builtin_zf_chmod, DialectMask::ZSH_ONLY),
     (b"chown", modules::builtin_zf_chown, DialectMask::ZSH_ONLY),
+    (b"clone", modules::builtin_clone, DialectMask::ZSH_ONLY),
     (b"command", system::builtin_command),
     (
         b"compadd",
@@ -369,6 +370,12 @@ define_builtins![
         zle_comp::builtin_zcompile,
         DialectMask::ZSH_ONLY
     ),
+    (b"zcurses", modules::builtin_zcurses, DialectMask::ZSH_ONLY),
+    (
+        b"zdelattr",
+        modules::builtin_zdelattr,
+        DialectMask::ZSH_ONLY
+    ),
     (
         b"zf_chgrp",
         modules::builtin_zf_chgrp,
@@ -399,7 +406,23 @@ define_builtins![
     ),
     (b"zf_sync", modules::builtin_zf_sync, DialectMask::ZSH_ONLY),
     (b"zformat", zutil::builtin_zformat, DialectMask::ZSH_ONLY),
+    (b"zftp", modules::builtin_zftp, DialectMask::ZSH_ONLY),
+    (
+        b"zgdbmpath",
+        modules::builtin_zgdbmpath,
+        DialectMask::ZSH_ONLY
+    ),
+    (
+        b"zgetattr",
+        modules::builtin_zgetattr,
+        DialectMask::ZSH_ONLY
+    ),
     (b"zle", zle_comp::builtin_zle, DialectMask::ZSH_ONLY),
+    (
+        b"zlistattr",
+        modules::builtin_zlistattr,
+        DialectMask::ZSH_ONLY
+    ),
     (
         b"zmodload",
         zmodload::builtin_zmodload,
@@ -418,9 +441,18 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (b"zselect", modules::builtin_zselect, DialectMask::ZSH_ONLY),
+    (
+        b"zsetattr",
+        modules::builtin_zsetattr,
+        DialectMask::ZSH_ONLY
+    ),
+    (b"zsocket", modules::builtin_zsocket, DialectMask::ZSH_ONLY),
     (b"zstat", modules::builtin_zstat, DialectMask::ZSH_ONLY),
     (b"zstyle", zutil::builtin_zstyle, DialectMask::ZSH_ONLY),
     (b"zsystem", modules::builtin_zsystem, DialectMask::ZSH_ONLY),
+    (b"ztcp", modules::builtin_ztcp, DialectMask::ZSH_ONLY),
+    (b"ztie", modules::builtin_ztie, DialectMask::ZSH_ONLY),
+    (b"zuntie", modules::builtin_zuntie, DialectMask::ZSH_ONLY),
 ];
 
 /// Zero-sized, zero-allocation Zsh/POSIX builtin dispatcher backed by a static sorted table.

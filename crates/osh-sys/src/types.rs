@@ -1,6 +1,7 @@
 //! Platform-neutral OS syscall types and capability traits composed into [`OsWorld`].
 
 mod error;
+mod net;
 mod signal_set;
 mod world;
 
@@ -11,6 +12,7 @@ use std::time::Duration;
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
 pub use error::{SysError, SysErrorKind, errno_from_name};
+pub use net::{NetOps, TcpEndpointInfo};
 pub use signal_set::{SignalSet, SignalSetIter};
 pub use world::{FdIo, FsOps, HostInfo, OsWorld, ProcessOps, SignalOps, TtyOps};
 

@@ -181,6 +181,7 @@ impl TtyOps for FaultZptyWorld {
     }
 }
 
+impl osh_sys::NetOps for FaultZptyWorld {}
 impl HostInfo for FaultZptyWorld {
     fn pid(&self) -> Pid {
         self.inner.pid()

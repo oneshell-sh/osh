@@ -139,6 +139,50 @@ pub(super) fn unset_array_element<W: OsWorld>(
     {
         return Ok(unlink_mapfile_entry(state, world, key));
     }
+    if !is_bash
+        && state.core.options.dialect == DialectId::Zsh
+        && !state.session.zgdbm.bindings.is_empty()
+        && let Some(name) = state.core.interner.try_resolve(sym)
+    {
+        let cur_depth = state.core.scopes.frames.len().saturating_sub(1);
+        if let Some(binding) = state.session.zgdbm.find_active(name, cur_depth).cloned() {
+            if binding.read_only {
+                let name_s = String::from_utf8_lossy(name).into_owned();
+                write_shell_stderr(
+                    state,
+                    world,
+                    &state.message(osh_state::Message::Readonly { name: &name_s }),
+                );
+                return Ok(false);
+            }
+            let mut map = match osh_state::zgdbm::load_db_file(world, binding.path.as_bytes()) {
+                Ok(m) => m,
+                Err(msg) => {
+                    write_builtin_stderr(state, world, "unset", &msg);
+                    return Ok(false);
+                }
+            };
+            map.remove(key);
+            if let Err(msg) = osh_state::zgdbm::save_db_file(world, binding.path.as_bytes(), &map) {
+                write_builtin_stderr(state, world, "unset", &msg);
+                return Ok(false);
+            }
+            let flags = VarFlags::ASSOC
+                | VarFlags::SPECIAL
+                | if binding.scope_depth > 0 {
+                    VarFlags::LOCAL
+                } else {
+                    VarFlags::empty()
+                };
+            state.core.scopes.set_slot_raw(
+                binding.scope_depth,
+                sym,
+                Some(Value::AssocArray(std::sync::Arc::new(map))),
+                flags,
+            );
+            return Ok(true);
+        }
+    }
     let Some((is_readonly, mut val)) = state.core.scopes.get(sym).and_then(|s| {
         let v = s.value.clone().or_else(|| {
             (is_bash && s.flags.contains(VarFlags::ARRAY))
@@ -318,6 +362,28 @@ pub(super) fn check_zsh_param_module_unset<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Option<bool> {
+    if matches!(
+        raw,
+        b"zgdbm_tied"
+            | b"ZCURSES_COLORS"
+            | b"ZCURSES_COLOR_PAIRS"
+            | b"zcurses_attrs"
+            | b"zcurses_colors"
+            | b"zcurses_keycodes"
+            | b"zcurses_windows"
+    ) && state.session.modules.is_param_feature_enabled(raw)
+        && ((raw == b"zgdbm_tied" && state.session.modules.is_loaded(b"zsh/db/gdbm"))
+            || (raw != b"zgdbm_tied" && state.session.modules.is_loaded(b"zsh/curses")))
+    {
+        crate::util::write_shell_stderr(
+            state,
+            world,
+            &state.message(osh_state::Message::Readonly {
+                name: &String::from_utf8_lossy(raw),
+            }),
+        );
+        return Some(true);
+    }
     if !state.session.modules.is_loaded(b"zsh/parameter")
         || !state.session.modules.is_param_feature_enabled(raw)
     {

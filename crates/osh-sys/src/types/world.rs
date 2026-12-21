@@ -195,6 +195,42 @@ pub trait FsOps {
     /// When `mask` is `Some(m)`, installs `m` and returns the previous mask.
     /// When `mask` is `None`, returns the current mask without modifying it.
     fn umask(&mut self, mask: Option<u32>) -> u32;
+    /// Reads extended attribute `name` on `path`.
+    fn get_xattr(
+        &self,
+        _path: &NulFreeBytes,
+        _name: &NulFreeBytes,
+        _follow_symlinks: bool,
+    ) -> Result<Vec<u8>, SysError> {
+        Err(SysError::new(libc::ENOSYS, "getxattr"))
+    }
+    /// Sets extended attribute `name` on `path` to `value`.
+    fn set_xattr(
+        &mut self,
+        _path: &NulFreeBytes,
+        _name: &NulFreeBytes,
+        _value: &[u8],
+        _follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        Err(SysError::new(libc::ENOSYS, "setxattr"))
+    }
+    /// Removes extended attribute `name` on `path`.
+    fn remove_xattr(
+        &mut self,
+        _path: &NulFreeBytes,
+        _name: &NulFreeBytes,
+        _follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        Err(SysError::new(libc::ENOSYS, "removexattr"))
+    }
+    /// Lists all extended attribute names on `path`.
+    fn list_xattr(
+        &self,
+        _path: &NulFreeBytes,
+        _follow_symlinks: bool,
+    ) -> Result<Vec<SmallBytes>, SysError> {
+        Err(SysError::new(libc::ENOSYS, "listxattr"))
+    }
 }
 
 /// Terminal, process-group, polling, and pseudo-terminal operations.
@@ -257,6 +293,10 @@ pub trait TtyOps {
     /// Starts a new session in a forked child and attaches `slave_fd` as controlling TTY and stdio.
     fn setup_pty_child(&mut self, _slave_fd: Fd) -> Result<(), SysError> {
         Err(SysError::new(libc::ENOSYS, "setsid"))
+    }
+    /// Opens `tty_path`, forks a child process, and attaches the child as session leader on it.
+    fn clone_to_tty(&mut self, _tty_path: &NulFreeBytes) -> Result<ForkOutcome, SysError> {
+        Err(SysError::new(libc::ENOSYS, "clone"))
     }
 }
 
@@ -328,6 +368,9 @@ pub trait HostInfo {
 /// Production code uses [`crate::UnixWorld`]; deterministic parallel tests use
 /// [`crate::MockWorld`]. Narrow callers and unit tests may bound on individual capability
 /// traits ([`FdIo`], [`ProcessOps`], [`SignalOps`], [`FsOps`], [`TtyOps`], [`HostInfo`]).
-pub trait OsWorld: FdIo + ProcessOps + SignalOps + FsOps + TtyOps + HostInfo {}
+pub trait OsWorld:
+    FdIo + ProcessOps + SignalOps + FsOps + TtyOps + HostInfo + super::NetOps
+{
+}
 
-impl<T: FdIo + ProcessOps + SignalOps + FsOps + TtyOps + HostInfo> OsWorld for T {}
+impl<T: FdIo + ProcessOps + SignalOps + FsOps + TtyOps + HostInfo + super::NetOps> OsWorld for T {}

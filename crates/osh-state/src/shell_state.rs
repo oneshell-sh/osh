@@ -266,6 +266,10 @@ impl ShellState {
     /// `LOCAL_OPTIONS` / `LOCAL_TRAPS` is enabled.
     pub fn pop_function_frame(&mut self) -> Option<ScopeFrame> {
         let mut popped = self.core.scopes.pop_frame()?;
+        let popped_depth = self.core.scopes.frames.len();
+        if !self.session.zgdbm.bindings.is_empty() {
+            self.session.zgdbm.drop_scope_depth(popped_depth);
+        }
         if let ScopeKind::Function {
             ref saved_options,
             ref mut saved_traps,
@@ -593,6 +597,21 @@ impl ShellState {
             let sym = self.intern_str(alias_name);
             if self.core.aliases.get_normal(sym).is_none() {
                 self.aliases_mut().set_normal(sym, SmallBytes::from(exp));
+            }
+        }
+        self.tie_watch_vars();
+    }
+
+    /// Ties `WATCH` (colon-delimited scalar) and `watch` (array) as special Zsh parameters.
+    pub fn tie_watch_vars(&mut self) {
+        let sym_upper = self.intern_str("WATCH");
+        let sym_lower = self.intern_str("watch");
+        let _ = self.core.scopes.tie_vars(sym_upper, sym_lower, b':', false);
+        for cell in &mut self.core.scopes.frames[crate::GLOBAL_FRAME_IDX].slots {
+            if let crate::ScopeCell::Slot(slot) = cell
+                && (slot.name == sym_upper || slot.name == sym_lower)
+            {
+                slot.flags.insert(crate::VarFlags::SPECIAL);
             }
         }
     }

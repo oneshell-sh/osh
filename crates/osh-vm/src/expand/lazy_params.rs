@@ -161,6 +161,13 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             sym: Some(target_sym),
         });
     }
+    let is_zgdbm_refresh = !ctx.state.session.zgdbm.bindings.is_empty()
+        && ctx.state.core.scopes.try_get(sym)?.is_some_and(|s| {
+            s.flags.contains(VarFlags::SPECIAL) && matches!(s.value, Some(Value::AssocArray(_)))
+        });
+    if is_zgdbm_refresh {
+        let _ = lazy_mapfile::refresh_zgdbm_slot(ctx.state, ctx.world, sym);
+    }
     if let Some(slot) = ctx.state.core.scopes.try_get(sym)? {
         let Some(ref val) = slot.value else {
             let type_meta = need_meta.then(|| {
@@ -274,7 +281,16 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                     b"widgets" | b"builtins" => {
                         Some((Value::AssocArray(Arc::default()), ro_hhs, false))
                     }
-                    b"keymaps" => Some((Value::DenseArray(Vec::new()), ro_hhs, false)),
+                    b"keymaps" | b"zcurses_attrs" | b"zcurses_colors" | b"zcurses_keycodes"
+                    | b"zcurses_windows" => Some((Value::DenseArray(Vec::new()), ro_hhs, false)),
+                    b"ZCURSES_COLORS" | b"ZCURSES_COLOR_PAIRS" => {
+                        Some((Value::Integer(0), ro_hhs, false))
+                    }
+                    b"zgdbm_tied" => Some((
+                        Value::DenseArray(Vec::new()),
+                        VarFlags::READONLY | VarFlags::SPECIAL,
+                        false,
+                    )),
                     _ => None,
                 }
             })
@@ -415,7 +431,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"dis_functions" => lazy_mapfile::build_dis_functions_assoc(ctx)?,
         b"builtins" => ParamVal::Assoc(
-            ZSH_BUILTINS
+            lazy_mapfile::ZSH_BUILTINS
                 .iter()
                 .copied()
                 .filter(|&name| {
@@ -473,7 +489,8 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"commands" => build_commands_assoc(ctx),
         b"history" => history::build_history_assoc(ctx.state),
         b"historywords" => history::build_historywords(ctx.state),
-        _ => ParamVal::Unset,
+        _ => lazy_mapfile::resolve_extra_module_param(ctx.state, name_bytes)
+            .unwrap_or(ParamVal::Unset),
     })
 }
 
@@ -725,23 +742,3 @@ fn lookup_commands_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ParamVal::Unset
 }
-
-#[rustfmt::skip]
-const ZSH_BUILTINS: &[&[u8]] = &[
-    b"-", b".", b":", b"[", b"alias", b"autoload", b"bg", b"bindkey", b"break", b"builtin", b"bye",
-    b"cd", b"chdir", b"chgrp", b"chmod", b"chown", b"command", b"compadd", b"comparguments",
-    b"compcall", b"compctl", b"compdef", b"compdescribe", b"compfiles", b"compgroups", b"compinit", b"compquote", b"compset",
-    b"comptags", b"comptry", b"compvalues", b"continue", b"declare", b"dirs", b"disable", b"disown",
-    b"echo", b"echotc", b"echoti", b"emulate", b"enable", b"eval", b"example", b"exec", b"exit",
-    b"export", b"false", b"fc", b"fg", b"float", b"functions", b"getln", b"getopts", b"hash",
-    b"history", b"integer", b"jobs", b"kill", b"let", b"limit", b"ln", b"local", b"log", b"logout",
-    b"mkdir", b"mv", b"noglob", b"pcre_compile", b"pcre_match", b"pcre_study", b"popd", b"print",
-    b"printf", b"private", b"pushd", b"pushln", b"pwd", b"r", b"read", b"readonly", b"rehash",
-    b"return", b"rm", b"rmdir", b"sched", b"set", b"setopt", b"shift", b"source", b"stat",
-    b"strftime", b"suspend", b"sync", b"syserror", b"sysopen", b"sysread", b"sysseek", b"syswrite",
-    b"test", b"times", b"trap", b"true", b"ttyctl", b"type", b"typeset", b"ulimit", b"umask",
-    b"unalias", b"unfunction", b"unhash", b"unlimit", b"unset", b"unsetopt", b"vared", b"wait",
-    b"whence", b"where", b"which", b"zcompile", b"zf_chgrp", b"zf_chmod", b"zf_chown", b"zf_ln",
-    b"zf_mkdir", b"zf_mv", b"zf_rm", b"zf_rmdir", b"zf_sync", b"zformat", b"zle", b"zmodload",
-    b"zparseopts", b"zprof", b"zpty", b"zregexparse", b"zselect", b"zstat", b"zstyle", b"zsystem",
-];

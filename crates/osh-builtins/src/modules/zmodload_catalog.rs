@@ -60,15 +60,16 @@ macro_rules! catalog {
 /// Sorted `.rodata` catalog of standard Zsh 5.9 modules.
 #[rustfmt::skip]
 pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
-    ("zsh/attr", Some(&[]), false),
+    ("zsh/attr", Some(&["b:zgetattr", "b:zsetattr", "b:zdelattr", "b:zlistattr"]), false),
     ("zsh/cap", Some(&[]), false),
-    ("zsh/clone", Some(&[]), false),
+    ("zsh/clone", Some(&["b:clone"]), false),
     ("zsh/compctl", Some(&["b:compcall", "b:compctl"]), false),
     ("zsh/complete", Some(&["b:compadd", "b:compset"]), false),
     ("zsh/complist", Some(&[]), false),
     ("zsh/computil", Some(COMPUTIL_FEATURES), false),
-    ("zsh/curses", Some(&[]), false),
+    ("zsh/curses", Some(&["b:zcurses", "p:zcurses_colors", "p:zcurses_attrs", "p:zcurses_keycodes", "p:zcurses_windows", "p:ZCURSES_COLORS", "p:ZCURSES_COLOR_PAIRS"]), false),
     ("zsh/datetime", Some(&["b:strftime", "p:EPOCHSECONDS", "p:EPOCHREALTIME", "p:epochtime"]), false),
+    ("zsh/db/gdbm", Some(&["b:ztie", "b:zuntie", "b:zgdbmpath", "p:zgdbm_tied"]), false),
     ("zsh/deltochar", Some(&[]), false),
     ("zsh/example", Some(&["b:example", "c:len", "C:ex", "p:exint", "p:exstr", "p:exarr", "f:sum", "f:length"]), false),
     ("zsh/files", Some(FILES_FEATURES), false),
@@ -77,8 +78,8 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/mapfile", Some(&["p:mapfile"]), false),
     ("zsh/mathfunc", Some(MATHFUNC_FEATURES), false),
     ("zsh/nearcolor", Some(&[]), false),
-    ("zsh/net/socket", Some(&[]), false),
-    ("zsh/net/tcp", Some(&[]), false),
+    ("zsh/net/socket", Some(&["b:zsocket"]), false),
+    ("zsh/net/tcp", Some(&["b:ztcp"]), false),
     ("zsh/newuser", Some(&[]), false),
     ("zsh/param/private", Some(&["b:private"]), true),
     ("zsh/parameter", Some(PARAMETER_FEATURES), true),
@@ -90,7 +91,7 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/system", Some(SYSTEM_FEATURES), false),
     ("zsh/termcap", Some(&["b:echotc", "p:termcap"]), true),
     ("zsh/terminfo", Some(&["b:echoti", "p:terminfo"]), true),
-    ("zsh/watch", Some(&["b:log"]), false),
+    ("zsh/watch", Some(&["b:log", "p:WATCH", "p:watch"]), true),
     ("zsh/zftp", Some(&["b:zftp"]), false),
     ("zsh/zle", Some(&["b:bindkey", "b:vared", "b:zle"]), false),
     ("zsh/zleparameter", Some(&["p:keymaps", "p:widgets"]), false),
@@ -141,6 +142,13 @@ pub(crate) fn is_vm_lazy_param(name: &[u8]) -> bool {
             | b"terminfo"
             | b"widgets"
             | b"keymaps"
+            | b"ZCURSES_COLORS"
+            | b"ZCURSES_COLOR_PAIRS"
+            | b"zcurses_attrs"
+            | b"zcurses_colors"
+            | b"zcurses_keycodes"
+            | b"zcurses_windows"
+            | b"zgdbm_tied"
     ) || PARAMETER_FEATURES
         .iter()
         .any(|f| f.as_bytes().strip_prefix(b"p:") == Some(name))
@@ -158,17 +166,8 @@ pub(crate) const DEFAULT_MODDEPS: &[(&str, &[&str])] = &[
 
 /// Returns `false` for catalog modules that are unimplemented stubs.
 #[must_use]
-pub(crate) fn is_module_available(name: &[u8]) -> bool {
-    !matches!(
-        name,
-        b"zsh/attr"
-            | b"zsh/clone"
-            | b"zsh/curses"
-            | b"zsh/net/socket"
-            | b"zsh/net/tcp"
-            | b"zsh/watch"
-            | b"zsh/zftp"
-    )
+pub(crate) fn is_module_available(_name: &[u8]) -> bool {
+    true
 }
 
 /// Human-readable kind label matching Zsh `zmodload -ub/-uc/-up/-uf` error messages.

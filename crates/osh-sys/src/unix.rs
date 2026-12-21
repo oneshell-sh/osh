@@ -6,10 +6,12 @@ mod dirfd;
 pub mod dl;
 mod environ;
 mod fork_exec;
+mod net;
 mod spawn;
 mod stack;
 mod tty;
 mod world_traits;
+mod xattr;
 
 use std::mem::MaybeUninit;
 

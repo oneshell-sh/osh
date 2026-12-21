@@ -428,6 +428,47 @@ fn clear_cloexec_raw(fd: libc::c_int) -> Result<(), SysError> {
     Ok(())
 }
 
+pub(super) fn clone_to_tty(
+    tty_path: &osh_core::NulFreeBytes,
+) -> Result<crate::ForkOutcome, SysError> {
+    // Open the target TTY before forking so missing/unreadable paths fail cleanly in the parent.
+    // SAFETY: `tty_path.as_c_str()` is a valid NUL-terminated C string.
+    let raw_fd = unsafe { libc::open(tty_path.as_c_str().as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    if raw_fd < 0 {
+        return Err(SysError::last_os_error("open"));
+    }
+    // SAFETY: `osh` is single-threaded; `fork()` duplicates the calling process safely.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = SysError::last_os_error("fork");
+        // SAFETY: `raw_fd` was opened above and is closed on fork failure.
+        unsafe {
+            let _ = libc::close(raw_fd);
+        }
+        return Err(err);
+    }
+    if pid > 0 {
+        // SAFETY: Parent closes its copy of `raw_fd` and leaves it to the child.
+        unsafe {
+            let _ = libc::close(raw_fd);
+        }
+        return Ok(crate::ForkOutcome::Parent { child: Pid(pid) });
+    }
+    // Child process: start a new session and attach `raw_fd` as controlling TTY and stdio.
+    // SAFETY: Standard POSIX session setup calls on the newly opened `raw_fd`.
+    unsafe {
+        let _ = libc::setsid();
+        let _ = libc::ioctl(raw_fd, libc::TIOCSCTTY as _, 0);
+        let _ = libc::dup2(raw_fd, libc::STDIN_FILENO);
+        let _ = libc::dup2(raw_fd, libc::STDOUT_FILENO);
+        let _ = libc::dup2(raw_fd, libc::STDERR_FILENO);
+        if raw_fd > 2 {
+            let _ = libc::close(raw_fd);
+        }
+    }
+    Ok(crate::ForkOutcome::Child)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

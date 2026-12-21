@@ -251,6 +251,13 @@ pub(crate) fn module_for_builtin(name: &[u8]) -> Option<(&'static [u8], bool)> {
         b"zselect" => Some((b"zsh/zselect", false)),
         b"sched" => Some((b"zsh/sched", true)),
         b"zprof" => Some((b"zsh/zprof", false)),
+        b"log" => Some((b"zsh/watch", true)),
+        b"zgetattr" | b"zsetattr" | b"zdelattr" | b"zlistattr" => Some((b"zsh/attr", false)),
+        b"clone" => Some((b"zsh/clone", false)),
+        b"ztcp" => Some((b"zsh/net/tcp", false)),
+        b"zsocket" => Some((b"zsh/net/socket", false)),
+        b"zcurses" => Some((b"zsh/curses", false)),
+        b"ztie" | b"zuntie" | b"zgdbmpath" => Some((b"zsh/db/gdbm", false)),
         _ => None,
     }
 }
@@ -267,6 +274,14 @@ pub(crate) fn module_for_param(name: &[u8]) -> Option<(&'static [u8], bool)> {
         b"terminfo" => Some((b"zsh/terminfo", true)),
         b"widgets" | b"keymaps" => Some((b"zsh/zleparameter", true)),
         b"zsh_scheduled_events" => Some((b"zsh/sched", true)),
+        b"WATCH" | b"watch" => Some((b"zsh/watch", true)),
+        b"ZCURSES_COLORS"
+        | b"ZCURSES_COLOR_PAIRS"
+        | b"zcurses_attrs"
+        | b"zcurses_colors"
+        | b"zcurses_keycodes"
+        | b"zcurses_windows" => Some((b"zsh/curses", false)),
+        b"zgdbm_tied" => Some((b"zsh/db/gdbm", false)),
         b"aliases"
         | b"builtins"
         | b"commands"

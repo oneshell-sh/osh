@@ -57,7 +57,9 @@ const LAZY_SPECS: &[LazySpec] = lazy_specs![
     (b"OPTIND", Integer, false), (b"OSTYPE", Scalar, false), (b"PATH", Scalar, false),
     (b"PPID", Integer, false), (b"PWD", Scalar, false), (b"RANDOM", Integer, false),
     (b"SECONDS", Integer, false), (b"TTY", Scalar, false), (b"UID", Integer, false),
-    (b"USERNAME", Scalar, false), (b"VENDOR", Scalar, false), (b"ZSH_ARGZERO", Scalar, false),
+    (b"USERNAME", Scalar, false), (b"VENDOR", Scalar, false),
+    (b"ZCURSES_COLORS", Integer, true), (b"ZCURSES_COLOR_PAIRS", Integer, true),
+    (b"ZSH_ARGZERO", Scalar, false),
     (b"ZSH_EVAL_CONTEXT", Scalar, false), (b"ZSH_NAME", Scalar, false),
     (b"ZSH_PATCHLEVEL", Scalar, false), (b"ZSH_SUBSHELL", Integer, false),
     (b"ZSH_VERSION", Scalar, false), (b"aliases", Assoc, false), (b"argv", Array, false),
@@ -74,7 +76,11 @@ const LAZY_SPECS: &[LazySpec] = lazy_specs![
     (b"nameddirs", Assoc, false), (b"options", Assoc, false), (b"parameters", Assoc, false),
     (b"path", Array, false), (b"pipestatus", Array, false), (b"reswords", Array, false),
     (b"saliases", Assoc, false), (b"termcap", Assoc, true), (b"terminfo", Assoc, true),
-    (b"usergroups", Assoc, false), (b"widgets", Assoc, false), (b"zsh_eval_context", Array, false),
+    (b"usergroups", Assoc, false), (b"widgets", Assoc, false),
+    (b"zcurses_attrs", Array, true), (b"zcurses_colors", Array, true),
+    (b"zcurses_keycodes", Array, true), (b"zcurses_windows", Array, true),
+    (b"zgdbm_tied", Array, true),
+    (b"zsh_eval_context", Array, false),
     (b"zsh_scheduled_events", Array, true),
 ];
 

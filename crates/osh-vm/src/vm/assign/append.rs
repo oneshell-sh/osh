@@ -145,6 +145,9 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             )?;
             if outcome == InPlaceOutcome::Mutated {
                 sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+                if !env_prefix {
+                    crate::vm::assign::special_sync::sync_zgdbm_after_whole_assign(ctx, sym, true)?;
+                }
                 return Ok(AssignOutcome::Ok);
             }
         }
@@ -202,6 +205,9 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             if outcome == InPlaceOutcome::Mutated {
                 sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+                if !env_prefix {
+                    crate::vm::assign::special_sync::sync_zgdbm_after_whole_assign(ctx, sym, true)?;
+                }
                 return Ok(AssignOutcome::Ok);
             }
         }

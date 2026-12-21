@@ -7,6 +7,7 @@ pub(super) mod bash_special;
 pub(crate) mod slice;
 pub(crate) mod sparse;
 pub(crate) mod special;
+mod special_sync;
 mod subscript;
 
 use osh_core::{SmallBytes, Symbol};
@@ -432,6 +433,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
     bash_special::sync_bash_ignoreeof(ctx.state, sym, env_prefix);
+    if !env_prefix {
+        special_sync::sync_zgdbm_after_whole_assign(ctx, sym, assign.append)?;
+    }
     Ok(AssignOutcome::Ok)
 }
 

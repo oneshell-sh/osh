@@ -668,6 +668,7 @@ impl TtyOps for FaultHistWorld {
     delegate_os_world! { fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>; fn raw_mode_restore(&mut self, fd: Fd, s: &SavedTermios) -> Result<(), SysError>; fn poll_readable(&mut self, fds: &[Fd], t: i32) -> Result<Vec<PollReady>, SysError>; }
     delegate_os_world! { fn isatty(&self, fd: Fd) -> bool; fn term_size(&self, fd: Fd) -> Option<(u16, u16)>; }
 }
+impl osh_sys::NetOps for FaultHistWorld {}
 impl HostInfo for FaultHistWorld {
     delegate_os_world! { fn pid(&self) -> Pid; }
 }

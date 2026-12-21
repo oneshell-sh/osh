@@ -476,6 +476,15 @@ fn handle_unload<W: OsWorld>(
         if canon.as_bytes() == b"zsh/zprof" {
             state.session.zprof = None;
         }
+        if canon.as_bytes() == b"zsh/zftp" {
+            crate::modules::cleanup_zftp_on_unload(state, world);
+        }
+        if canon.as_bytes() == b"zsh/curses" {
+            state.session.zcurses = None;
+        }
+        if canon.as_bytes() == b"zsh/db/gdbm" {
+            crate::modules::cleanup_zgdbm_on_unload(state);
+        }
         state
             .session
             .modules
@@ -532,6 +541,18 @@ pub(crate) fn load_single_module<W: OsWorld>(
     }
     if canon.as_bytes() == b"zsh/zprof" {
         state.session.zprof.get_or_insert_with(Default::default);
+    }
+    if canon.as_bytes() == b"zsh/watch" {
+        state.tie_watch_vars();
+    }
+    if canon.as_bytes() == b"zsh/zftp" {
+        if !state.session.modules.is_loaded(b"zsh/net/tcp") {
+            state.session.modules.load("zsh/net/tcp");
+        }
+        crate::modules::init_zftp_params(state);
+    }
+    if canon.as_bytes() == b"zsh/curses" {
+        state.session.zcurses.get_or_insert_with(Default::default);
     }
 
     if let Some(all_feats) = catalog_features(entry) {

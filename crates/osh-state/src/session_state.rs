@@ -11,10 +11,31 @@ use crate::comp_state::CompletionState;
 use crate::histfile::HistFileTracker;
 use crate::private_fd::PrivateFdHandle;
 use crate::tables::{JobTable, ModuleRegistry, ZshHookTable};
+use crate::zcurses::ZcursesState;
+use crate::zftp::ZftpState;
+use crate::zgdbm::ZgdbmState;
 use crate::zle_state::ZleState;
 use crate::zprof::ZprofState;
 use crate::zpty::ZptyEntry;
 use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
+
+/// Direction of an open `zsh/net/tcp` session.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ZtcpDirection {
+    Listen,
+    Inbound,
+    Outbound,
+}
+
+/// Metadata tracked for an open `ztcp` descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZtcpSession {
+    pub direction: ZtcpDirection,
+    pub local_ip: SmallBytes,
+    pub local_port: u16,
+    pub remote_ip: SmallBytes,
+    pub remote_port: u16,
+}
 
 /// One pending entry registered via Zsh's `sched` builtin.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +83,14 @@ pub struct SessionState {
     pub sched_events: Vec<SchedEvent>,
     /// Function call profiler state, allocated only while `zsh/zprof` is loaded.
     pub zprof: Option<Box<ZprofState>>,
+    /// Open `zsh/net/tcp` socket sessions keyed by raw FD.
+    pub ztcp_sessions: BTreeMap<i32, ZtcpSession>,
+    /// Multi-session `zsh/zftp` FTP client state, allocated only while `zsh/zftp` is loaded.
+    pub zftp: Option<Box<ZftpState>>,
+    /// Screen/window state for `zsh/curses`, allocated only while `zsh/curses` is loaded.
+    pub zcurses: Option<Box<ZcursesState>>,
+    /// Active `zsh/db/gdbm` file-backed associative-array bindings.
+    pub zgdbm: ZgdbmState,
 }
 
 impl SessionState {

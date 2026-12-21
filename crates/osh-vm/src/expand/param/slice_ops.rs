@@ -546,7 +546,10 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     let container = match ctx.state.core.scopes.try_get(sym)? {
         Some(slot) => match slot.value.as_ref() {
             Some(Value::AssocArray(_)) => {
-                if ctx.state.core.interner.try_resolve(sym) == Some(b"sysparams") {
+                if ctx.state.core.interner.try_resolve(sym) == Some(b"sysparams")
+                    || (!ctx.state.session.zgdbm.bindings.is_empty()
+                        && slot.flags.contains(VarFlags::SPECIAL))
+                {
                     return Ok(None);
                 }
                 Container::Assoc

@@ -152,6 +152,7 @@ impl TtyOps for CountingWorld {
     }
 }
 
+impl osh_sys::NetOps for CountingWorld {}
 impl HostInfo for CountingWorld {
     fn pid(&self) -> Pid {
         self.inner.pid()

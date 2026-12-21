@@ -187,3 +187,111 @@ pub(super) fn build_sched_events_array(state: &ShellState) -> ParamVal {
             .collect(),
     )
 }
+
+#[rustfmt::skip]
+pub(super) const ZSH_BUILTINS: &[&[u8]] = &[
+    b"-", b".", b":", b"[", b"alias", b"autoload", b"bg", b"bindkey", b"break", b"builtin", b"bye",
+    b"cd", b"chdir", b"chgrp", b"chmod", b"chown", b"clone", b"command", b"compadd", b"comparguments",
+    b"compcall", b"compctl", b"compdef", b"compdescribe", b"compfiles", b"compgroups", b"compinit", b"compquote", b"compset",
+    b"comptags", b"comptry", b"compvalues", b"continue", b"declare", b"dirs", b"disable", b"disown",
+    b"echo", b"echotc", b"echoti", b"emulate", b"enable", b"eval", b"example", b"exec", b"exit",
+    b"export", b"false", b"fc", b"fg", b"float", b"functions", b"getln", b"getopts", b"hash",
+    b"history", b"integer", b"jobs", b"kill", b"let", b"limit", b"ln", b"local", b"log", b"logout",
+    b"mkdir", b"mv", b"noglob", b"pcre_compile", b"pcre_match", b"pcre_study", b"popd", b"print",
+    b"printf", b"private", b"pushd", b"pushln", b"pwd", b"r", b"read", b"readonly", b"rehash",
+    b"return", b"rm", b"rmdir", b"sched", b"set", b"setopt", b"shift", b"source", b"stat",
+    b"strftime", b"suspend", b"sync", b"syserror", b"sysopen", b"sysread", b"sysseek", b"syswrite",
+    b"test", b"times", b"trap", b"true", b"ttyctl", b"type", b"typeset", b"ulimit", b"umask",
+    b"unalias", b"unfunction", b"unhash", b"unlimit", b"unset", b"unsetopt", b"vared", b"wait",
+    b"whence", b"where", b"which", b"zcompile", b"zcurses", b"zdelattr", b"zf_chgrp", b"zf_chmod", b"zf_chown", b"zf_ln",
+    b"zf_mkdir", b"zf_mv", b"zf_rm", b"zf_rmdir", b"zf_sync", b"zformat", b"zftp", b"zgdbmpath", b"zgetattr", b"zle", b"zlistattr", b"zmodload",
+    b"zparseopts", b"zprof", b"zpty", b"zregexparse", b"zselect", b"zsetattr", b"zsocket", b"zstat", b"zstyle", b"zsystem", b"ztcp", b"ztie", b"zuntie",
+];
+
+/// Resolves `zsh/curses` and `zsh/db/gdbm` lazy special parameters.
+pub(super) fn resolve_extra_module_param(state: &ShellState, name: &[u8]) -> Option<ParamVal> {
+    match name {
+        b"ZCURSES_COLORS" => {
+            let n = if state
+                .session
+                .zcurses
+                .as_deref()
+                .is_some_and(|z| z.initialized)
+            {
+                8
+            } else {
+                0
+            };
+            Some(ParamVal::Scalar(SmallBytes::from(n.to_string())))
+        }
+        b"ZCURSES_COLOR_PAIRS" => {
+            let n = if state
+                .session
+                .zcurses
+                .as_deref()
+                .is_some_and(|z| z.initialized)
+            {
+                64
+            } else {
+                0
+            };
+            Some(ParamVal::Scalar(SmallBytes::from(n.to_string())))
+        }
+        b"zcurses_attrs" => Some(ParamVal::Array(
+            osh_state::zcurses::ZCURSES_ATTR_NAMES
+                .iter()
+                .map(|&s| SmallBytes::from(s))
+                .collect(),
+        )),
+        b"zcurses_colors" => Some(ParamVal::Array(
+            osh_state::zcurses::ZCURSES_COLOR_NAMES
+                .iter()
+                .map(|&s| SmallBytes::from(s))
+                .collect(),
+        )),
+        b"zcurses_keycodes" => Some(ParamVal::Array(
+            osh_state::zcurses::ZCURSES_KEYCODE_NAMES
+                .iter()
+                .map(|&s| SmallBytes::from(s))
+                .collect(),
+        )),
+        b"zcurses_windows" => Some(ParamVal::Array(
+            state
+                .session
+                .zcurses
+                .as_deref()
+                .map(|z| z.window_order.clone())
+                .unwrap_or_default(),
+        )),
+        b"zgdbm_tied" => Some(ParamVal::Array(state.session.zgdbm.tied_names())),
+        _ => None,
+    }
+}
+
+/// Refreshes a `zsh/db/gdbm`-tied associative array from disk so cross-subshell writes are visible.
+pub(super) fn refresh_zgdbm_slot<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    sym: osh_core::Symbol,
+) -> Option<osh_state::Value> {
+    if state.session.zgdbm.bindings.is_empty() {
+        return None;
+    }
+    let name = state.core.interner.try_resolve(sym)?;
+    let cur_depth = state.core.scopes.frames.len().saturating_sub(1);
+    let binding = state.session.zgdbm.find_active(name, cur_depth)?.clone();
+    let map = osh_state::zgdbm::load_db_file(world, binding.path.as_bytes()).ok()?;
+    let val = osh_state::Value::AssocArray(std::sync::Arc::new(map));
+    let mut flags = osh_state::VarFlags::ASSOC | osh_state::VarFlags::SPECIAL;
+    if binding.scope_depth > 0 {
+        flags.insert(osh_state::VarFlags::LOCAL);
+    }
+    if binding.read_only {
+        flags.insert(osh_state::VarFlags::READONLY);
+    }
+    state
+        .core
+        .scopes
+        .set_slot_raw(binding.scope_depth, sym, Some(val.clone()), flags);
+    Some(val)
+}

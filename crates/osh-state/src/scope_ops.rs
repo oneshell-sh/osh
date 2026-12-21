@@ -582,6 +582,27 @@ impl ScopeStack {
         self.mark_export_change(GLOBAL_FRAME_IDX);
     }
 
+    /// Directly installs or replaces a slot in `frame_idx`, bypassing readonly guards.
+    pub fn set_slot_raw(
+        &mut self,
+        frame_idx: usize,
+        name: Symbol,
+        value: Option<Value>,
+        flags: VarFlags,
+    ) {
+        let frame = &mut self.frames[frame_idx];
+        let slot = VarSlot::new(name, value, flags);
+        match frame.find_slot(name) {
+            Some(idx) => frame.slots[idx] = ScopeCell::Slot(slot),
+            None => {
+                frame.push_slot(slot);
+            }
+        }
+        if flags.contains(VarFlags::EXPORT) {
+            self.mark_export_change(frame_idx);
+        }
+    }
+
     /// Clears a slot on `unset_var`, preserving special exported global flags (e.g. `SHLVL`).
     pub(crate) fn clear_unset_cell(&mut self, frame: usize, slot: usize) {
         let cell_name = match &mut self.frames[frame].slots[slot] {

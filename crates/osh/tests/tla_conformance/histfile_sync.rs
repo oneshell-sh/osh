@@ -182,6 +182,7 @@ impl TtyOps for SharedHistWorld {
         fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError>;
     }
 }
+impl osh_sys::NetOps for SharedHistWorld {}
 impl HostInfo for SharedHistWorld {
     fwd_ref! {
         fn pid(&self) -> Pid;

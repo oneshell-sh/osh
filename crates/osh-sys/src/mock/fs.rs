@@ -38,6 +38,7 @@ struct MockEntry {
 #[derive(Clone, Debug)]
 pub(super) struct MockFs {
     nodes: BTreeMap<Vec<u8>, MockEntry>,
+    xattrs: BTreeMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
     cwd: Vec<u8>,
     next_ino: u64,
 }
@@ -65,6 +66,7 @@ impl MockFs {
         );
         Self {
             nodes,
+            xattrs: BTreeMap::new(),
             cwd: b"/".to_vec(),
             next_ino: 2,
         }
@@ -304,6 +306,76 @@ impl MockFs {
             .get(resolved)
             .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
         Ok(entry_to_meta(entry))
+    }
+
+    pub(super) fn get_xattr(
+        &self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<Vec<u8>, SysError> {
+        let resolved = self.resolve_path(path.as_bytes(), follow_symlinks)?;
+        if !self.nodes.contains_key(&resolved) {
+            return Err(SysError::new(libc::ENOENT, "getxattr"));
+        }
+        self.xattrs
+            .get(&(resolved, name.as_bytes().to_vec()))
+            .cloned()
+            .ok_or_else(|| SysError::new(libc::ENODATA, "getxattr"))
+    }
+
+    pub(super) fn set_xattr(
+        &mut self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        value: &[u8],
+        follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        let resolved = self.resolve_path(path.as_bytes(), follow_symlinks)?;
+        if !self.nodes.contains_key(&resolved) {
+            return Err(SysError::new(libc::ENOENT, "setxattr"));
+        }
+        self.xattrs
+            .insert((resolved, name.as_bytes().to_vec()), value.to_vec());
+        Ok(())
+    }
+
+    pub(super) fn remove_xattr(
+        &mut self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        let resolved = self.resolve_path(path.as_bytes(), follow_symlinks)?;
+        if !self.nodes.contains_key(&resolved) {
+            return Err(SysError::new(libc::ENOENT, "removexattr"));
+        }
+        if self
+            .xattrs
+            .remove(&(resolved, name.as_bytes().to_vec()))
+            .is_none()
+        {
+            return Err(SysError::new(libc::ENODATA, "removexattr"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_xattr(
+        &self,
+        path: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<Vec<SmallBytes>, SysError> {
+        let resolved = self.resolve_path(path.as_bytes(), follow_symlinks)?;
+        if !self.nodes.contains_key(&resolved) {
+            return Err(SysError::new(libc::ENOENT, "listxattr"));
+        }
+        let mut names = Vec::new();
+        for (p, attr) in self.xattrs.keys() {
+            if p == &resolved {
+                names.push(SmallBytes::from_slice(attr));
+            }
+        }
+        Ok(names)
     }
 
     pub(super) fn truncate_resolved(&mut self, resolved: &[u8], len: u64) -> Result<(), SysError> {

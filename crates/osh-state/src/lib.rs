@@ -78,6 +78,9 @@ pub mod terminfo_db;
 mod trap_run;
 pub mod value;
 mod var_attrs;
+pub mod zcurses;
+pub mod zftp;
+pub mod zgdbm;
 mod zle_engine;
 pub mod zle_state;
 pub mod zprof;
@@ -122,7 +125,7 @@ pub use scope::{
     StateError, VarSlot,
 };
 pub use scope_ops::InPlaceOutcome;
-pub use session_state::SchedEvent;
+pub use session_state::{SchedEvent, ZtcpDirection, ZtcpSession};
 pub use shell_state::{
     CallSite, CommandSource, CoreState, DEFAULT_MAX_CALL_DEPTH, PathEntry, ResolvedOption,
     SessionState, ShellState, resolve_option,
@@ -134,6 +137,9 @@ pub use tables::{
 pub use trap_run::{RunningTrap, TrapRun};
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};
 pub use var_attrs::{CaseMap, adopt_text_base, bash_attribute_letters};
+pub use zcurses::ZcursesState;
+pub use zftp::{ZftpSessionData, ZftpState};
+pub use zgdbm::{ZgdbmBinding, ZgdbmState};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zle_state::{DisplayRequest, LineEnd, ZleState};
 pub use zprof::{ZprofArcStats, ZprofFuncStats, ZprofState, monotonic_to_ns};

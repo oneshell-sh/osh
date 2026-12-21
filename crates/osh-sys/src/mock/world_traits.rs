@@ -38,6 +38,42 @@ impl FsOps for MockWorld {
         }
         prev
     }
+
+    fn get_xattr(
+        &self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<Vec<u8>, SysError> {
+        self.fs.get_xattr(path, name, follow_symlinks)
+    }
+
+    fn set_xattr(
+        &mut self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        value: &[u8],
+        follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        self.fs.set_xattr(path, name, value, follow_symlinks)
+    }
+
+    fn remove_xattr(
+        &mut self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        self.fs.remove_xattr(path, name, follow_symlinks)
+    }
+
+    fn list_xattr(
+        &self,
+        path: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<Vec<SmallBytes>, SysError> {
+        self.fs.list_xattr(path, follow_symlinks)
+    }
 }
 
 impl TtyOps for MockWorld {
@@ -118,3 +154,5 @@ impl HostInfo for MockWorld {
         self.realtime_now()
     }
 }
+
+impl crate::types::NetOps for MockWorld {}

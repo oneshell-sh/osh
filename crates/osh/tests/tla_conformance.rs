@@ -276,6 +276,7 @@ impl TtyOps for TraceWorld {
         fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError>;
     }
 }
+impl osh_sys::NetOps for TraceWorld {}
 impl HostInfo for TraceWorld {
     delegate_world! {
         fn pid(&self) -> Pid;

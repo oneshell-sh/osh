@@ -51,7 +51,9 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
     if matches!(slot.value, Some(Value::AssocArray(_)))
-        && ctx.state.core.interner.try_resolve(sym) == Some(b"sysparams")
+        && (ctx.state.core.interner.try_resolve(sym) == Some(b"sysparams")
+            || (!ctx.state.session.zgdbm.bindings.is_empty()
+                && slot.flags.contains(osh_state::VarFlags::SPECIAL)))
     {
         return Ok(None);
     }

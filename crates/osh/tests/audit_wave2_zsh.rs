@@ -419,22 +419,37 @@ zmodload -d zsh/zleparameter zsh/zle
         assert_eq!(osh_text, String::from_utf8_lossy(&zsh_deps.stdout));
     }
 
-    for stub in [
+    for mod_name in [
+        "zsh/watch",
+        "zsh/attr",
+        "zsh/clone",
         "zsh/net/tcp",
         "zsh/net/socket",
         "zsh/zftp",
         "zsh/curses",
-        "zsh/attr",
-        "zsh/clone",
-        "zsh/watch",
+        "zsh/db/gdbm",
     ] {
         let out = Command::new(OSH_BIN)
-            .args(["zsh", "-fc", &format!("zmodload {stub}")])
+            .args([
+                "zsh",
+                "-fc",
+                &format!("zmodload {mod_name} && zmodload -e {mod_name} && zmodload -u {mod_name}"),
+            ])
             .output()
-            .expect("run stub zmodload");
+            .expect("load/unload implemented module");
         assert!(
-            !out.status.success(),
-            "expected stub module {stub} to return rc=1"
+            out.status.success(),
+            "expected module {mod_name} to load and unload cleanly; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    let missing = Command::new(OSH_BIN)
+        .args(["zsh", "-fc", "zmodload zsh/nonexistent_module"])
+        .output()
+        .expect("run nonexistent zmodload");
+    assert!(
+        !missing.status.success(),
+        "expected nonexistent module to return rc=1"
+    );
 }

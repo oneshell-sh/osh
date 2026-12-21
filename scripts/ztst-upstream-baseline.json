@@ -46,6 +46,7 @@
     "V08zpty.ztst",
     "V09datetime.ztst",
     "V10private.ztst",
+    "V11db_gdbm.ztst",
     "V12zparseopts.ztst",
     "V13zformat.ztst",
     "V14system.ztst",
@@ -100,8 +101,7 @@
     }
   },
   "allowed_skip": {
-    "P01privileged.ztst": "Requires root privileges (skipped identically under /usr/bin/zsh)",
-    "V11db_gdbm.ztst": "Requires optional zsh/db/gdbm module (skipped identically under /usr/bin/zsh)"
+    "P01privileged.ztst": "Requires root privileges (skipped identically under /usr/bin/zsh)"
   },
   "known_gaps": {
     "A05execution.ztst": {

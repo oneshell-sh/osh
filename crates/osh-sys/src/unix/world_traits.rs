@@ -7,9 +7,11 @@ use osh_core::{Fd, NulFreeBytes, Pgid, Pid, SmallBytes};
 
 use super::{
     GETCWD_INIT_CAP, GETCWD_MAX_CAP, UnixWorld, dirfd, environ, raw_errno, set_raw_errno, tty,
+    xattr,
 };
 use crate::types::{
-    CpuTimes, DirEntry, FileMeta, FsOps, HostInfo, PollReady, SavedTermios, SysError, TtyOps,
+    CpuTimes, DirEntry, FileMeta, ForkOutcome, FsOps, HostInfo, PollReady, SavedTermios, SysError,
+    TtyOps,
 };
 
 impl FsOps for UnixWorld {
@@ -112,6 +114,42 @@ impl FsOps for UnixWorld {
             }
         }
     }
+
+    fn get_xattr(
+        &self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<Vec<u8>, SysError> {
+        xattr::get_xattr(path, name, follow_symlinks)
+    }
+
+    fn set_xattr(
+        &mut self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        value: &[u8],
+        follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        xattr::set_xattr(path, name, value, follow_symlinks)
+    }
+
+    fn remove_xattr(
+        &mut self,
+        path: &NulFreeBytes,
+        name: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<(), SysError> {
+        xattr::remove_xattr(path, name, follow_symlinks)
+    }
+
+    fn list_xattr(
+        &self,
+        path: &NulFreeBytes,
+        follow_symlinks: bool,
+    ) -> Result<Vec<SmallBytes>, SysError> {
+        xattr::list_xattr(path, follow_symlinks)
+    }
 }
 
 impl TtyOps for UnixWorld {
@@ -207,6 +245,10 @@ impl TtyOps for UnixWorld {
 
     fn setup_pty_child(&mut self, slave_fd: Fd) -> Result<(), SysError> {
         tty::setup_pty_child(slave_fd)
+    }
+
+    fn clone_to_tty(&mut self, tty_path: &NulFreeBytes) -> Result<ForkOutcome, SysError> {
+        tty::clone_to_tty(tty_path)
     }
 }
 
