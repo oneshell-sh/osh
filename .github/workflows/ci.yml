@@ -155,7 +155,8 @@ jobs:
       - name: Miri (core/hir/zle)
         run: cargo +nightly miri test -p osh-core -p osh-hir -p osh-zle --locked
       - name: Miri (osh-jit pure memory & MIR tests)
-        run: cargo +nightly miri test -p osh-jit --lib --locked -- slab::tests arena::tests::pure_ osr_rt::tests::pure_memory mir::
+        run: |
+          cargo +nightly miri test -p osh-jit --lib --locked -- slab::tests arena::tests::pure_ osr_rt::tests::pure_memory mir::
 
   formal:
     needs: changes
