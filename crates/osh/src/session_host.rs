@@ -189,6 +189,17 @@ impl SessionHost {
         let mut last_status = state.core.last_status;
         let allow_tail = vm.tail_exit_eligible;
 
+        let bash_hist_loop_enabled = !self.suppress_bash_hist_loop
+            && self.eval_depth == 0
+            && !state.core.interactive
+            && origin != ParseOrigin::CommandString;
+        let bash_hist_is_active = |st: &ShellState| {
+            bash_hist_loop_enabled
+                && st.core.options.dialect == DialectId::Bash
+                && (st.get_bash_option("history") == Some(true)
+                    || st.get_bash_option("histexpand") == Some(true))
+        };
+
         let mut cache_miss: Option<(String, FileStamp)> = None;
         if !state.core.options.no_exec()
             && let Some(fctx) = file_ctx
@@ -213,6 +224,8 @@ impl SessionHost {
                 .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
             let cached_entries = if zwc_hit.is_some() {
                 zwc_hit
+            } else if bash_hist_is_active(state) {
+                None
             } else {
                 let mut init_opts = state.syntax_view();
                 if force_comments {
@@ -246,10 +259,8 @@ impl SessionHost {
                     }
                     let cur_alias_fp = self.current_alias_content_fp(state);
                     let cur_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
-                    let bash_hist_active = state.core.options.dialect == DialectId::Bash
-                        && (state.get_bash_option("history") == Some(true)
-                            || state.get_bash_option("histexpand") == Some(true));
-                    if !bash_hist_active && entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp)
+                    if !bash_hist_is_active(state)
+                        && entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp)
                     {
                         last_end_and_comments =
                             Some((entry.end_byte(), entry.syntax_opts().interactive_comments));
@@ -301,11 +312,7 @@ impl SessionHost {
                 state,
                 world,
             );
-            if !self.suppress_bash_hist_loop
-                && self.eval_depth == 0
-                && !state.core.interactive
-                && origin != ParseOrigin::CommandString
-            {
+            if bash_hist_loop_enabled {
                 let ws_adv = crate::bash_script_hist::skip_bash_ws_and_comments(
                     cursor.remaining(),
                     state,
@@ -445,11 +452,7 @@ impl SessionHost {
                 state.core.last_status = last_status;
                 continue;
             }
-            if !self.suppress_bash_hist_loop
-                && self.eval_depth == 0
-                && !state.core.interactive
-                && origin != ParseOrigin::CommandString
-            {
+            if bash_hist_loop_enabled {
                 let end_pos = cursor.pos().min(source.len());
                 let raw_slice = &source[(start_byte as usize).min(end_pos)..end_pos];
                 if raw_slice.contains(&b'\n')

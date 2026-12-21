@@ -304,3 +304,92 @@ fn globignore_enables_dotglob_and_comp_wordbreaks_default() {
     assert_eq!(preset.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&preset.stdout), ":=");
 }
+
+#[test]
+fn interactive_bash_source_hits_bc_cache_without_histexpand_while_direct_script_expands() {
+    let dir = make_temp_dir("bash-bc-hist");
+    let cache_dir = dir.join("bc-v1");
+    let sourced = dir.join("lib.sh");
+    let mut src = String::from("echo first\necho !!\n");
+    while src.len() < 2600 {
+        src.push_str("# padding line to exceed the bc-v1 admission threshold\n");
+    }
+    std::fs::write(&sourced, &src).expect("write sourced script");
+
+    let source_cmd = format!(
+        "set -o history -o histexpand; source '{}'",
+        sourced.display()
+    );
+    let run_osh = || {
+        Command::new(OSH_BIN)
+            .args(["bash", "--norc", "-ic", &source_cmd])
+            .env("HOME", &dir)
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("run osh bash -ic")
+    };
+    let bash_src = Command::new(BASH_BIN)
+        .args(["--norc", "--noprofile", "-ic", &source_cmd])
+        .env("HOME", &dir)
+        .output()
+        .expect("run gnu bash -ic");
+    let osh1 = run_osh();
+    assert_eq!(osh1.status.code(), Some(0));
+    assert_eq!(bash_src.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&osh1.stdout),
+        String::from_utf8_lossy(&bash_src.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&osh1.stdout), "first\n!!\n");
+
+    let snap_cache = || -> std::collections::BTreeMap<_, _> {
+        std::fs::read_dir(&cache_dir)
+            .expect("read cache dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "oshbc"))
+            .map(|e| {
+                (
+                    e.file_name(),
+                    e.metadata().expect("stat").modified().expect("mtime"),
+                )
+            })
+            .collect()
+    };
+    let cache1 = snap_cache();
+    assert_eq!(cache1.len(), 1, "expected 1 .oshbc cache entry for lib.sh");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let osh2 = run_osh();
+    assert_eq!(osh2.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&osh2.stdout), "first\n!!\n");
+    let cache2 = snap_cache();
+    assert_eq!(
+        cache1, cache2,
+        "warm interactive source should reuse .oshbc without rewriting"
+    );
+
+    // Direct non-interactive script with explicit `set -o history -o histexpand` still expands `!!`.
+    let direct = dir.join("direct.sh");
+    std::fs::write(
+        &direct,
+        "set -o history -o histexpand\necho first\necho !!\n",
+    )
+    .expect("write direct script");
+    let osh_direct = Command::new(OSH_BIN)
+        .args(["bash", direct.to_str().expect("utf8")])
+        .env("OSH_CACHE_DIR", &cache_dir)
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("run osh bash direct");
+    let bash_direct = Command::new(BASH_BIN)
+        .args(["--norc", "--noprofile", direct.to_str().expect("utf8")])
+        .output()
+        .expect("run gnu bash direct");
+    assert_eq!(osh_direct.status.code(), bash_direct.status.code());
+    assert_eq!(
+        String::from_utf8_lossy(&osh_direct.stdout),
+        String::from_utf8_lossy(&bash_direct.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
