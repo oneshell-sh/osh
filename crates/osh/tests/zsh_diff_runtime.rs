@@ -564,7 +564,7 @@ fn gap_trapexit_and_whole_replace() {
     );
     assert_single_parity(
         "gap_colon_slash_whole_replace",
-        r#"a=(. /home/xus/.oh-my-zsh /usr/share); b=(${a:/.}); c=("${(@)a:/.}"); d=(${a:/./Z}); print -r -- "${#b}:${(j:|:)b}|${#c}:${(j:|:)c}|${#d}:${(j:|:)d}""#,
+        r#"a=(. /home/user/.oh-my-zsh /usr/share); b=(${a:/.}); c=("${(@)a:/.}"); d=(${a:/./Z}); print -r -- "${#b}:${(j:|:)b}|${#c}:${(j:|:)c}|${#d}:${(j:|:)d}""#,
     );
 }
 
