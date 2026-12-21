@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
+#[cfg(target_os = "linux")]
 const BASH_BIN: &str = "/usr/bin/bash";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
