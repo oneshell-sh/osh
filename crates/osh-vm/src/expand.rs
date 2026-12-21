@@ -523,7 +523,7 @@ pub(crate) fn try_expand_double_quoted_scalar<W: OsWorld, B: BuiltinDispatcher<W
 }
 
 #[inline]
-fn truncate_posix_nul(state: &osh_state::ShellState, bytes: &SmallBytes) -> SmallBytes {
+pub(crate) fn truncate_posix_nul(state: &osh_state::ShellState, bytes: &SmallBytes) -> SmallBytes {
     if state.core.options.get(osh_core::OptId::PosixStrings)
         && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
     {
