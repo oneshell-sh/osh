@@ -120,3 +120,27 @@ fn bash_gnu_errfmt_formats_non_builtin_and_preserves_builtin_errors() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn bash_reassigned_dynamic_vars_become_ordinary_after_unset() {
+    let out = run_bash_c(
+        r#"
+unset RANDOM
+RANDOM=42
+echo "$RANDOM|$RANDOM|${!RAND*}"
+unset RANDOM
+declare RANDOM=42
+echo "$RANDOM|$RANDOM"
+unset BASH_ARGV0
+orig0=$0
+BASH_ARGV0=foo
+[[ "$0" == "$orig0" ]] && echo same0 || echo diff0
+echo "$BASH_ARGV0|${!BASH_ARGV0*}"
+"#,
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "42|42|RANDOM\n42|42\nsame0\nfoo|BASH_ARGV0\n"
+    );
+}

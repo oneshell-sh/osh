@@ -258,7 +258,11 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             ensure_special_tied_initialized(state, name_b);
         }
 
-        if is_bash && !opts.nameref && name_b == b"RANDOM" {
+        if is_bash
+            && !opts.nameref
+            && name_b == b"RANDOM"
+            && !state.is_bash_dynamic_unset(b"RANDOM")
+        {
             if let Some(v) = val_opt {
                 let n = if opts.add_flags.contains(VarFlags::INTEGER) {
                     host.eval_arith(state, world, v)?.to_int()

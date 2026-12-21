@@ -122,7 +122,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             return Ok(AssignOutcome::Ok);
         }
-        if name == b"RANDOM" {
+        if name == b"RANDOM" && !ctx.state.is_bash_dynamic_unset(b"RANDOM") {
             let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             let rhs_bytes = val.to_scalar_bytes(b' ');
             bash_special::seed_bash_random(ctx.state, rhs_bytes.as_bytes());
@@ -130,7 +130,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         if name == b"POSIXLY_CORRECT" {
             ctx.state.set_bash_option("posix", true);
-        } else if name == b"BASH_ARGV0" {
+        } else if name == b"BASH_ARGV0" && !ctx.state.is_bash_dynamic_unset(b"BASH_ARGV0") {
             let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             let rhs_bytes = val.to_scalar_bytes(b' ');
             let next = if assign.append {
