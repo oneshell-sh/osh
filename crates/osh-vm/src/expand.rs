@@ -402,11 +402,8 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if word.parts.len() == 1 {
         match &word.parts[0] {
             WordPart::Literal { bytes, quoted } => {
-                if ctx.state.core.options.get(osh_core::OptId::PosixStrings) {
-                    let bytes = truncate_posix_nul(ctx.state, bytes);
-                    return dyn_dir::expand_scalar_literal(ctx, &bytes, *quoted);
-                }
-                return dyn_dir::expand_scalar_literal(ctx, bytes, *quoted);
+                let bytes = truncate_posix_nul(ctx.state, bytes);
+                return dyn_dir::expand_scalar_literal(ctx, &bytes, *quoted);
             }
             WordPart::Param(p) => return expand_param_scalar(ctx, unit, p),
             WordPart::Arith(a) => {
@@ -416,6 +413,11 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
                     _ => (v.to_int(), false, v.to_float()),
                 };
                 return Ok(v.to_small_bytes());
+            }
+            WordPart::DoubleQuoted(inner) => {
+                if let Some(v) = try_expand_double_quoted_scalar(ctx, unit, inner)? {
+                    return Ok(v);
+                }
             }
             _ => {}
         }
@@ -495,6 +497,28 @@ fn was_empty_check(
     } else {
         (dialect == DialectId::Zsh || state.core.options.get(osh_core::OptId::KshTypeset))
             && crate::vm::exec::is_zsh_decl_builtin(cmd)
+    }
+}
+
+#[inline]
+pub(crate) fn try_expand_double_quoted_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    inner: &[WordPart],
+) -> Result<Option<SmallBytes>, VmError> {
+    match inner {
+        [] => Ok(Some(SmallBytes::empty())),
+        [WordPart::Literal { bytes, .. }] => Ok(Some(truncate_posix_nul(ctx.state, bytes))),
+        [WordPart::Param(p)] => Ok(Some(expand_param_scalar(ctx, unit, p)?)),
+        [WordPart::Param(p), WordPart::Literal { bytes, .. }] => {
+            let s = expand_param_scalar(ctx, unit, p)?;
+            let tail = truncate_posix_nul(ctx.state, bytes);
+            let mut buf = Vec::with_capacity(s.len() + tail.len());
+            buf.extend_from_slice(s.as_bytes());
+            buf.extend_from_slice(tail.as_bytes());
+            Ok(Some(SmallBytes::from(buf)))
+        }
+        _ => Ok(None),
     }
 }
 

@@ -5,7 +5,7 @@ pub(crate) mod posix_ere;
 
 use helpers::{
     cmp_arith_vals, eval_cond_v_with_bracket, example_infix_ex_enabled, expand_bash_cond_pattern,
-    has_literal_cond_bracket, pcre_cond_enabled,
+    has_literal_cond_bracket, pcre_cond_enabled, try_eval_simple_cond_pattern,
 };
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{
@@ -456,6 +456,10 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
+            if let Some(matched) = try_eval_simple_cond_pattern(ctx, unit, lhs.as_bytes(), rhs_id)?
+            {
+                return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
+            }
             let pat_bytes = if ctx.state.core.options.bash_cond_pattern_escapes() {
                 expand_bash_cond_pattern(ctx, unit, rhs_id)?
             } else {
