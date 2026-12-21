@@ -26,6 +26,8 @@ pub struct CompletionItem {
     pub description: Option<SmallBytes>,
     /// Whether this candidate denotes a directory (suppresses trailing space insertion).
     pub is_dir: bool,
+    /// Whether trailing space insertion should be suppressed for a unique match (e.g. `-o nospace`).
+    pub no_space: bool,
 }
 
 impl CompletionItem {
@@ -38,6 +40,7 @@ impl CompletionItem {
             insertion,
             description: None,
             is_dir: false,
+            no_space: false,
         }
     }
 
@@ -58,6 +61,7 @@ impl CompletionItem {
             insertion: with_slash,
             description: None,
             is_dir: true,
+            no_space: false,
         }
     }
 
@@ -65,6 +69,13 @@ impl CompletionItem {
     #[must_use]
     pub fn with_description(mut self, description: impl Into<SmallBytes>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Configures whether trailing space insertion is suppressed for a unique match.
+    #[must_use]
+    pub const fn with_no_space(mut self, no_space: bool) -> Self {
+        self.no_space = no_space;
         self
     }
 }
@@ -162,7 +173,7 @@ impl CompletionSession {
         if candidates.len() == 1 {
             let item = &candidates[0];
             let mut replacement = String::from_utf8_lossy(item.insertion.as_bytes()).into_owned();
-            if !item.is_dir && !replacement.ends_with('/') {
+            if !item.is_dir && !item.no_space && !replacement.ends_with('/') {
                 replacement.push(' ');
             }
             buf.replace_byte_range(word_start, cursor, &replacement);
@@ -439,6 +450,7 @@ fn complete_variable(state: &ShellState, word: &str) -> Option<Vec<CompletionIte
                     display: SmallBytes::from(name),
                     description: None,
                     is_dir: false,
+                    no_space: false,
                 }
             })
             .collect(),
@@ -574,6 +586,7 @@ fn complete_path<W: OsWorld>(state: &ShellState, world: &W, raw_word: &str) -> V
             display: SmallBytes::from(display),
             description: None,
             is_dir: entry.is_dir,
+            no_space: false,
         });
     }
     items

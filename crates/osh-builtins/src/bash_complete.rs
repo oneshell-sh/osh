@@ -199,6 +199,16 @@ pub(crate) fn builtin_compopt<W: OsWorld>(
 
     let names = fp.rest();
     if names.is_empty() && !targets.any() {
+        if let Some(active_opts) = state.ensure_completion_mut().bash.active_compopt.as_mut() {
+            for (opt, enable) in &updates {
+                if *enable {
+                    active_opts.insert(opt.clone());
+                } else {
+                    active_opts.remove(opt);
+                }
+            }
+            return Ok(ExitStatus::SUCCESS);
+        }
         write_builtin_stderr(
             state,
             world,

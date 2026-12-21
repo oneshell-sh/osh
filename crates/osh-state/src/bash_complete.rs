@@ -49,6 +49,8 @@ pub struct BashCompletions {
     pub default_spec: Option<BashCompletionSpec>,
     pub empty_spec: Option<BashCompletionSpec>,
     pub initial_spec: Option<BashCompletionSpec>,
+    /// Active completion option set while executing a `-F` handler (for bare `compopt`).
+    pub active_compopt: Option<BTreeSet<SmallBytes>>,
 }
 
 impl BashCompletions {

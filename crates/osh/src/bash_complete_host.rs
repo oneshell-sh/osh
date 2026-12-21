@@ -1,4 +1,4 @@
-//! Bash programmable Tab completion driver (`complete -F`/`-W`/`-G`/`-A`/`-o`/`compopt`).
+//! Bash programmable Tab completion driver (`complete -F`/`-C`/`-W`/`-G`/`-A`/`-o`/`compopt`).
 
 use std::collections::BTreeSet;
 
@@ -71,12 +71,25 @@ pub(super) fn complete_bash_word<W: OsWorld>(
     let mut items = Vec::new();
 
     for attempt in 0..MAX_RETRY_ATTEMPTS {
+        let mut effective_opts = spec.options.clone();
         let mut raw_candidates: Vec<SmallBytes> = Vec::new();
         let mut invoke_rc = 0i32;
 
         if let Some(fn_name) = spec.function.clone() {
+            let prev_active = state
+                .ensure_completion_mut()
+                .bash
+                .active_compopt
+                .replace(effective_opts.clone());
             invoke_rc =
                 invoke_bash_comp_fn(host, state, world, &fn_name, &ctx, &mut raw_candidates);
+            let updated_active = std::mem::replace(
+                &mut state.ensure_completion_mut().bash.active_compopt,
+                prev_active,
+            );
+            if let Some(opts) = updated_active {
+                effective_opts = opts;
+            }
             if host.exit_requested().is_some() {
                 return Vec::new();
             }
@@ -91,12 +104,26 @@ pub(super) fn complete_bash_word<W: OsWorld>(
             }
         }
 
-        // Re-read the active spec so `compopt` updates performed by the handler take effect.
+        // Re-read the active spec so named `compopt` updates performed by the handler take effect
+        // without clobbering per-invocation bare `compopt` updates from `active_compopt`.
         if let Some(refreshed) = read_spec_slot(state, &active_slot) {
+            if spec.function.is_none() {
+                effective_opts = refreshed.options.clone();
+            } else if refreshed.options != spec.options {
+                for added in refreshed.options.difference(&spec.options) {
+                    effective_opts.insert(added.clone());
+                }
+                for removed in spec.options.difference(&refreshed.options) {
+                    effective_opts.remove(removed);
+                }
+            }
             spec = refreshed;
         }
 
         let mut gen_candidates: Vec<SmallBytes> = Vec::new();
+        if let Some(cmd_str) = spec.command.clone() {
+            collect_command(host, state, world, &cmd_str, &ctx, &mut gen_candidates);
+        }
         if let Some(wl) = spec.wordlist.clone() {
             collect_wordlist(
                 host,
@@ -125,11 +152,11 @@ pub(super) fn complete_bash_word<W: OsWorld>(
         }
         raw_candidates.extend(gen_candidates);
 
-        let nospace = spec.options.iter().any(|o| o.as_bytes() == b"nospace");
-        let nosort = spec.options.iter().any(|o| o.as_bytes() == b"nosort");
-        let use_default = spec.options.iter().any(|o| o.as_bytes() == b"default");
-        let use_dirnames = spec.options.iter().any(|o| o.as_bytes() == b"dirnames");
-        let use_plusdirs = spec.options.iter().any(|o| o.as_bytes() == b"plusdirs");
+        let nospace = effective_opts.iter().any(|o| o.as_bytes() == b"nospace");
+        let nosort = effective_opts.iter().any(|o| o.as_bytes() == b"nosort");
+        let use_default = effective_opts.iter().any(|o| o.as_bytes() == b"default");
+        let use_dirnames = effective_opts.iter().any(|o| o.as_bytes() == b"dirnames");
+        let use_plusdirs = effective_opts.iter().any(|o| o.as_bytes() == b"plusdirs");
 
         let prefix = spec
             .prefix
@@ -149,13 +176,7 @@ pub(super) fn complete_bash_word<W: OsWorld>(
             full.extend_from_slice(suffix);
             let value = SmallBytes::from(full);
             if seen.insert(value.clone()) {
-                let mut item = CompletionItem::new(value);
-                // `osh-zle` currently uses `is_dir` as its trailing-space suppression flag.
-                // Setting `is_dir = true` without appending `/` suppresses space for `-o nospace`.
-                if nospace {
-                    item.is_dir = true;
-                }
-                built.push(item);
+                built.push(CompletionItem::new(value).with_no_space(nospace));
             }
         }
 
@@ -164,7 +185,7 @@ pub(super) fn complete_bash_word<W: OsWorld>(
                 built = default_complete_word(state, world, line, cursor);
                 if nospace {
                     for item in &mut built {
-                        item.is_dir = true;
+                        item.no_space = true;
                     }
                 }
             } else if use_dirnames {
@@ -454,6 +475,25 @@ fn read_spec_slot(state: &ShellState, slot: &SpecSlot) -> Option<BashCompletionS
     }
 }
 
+fn declare_comp_vars(state: &mut ShellState, ctx: &BashCompContext, flags: VarFlags) {
+    let vars = [
+        (b"COMP_LINE".as_slice(), ctx.line.clone()),
+        (
+            b"COMP_POINT".as_slice(),
+            SmallBytes::from(ctx.point.to_string()),
+        ),
+        (b"COMP_TYPE".as_slice(), SmallBytes::from("9")),
+        (b"COMP_KEY".as_slice(), SmallBytes::from("9")),
+    ];
+    for (name, val) in vars {
+        let sym = state.intern(name);
+        let _ = state
+            .core
+            .scopes
+            .declare_local(sym, Some(Value::Scalar(val)), flags);
+    }
+}
+
 fn invoke_bash_comp_fn<W: OsWorld>(
     host: &mut SessionZleHost<'_>,
     state: &mut ShellState,
@@ -468,10 +508,6 @@ fn invoke_bash_comp_fn<W: OsWorld>(
 
     let comp_words_sym = state.intern(b"COMP_WORDS");
     let comp_cword_sym = state.intern(b"COMP_CWORD");
-    let comp_line_sym = state.intern(b"COMP_LINE");
-    let comp_point_sym = state.intern(b"COMP_POINT");
-    let comp_type_sym = state.intern(b"COMP_TYPE");
-    let comp_key_sym = state.intern(b"COMP_KEY");
     let compreply_sym = state.intern(b"COMPREPLY");
 
     state
@@ -488,26 +524,7 @@ fn invoke_bash_comp_fn<W: OsWorld>(
         Some(Value::Scalar(SmallBytes::from(ctx.cword.to_string()))),
         VarFlags::LOCAL,
     );
-    let _ = state.core.scopes.declare_local(
-        comp_line_sym,
-        Some(Value::Scalar(ctx.line.clone())),
-        VarFlags::LOCAL,
-    );
-    let _ = state.core.scopes.declare_local(
-        comp_point_sym,
-        Some(Value::Scalar(SmallBytes::from(ctx.point.to_string()))),
-        VarFlags::LOCAL,
-    );
-    let _ = state.core.scopes.declare_local(
-        comp_type_sym,
-        Some(Value::Scalar(SmallBytes::from("9"))),
-        VarFlags::LOCAL,
-    );
-    let _ = state.core.scopes.declare_local(
-        comp_key_sym,
-        Some(Value::Scalar(SmallBytes::from("9"))),
-        VarFlags::LOCAL,
-    );
+    declare_comp_vars(state, ctx, VarFlags::LOCAL);
     let _ = state.core.scopes.declare_local(
         compreply_sym,
         Some(Value::DenseArray(Vec::new())),
@@ -522,13 +539,60 @@ fn invoke_bash_comp_fn<W: OsWorld>(
         && let Some(slot) = state.core.scopes.get(compreply_sym)
         && let Some(val) = slot.value.as_ref()
     {
-        for elem in val.as_slice_elements() {
-            out.push(elem);
-        }
+        out.extend(val.as_slice_elements());
     }
 
     let _ = state.core.scopes.pop_frame();
     rc
+}
+
+fn collect_command<W: OsWorld>(
+    host: &mut SessionZleHost<'_>,
+    state: &mut ShellState,
+    world: &mut W,
+    command: &SmallBytes,
+    ctx: &BashCompContext,
+    out: &mut Vec<SmallBytes>,
+) {
+    if command.is_empty() {
+        return;
+    }
+    let cmd_arg = ctx.cmd.clone().unwrap_or_default();
+    let var_cmd = state.intern(b"__osh_cc_cmd");
+    let var_cur = state.intern(b"__osh_cc_cur");
+    let var_prev = state.intern(b"__osh_cc_prev");
+
+    state
+        .core
+        .scopes
+        .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
+    for (sym, val) in [
+        (var_cmd, cmd_arg),
+        (var_cur, ctx.cur.clone()),
+        (var_prev, ctx.prev.clone()),
+    ] {
+        let _ = state
+            .core
+            .scopes
+            .declare_local(sym, Some(Value::Scalar(val)), VarFlags::LOCAL);
+    }
+    declare_comp_vars(state, ctx, VarFlags::LOCAL | VarFlags::EXPORT);
+
+    let mut expr = Vec::with_capacity(command.len() + 48);
+    expr.extend_from_slice(b"$(");
+    expr.extend_from_slice(command.as_bytes());
+    expr.extend_from_slice(b" \"$__osh_cc_cmd\" \"$__osh_cc_cur\" \"$__osh_cc_prev\")");
+    let captured = host.expand_text_raw(state, world, SmallBytes::from(expr));
+    let _ = state.core.scopes.pop_frame();
+
+    if let Some(output) = captured {
+        for raw_line in output.as_bytes().split(|&b| b == b'\n') {
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if !trimmed.is_empty() {
+                out.push(SmallBytes::from_slice(trimmed));
+            }
+        }
+    }
 }
 
 fn collect_wordlist<W: OsWorld>(
