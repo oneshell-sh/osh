@@ -305,6 +305,10 @@ pub trait HostInfo {
     fn realtime_now(&self) -> (i64, u32) {
         (0, 0)
     }
+    /// Returns the current monotonic clock time as `(seconds, nanoseconds)`.
+    fn monotonic_now(&self) -> (i64, u32) {
+        (0, 0)
+    }
     /// Returns the current soft `RLIMIT_NOFILE` descriptor limit.
     fn get_nofile_limit(&self) -> Result<u64, SysError> {
         Ok(1024)

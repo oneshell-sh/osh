@@ -1,7 +1,7 @@
 //! Process/interactive session state (`SessionState`) with zero heap allocation for
 //! line-editor and completion subsystems in non-interactive shells.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use osh_core::SmallBytes;
 use osh_pattern::regex::{PcreSpec, RegexCache};
@@ -47,6 +47,8 @@ pub struct SessionState {
     pub regex_cache: RegexCache,
     /// Whether `ttyctl -f` has frozen the terminal modes for this session.
     pub tty_frozen: bool,
+    /// Bash dynamic variables explicitly disabled via `unset`.
+    pub bash_unset_dynamic: BTreeSet<SmallBytes>,
 }
 
 impl SessionState {

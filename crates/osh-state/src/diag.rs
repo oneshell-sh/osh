@@ -154,11 +154,19 @@ impl ShellState {
         None
     }
 
-    /// Bash: `script: line 3: builtin: `. An interactive shell leaves out the line.
+    /// Bash: `script: line 3: builtin: ` (or `script:3: ` under `gnu_errfmt` without builtin).
     fn sh_diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
         let mut buf = self.sh_diag_label().to_vec();
         if !self.core.interactive {
-            buf.extend_from_slice(format!(": line {}", self.core.current_lineno.max(1)).as_bytes());
+            let line = self.core.current_lineno.max(1);
+            if builtin.is_none()
+                && self.core.options.dialect == DialectId::Bash
+                && self.get_bash_shopt("gnu_errfmt") == Some(true)
+            {
+                buf.extend_from_slice(format!(":{line}").as_bytes());
+            } else {
+                buf.extend_from_slice(format!(": line {line}").as_bytes());
+            }
         }
         if let Some(builtin) = builtin {
             buf.extend_from_slice(b": ");

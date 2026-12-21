@@ -506,3 +506,32 @@ fn unlink_mapfile_entry<W: OsWorld>(state: &ShellState, world: &mut W, path: &[u
         }
     }
 }
+
+/// Handles Bash `unset` rules for dynamic special variables.
+///
+/// Returns `Some(false)` when unsetting is rejected (`cannot unset`), or `None` to proceed
+/// with normal scope unsetting.
+pub(super) fn handle_bash_dynamic_unset<W: OsWorld>(
+    raw: &[u8],
+    cmd_name: &str,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Option<bool> {
+    if state.core.options.dialect != DialectId::Bash {
+        return None;
+    }
+    if matches!(
+        raw,
+        b"BASH_LINENO" | b"BASH_SOURCE" | b"BASH_ARGC" | b"BASH_ARGV"
+    ) {
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!("{}: cannot unset", String::from_utf8_lossy(raw)),
+        );
+        return Some(false);
+    }
+    state.mark_bash_dynamic_unset(raw);
+    None
+}

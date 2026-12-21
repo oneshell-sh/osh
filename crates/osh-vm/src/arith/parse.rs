@@ -287,6 +287,9 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(name) = ctx.state.core.interner.try_resolve(sym) else {
         return Ok(None);
     };
+    if ctx.state.core.options.dialect == DialectId::Bash && ctx.state.is_bash_dynamic_unset(name) {
+        return Ok(None);
+    }
     Ok(Some(ArithVal::Int(match name {
         b"OPTIND" => 1,
         b"SECONDS" => ctx.state.elapsed_seconds_f64() as i64,
@@ -299,6 +302,9 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"PPID" => i64::from(ctx.world.ppid().0),
         b"LINENO" => i64::from(ctx.state.core.current_lineno),
         b"EPOCHSECONDS" => ctx.world.realtime_now().0,
+        b"BASH_MONOSECONDS" if ctx.state.core.options.dialect == DialectId::Bash => {
+            ctx.world.monotonic_now().0
+        }
         b"EPOCHREALTIME" => {
             let (sec, nsec) = ctx.world.realtime_now();
             return Ok(Some(ArithVal::Float(sec as f64 + f64::from(nsec) / 1e9)));

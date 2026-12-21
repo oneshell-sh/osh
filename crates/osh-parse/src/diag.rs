@@ -34,6 +34,8 @@ pub struct DiagContext<'a> {
     pub in_eval_frame: bool,
     /// Whether the active script name is `"(eval)"`.
     pub script_is_eval: bool,
+    /// Whether Bash `shopt -s gnu_errfmt` compact `file:line:` diagnostics are active.
+    pub gnu_errfmt: bool,
 }
 
 /// Formats a parse diagnostic for user-facing stderr output.
@@ -140,7 +142,11 @@ pub fn format_sh_syntax_error(
     let mut report = |line: u32, parts: &[&[u8]]| {
         out.extend_from_slice(&label);
         if !ctx.interactive {
-            out.extend_from_slice(format!(": line {line}").as_bytes());
+            if ctx.gnu_errfmt {
+                out.extend_from_slice(format!(":{line}").as_bytes());
+            } else {
+                out.extend_from_slice(format!(": line {line}").as_bytes());
+            }
         }
         out.extend_from_slice(b": ");
         for part in parts {
@@ -280,9 +286,12 @@ pub fn format_open_heredoc_warning(
     };
     let mut out = ctx.sh_diag_label.to_vec();
     if !ctx.interactive {
-        out.extend_from_slice(
-            format!(": line {}", line_of(open.end.unwrap_or(source.len()))).as_bytes(),
-        );
+        let line = line_of(open.end.unwrap_or(source.len()));
+        if ctx.gnu_errfmt {
+            out.extend_from_slice(format!(":{line}").as_bytes());
+        } else {
+            out.extend_from_slice(format!(": line {line}").as_bytes());
+        }
     }
     out.extend_from_slice(
         format!(
@@ -312,7 +321,11 @@ pub fn format_comsub_heredoc_warning(
             .count() as u32;
     let mut out = ctx.sh_diag_label.to_vec();
     if !ctx.interactive {
-        out.extend_from_slice(format!(": line {line}").as_bytes());
+        if ctx.gnu_errfmt {
+            out.extend_from_slice(format!(":{line}").as_bytes());
+        } else {
+            out.extend_from_slice(format!(": line {line}").as_bytes());
+        }
     }
     let plural = if count == 1 { "" } else { "s" };
     out.extend_from_slice(

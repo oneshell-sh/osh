@@ -85,6 +85,20 @@ pub(super) fn realtime_now() -> (i64, u32) {
     (sec, nsec)
 }
 
+pub(super) fn monotonic_now() -> (i64, u32) {
+    let mut ts = MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` is a valid writable `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) };
+    if rc != 0 {
+        return (0, 0);
+    }
+    // SAFETY: `clock_gettime` returned 0, initializing `ts`.
+    let ts = unsafe { ts.assume_init() };
+    let sec = time_to_i64(ts.tv_sec);
+    let nsec = ts.tv_nsec.clamp(0, 999_999_999) as u32;
+    (sec, nsec)
+}
+
 #[inline]
 pub(super) fn setpgid(pid: Pid, pgid: Pgid) -> Result<(), SysError> {
     // SAFETY: `setpgid` operates only on integer PID and PGID values.

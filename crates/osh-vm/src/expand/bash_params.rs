@@ -53,6 +53,9 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     name: &[u8],
 ) -> ParamVal {
+    if ctx.state.core.options.dialect == DialectId::Bash && ctx.state.is_bash_dynamic_unset(name) {
+        return ParamVal::Unset;
+    }
     match name {
         b"LINENO" => return scalar(ctx.state.core.current_lineno),
         b"RANDOM" => {
@@ -88,6 +91,7 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"SHELLOPTS" => option_names(state.list_bash_options()),
         b"HISTCMD" => scalar(history::current_event(state)),
         b"EPOCHSECONDS" => scalar(ctx.world.realtime_now().0),
+        b"BASH_MONOSECONDS" => scalar(ctx.world.monotonic_now().0),
         b"EPOCHREALTIME" => {
             let (seconds, nanos) = ctx.world.realtime_now();
             scalar(format!("{seconds}.{:06}", nanos / 1000))

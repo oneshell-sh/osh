@@ -137,7 +137,12 @@ pub(crate) fn maybe_expand_bash_next_line<W: OsWorld>(
         Ok(_) => BashHistExpStep::None,
         Err(err) => {
             let label = String::from_utf8_lossy(state.sh_diag_label()).into_owned();
-            let msg = format!("{label}: line {line_num}: {}\n", err.message);
+            let sep = if state.get_bash_shopt("gnu_errfmt") == Some(true) {
+                ":"
+            } else {
+                ": line "
+            };
+            let msg = format!("{label}{sep}{line_num}: {}\n", err.message);
             write_stderr_all(world, msg.as_bytes());
             BashHistExpStep::Error(line_end)
         }
@@ -204,7 +209,12 @@ pub(crate) fn expand_bash_multiline_unit<W: OsWorld>(
             Err(err) => {
                 let label = String::from_utf8_lossy(state.sh_diag_label()).into_owned();
                 let ln = start_line_num + idx as u32;
-                let msg = format!("{label}: line {ln}: {}\n", err.message);
+                let sep = if state.get_bash_shopt("gnu_errfmt") == Some(true) {
+                    ":"
+                } else {
+                    ": line "
+                };
+                let msg = format!("{label}{sep}{ln}: {}\n", err.message);
                 write_stderr_all(world, msg.as_bytes());
                 return Err(());
             }

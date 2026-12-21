@@ -113,4 +113,8 @@ impl HostInfo for MockWorld {
     fn realtime_now(&self) -> (i64, u32) {
         self.proc_tty.now()
     }
+
+    fn monotonic_now(&self) -> (i64, u32) {
+        self.realtime_now()
+    }
 }

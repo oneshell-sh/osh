@@ -41,6 +41,8 @@ pub(crate) fn diag_context(state: &ShellState) -> DiagContext<'_> {
             .last()
             .is_some_and(|t| t.as_bytes() == b"eval"),
         script_is_eval: state.core.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"),
+        gnu_errfmt: state.core.options.dialect == osh_core::DialectId::Bash
+            && state.get_bash_shopt("gnu_errfmt") == Some(true),
     }
 }
 use crate::stdin_loop::confirm_rm_star_if_needed;

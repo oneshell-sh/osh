@@ -343,7 +343,13 @@ fn format_deferred_comsub_eof(state: &ShellState, line: u32) -> Vec<u8> {
     }
     out.extend_from_slice(b": command substitution");
     if !state.core.interactive {
-        out.extend_from_slice(format!(": line {line}").as_bytes());
+        if state.core.options.dialect == DialectId::Bash
+            && state.get_bash_shopt("gnu_errfmt") == Some(true)
+        {
+            out.extend_from_slice(format!(":{line}").as_bytes());
+        } else {
+            out.extend_from_slice(format!(": line {line}").as_bytes());
+        }
     }
     out.extend_from_slice(b": unexpected EOF while looking for matching `)'\n");
     out

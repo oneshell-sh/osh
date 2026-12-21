@@ -172,18 +172,7 @@ fn run_unset<W: OsWorld>(
             continue;
         }
 
-        if state.core.options.dialect == DialectId::Bash
-            && matches!(
-                raw,
-                b"BASH_LINENO" | b"BASH_SOURCE" | b"BASH_ARGC" | b"BASH_ARGV"
-            )
-        {
-            write_builtin_stderr(
-                state,
-                world,
-                cmd_name,
-                &format!("{}: cannot unset", String::from_utf8_lossy(raw)),
-            );
+        if super::unset::handle_bash_dynamic_unset(raw, cmd_name, state, world) == Some(false) {
             status = ExitStatus::FAILURE;
             continue;
         }

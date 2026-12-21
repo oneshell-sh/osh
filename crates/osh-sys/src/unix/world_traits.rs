@@ -269,6 +269,10 @@ impl HostInfo for UnixWorld {
         tty::realtime_now()
     }
 
+    fn monotonic_now(&self) -> (i64, u32) {
+        tty::monotonic_now()
+    }
+
     fn get_nofile_limit(&self) -> Result<u64, SysError> {
         environ::get_nofile_limit()
     }

@@ -325,6 +325,13 @@ pub(crate) fn names_with_prefix<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
+    if ctx.state.core.options.dialect == DialectId::Bash {
+        for name in ctx.state.bash_dynamic_var_names() {
+            if name.starts_with(prefix) {
+                names.push(SmallBytes::from_slice(name));
+            }
+        }
+    }
     names.sort_unstable();
     names.dedup();
     ParamVal::Array(names)

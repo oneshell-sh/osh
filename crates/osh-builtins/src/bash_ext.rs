@@ -368,6 +368,11 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
                 }
             }
         }
+        if spec.vars && !spec.exports {
+            for name in state.bash_dynamic_var_names() {
+                candidates.push(SmallBytes::from_slice(name));
+            }
+        }
     }
     if spec.files || spec.dirs {
         collect_fs_candidates(world, word, spec.dirs && !spec.files, &mut candidates);

@@ -196,4 +196,104 @@ impl ShellState {
             self.seed(name, value(), VarFlags::empty());
         }
     }
+
+    /// Returns `true` when Bash dynamic variable `name` was disabled via `unset`.
+    #[inline]
+    #[must_use]
+    pub fn is_bash_dynamic_unset(&self, name: &[u8]) -> bool {
+        self.session.bash_unset_dynamic.contains(name)
+    }
+
+    /// Records `name` as disabled if it is an unsettable Bash dynamic variable.
+    pub fn mark_bash_dynamic_unset(&mut self, name: &[u8]) {
+        const UNSETTABLE: &[&[u8]] = &[
+            b"BASHPID",
+            b"BASH_ALIASES",
+            b"BASH_ARGV0",
+            b"BASH_CMDS",
+            b"BASH_COMMAND",
+            b"BASH_MONOSECONDS",
+            b"BASH_SUBSHELL",
+            b"BASH_TRAPSIG",
+            b"DIRSTACK",
+            b"EPOCHREALTIME",
+            b"EPOCHSECONDS",
+            b"FUNCNAME",
+            b"GROUPS",
+            b"HISTCMD",
+            b"LINENO",
+            b"PIPESTATUS",
+            b"RANDOM",
+            b"SECONDS",
+            b"SRANDOM",
+        ];
+        if UNSETTABLE.contains(&name) {
+            self.session
+                .bash_unset_dynamic
+                .insert(SmallBytes::from_slice(name));
+        }
+    }
+
+    /// Returns names of active Bash dynamic special variables not shadowed as unset.
+    #[must_use]
+    pub fn bash_dynamic_var_names(&self) -> Vec<&'static [u8]> {
+        const ALWAYS: &[&[u8]] = &[
+            b"BASHOPTS",
+            b"BASHPID",
+            b"BASH_ALIASES",
+            b"BASH_ARGC",
+            b"BASH_ARGV",
+            b"BASH_ARGV0",
+            b"BASH_CMDS",
+            b"BASH_COMMAND",
+            b"BASH_LINENO",
+            b"BASH_MONOSECONDS",
+            b"BASH_SOURCE",
+            b"BASH_SUBSHELL",
+            b"DIRSTACK",
+            b"EPOCHREALTIME",
+            b"EPOCHSECONDS",
+            b"GROUPS",
+            b"HISTCMD",
+            b"LINENO",
+            b"PIPESTATUS",
+            b"RANDOM",
+            b"SECONDS",
+            b"SHELLOPTS",
+            b"SRANDOM",
+        ];
+        let is_unset_shadow = |name: &[u8]| -> bool {
+            let Some(sym) = self.core.interner.lookup(name) else {
+                return false;
+            };
+            for frame in self.core.scopes.frames.iter().rev() {
+                if let Some(idx) = frame.find_slot(sym) {
+                    return match &frame.slots[idx] {
+                        ScopeCell::UnsetShadow { .. } | ScopeCell::Tombstone => true,
+                        ScopeCell::Slot(slot) => slot.value.is_none(),
+                        ScopeCell::Nameref { .. } => false,
+                    };
+                }
+            }
+            false
+        };
+        let mut names: Vec<&'static [u8]> = ALWAYS
+            .iter()
+            .copied()
+            .filter(|n| !self.is_bash_dynamic_unset(n) && !is_unset_shadow(n))
+            .collect();
+        if self.in_function()
+            && !self.is_bash_dynamic_unset(b"FUNCNAME")
+            && !is_unset_shadow(b"FUNCNAME")
+        {
+            names.push(b"FUNCNAME");
+        }
+        if self.core.trap_run.innermost().is_some()
+            && !self.is_bash_dynamic_unset(b"BASH_TRAPSIG")
+            && !is_unset_shadow(b"BASH_TRAPSIG")
+        {
+            names.push(b"BASH_TRAPSIG");
+        }
+        names
+    }
 }
