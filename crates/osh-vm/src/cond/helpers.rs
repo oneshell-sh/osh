@@ -236,14 +236,6 @@ pub(super) fn eval_cond_v_with_bracket<W: OsWorld, B: BuiltinDispatcher<W>>(
     crate::expand::var_ref::is_set_cond(ctx, normalized.as_bytes())
 }
 
-#[inline]
-fn is_purely_quoted_part(part: &WordPart) -> bool {
-    matches!(
-        part,
-        WordPart::DoubleQuoted(_) | WordPart::Literal { quoted: true, .. }
-    )
-}
-
 fn expand_quoted_slice_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -256,14 +248,7 @@ fn expand_quoted_slice_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
         WordPart::Literal {
             bytes,
             quoted: true,
-        } => {
-            if ctx.state.core.options.get(osh_core::OptId::PosixStrings)
-                && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
-            {
-                return Ok(Some(bytes.slice(..nul)));
-            }
-            Ok(Some(bytes.clone()))
-        }
+        } => Ok(Some(crate::expand::truncate_posix_nul(ctx.state, bytes))),
         WordPart::DoubleQuoted(inner) => try_expand_double_quoted_scalar(ctx, unit, inner),
         _ => Ok(None),
     }
@@ -292,10 +277,7 @@ pub(super) fn try_eval_simple_cond_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
     if parts.is_empty() {
         return Ok(Some(lhs.is_empty()));
     }
-    if parts.iter().all(is_purely_quoted_part) {
-        let Some(rhs) = expand_quoted_slice_scalar(ctx, unit, parts)? else {
-            return Ok(None);
-        };
+    if let Some(rhs) = expand_quoted_slice_scalar(ctx, unit, parts)? {
         return Ok(Some(lhs == rhs.as_bytes()));
     }
     let first_star = matches!(parts.first(), Some(WordPart::Glob(GlobPart::Star)));
@@ -307,9 +289,7 @@ pub(super) fn try_eval_simple_cond_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     if first_star && last_star && parts.len() >= 3 {
         let mid = &parts[1..parts.len() - 1];
-        if mid.iter().all(is_purely_quoted_part)
-            && let Some(needle) = expand_quoted_slice_scalar(ctx, unit, mid)?
-        {
+        if let Some(needle) = expand_quoted_slice_scalar(ctx, unit, mid)? {
             let n = needle.as_bytes();
             if !star_ok(n) {
                 return Ok(None);
@@ -318,9 +298,7 @@ pub(super) fn try_eval_simple_cond_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     } else if last_star && parts.len() >= 2 {
         let prefix_parts = &parts[..parts.len() - 1];
-        if prefix_parts.iter().all(is_purely_quoted_part)
-            && let Some(prefix) = expand_quoted_slice_scalar(ctx, unit, prefix_parts)?
-        {
+        if let Some(prefix) = expand_quoted_slice_scalar(ctx, unit, prefix_parts)? {
             let p = prefix.as_bytes();
             if !star_ok(p) {
                 return Ok(None);
@@ -329,9 +307,7 @@ pub(super) fn try_eval_simple_cond_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     } else if first_star && parts.len() >= 2 {
         let suffix_parts = &parts[1..];
-        if suffix_parts.iter().all(is_purely_quoted_part)
-            && let Some(suffix) = expand_quoted_slice_scalar(ctx, unit, suffix_parts)?
-        {
+        if let Some(suffix) = expand_quoted_slice_scalar(ctx, unit, suffix_parts)? {
             let s = suffix.as_bytes();
             if !star_ok(s) {
                 return Ok(None);
