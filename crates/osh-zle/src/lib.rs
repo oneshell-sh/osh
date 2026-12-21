@@ -103,6 +103,19 @@ pub trait ZleHost<W: OsWorld> {
         args: &[SmallBytes],
     ) -> i32;
 
+    /// Invokes a `zle -C` completion widget (such as `_main_complete`) with
+    /// completion parameters initialized by the host, returning its integer exit status.
+    fn invoke_completion_widget(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _builtin: &[u8],
+        _func_name: &[u8],
+        _args: &[SmallBytes],
+    ) -> i32 {
+        1
+    }
+
     /// Invokes a `zle -F` file-descriptor watcher callback with decimal `fd` as `$1`
     /// (and `"hup"` as `$2` when `is_hup` is `true`) and returns its exit status.
     fn invoke_fd_handler(

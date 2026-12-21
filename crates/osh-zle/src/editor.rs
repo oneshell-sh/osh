@@ -585,10 +585,7 @@ impl ZleEditor {
             resolve_widget_kind(state, widget_name.as_bytes())
         };
         let action = match kind {
-            WidgetKind::User(func_name)
-            | WidgetKind::Completion {
-                name: func_name, ..
-            } => {
+            WidgetKind::User(func_name) => {
                 self.invoke_user_widget(
                     widget_name.as_bytes(),
                     func_name.as_bytes(),
@@ -596,6 +593,26 @@ impl ZleEditor {
                     state,
                     world,
                     host,
+                );
+                let end = state.ensure_zle_mut().take_line_end();
+                end.map_or(LoopAction::Continue, LoopAction::from)
+            }
+            WidgetKind::Completion { name, builtin } => {
+                self.invoke_widget_common(
+                    widget_name.as_bytes(),
+                    event,
+                    state,
+                    world,
+                    host,
+                    |state, world, host| {
+                        host.invoke_completion_widget(
+                            state,
+                            world,
+                            builtin.as_bytes(),
+                            name.as_bytes(),
+                            &[],
+                        )
+                    },
                 );
                 let end = state.ensure_zle_mut().take_line_end();
                 end.map_or(LoopAction::Continue, LoopAction::from)
@@ -627,30 +644,6 @@ impl ZleEditor {
         if std::mem::take(&mut self.keymap_changed) {
             self.invoke_lifecycle_widget(b"zle-keymap-select", state, world, host);
         }
-    }
-
-    pub(crate) fn invoke_lifecycle_widget<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        widget_name: &[u8],
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
-        let Some(WidgetKind::User(func_name)) = state
-            .zle_ref()
-            .and_then(|z| z.widgets.get(widget_name).cloned())
-        else {
-            return;
-        };
-        let event = KeyEvent::default();
-        self.invoke_user_widget(
-            widget_name,
-            func_name.as_bytes(),
-            &event,
-            state,
-            world,
-            host,
-        );
     }
 
     pub(crate) fn expand_primary_prompts<W: OsWorld, H: ZleHost<W>>(

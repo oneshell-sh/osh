@@ -537,20 +537,25 @@ pub(crate) enum BuiltinAutoloadOutcome {
 }
 
 /// Returns `true` when `name` is not gated on an unloaded non-default catalog module
-/// (such as `zsh/example`'s `example` builtin).
+/// (such as `zsh/example`, `zsh/stat`, or `zsh/system`).
 #[must_use]
 pub(crate) fn is_catalog_builtin_enabled(state: &ShellState, name: &[u8]) -> bool {
-    if name != b"example" {
-        return true;
-    }
-    if !state.session.modules.is_loaded(b"zsh/example") {
+    let mod_name = match name {
+        b"example" => b"zsh/example".as_slice(),
+        b"stat" | b"zstat" => b"zsh/stat".as_slice(),
+        b"syserror" | b"sysread" | b"syswrite" | b"sysopen" | b"sysseek" | b"zsystem" => {
+            b"zsh/system".as_slice()
+        }
+        _ => return true,
+    };
+    if !state.session.modules.is_loaded(mod_name) {
         return false;
     }
     state
         .session
         .modules
         .features
-        .enabled_features(b"zsh/example")
+        .enabled_features(mod_name)
         .is_none_or(|list| {
             list.iter()
                 .any(|f| f.kind == ModuleFeatureKind::Builtin && f.name.as_bytes() == name)

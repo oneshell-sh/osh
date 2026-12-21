@@ -1,5 +1,7 @@
 //! Zsh glob qualifier parsing, predicate evaluation, sorting, and result slicing helpers.
 
+use std::cmp::Ordering;
+
 use osh_core::{NulFreeBytes, SmallBytes};
 use osh_hir::ZshGlobQualifier;
 use osh_sys::{DirEntryKind, FileMeta, OsWorld};
@@ -11,12 +13,24 @@ use super::qual_mode::{
     unescape_glob_arg,
 };
 
+#[derive(Copy, Clone, Debug)]
+enum TimeField {
+    Atime,
+    Mtime,
+    Ctime,
+}
+
 #[derive(Clone, Debug)]
 enum QualTest {
     PlainFile,
     Directory,
     FullDir,
     Symlink,
+    Fifo,
+    Socket,
+    BlockDev,
+    CharDev,
+    DeviceFile,
     Executable,
     ModeBit(u32),
     ModeSpec(Vec<ModeClause>),
@@ -24,7 +38,10 @@ enum QualTest {
     Gid(u32),
     EffectiveUid,
     EffectiveGid,
-    AlwaysTrue,
+    Size(u64, Ordering, u64),
+    Time(TimeField, i64, Ordering, i64),
+    Links(Ordering, u64),
+    Dev(u64),
     AlwaysFalse,
 }
 
@@ -61,6 +78,7 @@ pub(super) struct EffectiveQualifiers {
     pub(super) prepends: Vec<SmallBytes>,
     pub(super) limit: Option<usize>,
     pub(super) eval_cmds: Vec<Vec<u8>>,
+    pub(super) now_sec: i64,
 }
 
 impl EffectiveQualifiers {
@@ -117,6 +135,12 @@ impl EffectiveQualifiers {
         !self.branches.is_empty()
     }
 
+    pub(super) fn has_time_pred(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|b| b.iter().any(|p| matches!(p.test, QualTest::Time { .. })))
+    }
+
     pub(super) fn matches_path(
         &self,
         world: &dyn OsWorld,
@@ -139,7 +163,9 @@ impl EffectiveQualifiers {
                 } else {
                     *lstat_cache.get_or_insert_with(|| world.lstat(nfb).ok())
                 };
-                meta.is_some_and(|m| eval_qual_test(world, nfb, &m, &pred.test) ^ pred.negate)
+                meta.is_some_and(|m| {
+                    eval_qual_test(world, nfb, &m, &pred.test, self.now_sec) ^ pred.negate
+                })
             })
         })
     }
@@ -164,7 +190,15 @@ fn fast_eval_from_kind(kind: DirEntryKind, pred: &QualPred) -> Option<bool> {
             DirEntryKind::File | DirEntryKind::Dir | DirEntryKind::Other => Some(false),
             DirEntryKind::Unknown => None,
         },
-        QualTest::AlwaysTrue => Some(true),
+        QualTest::Fifo
+        | QualTest::Socket
+        | QualTest::BlockDev
+        | QualTest::CharDev
+        | QualTest::DeviceFile => match kind {
+            DirEntryKind::File | DirEntryKind::Dir => Some(false),
+            DirEntryKind::Symlink if !pred.follow_symlinks => Some(false),
+            _ => None,
+        },
         QualTest::AlwaysFalse => Some(false),
         _ => None,
     }
@@ -185,7 +219,14 @@ fn eval_qual_test(
     nfb: &NulFreeBytes,
     meta: &FileMeta,
     test: &QualTest,
+    now_sec: i64,
 ) -> bool {
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFIFO: u32 = 0o010_000;
+    const S_IFCHR: u32 = 0o020_000;
+    const S_IFBLK: u32 = 0o060_000;
+    const S_IFSOCK: u32 = 0o140_000;
+
     match test {
         QualTest::PlainFile => meta.is_file,
         QualTest::Directory => meta.is_dir,
@@ -193,6 +234,11 @@ fn eval_qual_test(
             meta.is_dir && world.read_dir(nfb).is_ok_and(|entries| !entries.is_empty())
         }
         QualTest::Symlink => meta.is_symlink,
+        QualTest::Fifo => (meta.mode & S_IFMT) == S_IFIFO,
+        QualTest::Socket => (meta.mode & S_IFMT) == S_IFSOCK,
+        QualTest::BlockDev => (meta.mode & S_IFMT) == S_IFBLK,
+        QualTest::CharDev => (meta.mode & S_IFMT) == S_IFCHR,
+        QualTest::DeviceFile => matches!(meta.mode & S_IFMT, S_IFBLK | S_IFCHR),
         QualTest::Executable => meta.is_file && (meta.mode & 0o111) != 0,
         QualTest::ModeBit(bit) => (meta.mode & *bit) != 0,
         QualTest::ModeSpec(clauses) => eval_mode_clauses(meta.mode, clauses),
@@ -200,7 +246,21 @@ fn eval_qual_test(
         QualTest::Gid(gid) => meta.gid == *gid,
         QualTest::EffectiveUid => meta.uid == world.euid(),
         QualTest::EffectiveGid => meta.gid == world.egid(),
-        QualTest::AlwaysTrue => true,
+        QualTest::Size(unit, ord, val) => meta.size.div_ceil(*unit).cmp(val) == *ord,
+        QualTest::Time(field, unit_sec, ord, val) => {
+            let file_sec = match field {
+                TimeField::Atime => meta.atime_sec,
+                TimeField::Mtime => meta.mtime_sec,
+                TimeField::Ctime => meta.ctime_sec,
+            };
+            now_sec
+                .saturating_sub(file_sec)
+                .div_euclid(*unit_sec)
+                .cmp(val)
+                == *ord
+        }
+        QualTest::Links(ord, val) => meta.nlink.cmp(val) == *ord,
+        QualTest::Dev(dev) => meta.dev == *dev,
         QualTest::AlwaysFalse => false,
     }
 }
@@ -385,16 +445,30 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
                     b'/' => QualTest::Directory,
                     b'@' => QualTest::Symlink,
                     b'*' => QualTest::Executable,
+                    b'p' => QualTest::Fifo,
+                    b'=' => QualTest::Socket,
                     b'U' => QualTest::EffectiveUid,
-                    b'G' => QualTest::EffectiveGid,
-                    _ => QualTest::AlwaysTrue,
+                    _ => QualTest::EffectiveGid,
                 };
                 push_pred(&mut current, test);
                 i += 1;
             }
             b'%' => {
-                i += 1 + usize::from(matches!(bytes.get(i + 1), Some(b'b' | b'c')));
-                push_pred(&mut current, QualTest::AlwaysTrue);
+                let test = match bytes.get(i + 1) {
+                    Some(b'b') => {
+                        i += 2;
+                        QualTest::BlockDev
+                    }
+                    Some(b'c') => {
+                        i += 2;
+                        QualTest::CharDev
+                    }
+                    _ => {
+                        i += 1;
+                        QualTest::DeviceFile
+                    }
+                };
+                push_pred(&mut current, test);
             }
             b'r' | b'w' | b'x' | b'A' | b'I' | b'E' | b'R' | b'W' | b'X' | b's' | b'S' | b't' => {
                 let bit = match b {
@@ -466,44 +540,18 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
                 };
                 i += rel + 2;
             }
-            b'L' | b'a' | b'm' | b'c' | b'l' => {
-                i += 1;
-                if (b == b'L'
-                    && matches!(bytes.get(i), Some(b'k' | b'm' | b'p' | b'K' | b'M' | b'P')))
-                    || (matches!(b, b'a' | b'm' | b'c')
-                        && matches!(bytes.get(i), Some(b'M' | b'w' | b'h' | b'm' | b's')))
-                {
-                    i += 1;
-                }
-                if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                    i += 1;
-                }
-                let start = i;
-                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
-                }
-                if i == start {
-                    return Ok(None);
-                }
-                push_pred(&mut current, QualTest::AlwaysTrue);
+            b'L' | b'a' | b'm' | b'c' | b'l' | b'd' => {
+                let Some(test) = parse_numeric_qual(b, bytes, &mut i) else {
+                    return bad_or_none(explicit_q);
+                };
+                push_pred(&mut current, test);
             }
             b'e' => {
                 i += 1;
                 let Some(arg) = parse_delimited_arg(bytes, &mut i) else {
-                    return if explicit_q {
-                        Err(QualParseError::BadQual)
-                    } else {
-                        Ok(None)
-                    };
+                    return bad_or_none(explicit_q);
                 };
                 out.eval_cmds.push(unescape_glob_arg(arg));
-            }
-            b'd' => {
-                i += 1;
-                if parse_delimited_arg(bytes, &mut i).is_none() {
-                    return Ok(None);
-                }
-                push_pred(&mut current, QualTest::AlwaysTrue);
             }
             b'+' => {
                 i += 1;
@@ -514,9 +562,9 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
                     i += 1;
                 }
                 if i == start {
-                    return Ok(None);
+                    return bad_or_none(explicit_q);
                 }
-                push_pred(&mut current, QualTest::AlwaysTrue);
+                out.eval_cmds.push(bytes[start..i].to_vec());
             }
             b':' => {
                 i += 1;
@@ -543,6 +591,80 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
         out.branches.push(current);
     }
     Ok(Some(out))
+}
+
+fn bad_or_none(explicit_q: bool) -> Result<Option<ParsedInlineQualifiers>, QualParseError> {
+    if explicit_q {
+        Err(QualParseError::BadQual)
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_numeric_qual(kind: u8, bytes: &[u8], pos: &mut usize) -> Option<QualTest> {
+    *pos += 1;
+    let opt = bytes.get(*pos).copied();
+    match kind {
+        b'L' => {
+            let unit = match opt {
+                Some(b'k' | b'K') => Some(1024),
+                Some(b'm' | b'M') => Some(1024 * 1024),
+                Some(b'p' | b'P') => Some(512),
+                _ => None,
+            };
+            *pos += usize::from(unit.is_some());
+            let (ord, val) = parse_cmp_u64(bytes, pos)?;
+            Some(QualTest::Size(unit.unwrap_or(1), ord, val))
+        }
+        b'a' | b'm' | b'c' => {
+            let field = match kind {
+                b'a' => TimeField::Atime,
+                b'm' => TimeField::Mtime,
+                _ => TimeField::Ctime,
+            };
+            let unit = match opt {
+                Some(b'M') => Some(30 * 86_400),
+                Some(b'w') => Some(7 * 86_400),
+                Some(b'h') => Some(3_600),
+                Some(b'm') => Some(60),
+                Some(b's') => Some(1),
+                _ => None,
+            };
+            *pos += usize::from(unit.is_some());
+            let (ord, val) = parse_cmp_u64(bytes, pos)?;
+            Some(QualTest::Time(
+                field,
+                unit.unwrap_or(86_400),
+                ord,
+                i64::try_from(val).ok()?,
+            ))
+        }
+        b'l' => {
+            let (ord, val) = parse_cmp_u64(bytes, pos)?;
+            Some(QualTest::Links(ord, val))
+        }
+        _ => Some(QualTest::Dev(parse_u64(bytes, pos)?)),
+    }
+}
+
+fn parse_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let start = *pos;
+    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+        *pos += 1;
+    }
+    (*pos > start)
+        .then(|| std::str::from_utf8(&bytes[start..*pos]).ok()?.parse().ok())
+        .flatten()
+}
+
+fn parse_cmp_u64(bytes: &[u8], pos: &mut usize) -> Option<(Ordering, u64)> {
+    let ord = match bytes.get(*pos) {
+        Some(b'+') => Ordering::Greater,
+        Some(b'-') => Ordering::Less,
+        _ => Ordering::Equal,
+    };
+    *pos += usize::from(ord != Ordering::Equal);
+    Some((ord, parse_u64(bytes, pos)?))
 }
 
 fn parse_uid_gid_arg(bytes: &[u8], pos: &mut usize, is_uid: bool) -> Option<QualTest> {

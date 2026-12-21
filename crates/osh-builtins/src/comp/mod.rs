@@ -38,7 +38,7 @@ use crate::comp::sort::finalize_comp_groups;
 
 /// Runs a `zle -C <widget> <builtin> <func>` completion widget (such as `_main_complete`),
 /// updating `$LBUFFER`/`$RBUFFER`/`$BUFFER`/`$CURSOR` and emitting any formatted list.
-pub(crate) fn invoke_completion_widget<W: OsWorld>(
+pub fn invoke_completion_widget<W: OsWorld>(
     builtin_kind: &[u8],
     func_name: &[u8],
     args: &[SmallBytes],

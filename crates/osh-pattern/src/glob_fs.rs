@@ -116,7 +116,10 @@ where
     let (core_pattern, inline_quals) =
         strip_inline_qualifiers(pattern, opts.pattern.ksh_glob, opts.bare_glob_qual)
             .map_err(qual_err_to_sys)?;
-    let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
+    let mut qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
+    if qual.has_time_pred() {
+        qual.now_sec = world.realtime_now().0;
+    }
 
     if core_pattern.is_empty() {
         return finish_empty(qual.nullglob);
@@ -237,7 +240,10 @@ where
     let (core_pattern, inline_quals) =
         strip_inline_qualifiers(pattern, opts.pattern.ksh_glob, opts.bare_glob_qual)
             .map_err(qual_err_to_sys)?;
-    let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
+    let mut qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
+    if qual.has_time_pred() {
+        qual.now_sec = world.realtime_now().0;
+    }
 
     if core_pattern.is_empty() {
         return finish_empty(qual.nullglob);

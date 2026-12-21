@@ -235,9 +235,9 @@ impl ModuleFeatureRegistry {
 pub(crate) fn module_for_builtin(name: &[u8]) -> Option<(&'static [u8], bool)> {
     match name {
         b"strftime" => Some((b"zsh/datetime", false)),
-        b"stat" | b"zstat" => Some((b"zsh/stat", true)),
+        b"stat" | b"zstat" => Some((b"zsh/stat", false)),
         b"syserror" | b"sysread" | b"syswrite" | b"sysopen" | b"sysseek" | b"zsystem" => {
-            Some((b"zsh/system", true))
+            Some((b"zsh/system", false))
         }
         b"zformat" | b"zparseopts" | b"zregexparse" | b"zstyle" => Some((b"zsh/zutil", true)),
         b"private" => Some((b"zsh/param/private", true)),

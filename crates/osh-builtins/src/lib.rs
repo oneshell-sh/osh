@@ -80,6 +80,7 @@ mod tests_zmodload;
 mod tests_zsh;
 
 pub use bash_enable::bash_strmatch;
+pub use comp::invoke_completion_widget;
 pub use registry::{BuiltinFn, BuiltinRegistry};
 
 #[cfg(test)]

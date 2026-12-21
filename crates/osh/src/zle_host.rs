@@ -137,6 +137,31 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         self.invoke_shell_function(state, world, fn_name, args)
     }
 
+    fn invoke_completion_widget(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        builtin: &[u8],
+        func_name: &[u8],
+        args: &[SmallBytes],
+    ) -> i32 {
+        let saved_status = state.core.last_status;
+        let code = match osh_builtins::invoke_completion_widget(
+            builtin, func_name, args, state, world, self.host,
+        ) {
+            Ok(status) => status.code(),
+            Err(VmError::Control(ControlFlow::Return(status))) => status.code(),
+            Err(VmError::Exit(status)) => {
+                state.core.last_status = status;
+                self.exit_requested = Some(status);
+                return status.code();
+            }
+            Err(_) => 1,
+        };
+        state.core.last_status = saved_status;
+        code
+    }
+
     fn invoke_fd_handler(
         &mut self,
         state: &mut ShellState,

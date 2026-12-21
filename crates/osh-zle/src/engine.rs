@@ -108,10 +108,53 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) {
+        self.invoke_widget_common(
+            widget_name,
+            event,
+            state,
+            world,
+            host,
+            |state, world, host| host.invoke_widget_fn(state, world, func_name, &[]),
+        );
+    }
+
+    pub(crate) fn invoke_lifecycle_widget<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        widget_name: &[u8],
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        let Some(osh_state::WidgetKind::User(func_name)) = state
+            .zle_ref()
+            .and_then(|z| z.widgets.get(widget_name).cloned())
+        else {
+            return;
+        };
+        let event = KeyEvent::default();
+        self.invoke_user_widget(
+            widget_name,
+            func_name.as_bytes(),
+            &event,
+            state,
+            world,
+            host,
+        );
+    }
+
+    pub(crate) fn invoke_widget_common<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        widget_name: &[u8],
+        event: &KeyEvent,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+        call: impl FnOnce(&mut ShellState, &mut W, &mut H) -> i32,
+    ) {
         let prev_unread_len = state.zle_ref().map_or(0, |z| z.unread_keys.len());
         let prev_event = std::mem::replace(&mut self.widget_event, event.clone());
         self.run_with_line_vars(widget_name, event.raw.as_bytes(), state, |state| {
-            host.invoke_widget_fn(state, world, func_name, &[])
+            call(state, world, host)
         });
         self.widget_event = prev_event;
         if state
