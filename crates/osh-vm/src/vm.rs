@@ -19,6 +19,7 @@ mod host_calls;
 pub(crate) mod mod_autoload;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_fast;
+pub(crate) mod pipeline_lastpipe;
 mod select_menu;
 mod step;
 pub(crate) mod sticky;

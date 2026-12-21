@@ -26,9 +26,7 @@ use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture
 /// always fit inside any POSIX/BSD/Linux OS pipe buffer without deadlocking on one thread.
 pub(super) const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 4096;
 
-pub(super) use crate::vm::purity::{
-    cmd_subst_needs_alias_reparse, word_is_pure_in_subshell, word_is_pure_no_side_effect,
-};
+pub(super) use crate::vm::purity::{cmd_subst_needs_alias_reparse, word_is_pure_in_subshell};
 
 /// Attempts to execute a `$(...)` body without calling `fork_subshell()`.
 ///

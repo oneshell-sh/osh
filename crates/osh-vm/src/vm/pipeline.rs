@@ -20,7 +20,7 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
 use crate::vm::debug_trap::enter_child;
-use crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn;
+use crate::vm::pipeline_lastpipe::try_exec_pipeline_fast;
 use crate::vm::step::special::try_exec_subshell_inproc;
 use crate::vm::time_report::{Stopwatch, is_zsh_job};
 
@@ -64,9 +64,8 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
             );
         }
-        let statuses = if !ctx.state.core.options.get(osh_core::OptId::Restricted)
-            && let Some(sts) =
-                try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
+        let statuses = if let Some(sts) =
+            try_exec_pipeline_fast(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
         {
             sts
         } else {
@@ -247,7 +246,12 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.core.stdin_from_pipeline = true;
                 }
                 enter_child(ctx.state, unit, stages[i]);
+                if matches!(unit.stmt(stages[i]), Some((Stmt::Simple(sc), _)) if sc.redirs.is_empty())
+                {
+                    ctx.vm.direct_exec_in_child = true;
+                }
                 let res = exec_pipeline_stage_stmt(ctx, unit, stages[i]);
+                ctx.vm.direct_exec_in_child = false;
                 finish_child_and_exit(ctx, res, true, false);
             }
             Ok(ForkOutcome::Parent { child }) => {
