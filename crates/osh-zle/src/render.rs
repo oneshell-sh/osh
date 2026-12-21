@@ -229,13 +229,19 @@ pub(crate) struct ScreenRenderer {
     prev_cursor_row: usize,
     prev_end_row: usize,
     last_prompt: Option<Vec<u8>>,
+    prev_had_overlay: bool,
 }
 
 impl ScreenRenderer {
+    pub(crate) const fn had_overlay(&self) -> bool {
+        self.prev_had_overlay
+    }
+
     pub(crate) fn reset(&mut self) {
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
         self.last_prompt = None;
+        self.prev_had_overlay = false;
     }
 
     /// Forces the next render frame to emit the full prompt text (used by `zle -R`).
@@ -250,6 +256,7 @@ impl ScreenRenderer {
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
         self.last_prompt = None;
+        self.prev_had_overlay = false;
     }
 
     /// Moves the cursor to the bottom rendered row of the current frame, writes `suffix`
@@ -267,6 +274,7 @@ impl ScreenRenderer {
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
         self.last_prompt = None;
+        self.prev_had_overlay = false;
     }
 
     /// Renders `frame` into a single byte buffer and flushes it via one `write_fd` call.
@@ -374,6 +382,9 @@ impl ScreenRenderer {
         let _ = end_col;
         self.prev_cursor_row = cursor_row;
         self.prev_end_row = end_row;
+        self.prev_had_overlay = !frame.postdisplay.is_empty()
+            || frame.status_line.is_some()
+            || !frame.menu_rows.is_empty();
         write_all_fd(world, out_fd, &out);
     }
 }

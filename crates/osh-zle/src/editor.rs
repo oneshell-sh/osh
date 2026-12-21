@@ -361,13 +361,24 @@ impl ZleEditor {
                         self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
                     let full = self.buffer.full_line();
                     if !host.is_line_complete(full.as_bytes()) {
-                        if dirty_render || requested_redraw {
-                            self.invoke_lifecycle_widget(
-                                b"zle-line-pre-redraw",
-                                state,
-                                raw_guard.world_mut(),
-                                host,
-                            );
+                        let had_overlay = self.renderer.had_overlay()
+                            || !self.buffer.postdisplay().is_empty()
+                            || self.completion.is_active()
+                            || state.zle_ref().is_some_and(|z| z.status_msg.is_some());
+                        if had_overlay || dirty_render || requested_redraw {
+                            if had_overlay {
+                                self.buffer.clear_postdisplay();
+                                self.completion.clear();
+                                state.ensure_zle_mut().status_msg = None;
+                            }
+                            if dirty_render {
+                                self.invoke_lifecycle_widget(
+                                    b"zle-line-pre-redraw",
+                                    state,
+                                    raw_guard.world_mut(),
+                                    host,
+                                );
+                            }
                             self.render_current(state, raw_guard.world_mut(), out_fd);
                             dirty_render = false;
                         }
@@ -390,7 +401,8 @@ impl ZleEditor {
                     if requested_redraw && state.zle_ref().is_some_and(|z| z.status_msg.is_some()) {
                         self.render_current(state, raw_guard.world_mut(), out_fd);
                     }
-                    let needs_clean_redraw = !self.buffer.postdisplay().is_empty()
+                    let needs_clean_redraw = self.renderer.had_overlay()
+                        || !self.buffer.postdisplay().is_empty()
                         || self.completion.is_active()
                         || state.zle_ref().is_some_and(|z| z.status_msg.is_some());
                     if needs_clean_redraw || dirty_render {
@@ -464,6 +476,16 @@ impl ZleEditor {
                     return ReadLineResult::Line(final_line);
                 }
                 LoopAction::Eof => {
+                    let had_overlay = self.renderer.had_overlay()
+                        || !self.buffer.postdisplay().is_empty()
+                        || self.completion.is_active()
+                        || state.zle_ref().is_some_and(|z| z.status_msg.is_some());
+                    if had_overlay {
+                        self.buffer.clear_postdisplay();
+                        self.completion.clear();
+                        state.ensure_zle_mut().status_msg = None;
+                        self.render_current(state, raw_guard.world_mut(), out_fd);
+                    }
                     raw_guard.restore_now();
                     self.renderer
                         .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
@@ -482,7 +504,8 @@ impl ZleEditor {
         raw_guard: &mut RawModeGuard<'_, W>,
         out_fd: Fd,
     ) -> ReadLineResult {
-        let had_overlay = !self.buffer.postdisplay().is_empty()
+        let had_overlay = self.renderer.had_overlay()
+            || !self.buffer.postdisplay().is_empty()
             || self.isearch.is_some()
             || self.completion.is_active()
             || state.zle_ref().is_some_and(|z| z.status_msg.is_some());

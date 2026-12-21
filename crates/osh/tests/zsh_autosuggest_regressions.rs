@@ -127,3 +127,121 @@ sys.exit(failed)
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn accept_line_clears_rendered_postdisplay_and_magic_space_slices_inline() {
+    let driver = r#"
+import errno, os, pty, select, shutil, signal, subprocess, sys, tempfile, time
+
+osh = sys.argv[1]
+RC = r'''
+PROMPT='P> '; KEYTIMEOUT=1
+bindkey " " magic-space
+_as_modify() {
+    local orig_buffer="$BUFFER"
+    local orig_postdisplay="$POSTDISPLAY"
+    POSTDISPLAY=
+    zle "$1" -- "${@:2}"
+    local retval=$?
+    if [[ "$BUFFER" = "$orig_buffer"* && "$orig_postdisplay" = "${BUFFER:$#orig_buffer}"* ]]; then
+        POSTDISPLAY="${orig_postdisplay:$(($#BUFFER - $#orig_buffer))}"
+        return $retval
+    fi
+    [[ "$BUFFER" = "echo" ]] && POSTDISPLAY=' hello'
+    [[ "$BUFFER" = "print hi" ]] && POSTDISPLAY=' ghost_suffix'
+    return $retval
+}
+_as_clear() {
+    POSTDISPLAY=
+    zle "$1" -- "${@:2}"
+}
+_w_si() { _as_modify orig-self-insert "$@"; }
+_w_ms() { _as_modify orig-magic-space "$@"; }
+_w_al() { _as_clear orig-accept-line "$@"; }
+zle -A self-insert orig-self-insert; zle -N self-insert _w_si
+zle -A magic-space orig-magic-space; zle -N magic-space _w_ms
+zle -A accept-line orig-accept-line; zle -N accept-line _w_al
+'''
+
+def run_session(action):
+    d = tempfile.mkdtemp(prefix="osh-as-fix-")
+    open(d + "/.zshrc", "w").write(RC)
+    master, slave = pty.openpty()
+    env = dict(os.environ, ZDOTDIR=d, TERM="xterm-256color")
+    p = subprocess.Popen(
+        [osh, "zsh", "-i"], stdin=slave, stdout=slave, stderr=slave,
+        env=env, close_fds=True, start_new_session=True,
+    )
+    os.close(slave)
+    buf = bytearray()
+    def drain(dur):
+        end = time.monotonic() + dur
+        while time.monotonic() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 8192)
+                    if not data: break
+                    buf.extend(data)
+                except OSError as e:
+                    if e.errno == errno.EIO: break
+                    raise
+    def wait_for(needle, limit=8.0):
+        end = time.monotonic() + limit
+        while time.monotonic() < end and needle not in buf:
+            drain(0.05)
+    try:
+        wait_for(b"P> ")
+        action(master, buf, drain, wait_for)
+        os.write(master, b"\x03exit\r")
+        drain(0.4)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=2)
+        os.close(master)
+        shutil.rmtree(d, ignore_errors=True)
+
+def check_accept_clears(master, buf, drain, wait_for):
+    os.write(master, b"print hi")
+    wait_for(b"\x1b[90m ghost_suffix\x1b[0m")
+    before = len(buf)
+    os.write(master, b"\r")
+    wait_for(b"hi\r\n")
+    after = bytes(buf[before:])
+    nl = after.find(b"\r\n")
+    assert nl != -1, f"missing CRLF after Enter: {after!r}"
+    pre_exec = after[:nl]
+    assert b"\x1b[J" in pre_exec, f"expected erase-below before CRLF: {pre_exec!r}"
+    assert b"ghost_suffix" not in pre_exec and b"\x1b[90m" not in pre_exec, (
+        f"stale gray POSTDISPLAY left in pre-exec redraw: {pre_exec!r}"
+    )
+
+def check_magic_space_slices(master, buf, drain, wait_for):
+    os.write(master, b"echo")
+    wait_for(b"\x1b[90m hello\x1b[0m")
+    before = len(buf)
+    os.write(master, b" ")
+    drain(0.4)
+    after = bytes(buf[before:])
+    assert b"\x1b[90mhello\x1b[0m" in after, (
+        f"expected magic-space to slice leading space from POSTDISPLAY: {after!r}"
+    )
+    assert b"\x1b[90m hello\x1b[0m" not in after, (
+        f"leading space was not sliced from POSTDISPLAY: {after!r}"
+    )
+
+run_session(check_accept_clears)
+run_session(check_magic_space_slices)
+"#;
+    let out = Command::new("python3")
+        .args(["-c", driver, OSH_BIN])
+        .output()
+        .expect("run PTY regression driver");
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
