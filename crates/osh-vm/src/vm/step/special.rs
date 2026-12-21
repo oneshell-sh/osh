@@ -634,7 +634,7 @@ pub(super) fn with_subshell_vm_guard<W: OsWorld, B: BuiltinDispatcher<W>, T>(
         v.pipe_multio_in,
         v.pipe_multio_out,
         v.cmd_subst_ran,
-        c.rng.zsh,
+        c.rng,
     );
     if bump_depth {
         c.subshell_depth = saved.0.saturating_add(1);
@@ -647,7 +647,7 @@ pub(super) fn with_subshell_vm_guard<W: OsWorld, B: BuiltinDispatcher<W>, T>(
         v.pipe_multio_in,
         v.pipe_multio_out,
         v.cmd_subst_ran,
-        c.rng.zsh,
+        c.rng,
     ) = saved;
     out
 }

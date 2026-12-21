@@ -26,7 +26,9 @@ use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture
 /// always fit inside any POSIX/BSD/Linux OS pipe buffer without deadlocking on one thread.
 pub(super) const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 4096;
 
-pub(super) use crate::vm::purity::{cmd_subst_needs_alias_reparse, word_is_pure_no_side_effect};
+pub(super) use crate::vm::purity::{
+    cmd_subst_needs_alias_reparse, word_is_pure_in_subshell, word_is_pure_no_side_effect,
+};
 
 /// Attempts to execute a `$(...)` body without calling `fork_subshell()`.
 ///
@@ -38,9 +40,11 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
     let saved_depth = ctx.state.core.subshell_depth;
+    let saved_rng = ctx.state.core.rng;
     ctx.state.core.subshell_depth = saved_depth.saturating_add(1);
     let res = try_exec_cmd_subst_fast_inner(ctx, unit, body);
     ctx.state.core.subshell_depth = saved_depth;
+    ctx.state.core.rng = saved_rng;
     res
 }
 
@@ -81,11 +85,11 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         || !simple
             .args
             .iter()
-            .all(|&w| word_is_pure_no_side_effect(unit, w))
+            .all(|&w| word_is_pure_in_subshell(unit, w, ctx.state))
         || !simple.assigns.iter().all(|a| {
             !a.append
                 && matches!(a.target, AssignTarget::Var(_))
-                && matches!(a.rhs, AssignRhs::Scalar(w) if word_is_pure_no_side_effect(unit, w))
+                && matches!(a.rhs, AssignRhs::Scalar(w) if word_is_pure_in_subshell(unit, w, ctx.state))
         })
     {
         return Ok(None);
@@ -212,7 +216,7 @@ fn expand_pure_path<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     target: WordId,
 ) -> Result<Option<NulFreeBytes>, VmError> {
-    if !word_is_pure_no_side_effect(unit, target) {
+    if !word_is_pure_in_subshell(unit, target, ctx.state) {
         return Ok(None);
     }
     let path_sb = expand_word_scalar(ctx, unit, target)?;
@@ -280,7 +284,7 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     move_fd: false,
                 },
             ) => {
-                if !word_is_pure_no_side_effect(unit, *target)
+                if !word_is_pure_in_subshell(unit, *target, ctx.state)
                     || expand_word_scalar(ctx, unit, *target)?.as_bytes() != b"1"
                 {
                     return Ok(None);
@@ -441,7 +445,7 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
             .world
             .getcwd()
             .is_ok_and(|p| p.as_bytes().len() <= MAX_INPROC_BUILTIN_ARG_BYTES),
-        b"print" => is_safe_print_inproc(args),
+        b"print" => is_safe_print_subst_inproc(ctx.state, args),
         b"printf" => is_safe_printf_inproc(args),
         b"whence" | b"type" | b"which" => {
             lookup_args_bounded(ctx.state, args)
@@ -457,6 +461,56 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         _ => false,
     }
+}
+
+fn is_safe_print_subst_inproc(state: &osh_state::ShellState, args: &[SmallBytes]) -> bool {
+    const SAFE: &[u8] = b"rRnlNoOimDcaP";
+    let mut prompt_expand = false;
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx) {
+        let b = arg.as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        if b == b"-" || b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
+            break;
+        }
+        if !b[1..].iter().all(|f| SAFE.contains(f)) {
+            return false;
+        }
+        prompt_expand |= b[1..].contains(&b'P');
+        idx += 1;
+    }
+    if !prompt_expand {
+        return is_safe_print_inproc(args);
+    }
+    let has_dyn_dir = state
+        .core
+        .interner
+        .lookup(b"zsh_directory_name")
+        .is_some_and(|s| state.core.functions.get(s).is_some())
+        || state
+            .core
+            .interner
+            .lookup(b"zsh_directory_name_functions")
+            .is_some_and(|s| state.core.scopes.get(s).is_some());
+    if has_dyn_dir {
+        return false;
+    }
+    let rest = &args[idx..];
+    let total: usize = rest.iter().map(|a| a.as_bytes().len()).sum();
+    if total > 512 {
+        return false;
+    }
+    if state.core.options.prompt_subst()
+        && rest
+            .iter()
+            .any(|a| a.as_bytes().iter().any(|&c| c == b'$' || c == b'`'))
+    {
+        return false;
+    }
+    true
 }
 
 fn is_safe_zstat_inproc(args: &[SmallBytes]) -> bool {

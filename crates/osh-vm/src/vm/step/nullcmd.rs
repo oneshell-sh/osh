@@ -6,7 +6,7 @@ use osh_sys::{OsWorld, write_all_fd};
 
 use crate::arith::pure_builtin_head;
 use crate::error::VmError;
-use crate::expand::expand_word_fields;
+use crate::expand::expand_command_argv_into;
 use crate::redir::apply_redirs_unrestored;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -274,6 +274,92 @@ fn copy_fd_to_fd<W: OsWorld>(world: &mut W, src: Fd, dst: Fd) -> ExitStatus {
     }
 }
 
+fn printf_args_are_readonly(args: &[SmallBytes], is_bash: bool) -> bool {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let b = arg.as_bytes();
+        if is_bash {
+            if b == b"--" {
+                i += 1;
+                break;
+            }
+            if b == b"-" || b.len() < 2 || b[0] != b'-' {
+                break;
+            }
+            if b[1..].contains(&b'v') {
+                return false;
+            }
+            i += 1;
+        } else if b == b"--" {
+            i += 1;
+            break;
+        } else if b.starts_with(b"-v") {
+            return false;
+        } else {
+            break;
+        }
+    }
+    let Some((fmt, val_args)) = args[i..].split_first() else {
+        return true;
+    };
+    if val_args.is_empty() {
+        return true;
+    }
+    let bytes = fmt.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        if bytes[j] != b'%' {
+            j += 1;
+            continue;
+        }
+        j += 1;
+        if bytes.get(j) == Some(&b'%') {
+            j += 1;
+            continue;
+        }
+        while j < bytes.len()
+            && matches!(
+                bytes[j],
+                b'0'..=b'9'
+                    | b'$'
+                    | b'-'
+                    | b'+'
+                    | b' '
+                    | b'#'
+                    | b'\''
+                    | b'*'
+                    | b'.'
+                    | b'l'
+                    | b'h'
+                    | b'z'
+                    | b'j'
+                    | b't'
+            )
+        {
+            j += 1;
+        }
+        let Some(&conv) = bytes.get(j) else {
+            return false;
+        };
+        if conv == b'(' {
+            let Some(end_off) = bytes[j + 1..].iter().position(|&b| b == b')') else {
+                return false;
+            };
+            j += end_off + 2;
+            if bytes.get(j) != Some(&b'T') {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        if conv == b'n' {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
 pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &osh_hir::HirUnit,
@@ -291,13 +377,22 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => return Ok(None),
         }
     };
-    if !sc.assigns.is_empty()
-        || !sc.redirs.is_empty()
-        || !sc
-            .args
-            .iter()
-            .all(|&w| super::word_is_pure_no_side_effect(unit, w))
-    {
+    let pure_w = |w| super::word_is_pure_in_subshell(unit, w, ctx.state);
+    let redir_ok = sc.redirs.is_empty()
+        || (sc.redirs.len() == 1
+            && unit.redir(sc.redirs[0]).is_some_and(|(r, _)| {
+                !matches!(r.fd, osh_hir::RedirFd::VarAlloc(_))
+                    && match &r.kind {
+                        RedirKind::Close => true,
+                        RedirKind::Dup {
+                            target,
+                            move_fd: false,
+                        }
+                        | RedirKind::File { target, .. } => pure_w(*target),
+                        _ => false,
+                    }
+            }));
+    if !sc.assigns.is_empty() || !redir_ok || !sc.args.iter().all(|&w| pure_w(w)) {
         return Ok(None);
     }
     let Some(head) = pure_builtin_head(unit, &sc.args, ctx.state) else {
@@ -313,7 +408,14 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !(is_cmd_v
         || matches!(
             cmd,
-            b":" | b"true" | b"false" | b"type" | b"whence" | b"which"
+            b":" | b"true"
+                | b"false"
+                | b"type"
+                | b"whence"
+                | b"which"
+                | b"echo"
+                | b"printf"
+                | b"print"
         ))
         || !ctx.builtins.is_builtin(cmd, ctx.state.core.options.dialect)
         || !ctx.state.session.modules.is_builtin_enabled(cmd)
@@ -321,18 +423,60 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(None);
     }
-    let res = special::with_subshell_vm_guard(ctx, true, |c| {
+    let closes_stdout = sc.redirs.first().is_some_and(|&rid| {
+        unit.redir(rid).is_some_and(|(r, _)| {
+            matches!(
+                r.fd,
+                osh_hir::RedirFd::Default | osh_hir::RedirFd::Explicit(Fd::STDOUT)
+            ) && matches!(r.kind, RedirKind::Close)
+        })
+    });
+    let out = special::with_subshell_vm_guard(ctx, true, |c| -> Option<ExitStatus> {
+        let prev_unset_nr = std::mem::take(&mut c.state.core.scopes.bash_unset_no_reexpand);
+        let prev_arr_refs = std::mem::take(&mut c.state.core.scopes.bash_unquoted_array_refs);
         let mut args = Vec::with_capacity(head.args.len());
-        for &w in head.args {
-            args.extend(expand_word_fields(c, unit, w)?);
+        let expand_res = expand_command_argv_into(c, unit, head.args, &mut args);
+        c.state.core.scopes.bash_unset_no_reexpand = prev_unset_nr;
+        c.state.core.scopes.bash_unquoted_array_refs = prev_arr_refs;
+        if let Err(err) = expand_res {
+            return Some(finish_inproc_status(c.state, c.world, Err(err)));
         }
-        match cmd {
+        if cmd == b"print" && !crate::vm::exec::is_safe_print_inproc(&args) {
+            return None;
+        }
+        let is_bash = c.state.core.options.dialect == osh_core::DialectId::Bash;
+        if cmd == b"printf" && !printf_args_are_readonly(&args, is_bash) {
+            return None;
+        }
+        let prev_closed_stdout = c.state.core.cmd_closed_stdout;
+        let saved_frame = if sc.redirs.is_empty() {
+            None
+        } else {
+            c.state.core.cmd_closed_stdout = closes_stdout;
+            match apply_redirs_unrestored(c, unit, &sc.redirs) {
+                Ok(frame) => Some(frame),
+                Err(boxed) => {
+                    let (err, frame) = *boxed;
+                    let st = finish_inproc_status(c.state, c.world, Err(err));
+                    let _ = frame.restore(c.state, c.world);
+                    c.state.core.cmd_closed_stdout = prev_closed_stdout;
+                    return Some(st);
+                }
+            }
+        };
+        let res = match cmd {
             b":" | b"true" => Ok(ExitStatus::SUCCESS),
             b"false" => Ok(ExitStatus::FAILURE),
             _ => c.builtins.run_builtin(cmd, &args, c.state, c.world, c.host),
+        };
+        let st = finish_inproc_status(c.state, c.world, res);
+        if let Some(frame) = saved_frame {
+            let _ = frame.restore(c.state, c.world);
+            c.state.core.cmd_closed_stdout = prev_closed_stdout;
         }
+        Some(st)
     });
-    Ok(Some(finish_inproc_status(ctx.state, ctx.world, res)))
+    Ok(out)
 }
 
 pub(super) fn finish_inproc_status<W: OsWorld>(

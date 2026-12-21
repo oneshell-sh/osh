@@ -6,7 +6,9 @@ mod cmd_subst_fast;
 pub(crate) mod diag;
 mod line_cache;
 mod purity;
-pub(crate) use purity::word_is_pure_no_side_effect;
+pub(crate) use purity::{
+    is_inproc_pure_builtin, word_is_pure_in_subshell, word_is_pure_no_side_effect,
+};
 mod coproc;
 mod debug_trap;
 pub(crate) use debug_trap::has_debug_trap;

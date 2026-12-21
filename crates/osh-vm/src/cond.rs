@@ -213,7 +213,7 @@ pub(crate) fn is_inproc_pure_subshell(
     let Some((stmt, _)) = unit.stmt(stmt_id) else {
         return false;
     };
-    let pure_w = |w| crate::vm::word_is_pure_no_side_effect(unit, w);
+    let pure_w = |w| crate::vm::word_is_pure_in_subshell(unit, w, state);
     match stmt {
         Stmt::Empty => true,
         Stmt::Simple(sc) => {
@@ -232,14 +232,17 @@ pub(crate) fn is_inproc_pure_subshell(
             let redirs_ok = sc.redirs.is_empty()
                 || ((sc.redirs.len() == 1 || !state.core.options.multios())
                     && sc.redirs.iter().all(|&rid| {
-                        unit.redir(rid).is_some_and(|(r, _)| match &r.kind {
-                            RedirKind::Close => true,
-                            RedirKind::File { target, .. }
-                            | RedirKind::Dup {
-                                target,
-                                move_fd: false,
-                            } => pure_w(*target),
-                            _ => false,
+                        unit.redir(rid).is_some_and(|(r, _)| {
+                            !matches!(r.fd, osh_hir::RedirFd::VarAlloc(_))
+                                && match &r.kind {
+                                    RedirKind::Close => true,
+                                    RedirKind::File { target, .. }
+                                    | RedirKind::Dup {
+                                        target,
+                                        move_fd: false,
+                                    } => pure_w(*target),
+                                    _ => false,
+                                }
                         })
                     }));
             if !redirs_ok || !assigns_ok {
@@ -257,24 +260,8 @@ pub(crate) fn is_inproc_pure_subshell(
                 return false;
             };
             let cmd = head.name.as_bytes();
-            matches!(
-                cmd,
-                b":" | b"true"
-                    | b"false"
-                    | b"type"
-                    | b"whence"
-                    | b"which"
-                    | b"test"
-                    | b"["
-                    | b"setopt"
-                    | b"unsetopt"
-                    | b"typeset"
-                    | b"local"
-                    | b"export"
-                    | b"unset"
-                    | b"set"
-                    | b"shift"
-            ) || (cmd == b"let" && state.session.math_funcs.is_empty())
+            crate::vm::is_inproc_pure_builtin(cmd)
+                || (cmd == b"let" && state.session.math_funcs.is_empty())
                 || (cmd == b"command"
                     && head
                         .args
