@@ -128,14 +128,18 @@ fn zsh_mapfile_read_write_append_and_unset() {
             "zsh",
             "-fc",
             &format!(
-                "print -r -- \"val=[${{mapfile['{}']}}]\"",
-                missing.display()
+                "print -r -- \"val=[${{mapfile['{}']}}]:exists=${{+mapfile['{}']}}:ptype=${{parameters[mapfile]:-UNSET}}\"",
+                missing.display(),
+                missing.display(),
             ),
         ])
         .output()
         .expect("run pre-load mapfile read");
     assert!(pre_read.status.success());
-    assert_eq!(String::from_utf8_lossy(&pre_read.stdout), "val=[]\n");
+    assert_eq!(
+        String::from_utf8_lossy(&pre_read.stdout),
+        "val=[]:exists=0:ptype=UNSET\n"
+    );
     let pre_write = Command::new(OSH_BIN)
         .args([
             "zsh",
@@ -155,10 +159,13 @@ fn zsh_mapfile_read_write_append_and_unset() {
 
     let script = format!(
         r#"
-zmodload zsh/mapfile
+zmodload zsh/mapfile zsh/parameter
 f='{}'
 m='{}'
+print -r -- "ptype=${{parameters[mapfile]:-UNSET}}"
+print -r -- "exists_pre=${{+mapfile[$f]}}:miss_exists=${{+mapfile[$m]}}"
 mapfile[$f]='hello'
+print -r -- "exists_post=${{+mapfile[$f]}}"
 print -r -- "r1=[${{mapfile[$f]}}]"
 mapfile[$f]+=$'\nworld'
 print -r -- "r2=[${{mapfile[$f]}}]"
@@ -167,7 +174,7 @@ print -r -- "r3=[${{mapfile[$f]}}]"
 print -r -- "miss=[${{mapfile[$m]}}]"
 unset "mapfile[$f]"
 print -r -- "unset_rc=$?"
-print -r -- "after_unset=[${{mapfile[$f]}}]"
+print -r -- "after_unset=[${{mapfile[$f]}}]:exists_after=${{+mapfile[$f]}}"
 "#,
         file.display(),
         missing.display(),
@@ -185,13 +192,16 @@ print -r -- "after_unset=[${{mapfile[$f]}}]"
     assert_eq!(
         stdout,
         "\
+ptype=association
+exists_pre=0:miss_exists=0
+exists_post=1
 r1=[hello]
 r2=[hello
 world]
 r3=[replaced]
 miss=[]
 unset_rc=0
-after_unset=[]
+after_unset=[]:exists_after=0
 "
     );
 }
@@ -212,6 +222,8 @@ print -r -- "bare_f=$(disable -f | paste -sd, -)"
 print -r -- "dis_f_len=${#dis_functions}"
 print -r -- "active_alpha=${functions[alpha]:-GONE}"
 print -r -- "dis_alpha_has_body=$(( ${+dis_functions} ))"
+print -r -- "dis_alpha_exists=${+dis_functions[alpha]}:${+dis_functions[no_such_fn]}"
+print -r -- "dis_f_ptype=${parameters[dis_functions]:-UNSET}"
 print -r -- "dis_alpha_val=[${dis_functions[alpha]}]"
 alpha hi 2>/dev/null
 print -r -- "call_disabled_rc=$?"
@@ -287,6 +299,8 @@ print -r -- "final_lens=${#dis_aliases}:${#dis_galiases}:${#dis_saliases}:${#dis
     };
     assert_eq!(get("bare_f="), "alpha,beta");
     assert_eq!(get("dis_f_len="), "2");
+    assert_eq!(get("dis_alpha_exists="), "1:0");
+    assert_eq!(get("dis_f_ptype="), "association");
     assert_eq!(get("active_alpha="), "GONE");
     assert!(get("dis_alpha_val=").contains("ALPHA"), "stdout:\n{stdout}");
     assert_ne!(get("call_disabled_rc="), "0");
@@ -314,4 +328,53 @@ print -r -- "final_lens=${#dis_aliases}:${#dis_galiases}:${#dis_saliases}:${#dis
     assert_eq!(get("sub="), "alpha");
     assert_eq!(get("parent_after_sub="), "0");
     assert_eq!(get("final_lens="), "0:0:0:0");
+}
+
+#[test]
+fn zsh_mapfile_exists_and_fresh_unset_without_prior_ref() {
+    let dir = make_temp_dir("mapfile-fresh");
+    let existing = dir.join("existing.txt");
+    let missing = dir.join("missing.txt");
+    fs::write(&existing, b"keep-until-unset").expect("write existing file");
+
+    // Pre-load check against an existing file: ${+mapfile[path]} must still be 0 before zmodload.
+    let pre = Command::new(OSH_BIN)
+        .args([
+            "zsh",
+            "-fc",
+            &format!(
+                "zmodload zsh/parameter; print -r -- \"${{+mapfile['{}']}}:${{+mapfile['{}']}}:${{parameters[mapfile]:-UNSET}}\"",
+                existing.display(),
+                missing.display(),
+            ),
+        ])
+        .output()
+        .expect("run pre-load existing mapfile check");
+    assert!(pre.status.success());
+    assert_eq!(String::from_utf8_lossy(&pre.stdout), "0:0:UNSET\n");
+
+    // Fresh shell: never references `mapfile` prior to `unset "mapfile[path]"`.
+    let unset_out = Command::new(OSH_BIN)
+        .args([
+            "zsh",
+            "-fc",
+            &format!(
+                "zmodload zsh/mapfile; unset 'mapfile[{}]'",
+                existing.display(),
+            ),
+        ])
+        .output()
+        .expect("run fresh-session mapfile unset");
+    let still_exists = existing.exists();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        unset_out.status.success(),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&unset_out.stderr),
+        String::from_utf8_lossy(&unset_out.stdout),
+    );
+    assert!(
+        !still_exists,
+        "fresh-session unset 'mapfile[path]' must unlink file without prior reference"
+    );
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub(super) mod history;
 #[path = "lazy_mapfile.rs"]
 mod lazy_mapfile;
+pub(super) use lazy_mapfile::mapfile_entry_exists;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};

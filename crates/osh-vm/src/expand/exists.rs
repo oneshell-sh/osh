@@ -76,6 +76,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.core.functions.contains(s) || ctx.state.session.autoloads.contains(s)
                 })
             }
+            b"mapfile" => crate::expand::lazy_params::mapfile_entry_exists(ctx.world, k),
             b"parameters" => k == b"parameters" || eval_lazy_exists(ctx, k, None),
             _ => !matches!(
                 lookup_lazy_assoc_entry(ctx, name, k),

@@ -45,8 +45,7 @@ pub(super) fn read_mapfile_entry<W: OsWorld>(world: &mut W, path: &[u8]) -> Para
 }
 
 /// Returns `true` when `path` exists according to `world.stat` (`${+mapfile[path]}`).
-#[allow(dead_code, reason = "helper ready for exists.rs fast-path")]
-pub(super) fn mapfile_entry_exists<W: OsWorld>(world: &W, path: &[u8]) -> bool {
+pub(in crate::expand) fn mapfile_entry_exists<W: OsWorld>(world: &W, path: &[u8]) -> bool {
     if path.is_empty() {
         return false;
     }

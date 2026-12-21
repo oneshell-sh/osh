@@ -135,7 +135,13 @@ fn run_unset<W: OsWorld>(
         if let Some((var_name, key)) = osh_core::split_subscript(raw)
             && is_valid_ident(var_name)
         {
-            if let Some(sym) = state.core.interner.lookup(var_name)
+            let sym = state.core.interner.lookup(var_name).or_else(|| {
+                (var_name == b"mapfile"
+                    && state.core.options.dialect == DialectId::Zsh
+                    && state.session.modules.is_param_feature_enabled(b"mapfile"))
+                .then(|| state.intern(var_name))
+            });
+            if let Some(sym) = sym
                 && !super::unset::unset_array_element(
                     super::unset::resolve_unset_array_sym(state, sym),
                     key,
