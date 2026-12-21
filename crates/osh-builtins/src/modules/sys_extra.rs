@@ -3,15 +3,11 @@
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
-use osh_sys::{OsWorld, SeekWhence, SysError};
+use osh_sys::{OsWorld, SeekWhence, SysError, errno_from_name};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
-use crate::zmodload_catalog::POSIX_ERRNOS;
-
-const ERRNO_EBADF: i32 = 9;
-const ERRNO_EAGAIN: i32 = 11;
 
 fn set_errno(state: &mut ShellState, errno: i32) {
     let sym = state.intern(b"ERRNO");
@@ -39,14 +35,8 @@ fn read_errno_var(state: &ShellState) -> i32 {
     }
 }
 
-fn resolve_errno_name(name: &[u8]) -> Option<i32> {
-    if name == b"EWOULDBLOCK" {
-        return Some(ERRNO_EAGAIN);
-    }
-    POSIX_ERRNOS
-        .iter()
-        .position(|&entry| entry.as_bytes() == name)
-        .and_then(|idx| i32::try_from(idx + 1).ok())
+fn errno_ebadf() -> i32 {
+    errno_from_name(b"EBADF").expect("EBADF is defined by POSIX")
 }
 
 /// `syserror [-e var] [-p prefix] [errno|errname]`
@@ -83,7 +73,7 @@ pub(crate) fn builtin_syserror<W: OsWorld>(
             let raw = arg.as_bytes();
             if let Some(num) = parse_int_arg(raw).and_then(|n| i32::try_from(n).ok()) {
                 num
-            } else if let Some(num) = resolve_errno_name(raw) {
+            } else if let Some(num) = errno_from_name(raw) {
                 num
             } else {
                 write_builtin_stderr(
@@ -150,7 +140,7 @@ pub(crate) fn builtin_sysseek<W: OsWorld>(
                     .and_then(|n| i32::try_from(n).ok())
                     .and_then(|n| Fd::new(n).ok());
                 let Some(target) = parsed else {
-                    set_errno(state, ERRNO_EBADF);
+                    set_errno(state, errno_ebadf());
                     write_builtin_stderr(
                         state,
                         world,
@@ -160,7 +150,7 @@ pub(crate) fn builtin_sysseek<W: OsWorld>(
                     return Ok(ExitStatus::FAILURE);
                 };
                 if !osh_state::check_user_fd(state, target) {
-                    set_errno(state, ERRNO_EBADF);
+                    set_errno(state, errno_ebadf());
                     write_builtin_stderr(
                         state,
                         world,

@@ -272,7 +272,7 @@ pub(crate) fn expand_bash_regex_word<W: OsWorld, B: BuiltinDispatcher<W>>(
             WordPart::Literal { quoted: true, .. } | WordPart::DoubleQuoted(_)
         );
         let frag = expand_part(ctx, unit, part, false, &mut quals)?;
-        let fields = crate::expand::combine_fragments(vec![frag]);
+        let fields = crate::expand::try_combine_fragments(vec![frag])?;
         let mut raw = Vec::new();
         for (idx, segs) in fields.iter().enumerate() {
             if idx > 0 {

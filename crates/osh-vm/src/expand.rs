@@ -27,9 +27,7 @@ use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
-pub(crate) use bash_word::{
-    AtomFragment, append_fragment_scalar, combine_fragments, try_combine_fragments,
-};
+pub(crate) use bash_word::{AtomFragment, append_fragment_scalar, try_combine_fragments};
 use bash_word::{
     append_fragment_pattern, append_fragment_pattern_sep, is_unquoted_bash_array_ref,
     split_fragment_with_ifs, starts_with_assign_literal,

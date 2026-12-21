@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
-pub use error::{SysError, SysErrorKind};
+pub use error::{SysError, SysErrorKind, errno_from_name};
 pub use signal_set::{SignalSet, SignalSetIter};
 pub use world::{FdIo, FsOps, HostInfo, OsWorld, ProcessOps, SignalOps, TtyOps};
 

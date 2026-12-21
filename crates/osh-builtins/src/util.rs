@@ -357,6 +357,29 @@ pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallByt
     slot.value.as_ref().map(|v| v.to_scalar_bytes(b':'))
 }
 
+pub(crate) fn compile_execignore(state: &ShellState) -> Vec<osh_pattern::Pattern> {
+    if state.core.options.dialect != DialectId::Bash {
+        return Vec::new();
+    }
+    let Some(val) = get_var_scalar(state, b"EXECIGNORE") else {
+        return Vec::new();
+    };
+    if val.is_empty() {
+        return Vec::new();
+    }
+    // GNU Bash matches EXECIGNORE with FNM_CASEFOLD regardless of nocaseglob.
+    let opts = osh_pattern::PatternOpts::of(&state.syntax_view(), true);
+    val.as_bytes()
+        .split(|&b| b == b':')
+        .filter(|p| !p.is_empty())
+        .map(|p| osh_pattern::compile_pattern_bytes(p, opts))
+        .collect()
+}
+
+pub(crate) fn is_execignored(patterns: &[osh_pattern::Pattern], path: &[u8]) -> bool {
+    patterns.iter().any(|p| p.is_match(path))
+}
+
 fn scan_path_execs<W: OsWorld>(
     state: &ShellState,
     world: &W,
@@ -378,6 +401,7 @@ fn scan_path_execs<W: OsWorld>(
         }
         return out;
     }
+    let execignore = compile_execignore(state);
     let path_owned;
     let path_bytes = match path_override {
         Some(p) => p,
@@ -407,6 +431,7 @@ fn scan_path_execs<W: OsWorld>(
         }
         cand.extend_from_slice(cmd);
         if let Ok(nfb) = NulFreeBytes::new(cand)
+            && !is_execignored(&execignore, nfb.as_bytes())
             && world
                 .stat(&nfb)
                 .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)

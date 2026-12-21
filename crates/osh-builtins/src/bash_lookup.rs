@@ -9,8 +9,8 @@ use crate::flags::FlagParser;
 use crate::registry::{SPECIAL_BUILTINS, is_builtin_for_world};
 use crate::usage::report_usage;
 use crate::util::{
-    resolve_all_path_execs, resolve_path_exec, single_quote_bytes, write_all_fd,
-    write_builtin_stderr,
+    compile_execignore, is_execignored, resolve_all_path_execs, resolve_path_exec,
+    single_quote_bytes, write_all_fd, write_builtin_stderr,
 };
 use crate::vars::format::format_function_entry;
 
@@ -110,10 +110,12 @@ impl Search<'_> {
             let files = resolve_all_path_execs(state, world, name);
             found.extend(files.into_iter().map(Meaning::File));
         } else if found.is_empty() {
+            let execignore = compile_execignore(state);
             let hashed = symbol.filter(|_| self.path.is_none());
             found.extend(
                 hashed
                     .and_then(|s| state.core.path_table.get(&s).map(|e| e.path.clone()))
+                    .filter(|p| !is_execignored(&execignore, p.as_bytes()))
                     .map(Meaning::Hashed)
                     .or_else(|| {
                         resolve_path_exec(state, world, name, self.path).map(Meaning::File)

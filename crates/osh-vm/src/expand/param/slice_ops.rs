@@ -18,7 +18,9 @@ use crate::expand::subscript::{
     normalize_ksh_zero_idx, resolve_pos, slice_param_val, try_apply_pattern_subscript,
 };
 use crate::expand::zsh_flags::ParamVal;
-use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
+use crate::expand::{
+    Segment, WordFragment, expand_part, expand_word_scalar, try_combine_fragments,
+};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -185,7 +187,7 @@ fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_eligible: false,
         }]));
     }
-    let fields = combine_fragments(frags);
+    let fields = try_combine_fragments(frags)?;
     if fields.is_empty() && in_double_quotes {
         return Ok(WordFragment::Single(vec![Segment {
             bytes: SmallBytes::empty(),
@@ -220,7 +222,7 @@ pub(super) fn expand_assign_array_elems<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(false),
         false,
     )?;
-    let fields = combine_fragments(vec![frag]);
+    let fields = try_combine_fragments(vec![frag])?;
     let ifs = read_ifs(ctx);
     let mut after_split = Vec::with_capacity(fields.len());
     for field in fields {

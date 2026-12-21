@@ -5,7 +5,9 @@ use osh_hir::{BraceExpr, HirUnit};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
+use crate::expand::{
+    Segment, WordFragment, expand_part, expand_word_scalar, try_combine_fragments,
+};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -93,7 +95,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                 for p in &word.parts {
                     sub_frags.push(expand_part(ctx, unit, p, false, &mut quals)?);
                 }
-                let combined = combine_fragments(sub_frags);
+                let combined = try_combine_fragments(sub_frags)?;
                 if combined.is_empty() {
                     items.push(Vec::new());
                 } else {

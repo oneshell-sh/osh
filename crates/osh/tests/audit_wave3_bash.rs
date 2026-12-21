@@ -3,7 +3,7 @@
 //! Wave 3 Bash compatibility tests:
 //! 1. `PS1`/`@P` date/time, `\#`, `\l`, and `\u` UID fallback escapes
 //! 2. Linux `ulimit` `-e`, `-i`, `-q`, `-r`, `-x`, `-R` flags
-//! 3. `EXECIGNORE` in Bash `$PATH` resolution (including `nocaseglob` and hash cache bypass)
+//! 3. `EXECIGNORE` in Bash `$PATH` resolution (including `FNM_CASEFOLD` and hash cache bypass)
 //! 4. Bash negative `SHLVL` clamping to `0` (while Zsh preserves `-5 -> -4`)
 //! 5. Bash `help` exact-match priority
 
@@ -141,7 +141,11 @@ printf "tz_utc=%s\n" "${ufmt@P}"
         "unexpected \\D{{%Y-%m-%d}} output: {dfmt:?}"
     );
     assert!(!get("dempty=").is_empty(), "\\D{{}} must expand %X");
-    assert_eq!(get("dunclosed="), r"\D{%Y");
+    let dunclosed = get("dunclosed=");
+    assert!(
+        dunclosed.len() == 4 && dunclosed.bytes().all(|b| b.is_ascii_digit()),
+        "unexpected unclosed \\D{{%Y output: {dunclosed:?}"
+    );
     assert_eq!(get("dplain="), r"\D");
     assert_eq!(get("h="), "1");
     assert_eq!(get("tty="), "tty");
@@ -289,7 +293,7 @@ echo "colons=$(w3probe)"
     assert_eq!(code, 0, "stderr={err}");
     assert_eq!(
         out,
-        "default=ONE\nignored=TWO\nmulti=TWO\ncase_sens=ONE\ncase_insens=TWO\nempty=ONE\ncolons=ONE\n"
+        "default=ONE\nignored=TWO\nmulti=TWO\ncase_sens=TWO\ncase_insens=TWO\nempty=ONE\ncolons=ONE\n"
     );
 
     // Verify Zsh ignores EXECIGNORE.

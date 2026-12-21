@@ -53,15 +53,6 @@ pub(crate) fn try_combine_fragments(
     try_combine_atoms(atom_frags)
 }
 
-/// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics.
-///
-/// Compatibility wrapper for callers that have not yet migrated to [`try_combine_fragments`]
-/// (`cond_regex.rs`, `glob_ifs/brace.rs`, `param/slice_ops.rs`).
-#[must_use]
-pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment>> {
-    try_combine_fragments(fragments).unwrap_or_default()
-}
-
 /// Combines Stage-A fragments with Zsh splice + `RC_EXPAND_PARAM` semantics, enforcing
 /// [`MAX_CARTESIAN_ITEMS`] using `checked_mul` and `try_reserve` so OOM returns [`VmError`].
 pub(crate) fn try_combine_atoms<T: Clone>(

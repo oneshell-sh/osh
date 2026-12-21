@@ -255,13 +255,15 @@ pub fn expand_bash_prompt_escapes<W: OsWorld>(
                     i += 2;
                 }
                 b'D' => {
-                    if input.get(i + 2) == Some(&b'{')
-                        && let Some(rel_end) = input[i + 3..].iter().position(|&b| b == b'}')
-                    {
-                        let fmt = &input[i + 3..i + 3 + rel_end];
+                    if input.get(i + 2) == Some(&b'{') {
+                        let rest = &input[i + 3..];
+                        let (fmt, consumed) = match rest.iter().position(|&b| b == b'}') {
+                            Some(rel_end) => (&rest[..rel_end], 4 + rel_end),
+                            None => (rest, 3 + rest.len()),
+                        };
                         let eff_fmt = if fmt.is_empty() { b"%X" } else { fmt };
                         format_bash_prompt_time(state, eff_fmt, &mut out);
-                        i += 4 + rel_end;
+                        i += consumed;
                     } else {
                         out.extend_from_slice(b"\\D");
                         i += 2;

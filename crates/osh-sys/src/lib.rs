@@ -54,6 +54,7 @@ pub use types::{
     CpuTimes, DirEntry, FdAction, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget,
     OpenFlags, OsWorld, PollReady, ProcessOps, SavedTermios, SigDisp, SignalOps, SignalSet,
     SignalSetIter, SpawnSpec, SysError, SysErrorKind, TtyOps, WaitOpts, WaitStatus,
+    errno_from_name,
 };
 #[cfg(unix)]
 pub use unix::dl::{BashStrmatchFn, LoadedBuiltins, register_bash_strmatch};

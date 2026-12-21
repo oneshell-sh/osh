@@ -130,10 +130,8 @@ fn compile_execignore<W: OsWorld, B: BuiltinDispatcher<W>>(
     if val.is_empty() {
         return Vec::new();
     }
-    let opts = osh_pattern::PatternOpts::of(
-        &ctx.state.syntax_view(),
-        ctx.state.core.options.glob_nocase(),
-    );
+    // GNU Bash matches EXECIGNORE with FNM_CASEFOLD regardless of nocaseglob.
+    let opts = osh_pattern::PatternOpts::of(&ctx.state.syntax_view(), true);
     val.as_bytes()
         .split(|&b| b == b':')
         .filter(|p| !p.is_empty())
