@@ -10,7 +10,8 @@ use crate::flags::FlagParser;
 use crate::io_columns::{get_ifs, split_ifs_all_escaped, split_ifs_n_escaped, trim_ifs_ws};
 use crate::read_stream::{
     ctype_locale, first_delim_unit, is_timeout_arg, parse_bash_timeout_ms, parse_timeout_ms,
-    read_n_chars, read_one_char, read_until_byte_into, read_until_delim, restore_read_scratch,
+    read_n_chars, read_one_char, read_tty_line_edited, read_until_byte_into, read_until_delim,
+    restore_read_scratch,
 };
 use crate::util::{
     is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr, write_shell_stderr,
@@ -60,6 +61,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut echo_output = false;
     let mut silent = false;
     let mut no_assign = false;
+    let mut use_readline = false;
+    let mut bash_prompt: Option<SmallBytes> = None;
+    let mut initial_text: Option<SmallBytes> = None;
     let mut in_fd = Fd::STDIN;
     let mut timeout_ms: Option<i32> = None;
     let mut locale_cached: Option<CtypeLocale> = None;
@@ -97,7 +101,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
             b'q' => yes_no_mode = true,
             b'z' => from_buffer_stack = true,
             b'e' => {
-                if !bash {
+                if bash {
+                    use_readline = true;
+                } else {
                     echo_output = true;
                     no_assign = true;
                 }
@@ -107,21 +113,14 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     echo_output = true;
                 }
             }
-            b'i' if bash => {
-                if fp.take_arg_or_err(state, world, "read", b'i').is_err() {
-                    return Ok(ExitStatus::MISUSE);
-                }
-            }
-            b'p' if state.core.options.dialect == DialectId::Bash => {
-                match fp.take_arg_or_err(state, world, "read", b'p') {
-                    Ok(prompt) => {
-                        if state.core.interactive {
-                            let _ = write_all_fd(world, Fd::STDERR, prompt);
-                        }
-                    }
-                    Err(st) => return Ok(st),
-                }
-            }
+            b'i' if bash => match fp.take_arg_or_err(state, world, "read", b'i') {
+                Ok(text) => initial_text = Some(SmallBytes::from_slice(text)),
+                Err(st) => return Ok(st),
+            },
+            b'p' if bash => match fp.take_arg_or_err(state, world, "read", b'p') {
+                Ok(prompt) => bash_prompt = Some(SmallBytes::from_slice(prompt)),
+                Err(st) => return Ok(st),
+            },
             b'p' => {
                 let Some(read_fd) = state
                     .session
@@ -214,7 +213,15 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
     }
 
-    let echo_guard = EchoGuard::enter(world, in_fd, silent && !from_buffer_stack);
+    let tty_edit =
+        bash && use_readline && !from_buffer_stack && read_chars.is_none() && world.isatty(in_fd);
+    let pr = bash_prompt
+        .as_ref()
+        .map_or(b"".as_slice(), SmallBytes::as_bytes);
+    if !tty_edit && state.core.interactive && !pr.is_empty() {
+        let _ = write_all_fd(world, Fd::STDERR, pr);
+    }
+    let echo_guard = EchoGuard::enter(world, in_fd, silent && !from_buffer_stack && !tty_edit);
     let world = &mut *echo_guard.world;
 
     if !from_buffer_stack && let Some(ms) = timeout_ms {
@@ -302,6 +309,15 @@ pub(crate) fn builtin_read<W: OsWorld>(
         match state.session.buffer_stack.pop() {
             Some(buf) => (buf.as_bytes().to_vec(), false),
             None => return Ok(ExitStatus::FAILURE),
+        }
+    } else if tty_edit {
+        let init = initial_text
+            .as_ref()
+            .map_or(b"".as_slice(), SmallBytes::as_bytes);
+        match read_tty_line_edited(world, in_fd, pr, init, silent, raw, &mut escaped_mask) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(ExitStatus(130)),
+            Err(err) => return Ok(read_failed(state, world, in_fd, err)),
         }
     } else if read_chars.is_none() && delim.len() == 1 && raw {
         let mut scratch = std::mem::take(&mut state.core.read_scratch);

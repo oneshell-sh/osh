@@ -17,6 +17,9 @@ use osh_zle::{CompletionItem, ZleHost, default_complete_word};
 
 use crate::session_host::SessionHost;
 
+#[path = "bash_complete_host.rs"]
+mod bash_complete_host;
+
 /// Borrowed host adapter implementing [`ZleHost`] over a live [`crate::ShellSession`].
 #[derive(Debug)]
 pub(crate) struct SessionZleHost<'a> {
@@ -231,6 +234,9 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         line: &[u8],
         cursor: usize,
     ) -> Vec<CompletionItem> {
+        if state.core.options.dialect == DialectId::Bash {
+            return bash_complete_host::complete_bash_word(self, state, world, line, cursor);
+        }
         let cursor = cursor.min(line.len());
         let (word_start, word_bytes) = extract_word_at_cursor(line, cursor);
 
@@ -385,6 +391,32 @@ impl SessionZleHost<'_> {
         let _ = state.core.scopes.pop_frame();
         state.core.last_status = saved_status;
         Some(merged.into_values().collect())
+    }
+
+    pub(super) fn expand_text_raw<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        text: SmallBytes,
+    ) -> Option<SmallBytes> {
+        self.host.expand_text(state, world, text).ok()
+    }
+
+    pub(super) fn run_builtin_quiet<W: OsWorld>(
+        &mut self,
+        name: &[u8],
+        args: &[SmallBytes],
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> i32 {
+        use osh_vm::BuiltinDispatcher;
+        match self
+            .builtins
+            .run_builtin(name, args, state, world, self.host)
+        {
+            Ok(status) => status.code(),
+            Err(_) => 1,
+        }
     }
 }
 
