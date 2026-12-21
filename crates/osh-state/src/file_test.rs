@@ -45,7 +45,13 @@ pub fn eval_file_unary<W: OsWorld>(
         b'S' => has_type(0o140_000),
         b'O' => stat().is_some_and(|m| m.uid == world.euid()),
         b'G' => stat().is_some_and(|m| m.gid == world.egid()),
-        b'N' => stat().is_some_and(|m| (m.mtime_sec, m.mtime_nsec) > (m.atime_sec, m.atime_nsec)),
+        b'N' => stat().is_some_and(|m| {
+            if state.core.options.dialect == DialectId::Zsh {
+                (m.mtime_sec, m.mtime_nsec) >= (m.atime_sec, m.atime_nsec)
+            } else {
+                (m.mtime_sec, m.mtime_nsec) > (m.atime_sec, m.atime_nsec)
+            }
+        }),
         b't' => std::str::from_utf8(arg)
             .ok()
             .and_then(|text| text.trim().parse().ok())
