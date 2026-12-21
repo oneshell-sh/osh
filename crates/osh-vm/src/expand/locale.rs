@@ -70,7 +70,11 @@ impl StrIndexing {
         match self {
             Self::Bytes => bytes.len(),
             Self::Utf8Chars => {
-                std::str::from_utf8(bytes).map_or_else(|_| bytes.len(), |t| t.chars().count())
+                if bytes.is_ascii() {
+                    bytes.len()
+                } else {
+                    std::str::from_utf8(bytes).map_or_else(|_| bytes.len(), |t| t.chars().count())
+                }
             }
             Self::Multibyte(loc) => {
                 let mut count = 0usize;
@@ -139,8 +143,14 @@ pub(crate) fn effective_lc_collate(state: &ShellState) -> Option<SmallBytes> {
 /// Resolves the effective `LC_CTYPE` locale name from shell state (`LC_ALL` > `LC_CTYPE` > `LANG`).
 #[must_use]
 pub(crate) fn effective_lc_ctype(state: &ShellState) -> Option<SmallBytes> {
-    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
-        if let Some(raw) = lookup_nonempty_locale_var(state, name) {
+    for sym in state
+        .core
+        .interner
+        .locale_ctype_syms()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(raw) = lookup_nonempty_locale_sym(state, sym) {
             return Some(raw);
         }
     }
@@ -235,6 +245,11 @@ pub(crate) fn utf8_char_count(bytes: &[u8]) -> usize {
 
 fn lookup_nonempty_locale_var(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
     let sym = state.core.interner.lookup(name)?;
+    lookup_nonempty_locale_sym(state, sym)
+}
+
+#[inline]
+fn lookup_nonempty_locale_sym(state: &ShellState, sym: osh_core::Symbol) -> Option<SmallBytes> {
     let slot = state.core.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     let scalar = val.to_scalar_bytes(b' ');

@@ -282,6 +282,9 @@ impl Span {
 pub struct Interner {
     map: FxHashMap<SmallBytes, Symbol>,
     entries: Vec<SmallBytes>,
+    lc_all: Option<Symbol>,
+    lc_ctype: Option<Symbol>,
+    lang: Option<Symbol>,
 }
 
 impl Interner {
@@ -297,6 +300,9 @@ impl Interner {
         Self {
             map: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             entries: Vec::with_capacity(capacity),
+            lc_all: None,
+            lc_ctype: None,
+            lang: None,
         }
     }
 
@@ -316,7 +322,20 @@ impl Interner {
         let owned = SmallBytes::from_slice(bytes);
         self.entries.push(owned.clone());
         self.map.insert(owned, sym);
+        match bytes {
+            b"LC_ALL" => self.lc_all = Some(sym),
+            b"LC_CTYPE" => self.lc_ctype = Some(sym),
+            b"LANG" => self.lang = Some(sym),
+            _ => {}
+        }
         sym
+    }
+
+    /// Returns cached symbols for `(LC_ALL, LC_CTYPE, LANG)` if previously interned.
+    #[inline]
+    #[must_use]
+    pub const fn locale_ctype_syms(&self) -> [Option<Symbol>; 3] {
+        [self.lc_all, self.lc_ctype, self.lang]
     }
 
     /// Interns a UTF-8 string slice.

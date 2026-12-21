@@ -14,6 +14,18 @@ use crate::value::{Value, VarFlags};
 /// Slot count threshold above which a [`ScopeFrame`] builds its lazy hash index.
 const LINEAR_SCAN_LIMIT: usize = 8;
 
+/// Maximum `Symbol` index accelerated by the global frame's direct-mapped slot vector.
+pub(crate) const DENSE_INDEX_CAP: usize = 8192;
+
+/// Sentinel stored in [`ScopeFrame::dense_index`] for absent symbols.
+pub(crate) const DENSE_EMPTY: u32 = u32::MAX;
+
+#[inline]
+pub(crate) const fn sym_bloom_masks(name: Symbol) -> (u64, u64) {
+    let h = name.0.wrapping_mul(0x9E37_79B1);
+    (1u64 << (h & 63), 1u64 << ((h >> 26) & 63))
+}
+
 /// Single scope frame holding dense variable slots and a lazy symbol-to-slot index.
 #[derive(Clone, Debug)]
 pub struct ScopeFrame {
@@ -21,6 +33,10 @@ pub struct ScopeFrame {
     pub slots: Vec<ScopeCell>,
     /// Rebuildable acceleration index mapping each live cell's name to its index in `slots`.
     pub(crate) index: Option<FxHashMap<Symbol, u32>>,
+    pub(crate) bloom_lo: u64,
+    pub(crate) bloom_hi: u64,
+    /// Direct-mapped `Symbol -> slot` vector populated only for [`ScopeKind::Global`].
+    pub(crate) dense_index: Vec<u32>,
     pub(crate) touched_export: bool,
     /// Scoped `getopts` `(optind, char_offset)` cursor owned by this frame's `OPTIND`.
     pub getopts_cursor: Option<(usize, usize)>,
@@ -34,8 +50,42 @@ impl ScopeFrame {
             kind,
             slots: Vec::new(),
             index: None,
+            bloom_lo: 0,
+            bloom_hi: 0,
+            dense_index: Vec::new(),
             touched_export: false,
             getopts_cursor: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_symbol(&mut self, name: Symbol, idx_u32: u32) {
+        let (m_lo, m_hi) = sym_bloom_masks(name);
+        self.bloom_lo |= m_lo;
+        self.bloom_hi |= m_hi;
+        let key = name.0 as usize;
+        if matches!(self.kind, ScopeKind::Global) && key < DENSE_INDEX_CAP {
+            if key >= self.dense_index.len() {
+                self.dense_index.resize(key + 1, DENSE_EMPTY);
+            }
+            self.dense_index[key] = idx_u32;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn bloom_may_contain(&self, m_lo: u64, m_hi: u64) -> bool {
+        (self.bloom_lo & m_lo) != 0 && (self.bloom_hi & m_hi) != 0
+    }
+
+    #[inline]
+    pub(crate) fn find_slot_after_bloom(&self, name: Symbol) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        if let Some(ref map) = self.index {
+            map.get(&name).map(|&idx| idx as usize)
+        } else {
+            self.slots.iter().position(|cell| cell.name() == Some(name))
         }
     }
 
@@ -43,11 +93,16 @@ impl ScopeFrame {
     #[inline]
     #[must_use]
     pub fn find_slot(&self, name: Symbol) -> Option<usize> {
-        if let Some(ref map) = self.index {
-            map.get(&name).map(|&idx| idx as usize)
-        } else {
-            self.slots.iter().position(|cell| cell.name() == Some(name))
+        let key = name.0 as usize;
+        if !self.dense_index.is_empty() && key < DENSE_INDEX_CAP {
+            let idx = self.dense_index.get(key).copied().unwrap_or(DENSE_EMPTY);
+            return (idx != DENSE_EMPTY).then_some(idx as usize);
         }
+        let (m_lo, m_hi) = sym_bloom_masks(name);
+        if !self.bloom_may_contain(m_lo, m_hi) {
+            return None;
+        }
+        self.find_slot_after_bloom(name)
     }
 
     /// Materializes `self.index` if not already populated.
@@ -68,9 +123,10 @@ impl ScopeFrame {
     pub(crate) fn push_slot(&mut self, slot: VarSlot) -> usize {
         let name = slot.name;
         let idx = self.slots.len();
+        let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
         self.slots.push(ScopeCell::Slot(slot));
+        self.record_symbol(name, idx_u32);
         if let Some(ref mut map) = self.index {
-            let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
             map.insert(name, idx_u32);
         } else if self.slots.len() > LINEAR_SCAN_LIMIT {
             self.ensure_index();
@@ -92,6 +148,7 @@ impl ScopeFrame {
                 .as_mut()
                 .expect("index initialized")
                 .insert(name, idx_u32);
+            self.record_symbol(name, idx_u32);
             idx
         }
     }
@@ -109,6 +166,9 @@ impl ScopeFrame {
     pub fn remove_slot(&mut self, name: Symbol) {
         if let Some(idx) = self.ensure_index().remove(&name) {
             self.slots[idx as usize] = ScopeCell::Tombstone;
+            if let Some(entry) = self.dense_index.get_mut(name.0 as usize) {
+                *entry = DENSE_EMPTY;
+            }
         }
     }
 
@@ -148,6 +208,53 @@ impl ScopeStack {
 }
 
 impl ScopeStack {
+    #[inline]
+    pub(crate) fn resolve_symbol(&self, name: Symbol) -> Result<(Symbol, LookupHit), StateError> {
+        if self.has_private_vars {
+            return self.resolve_symbol_slow(name);
+        }
+        let frames = self.frames.as_slice();
+        if frames.len() > 1 {
+            let (m_lo, m_hi) = sym_bloom_masks(name);
+            let mut idx = frames.len();
+            while idx > 1 {
+                idx -= 1;
+                let frame = &frames[idx];
+                if !frame.bloom_may_contain(m_lo, m_hi) {
+                    continue;
+                }
+                if let Some(slot) = frame.find_slot_after_bloom(name)
+                    && let Some(res) = self.classify_fast_hit(name, idx, slot)?
+                {
+                    return Ok(res);
+                }
+            }
+        }
+        if let Some(slot) = frames[GLOBAL_FRAME_IDX].find_slot(name)
+            && let Some(res) = self.classify_fast_hit(name, GLOBAL_FRAME_IDX, slot)?
+        {
+            return Ok(res);
+        }
+        Ok((name, LookupHit::Missing))
+    }
+
+    #[inline]
+    fn classify_fast_hit(
+        &self,
+        name: Symbol,
+        frame: usize,
+        slot: usize,
+    ) -> Result<Option<(Symbol, LookupHit)>, StateError> {
+        match &self.frames[frame].slots[slot] {
+            ScopeCell::Slot(_) => Ok(Some((name, LookupHit::Slot { frame, slot }))),
+            ScopeCell::UnsetShadow { .. } => {
+                Ok(Some((name, LookupHit::UnsetShadow { frame, slot })))
+            }
+            ScopeCell::Nameref { .. } => self.resolve_symbol_slow(name).map(Some),
+            ScopeCell::Tombstone => Ok(None),
+        }
+    }
+
     /// Updates an existing plain scalar slot in place with a single lookup. Returns `Ok(None)`
     /// when stored, or `Ok(Some(val))` when the caller should fall back to [`Self::set_var`].
     pub fn try_set_plain_scalar(
@@ -549,5 +656,87 @@ mod tests {
         // 3. Global exported nameref (slow path).
         sh.core.scopes.declare_nameref(nr, exp, VarFlags::EXPORT);
         assert_eq_slow(&sh.core.scopes, &sh.core.interner);
+    }
+
+    #[test]
+    fn global_dense_index_and_high_symbols() {
+        let sc = |x: &str| Value::Scalar(x.into());
+        let mut frame = ScopeFrame::new(ScopeKind::Global);
+        let (s0, s10, s_hi, s_hi_miss) = (Symbol(0), Symbol(10), Symbol(9000), Symbol(9001));
+        for (s, v) in [(s0, "a"), (s10, "b"), (s_hi, "c")] {
+            frame.put_slot(VarSlot::new(s, Some(sc(v)), VarFlags::empty()));
+        }
+        assert_eq!(frame.find_slot(s0), Some(0));
+        assert_eq!(frame.find_slot(s10), Some(1));
+        assert_eq!(frame.find_slot(Symbol(5)), None);
+        assert_eq!(frame.find_slot(Symbol(500)), None);
+        assert_eq!(frame.find_slot(s_hi), Some(2));
+        assert_eq!(frame.find_slot(s_hi_miss), None);
+
+        frame.remove_slot(s10);
+        assert_eq!(frame.find_slot(s10), None);
+        frame.put_slot(VarSlot::new(s10, Some(sc("b2")), VarFlags::empty()));
+        assert_eq!(frame.find_slot(s10), Some(3));
+
+        frame.index = None;
+        assert_eq!(frame.find_slot(s0), Some(0));
+        assert_eq!(frame.find_slot(s10), Some(3));
+        assert_eq!(frame.find_slot(s_hi), Some(2));
+        assert_eq!(frame.find_slot(s_hi_miss), None);
+    }
+
+    #[test]
+    fn resolve_symbol_six_frames_shadow_nameref_private() {
+        let sc = |x: &str| Value::Scalar(x.into());
+        let mut scopes = ScopeStack::new();
+        let opts = ShellOptions::posix();
+        let (glob, mid, top, shad, nr, priv_s) = (
+            Symbol(1),
+            Symbol(2),
+            Symbol(3),
+            Symbol(4),
+            Symbol(5),
+            Symbol(6),
+        );
+        scopes
+            .set_var(glob, sc("g"), AssignScope::Global, &opts)
+            .unwrap();
+        scopes
+            .set_var(shad, sc("sg"), AssignScope::Global, &opts)
+            .unwrap();
+        for i in 1..=5 {
+            let mut f = ScopeFrame::new(ScopeKind::LexicalBlock);
+            if i == 2 {
+                f.push_slot(VarSlot::new(mid, Some(sc("m")), VarFlags::LOCAL));
+                f.set_non_slot_cell(shad, ScopeCell::UnsetShadow { name: shad });
+                f.push_slot(VarSlot::new(
+                    priv_s,
+                    Some(sc("p")),
+                    VarFlags::LOCAL | VarFlags::PRIVATE,
+                ));
+            }
+            if i == 5 {
+                f.push_slot(VarSlot::new(top, Some(sc("t")), VarFlags::LOCAL));
+                f.set_non_slot_cell(
+                    nr,
+                    ScopeCell::Nameref {
+                        name: nr,
+                        target: Some(glob),
+                        subscript: None,
+                        flags: VarFlags::empty(),
+                    },
+                );
+            }
+            scopes.push_frame(f);
+        }
+        let val = |s| scopes.get(s).and_then(|slot| slot.value.clone());
+        assert_eq!(val(top), Some(sc("t")));
+        assert_eq!(val(mid), Some(sc("m")));
+        assert_eq!(val(glob), Some(sc("g")));
+        assert!(scopes.get(shad).is_none());
+        assert_eq!(val(nr), Some(sc("g")));
+        assert_eq!(scopes.resolve_symbol(nr).unwrap().0, glob);
+        scopes.has_private_vars = true;
+        assert!(scopes.get(priv_s).is_none());
     }
 }

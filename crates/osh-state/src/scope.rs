@@ -697,29 +697,6 @@ impl ScopeStack {
             }
         })
     }
-
-    pub(crate) fn resolve_symbol(&self, name: Symbol) -> Result<(Symbol, LookupHit), StateError> {
-        if !self.has_private_vars && self.frames.len() <= 2 {
-            let mut idx = self.frames.len();
-            while idx > 0 {
-                idx -= 1;
-                if let Some(slot) = self.frames[idx].find_slot(name) {
-                    match &self.frames[idx].slots[slot] {
-                        ScopeCell::Slot(_) => {
-                            return Ok((name, LookupHit::Slot { frame: idx, slot }));
-                        }
-                        ScopeCell::UnsetShadow { .. } => {
-                            return Ok((name, LookupHit::UnsetShadow { frame: idx, slot }));
-                        }
-                        ScopeCell::Nameref { .. } => return self.resolve_symbol_slow(name),
-                        ScopeCell::Tombstone => {}
-                    }
-                }
-            }
-            return Ok((name, LookupHit::Missing));
-        }
-        self.resolve_symbol_slow(name)
-    }
 }
 
 impl crate::ShellState {

@@ -56,6 +56,9 @@ impl ScopeStack {
                 kind,
                 slots,
                 index,
+                bloom_lo: 0,
+                bloom_hi: 0,
+                dense_index: Vec::new(),
                 touched_export: false,
                 getopts_cursor: None,
             }
@@ -135,6 +138,9 @@ impl ScopeStack {
     pub(crate) fn reserve_global_env(&mut self, expected_len: usize) {
         let frame = &mut self.frames[GLOBAL_FRAME_IDX];
         frame.slots.reserve(expected_len);
+        frame
+            .dense_index
+            .reserve(expected_len.min(crate::scope_frame::DENSE_INDEX_CAP));
         if expected_len > 8 && frame.index.is_none() {
             let mut map =
                 FxHashMap::with_capacity_and_hasher(expected_len + 16, Default::default());
@@ -155,19 +161,16 @@ impl ScopeStack {
     pub(crate) fn seed_global_env_raw(&mut self, name: Symbol, val: SmallBytes) {
         let frame = &mut self.frames[GLOBAL_FRAME_IDX];
         let slot = VarSlot::new(name, Some(Value::Scalar(val)), VarFlags::EXPORT);
-        if let Some(ref mut map) = frame.index {
-            if let Some(&existing) = map.get(&name) {
-                frame.slots[existing as usize] = ScopeCell::Slot(slot);
-            } else {
-                let idx = frame.slots.len();
-                let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
-                frame.slots.push(ScopeCell::Slot(slot));
+        if let Some(existing) = frame.find_slot(name) {
+            frame.slots[existing] = ScopeCell::Slot(slot);
+        } else {
+            let idx = frame.slots.len();
+            let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
+            frame.slots.push(ScopeCell::Slot(slot));
+            frame.record_symbol(name, idx_u32);
+            if let Some(ref mut map) = frame.index {
                 map.insert(name, idx_u32);
             }
-        } else if let Some(idx) = frame.find_slot(name) {
-            frame.slots[idx] = ScopeCell::Slot(slot);
-        } else {
-            frame.slots.push(ScopeCell::Slot(slot));
         }
     }
 

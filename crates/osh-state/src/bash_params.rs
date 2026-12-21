@@ -44,9 +44,19 @@ pub const fn os_type() -> &'static str {
     }
 }
 
-/// Returns `true` if `locale` is one with UTF-8.
-fn names_utf8(locale: &SmallBytes) -> bool {
-    let bytes = locale.as_bytes();
+/// Returns `true` if `locale` names a UTF-8 encoding.
+#[inline]
+fn names_utf8_bytes(bytes: &[u8]) -> bool {
+    if bytes == b"C" || bytes == b"POSIX" {
+        return false;
+    }
+    if bytes.ends_with(b".UTF-8")
+        || bytes.ends_with(b".utf8")
+        || bytes.ends_with(b".utf-8")
+        || bytes.ends_with(b".UTF8")
+    {
+        return true;
+    }
     bytes
         .windows(4)
         .any(|part| part.eq_ignore_ascii_case(b"utf8"))
@@ -160,25 +170,37 @@ impl ShellState {
     #[must_use]
     pub fn bash_quoter(&self) -> BashQuoter {
         BashQuoter {
-            utf8: self.locale().is_some_and(|name| names_utf8(&name)),
+            utf8: self.locale_is_utf8(false),
         }
     }
 
     /// Returns `true` unless the locale is one without UTF-8. Without a locale, text is UTF-8.
+    #[inline]
     #[must_use]
     pub fn is_utf8_locale(&self) -> bool {
-        self.locale().is_none_or(|name| names_utf8(&name))
+        self.locale_is_utf8(true)
     }
 
-    /// Returns the first of `LC_ALL`, `LC_CTYPE` and `LANG` with a value.
-    fn locale(&self) -> Option<SmallBytes> {
-        let names = [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"];
-        names.iter().find_map(|name| {
-            let symbol = self.core.interner.lookup(name)?;
-            let slot = self.core.scopes.get(symbol)?;
-            let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
-            (!text.is_empty()).then_some(text)
-        })
+    #[inline]
+    fn locale_is_utf8(&self, default_when_unset: bool) -> bool {
+        for sym in self.core.interner.locale_ctype_syms().into_iter().flatten() {
+            if let Some(slot) = self.core.scopes.get(sym)
+                && let Some(ref val) = slot.value
+            {
+                if let Value::Scalar(sb) = val {
+                    let bytes = sb.as_bytes();
+                    if !bytes.is_empty() {
+                        return names_utf8_bytes(bytes);
+                    }
+                } else {
+                    let text = val.to_scalar_bytes(b' ');
+                    if !text.is_empty() {
+                        return names_utf8_bytes(text.as_bytes());
+                    }
+                }
+            }
+        }
+        default_when_unset
     }
 
     pub(crate) fn seed(&mut self, name: &str, value: Value, flags: VarFlags) {
@@ -298,5 +320,73 @@ impl ShellState {
             names.push(b"BASH_TRAPSIG");
         }
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scope::{ScopeFrame, ScopeKind};
+    use osh_hir::AssignScope;
+
+    fn set_global_str(state: &mut ShellState, name: &str, val: &str) {
+        let sym = state.intern_str(name);
+        let opts = state.core.options;
+        state
+            .core
+            .scopes
+            .set_var(sym, Value::Scalar(val.into()), AssignScope::Global, &opts)
+            .unwrap();
+    }
+
+    #[test]
+    fn locale_utf8_precedence_and_tempenv() {
+        let mut sh = ShellState::new(DialectId::Bash, false);
+        assert!(sh.is_utf8_locale());
+        assert!(!sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LANG", "C.UTF-8");
+        assert!(sh.is_utf8_locale());
+        assert!(sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LANG", "en_US.UTF-8");
+        assert!(sh.is_utf8_locale());
+        assert!(sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LANG", "en_US.UTF-8@euro");
+        assert!(sh.is_utf8_locale());
+        assert!(sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LANG", "C");
+        assert!(!sh.is_utf8_locale());
+        assert!(!sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LANG", "POSIX");
+        assert!(!sh.is_utf8_locale());
+        assert!(!sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LANG", "en_US.UTF-8");
+        set_global_str(&mut sh, "LC_CTYPE", "C");
+        assert!(!sh.is_utf8_locale());
+        assert!(!sh.bash_quoter().utf8);
+
+        set_global_str(&mut sh, "LC_ALL", "en_US.UTF-8");
+        assert!(sh.is_utf8_locale());
+        assert!(sh.bash_quoter().utf8);
+
+        let lc_all = sh.intern_str("LC_ALL");
+        let mut frame = ScopeFrame::new(ScopeKind::TempEnv);
+        frame.push_slot(VarSlot::new(
+            lc_all,
+            Some(Value::Scalar("C".into())),
+            VarFlags::EXPORT,
+        ));
+        sh.core.scopes.push_frame(frame);
+        assert!(!sh.is_utf8_locale());
+        assert!(!sh.bash_quoter().utf8);
+
+        let _ = sh.core.scopes.pop_frame();
+        assert!(sh.is_utf8_locale());
+        assert!(sh.bash_quoter().utf8);
     }
 }

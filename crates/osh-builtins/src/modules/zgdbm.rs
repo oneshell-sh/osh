@@ -41,10 +41,7 @@ pub(crate) fn cleanup_zgdbm_on_unload(state: &mut ShellState) {
 }
 
 fn clear_frame_slot(state: &mut ShellState, frame_idx: usize, sym: osh_core::Symbol) {
-    let frame = &mut state.core.scopes.frames[frame_idx];
-    if let Some(idx) = frame.find_slot(sym) {
-        frame.slots[idx] = ScopeCell::Tombstone;
-    }
+    state.core.scopes.frames[frame_idx].remove_slot(sym);
 }
 
 /// `ztie -d db/gdbm -f <file> [-r] [-z] <param>`
