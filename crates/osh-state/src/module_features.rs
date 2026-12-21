@@ -249,6 +249,7 @@ pub(crate) fn module_for_builtin(name: &[u8]) -> Option<(&'static [u8], bool)> {
         b"example" => Some((b"zsh/example", false)),
         b"zpty" => Some((b"zsh/zpty", false)),
         b"zselect" => Some((b"zsh/zselect", false)),
+        b"sched" => Some((b"zsh/sched", true)),
         b"zprof" => Some((b"zsh/zprof", false)),
         _ => None,
     }
@@ -265,6 +266,7 @@ pub(crate) fn module_for_param(name: &[u8]) -> Option<(&'static [u8], bool)> {
         b"termcap" => Some((b"zsh/termcap", true)),
         b"terminfo" => Some((b"zsh/terminfo", true)),
         b"widgets" | b"keymaps" => Some((b"zsh/zleparameter", true)),
+        b"zsh_scheduled_events" => Some((b"zsh/sched", true)),
         b"aliases"
         | b"builtins"
         | b"commands"

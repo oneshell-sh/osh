@@ -15,6 +15,14 @@ use crate::zle_state::ZleState;
 use crate::zpty::ZptyEntry;
 use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
 
+/// One pending entry registered via Zsh's `sched` builtin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedEvent {
+    pub timestamp: i64,
+    pub flags: SmallBytes,
+    pub command: SmallBytes,
+}
+
 /// Session-scoped and interactive state owned by [`crate::ShellState`].
 ///
 /// `zle` and `completion` remain `None` (zero heap allocation) until lazily initialized
@@ -49,6 +57,8 @@ pub struct SessionState {
     pub tty_frozen: bool,
     /// Bash dynamic variables explicitly disabled via `unset`.
     pub bash_unset_dynamic: BTreeSet<SmallBytes>,
+    /// Scheduled commands registered via `zsh/sched`.
+    pub sched_events: Vec<SchedEvent>,
 }
 
 impl SessionState {

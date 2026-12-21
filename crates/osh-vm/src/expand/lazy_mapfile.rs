@@ -159,3 +159,31 @@ pub(super) fn lookup_term_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     val.map_or(ParamVal::Unset, ParamVal::Scalar)
 }
+
+/// Builds the sorted `$usergroups` association mapping group names to numeric IDs.
+pub(super) fn build_usergroups_assoc<W: OsWorld>(world: &W) -> ParamVal {
+    sorted_assoc(world.groups().into_iter().filter_map(|gid| {
+        let name = world.group_name(gid)?;
+        Some((name, SmallBytes::from(gid.to_string())))
+    }))
+}
+
+/// Builds the `$zsh_scheduled_events` array formatted as `timestamp:flags:command`.
+pub(super) fn build_sched_events_array(state: &ShellState) -> ParamVal {
+    ParamVal::Array(
+        state
+            .session
+            .sched_events
+            .iter()
+            .map(|ev| {
+                let mut s = format!(
+                    "{}:{}:",
+                    ev.timestamp,
+                    String::from_utf8_lossy(ev.flags.as_bytes())
+                );
+                s.push_str(&String::from_utf8_lossy(ev.command.as_bytes()));
+                SmallBytes::from(s)
+            })
+            .collect(),
+    )
+}

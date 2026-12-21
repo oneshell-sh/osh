@@ -74,7 +74,8 @@ const LAZY_SPECS: &[LazySpec] = lazy_specs![
     (b"nameddirs", Assoc, false), (b"options", Assoc, false), (b"parameters", Assoc, false),
     (b"path", Array, false), (b"pipestatus", Array, false), (b"reswords", Array, false),
     (b"saliases", Assoc, false), (b"termcap", Assoc, true), (b"terminfo", Assoc, true),
-    (b"widgets", Assoc, false), (b"zsh_eval_context", Array, false),
+    (b"usergroups", Assoc, false), (b"widgets", Assoc, false), (b"zsh_eval_context", Array, false),
+    (b"zsh_scheduled_events", Array, true),
 ];
 
 /// Binary-searches [`LAZY_SPECS`] for `name`.

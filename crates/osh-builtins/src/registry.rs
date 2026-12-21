@@ -298,6 +298,7 @@ define_builtins![
     (b"return", control::builtin_return),
     (b"rm", modules::builtin_zf_rm, DialectMask::ZSH_ONLY),
     (b"rmdir", modules::builtin_zf_rmdir, DialectMask::ZSH_ONLY),
+    (b"sched", modules::builtin_sched, DialectMask::ZSH_ONLY),
     (b"set", vars::builtin_set),
     (b"setopt", vars::builtin_setopt, DialectMask::ZSH_ONLY),
     (b"shift", vars::builtin_shift),

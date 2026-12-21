@@ -85,7 +85,7 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/pcre", Some(&["b:pcre_compile", "b:pcre_study", "b:pcre_match", "C:pcre-match"]), false),
     ("zsh/regex", Some(&["C:regex-match"]), false),
     ("zsh/rlimits", Some(&["b:limit", "b:ulimit", "b:unlimit"]), false),
-    ("zsh/sched", Some(&["b:sched"]), false),
+    ("zsh/sched", Some(&["b:sched", "p:zsh_scheduled_events"]), true),
     ("zsh/stat", Some(&["b:stat", "b:zstat"]), false),
     ("zsh/system", Some(SYSTEM_FEATURES), false),
     ("zsh/termcap", Some(&["b:echotc", "p:termcap"]), true),
@@ -166,7 +166,6 @@ pub(crate) fn is_module_available(name: &[u8]) -> bool {
             | b"zsh/curses"
             | b"zsh/net/socket"
             | b"zsh/net/tcp"
-            | b"zsh/sched"
             | b"zsh/watch"
             | b"zsh/zftp"
             | b"zsh/zprof"

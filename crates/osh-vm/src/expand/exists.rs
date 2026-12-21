@@ -105,6 +105,7 @@ fn lazy_array_len<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"pipestatus" => ctx.state.core.pipestatus.len(),
         b"argv" => ctx.state.core.scopes.positional_params().len(),
         b"dirstack" => ctx.state.session.dir_stack.len(),
+        b"zsh_scheduled_events" => ctx.state.session.sched_events.len(),
         b"reswords" => ZSH_RESWORDS
             .iter()
             .filter(|&&rw| !ctx.state.core.disabled_reswords.contains(rw.as_bytes()))

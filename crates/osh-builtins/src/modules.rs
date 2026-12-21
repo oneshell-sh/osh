@@ -11,6 +11,7 @@ mod getopts;
 mod history;
 mod limit;
 mod pcre;
+mod sched;
 mod stat;
 mod sys;
 mod sys_extra;
@@ -32,6 +33,7 @@ pub(crate) use getopts::builtin_getopts;
 pub(crate) use history::{builtin_fc, builtin_history, builtin_r};
 pub(crate) use limit::{builtin_limit, builtin_ulimit, builtin_unlimit};
 pub(crate) use pcre::{builtin_pcre_compile, builtin_pcre_match, builtin_pcre_study};
+pub(crate) use sched::builtin_sched;
 pub(crate) use stat::builtin_zstat;
 pub(crate) use sys::{
     builtin_sysopen, builtin_sysread, builtin_syswrite, builtin_zselect, builtin_zsystem,

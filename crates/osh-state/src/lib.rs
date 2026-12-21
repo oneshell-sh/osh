@@ -121,6 +121,7 @@ pub use scope::{
     StateError, VarSlot,
 };
 pub use scope_ops::InPlaceOutcome;
+pub use session_state::SchedEvent;
 pub use shell_state::{
     CallSite, CommandSource, CoreState, DEFAULT_MAX_CALL_DEPTH, PathEntry, ResolvedOption,
     SessionState, ShellState, resolve_option,

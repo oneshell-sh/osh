@@ -99,6 +99,41 @@ pub(super) fn monotonic_now() -> (i64, u32) {
     (sec, nsec)
 }
 
+pub(super) fn group_name(gid: u32) -> Option<SmallBytes> {
+    let mut buf_len = 1024usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `libc::group` is a plain C struct initialized by `getgrgid_r`.
+        let mut grp = MaybeUninit::<libc::group>::zeroed();
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `grp`, `buf`, and `result` are valid writable pointers for `getgrgid_r`.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `getgrgid_r` succeeded with non-null `result`, initializing `grp`.
+        let grp = unsafe { grp.assume_init() };
+        if grp.gr_name.is_null() {
+            return None;
+        }
+        // SAFETY: `grp.gr_name` is a NUL-terminated C string inside `buf`.
+        let name = unsafe { std::ffi::CStr::from_ptr(grp.gr_name) };
+        return Some(SmallBytes::from_slice(name.to_bytes()));
+    }
+}
+
 #[inline]
 pub(super) fn setpgid(pid: Pid, pgid: Pgid) -> Result<(), SysError> {
     // SAFETY: `setpgid` operates only on integer PID and PGID values.

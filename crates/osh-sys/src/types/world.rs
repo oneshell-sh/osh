@@ -288,6 +288,10 @@ pub trait HostInfo {
     fn groups(&self) -> Vec<u32> {
         vec![self.gid()]
     }
+    /// Resolves a numeric group ID to its name (`getgrgid_r`).
+    fn group_name(&self, _gid: u32) -> Option<SmallBytes> {
+        None
+    }
     /// The processor time that this process and the children it waited for have used.
     fn cpu_times(&self) -> CpuTimes {
         let (own, children) = self.cpu_times_split();

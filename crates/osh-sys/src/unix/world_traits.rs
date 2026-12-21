@@ -254,6 +254,10 @@ impl HostInfo for UnixWorld {
         list
     }
 
+    fn group_name(&self, gid: u32) -> Option<SmallBytes> {
+        tty::group_name(gid)
+    }
+
     fn cpu_times_split(&self) -> (CpuTimes, CpuTimes) {
         (
             tty::cpu_times(libc::RUSAGE_SELF),
