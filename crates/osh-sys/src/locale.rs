@@ -463,7 +463,14 @@ pub fn format_strftime_with_tz(
                 {
                     tm.tm_gmtoff = libc::c_long::from(info.utc_offset_sec);
                     if let Some(ref zc) = z {
-                        tm.tm_zone = zc.as_ptr();
+                        #[cfg(target_os = "linux")]
+                        {
+                            tm.tm_zone = zc.as_ptr();
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            tm.tm_zone = zc.as_ptr().cast_mut();
+                        }
                     }
                 }
                 c_zone = z;

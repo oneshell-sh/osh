@@ -248,13 +248,23 @@ impl NetOps for UnixWorld {
                 mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
-        let sin = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: port.to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from(Ipv4Addr::UNSPECIFIED).to_be(),
-            },
-            sin_zero: [0; 8],
+        // SAFETY: `libc::sockaddr_in` is a plain C struct; zero-init fills `sin_zero` and BSD `sin_len`.
+        let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            sin.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_port = port.to_be();
+        sin.sin_addr = libc::in_addr {
+            s_addr: u32::from(Ipv4Addr::UNSPECIFIED).to_be(),
         };
         // SAFETY: `sin` is a properly initialized `sockaddr_in`.
         let bound = unsafe {
