@@ -76,26 +76,26 @@ jobs:
           sudo locale-gen en_US.UTF-8
       - uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/zsh-5.9.2-prefix
-          key: zsh-5.9.2-bin-ubuntu-24.04-ddee3e7a
-      - name: Build control Zsh 5.9.2
+          path: ${{ runner.temp }}/zsh-5.9.3-prefix
+          key: zsh-5.9.3-bin-ubuntu-24.04-b028730f
+      - name: Build control Zsh 5.9.3
         env:
-          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.2-prefix
-          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.2-src
+          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.3-prefix
+          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.3-src
         run: |
           if [[ ! -x "$ZSH_PREFIX/bin/zsh" ]]; then
             rm -rf "$ZSH_SRC" "$ZSH_PREFIX"
-            git clone --depth 1 --branch zsh-5.9.2 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
-            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb" ]]
+            git clone --depth 1 --branch zsh-5.9.3 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
+            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "b028730f2476139d657ff4e329ff5c9a6f9781f7" ]]
             (cd "$ZSH_SRC" && ./Util/preconfig && ./configure --prefix="$ZSH_PREFIX" --enable-multibyte --enable-pcre --with-tcsetpgrp && make -j"$(nproc)" install.bin install.modules install.fns)
             rm -rf "$ZSH_SRC"
           fi
-      - name: Use control Zsh 5.9.2 as /usr/bin/zsh
+      - name: Use control Zsh 5.9.3 as /usr/bin/zsh
         run: |
-          sudo ln -sf "$RUNNER_TEMP/zsh-5.9.2-prefix/bin/zsh" /usr/bin/zsh
+          sudo ln -sf "$RUNNER_TEMP/zsh-5.9.3-prefix/bin/zsh" /usr/bin/zsh
           sudo mkdir -p /usr/share/zsh
-          sudo ln -sfn "$RUNNER_TEMP/zsh-5.9.2-prefix/share/zsh/5.9.2" /usr/share/zsh/5.9.2
-          /usr/bin/zsh -fc '[[ $ZSH_VERSION == 5.9.2 && ${options[rcs]} == off ]]'
+          sudo ln -sfn "$RUNNER_TEMP/zsh-5.9.3-prefix/share/zsh/5.9.3" /usr/share/zsh/5.9.3
+          /usr/bin/zsh -fc '[[ $ZSH_VERSION == 5.9.3 && ${options[rcs]} == off ]]'
           /usr/bin/bash --version | head -1
       - name: Structural gates
         run: bash scripts/check-structure.sh
@@ -225,28 +225,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/zsh-5.9.2-prefix
-          key: zsh-5.9.2-bin-ubuntu-24.04-ddee3e7a
-      - name: Build control Zsh 5.9.2
+          path: ${{ runner.temp }}/zsh-5.9.3-prefix
+          key: zsh-5.9.3-bin-ubuntu-24.04-b028730f
+      - name: Build control Zsh 5.9.3
         env:
-          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.2-prefix
-          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.2-src
+          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.3-prefix
+          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.3-src
         run: |
           if [[ ! -x "$ZSH_PREFIX/bin/zsh" ]]; then
             rm -rf "$ZSH_SRC" "$ZSH_PREFIX"
-            git clone --depth 1 --branch zsh-5.9.2 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
-            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb" ]]
+            git clone --depth 1 --branch zsh-5.9.3 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
+            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "b028730f2476139d657ff4e329ff5c9a6f9781f7" ]]
             (cd "$ZSH_SRC" && ./Util/preconfig && ./configure --prefix="$ZSH_PREFIX" --enable-multibyte --enable-pcre --with-tcsetpgrp && make -j"$(nproc)" install.bin install.modules install.fns)
             rm -rf "$ZSH_SRC"
           fi
       - uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/zsh-5.9.2-ztst
-          key: zsh-5.9.2-ztst-full-ddee3e7a
+          path: ${{ runner.temp }}/zsh-5.9.3-ztst
+          key: zsh-5.9.3-ztst-full-b028730f
       - name: Build osh binary
         run: cargo build --release --bin osh --locked
-      - name: Run upstream Zsh 5.9.2 .ztst differential suite (100% gate)
+      - name: Run upstream Zsh 5.9.3 .ztst differential suite (100% gate)
         env:
-          ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.2-ztst
-          ZSH_BIN: ${{ runner.temp }}/zsh-5.9.2-prefix/bin/zsh
+          ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.3-ztst
+          ZSH_BIN: ${{ runner.temp }}/zsh-5.9.3-prefix/bin/zsh
         run: bash scripts/check-ztst.sh --osh target/release/osh --zsh "$ZSH_BIN" --ztst-dir "$ZTST_CACHE_DIR" --baseline scripts/ztst-baseline.json

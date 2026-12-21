@@ -690,7 +690,7 @@ fn parse_short_cluster(
 /// Returns the formatted `osh version` banner.
 #[must_use]
 pub const fn version_banner() -> &'static str {
-    "osh 0.1.0 (multicall: zsh 5.9.2, bash 5.3, posix sh)\n"
+    "osh 0.1.0 (multicall: zsh 5.9.3, bash 5.3, posix sh)\n"
 }
 
 /// Returns the `--version` banner matching the invocation's entry kind and dialect.
@@ -698,7 +698,7 @@ pub const fn version_banner() -> &'static str {
 pub const fn version_banner_for(config: &CliConfig) -> &'static str {
     match (config.invocation.entry, config.dialect) {
         (EntryKind::Applet, DialectId::Bash) => "GNU bash, version 5.3.0(1)-osh\n",
-        (EntryKind::Applet, DialectId::Zsh) => "zsh 5.9.2 (osh 0.1.0)\n",
+        (EntryKind::Applet, DialectId::Zsh) => "zsh 5.9.3 (osh 0.1.0)\n",
         _ => version_banner(),
     }
 }

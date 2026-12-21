@@ -7,7 +7,7 @@ This reference documents the live data shapes across the 11 crates in `osh`. Rea
 - **`SmallBytes` (`crates/osh-core/src/bytes.rs`).** Compile-time asserted at 24 bytes. Private 4-variant representation: inline up to 22 bytes, shared `Arc<[u8]>`, bit-packed 28-bit `Slice`, and cold `HugeSlice` for offsets or lengths above 256 MiB. Trims and slices on heap buffers adjust offsets without copying and preserve embedded NUL bytes.
 - **`DialectId` (`crates/osh-core/src/policy.rs`).** Three variants: `Zsh` (default), `Posix`, and `Bash`.
 - **`ShellOptions` (`crates/osh-core/src/options.rs`, `shell_options.rs`).** One `Copy` struct holding:
-  - `bits: OptionBits` (`[u64; 5]`, `OPTION_WORDS = 5`, 40 bytes). Words `0..=2` hold 185 canonical Zsh 5.9.2 options, word `3` holds 52 Bash `shopt` bits, and word `4` holds Bash standalone `set -o` flags plus shared runtime and syntax bits (`LastPipe`, `ProcessSubst`, `SparseArrays`, and `StripNulInScalar`).
+  - `bits: OptionBits` (`[u64; 5]`, `OPTION_WORDS = 5`, 40 bytes). Words `0..=2` hold 185 canonical Zsh 5.9.3 options, word `3` holds 52 Bash `shopt` bits, and word `4` holds Bash standalone `set -o` flags plus shared runtime and syntax bits (`LastPipe`, `ProcessSubst`, `SparseArrays`, and `StripNulInScalar`).
   - `explicit: OptionBits` tracking options set explicitly by commands rather than dialect defaults.
   - `dialect: DialectId` and `emulation: EmulationMode`.
   - Typed semantic accessors and enums (`NounsetErrorKind`, `CondGlobMode`, `RematchMode`, `SubshellExitTrapPolicy`, `array_base()`, `glob_nomatch()`, `alias_mode()`, `rematch_uses_pcre()`, and `strips_num_attr_on_array_assign()`).

@@ -28,7 +28,7 @@ import tempfile
 import time
 from typing import Literal
 
-DEFAULT_ZTST_ROOT = Path("/tmp/zsh-5.9.2-ztst")
+DEFAULT_ZTST_ROOT = Path("/tmp/zsh-5.9.3-ztst")
 DEFAULT_ZSH = Path("/usr/bin/zsh")
 
 # Standard Zsh 5.9.2 module dependencies (from upstream Src/**/*.mdd `moddeps`).

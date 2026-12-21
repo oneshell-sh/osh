@@ -122,7 +122,7 @@ fn lazy_scalars_and_virtual_tables() {
     .collect();
     assert_eq!(
         run_echo(&mut state, &mut world, unit, scalar_words),
-        "5.9.2 osh-0.1.0 zsh /bin/zsh zenbook 1000 1000 100 100 4242 /dev/pts/1 99 1700000123 1700000123.456789 /mock/fpath"
+        "5.9.3 osh-0.1.0 zsh /bin/zsh zenbook 1000 1000 100 100 4242 /dev/pts/1 99 1700000123 1700000123.456789 /mock/fpath"
     );
 
     // Check virtual tables: galiases, saliases, nameddirs, dirstack, path, options, reswords.

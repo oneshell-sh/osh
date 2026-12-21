@@ -1,11 +1,11 @@
 # OneShell (osh)
 
-OneShell (`osh`) is a single-binary, BusyBox-style multicall shell written in Rust. It supports Zsh 5.9.2, Bash 5.3, and POSIX `sh` and `dash`, with an interactive ZLE line editor, programmable completion, and a built-in Tier-2 Forge JIT compiler (`osh-forge-*`) that needs no LLVM runtime library.
+OneShell (`osh`) is a single-binary, BusyBox-style multicall shell written in Rust. It supports Zsh 5.9.3, Bash 5.3, and POSIX `sh` and `dash`, with an interactive ZLE line editor, programmable completion, and a built-in Tier-2 Forge JIT compiler (`osh-forge-*`) that needs no LLVM runtime library.
 
 ## Compatibility and verification
 
-- Zsh 5.9.2 differential `.ztst` suite passes `1443/1443` cases (`100.0%`, zero timeouts).
-- Official upstream Zsh 5.9.2 `Test/ztst.zsh` reports `59 pass`, `1 skip` (`P01privileged.ztst`, root only), `1` known gap (`A05execution.ztst`, 1 case), and `4` `xpass_only` files where `osh` passes upstream `XFail` cases (`D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`).
+- Zsh 5.9.3 differential `.ztst` suite passes `1454/1454` cases (`100.0%`, zero timeouts).
+- Official upstream Zsh 5.9.3 `Test/ztst.zsh` reports `59 pass`, `1 skip` (`P01privileged.ztst`, root only), `1` known gap (`A05execution.ztst`, 1 case), and `4` `xpass_only` files where `osh` passes upstream `XFail` cases (`D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`).
 - Live comparison with `/usr/bin/zsh` shows zero missing `$builtins`, zero `$options` differences, and an identical `zmodload -Ld` dependency table.
 - Standard Zsh modules include `zsh/zprof`, `zsh/watch`, `zsh/attr`, `zsh/clone`, `zsh/net/tcp`, `zsh/net/socket`, `zsh/zftp`, `zsh/curses`, `zsh/db/gdbm`, `zsh/sched`, `zsh/pcre`, `zsh/regex`, `zsh/datetime`, `zsh/stat`, `zsh/system`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`, `zsh/mathfunc`, `zsh/parameter`, `zsh/param/private`, `zsh/termcap`, `zsh/terminfo`, `zsh/nearcolor`, and `zsh/zleparameter`.
 - Interactive Zsh navigation supports `AUTO_CD` (with `$CDPATH` and `CDABLE_VARS`), `AUTO_PUSHD`, `PUSHD_MINUS`, `PUSHD_SILENT`, `CD_SILENT`, `cd +N` and `cd -N`, path-bearing suffix aliases (`alias -s`), `hash -d` named directories, `AUTO_NAME_DIRS`, and dirstack tilde expansion (`~N`, `~+N`, `~-N`, and `~-0`).

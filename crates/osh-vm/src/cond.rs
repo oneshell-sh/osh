@@ -4,8 +4,9 @@ mod helpers;
 pub(crate) mod posix_ere;
 
 use helpers::{
-    cmp_arith_vals, eval_cond_v_with_bracket, example_infix_ex_enabled, expand_bash_cond_pattern,
-    has_literal_cond_bracket, pcre_cond_enabled, try_eval_simple_cond_pattern,
+    cmp_arith_vals, eval_cond_v_with_bracket, example_infix_ex_enabled, example_prefix_len_enabled,
+    expand_bash_cond_pattern, has_literal_cond_bracket, parse_zstrtol_prefix, pcre_cond_enabled,
+    try_eval_simple_cond_pattern,
 };
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{CondExpr, CondId, HirUnit, TestBinaryOp, WordId};
@@ -287,6 +288,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         b"-R" if ctx.state.core.options.cond_supports_nameref_test() => is_nameref(ctx.state, raw),
+        b"-len" if example_prefix_len_enabled(ctx)? => raw.is_empty(),
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {
                 let _ = crate::vm::mod_autoload::try_autoload_module_feature(
@@ -495,6 +497,23 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let dialect = ctx.state.core.options.dialect;
             let matched = eval_file_binary(op, lhs.as_bytes(), rhs.as_bytes(), dialect, ctx.world);
             Ok(to_outcome(matched == Some(true)))
+        }
+        b"-len" => {
+            if !example_prefix_len_enabled(ctx)? {
+                crate::vm::diag::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    b"unknown condition: -len",
+                );
+                return Err(VmError::Control(crate::error::ControlFlow::Return(
+                    osh_core::ExitStatus(2),
+                )));
+            }
+            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_prefix_two(ctx, op, lhs.as_bytes(), rhs.as_bytes());
+            let expected = parse_zstrtol_prefix(rhs.as_bytes());
+            Ok(to_outcome(lhs.len() as i64 == expected))
         }
         b"-ex" => {
             if !example_infix_ex_enabled(ctx)? {

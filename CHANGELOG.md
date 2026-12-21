@@ -12,6 +12,8 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ### Changed
 - Switched Tier-2 JIT backend dependencies from a git revision to published crates.io packages `osh-forge-ir`, `osh-forge-codegen`, `osh-forge-x86_64`, and `osh-forge-aarch64` (`0.2.2`).
+- Upgraded the Zsh compatibility target and `.ztst` CI baseline from `5.9.2` to `5.9.3` (`1454/1454` differential cases, `59 pass`, `1 skip`, `1` known gap, and `4` `xpass_only` files across 65 upstream files).
+- Added `zsh/example` two-operand `-len` prefix condition and xtrace formatting required by Zsh `5.9.3` `C02cond.ztst`.
 - Tightened parser recursion limits in `osh-parse` (`256` for command and arithmetic nesting, `156` for command substitution parsing) to avoid overflowing the 8 MiB main-thread stack in unoptimized LLVM debug builds.
 - Polished `README.md`, `CHANGELOG.md`, `SECURITY.md`, `docs/architecture.md`, `docs/ir-spec.md`, and `docs/roadmap.md` to match the codebase.
 

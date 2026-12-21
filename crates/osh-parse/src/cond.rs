@@ -179,6 +179,18 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
             let names_param = matches!(word.as_bytes(), b"-v" | b"-R");
             let message = "expected operand after unary conditional operator";
             let arg = self.parse_operand(false, names_param, true, message)?;
+            if S::ZSH && is_module_op(word.as_bytes()) && !self.is_at_term_end() {
+                let second = self.peek()?;
+                if matches!(second.kind, TokenKind::Word(_)) && !second.is_keyword(b"]]") {
+                    let rhs = self.parse_operand(false, false, false, message)?;
+                    let expr = CondExpr::Binary {
+                        op: word,
+                        lhs: arg,
+                        rhs,
+                    };
+                    return Ok(self.ctx.unit.alloc_cond(expr, token.span));
+                }
+            }
             let expr = CondExpr::Unary { op: word, arg };
             return Ok(self.ctx.unit.alloc_cond(expr, token.span));
         }

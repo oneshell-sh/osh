@@ -119,14 +119,14 @@ typeset ver_ok=1
 i=0
 while (( i < 64 )); do
   v=$ZSH_VERSION
-  [[ $v == "5.9.2" ]] || ver_ok=0
+  [[ $v == "5.9.3" ]] || ver_ok=0
   (( i++ ))
 done
 f_uid() { print -r -- "$UID|$ZSH_VERSION|$OPTIND"; }
 typeset fn_ok=1
 for i in {1..24}; do
   out=$(f_uid)
-  [[ $out == "$(id -u)|5.9.2|1" ]] || fn_ok=0
+  [[ $out == "$(id -u)|5.9.3|1" ]] || fn_ok=0
 done
 typeset expected_uid=$(( 64 * ($(id -u) + 1) ))
 print -r -- "uid_match=$(( uid_sum == expected_uid ))|opt=$opt_sum|ver=$ver_ok|fn=$fn_ok"

@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OSH_BIN="${OSH_BIN:-}"
 ZSH_BIN="${ZSH_BIN:-/usr/bin/zsh}"
-ZTST_CACHE_DIR="${ZTST_CACHE_DIR:-/tmp/zsh-5.9.2-ztst}"
+ZTST_CACHE_DIR="${ZTST_CACHE_DIR:-/tmp/zsh-5.9.3-ztst}"
 BASELINE_FILE="${BASELINE_FILE:-$ROOT_DIR/scripts/ztst-baseline.json}"
 UPSTREAM_BASELINE_FILE="${UPSTREAM_BASELINE_FILE:-$ROOT_DIR/scripts/ztst-upstream-baseline.json}"
-ZTST_TAG="zsh-5.9.2"
-ZTST_COMMIT="ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb"
+ZTST_TAG="zsh-5.9.3"
+ZTST_COMMIT="b028730f2476139d657ff4e329ff5c9a6f9781f7"
 
 UPSTREAM_MODE=0
 UPSTREAM_ARGS=()

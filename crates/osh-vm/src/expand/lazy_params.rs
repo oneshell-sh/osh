@@ -310,7 +310,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(match name_bytes {
         b"0" => ParamVal::Scalar(resolve_arg0(ctx)),
         b"OPTIND" => ParamVal::Scalar(SmallBytes::from("1")),
-        b"ZSH_VERSION" => ParamVal::Scalar(SmallBytes::from("5.9.2")),
+        b"ZSH_VERSION" => ParamVal::Scalar(SmallBytes::from("5.9.3")),
         b"ZSH_PATCHLEVEL" => ParamVal::Scalar(SmallBytes::from("osh-0.1.0")),
         b"ZSH_NAME" => ParamVal::Scalar(if !ctx.state.core.zsh_name.is_empty() {
             ctx.state.core.zsh_name.clone()

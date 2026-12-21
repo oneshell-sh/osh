@@ -13,7 +13,7 @@ pub(crate) use compound::{
     ArithPlace, eval_traced_arith, trace_case_arm, trace_case_head, trace_loop_head,
     trace_loop_value,
 };
-pub(crate) use cond::{begin_cond, cond_operator, cond_term, end_cond};
+pub(crate) use cond::{begin_cond, cond_operator, cond_prefix_two, cond_term, end_cond};
 
 use std::sync::Arc;
 

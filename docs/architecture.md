@@ -1,6 +1,6 @@
 # OneShell (osh) architecture
 
-OneShell (`osh`) is a single-threaded Rust shell that targets Zsh 5.9.2 as its primary dialect. Bash 5.3 and POSIX `sh` and `dash` share the same HIR, runtime state, VM, and Forge JIT pipeline. Fish is not supported and has no parser or stub variants.
+OneShell (`osh`) is a single-threaded Rust shell that targets Zsh 5.9.3 as its primary dialect. Bash 5.3 and POSIX `sh` and `dash` share the same HIR, runtime state, VM, and Forge JIT pipeline. Fish is not supported and has no parser or stub variants.
 
 Read [ir-spec.md](ir-spec.md) for exact data shapes and IR contracts. Read [roadmap.md](roadmap.md) for shipped scope and next milestones.
 

@@ -7,8 +7,8 @@ This document tracks what shipped in `0.1.0`, what comes next, and what is out o
 - Single-binary multicall dispatch for `osh`, `zsh`, `bash`, `rbash`, `sh`, and `dash` with isolated shim installation via `scripts/install.sh` and `scripts/install-local.sh`.
 - Eleven-crate Rust workspace enforcing `#![forbid(unsafe_code)]` outside `osh-sys` and `osh-jit`, a 750-line file cap, and zero production `.unwrap()` calls.
 - Built-in Tier-2 Forge JIT compiler using published crates.io packages `osh-forge-ir`, `osh-forge-codegen`, `osh-forge-x86_64`, and `osh-forge-aarch64` (`0.2.2`), with no LLVM runtime dependency.
-- Zsh 5.9.2 differential `.ztst` suite at `1443/1443` (`100.0%`, zero timeouts).
-- Official upstream Zsh 5.9.2 `Test/ztst.zsh` at `59 pass`, `1 skip` (`P01privileged.ztst`), `1` known gap (`A05execution.ztst`, 1 case), and `4` `xpass_only` files (`D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`).
+- Zsh 5.9.3 differential `.ztst` suite at `1454/1454` (`100.0%`, zero timeouts).
+- Official upstream Zsh 5.9.3 `Test/ztst.zsh` at `59 pass`, `1 skip` (`P01privileged.ztst`), `1` known gap (`A05execution.ztst`, 1 case), and `4` `xpass_only` files (`D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`).
 - Standard Zsh modules including `zsh/zprof`, `zsh/watch`, `zsh/attr`, `zsh/clone`, `zsh/net/tcp`, `zsh/net/socket`, `zsh/zftp`, `zsh/curses`, `zsh/db/gdbm`, `zsh/sched`, `zsh/pcre`, and `zsh/regex`.
 - GNU Bash 5.3 official test suite at `86/86` with `0` differing lines.
 - Interactive ZLE line editor, syntax highlighting, autosuggestions, programmable completion, and FD watch multiplexing.

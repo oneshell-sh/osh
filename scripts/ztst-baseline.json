@@ -1,8 +1,8 @@
 {
-  "zsh_tag": "zsh-5.9.2",
-  "zsh_commit": "ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb",
+  "zsh_tag": "zsh-5.9.3",
+  "zsh_commit": "b028730f2476139d657ff4e329ff5c9a6f9781f7",
   "glob": "[ABCDEVZ]*.ztst",
-  "min_total_executed": 1438,
+  "min_total_executed": 1449,
   "files": {
     "A01grammar.ztst": 91,
     "A02alias.ztst": 12,

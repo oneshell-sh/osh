@@ -96,6 +96,27 @@ pub(crate) fn cond_term<W: OsWorld, B: BuiltinDispatcher<W>>(
     emit_line(ctx.state, ctx.world, ctx.host, &body);
 }
 
+/// Traces a two-operand prefix module condition such as `[[ -len foo 3 ]]`.
+pub(crate) fn cond_prefix_two<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    operator: &[u8],
+    arg1: &[u8],
+    arg2: &[u8],
+) {
+    let zsh = is_zsh(ctx.state);
+    let Some(trace) = &mut ctx.vm.xtrace.cond else {
+        return;
+    };
+    if zsh {
+        let out = &mut trace.text;
+        out.extend_from_slice(operator);
+        out.push(b' ');
+        quote_xtrace_word(arg1, out);
+        out.push(b' ');
+        quote_xtrace_word(arg2, out);
+    }
+}
+
 /// Bash does not quote the operands.
 fn push_operand(operand: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(if operand.is_empty() { b"''" } else { operand });

@@ -25,17 +25,66 @@ pub(super) fn example_infix_ex_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     infix_cond_enabled(ctx, b"zsh/example", b"ex")
 }
 
+pub(super) fn example_prefix_len_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+) -> Result<bool, VmError> {
+    module_cond_enabled(
+        ctx,
+        b"zsh/example",
+        osh_state::zsh_ext::ModuleFeatureKind::Condition,
+        b"len",
+    )
+}
+
+pub(super) fn parse_zstrtol_prefix(bytes: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let neg = if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+        true
+    } else {
+        if i < bytes.len() && bytes[i] == b'+' {
+            i += 1;
+        }
+        false
+    };
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    let mag: i64 = std::str::from_utf8(&bytes[start..i])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if neg { mag.wrapping_neg() } else { mag }
+}
+
 fn infix_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     module: &[u8],
     cond_name: &[u8],
 ) -> Result<bool, VmError> {
+    module_cond_enabled(
+        ctx,
+        module,
+        osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
+        cond_name,
+    )
+}
+
+fn module_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    module: &[u8],
+    kind: osh_state::zsh_ext::ModuleFeatureKind,
+    cond_name: &[u8],
+) -> Result<bool, VmError> {
     if !ctx.state.session.modules.is_loaded(module) {
-        match crate::vm::mod_autoload::try_autoload_module_feature(
-            ctx,
-            osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
-            cond_name,
-        )? {
+        match crate::vm::mod_autoload::try_autoload_module_feature(ctx, kind, cond_name)? {
             crate::vm::mod_autoload::ModAutoloadOutcome::Loaded => {}
             crate::vm::mod_autoload::ModAutoloadOutcome::Failed => {
                 return Err(VmError::Control(crate::error::ControlFlow::Return(
@@ -52,10 +101,9 @@ fn infix_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
         .features
         .enabled_features(module)
         .is_none_or(|feats| {
-            feats.iter().any(|f| {
-                f.kind == osh_state::zsh_ext::ModuleFeatureKind::InfixCond
-                    && f.name.as_bytes() == cond_name
-            })
+            feats
+                .iter()
+                .any(|f| f.kind == kind && f.name.as_bytes() == cond_name)
         }))
 }
 
