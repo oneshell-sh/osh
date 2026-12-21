@@ -27,10 +27,15 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
         return bash_pushd(args, state, world, host);
     }
     let cur = logical_cwd(state, world);
-    let cd_opts = CdOpts {
+    let mut cd_opts = CdOpts {
         physical: state.core.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
+    let mut args = args;
+    if args.first().is_some_and(|a| a.as_bytes() == b"-q") {
+        cd_opts.quiet = true;
+        args = &args[1..];
+    }
     if args.is_empty() {
         if state.core.options.get(osh_core::OptId::PushdToHome) {
             let Some(home) = get_var_scalar(state, b"HOME").filter(|h| !h.is_empty()) else {
@@ -40,6 +45,9 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             let status = change_directory_as("pushd", &home, cd_opts, state, world, host)?;
             if status.is_success() {
                 push_dir_stack(state, cur);
+                if !cd_opts.quiet {
+                    print_zsh_dirstack(state, world)?;
+                }
             }
             return Ok(status);
         }
@@ -50,6 +58,9 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
         let status = change_directory_as("pushd", &top, cd_opts, state, world, host)?;
         if status.is_success() {
             push_dir_stack(state, cur);
+            if !cd_opts.quiet {
+                print_zsh_dirstack(state, world)?;
+            }
         } else {
             state.session.dir_stack.push(top);
         }
@@ -73,6 +84,9 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             for d in stack.into_iter().skip(1).rev() {
                 state.session.dir_stack.push(d);
             }
+            if !cd_opts.quiet {
+                print_zsh_dirstack(state, world)?;
+            }
         }
         return Ok(status);
     }
@@ -80,6 +94,9 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
     let status = change_directory_as("pushd", &args[0], cd_opts, state, world, host)?;
     if status.is_success() {
         push_dir_stack(state, cur);
+        if !cd_opts.quiet {
+            print_zsh_dirstack(state, world)?;
+        }
     }
     Ok(status)
 }
@@ -203,15 +220,51 @@ pub(crate) fn builtin_popd<W: OsWorld>(
     if state.core.options.dialect == DialectId::Bash {
         return bash_popd(args, state, world, host);
     }
-    let Some(prev) = state.session.dir_stack.pop() else {
-        write_builtin_stderr(state, world, "popd", "directory stack empty");
-        return Ok(ExitStatus::FAILURE);
-    };
-    let cd_opts = CdOpts {
+    let mut cd_opts = CdOpts {
         physical: state.core.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
     };
-    change_directory_as("popd", &prev, cd_opts, state, world, host)
+    let mut args = args;
+    if args.first().is_some_and(|a| a.as_bytes() == b"-q") {
+        cd_opts.quiet = true;
+        args = &args[1..];
+    }
+    let status = if let Some(first) = args.first()
+        && let Some((is_plus, n)) = parse_stack_offset(first.as_bytes())
+    {
+        let cur = logical_cwd(state, world);
+        let mut stack = build_stack(&cur, state);
+        if n >= stack.len() {
+            write_builtin_stderr(state, world, "popd", "no such entry in dir stack");
+            return Ok(ExitStatus::FAILURE);
+        }
+        let from_left = is_plus ^ state.core.options.get(osh_core::OptId::PushdMinus);
+        let pos = if from_left { n } else { stack.len() - 1 - n };
+        if pos == 0 {
+            let Some(prev) = state.session.dir_stack.pop() else {
+                write_builtin_stderr(state, world, "popd", "directory stack empty");
+                return Ok(ExitStatus::FAILURE);
+            };
+            change_directory_as("popd", &prev, cd_opts, state, world, host)?
+        } else {
+            stack.remove(pos);
+            state.session.dir_stack.clear();
+            for d in stack.into_iter().skip(1).rev() {
+                state.session.dir_stack.push(d);
+            }
+            ExitStatus::SUCCESS
+        }
+    } else {
+        let Some(prev) = state.session.dir_stack.pop() else {
+            write_builtin_stderr(state, world, "popd", "directory stack empty");
+            return Ok(ExitStatus::FAILURE);
+        };
+        change_directory_as("popd", &prev, cd_opts, state, world, host)?
+    };
+    if status.is_success() && !cd_opts.quiet {
+        print_zsh_dirstack(state, world)?;
+    }
+    Ok(status)
 }
 
 fn bash_popd<W: OsWorld>(
@@ -374,7 +427,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
-fn parse_stack_offset(b: &[u8]) -> Option<(bool, usize)> {
+pub(super) fn parse_stack_offset(b: &[u8]) -> Option<(bool, usize)> {
     if b.len() >= 2 && (b[0] == b'+' || b[0] == b'-') && b[1..].iter().all(u8::is_ascii_digit) {
         let n = std::str::from_utf8(&b[1..]).ok()?.parse::<usize>().ok()?;
         Some((b[0] == b'+', n))
@@ -383,13 +436,20 @@ fn parse_stack_offset(b: &[u8]) -> Option<(bool, usize)> {
     }
 }
 
-fn build_stack(cur: &SmallBytes, state: &ShellState) -> Vec<SmallBytes> {
+pub(super) fn build_stack(cur: &SmallBytes, state: &ShellState) -> Vec<SmallBytes> {
     let mut stack = Vec::with_capacity(1 + state.session.dir_stack.len());
     stack.push(cur.clone());
     for d in state.session.dir_stack.iter().rev() {
         stack.push(d.clone());
     }
     stack
+}
+
+fn print_zsh_dirstack<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<(), VmError> {
+    if !state.core.interactive || state.core.options.get(osh_core::OptId::PushdSilent) {
+        return Ok(());
+    }
+    print_dirs_output(state, world, false, false, false, None)
 }
 
 fn print_dirs_output<W: OsWorld>(

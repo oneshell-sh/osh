@@ -99,15 +99,47 @@ pub(crate) fn builtin_cd<W: OsWorld>(
                 }
             }
         }
+        1 if !is_bash && bash_dirstack::parse_stack_offset(rest[0].as_bytes()).is_some() => {
+            let Some((is_plus, n)) = bash_dirstack::parse_stack_offset(rest[0].as_bytes()) else {
+                unreachable!("matched parse_stack_offset.is_some()")
+            };
+            let mut stack = bash_dirstack::build_stack(&current_pwd, state);
+            if n >= stack.len() {
+                write_builtin_stderr(state, world, "cd", "no such entry in dir stack");
+                return Ok(ExitStatus::FAILURE);
+            }
+            let from_left = is_plus ^ state.core.options.get(osh_core::OptId::PushdMinus);
+            let pos = if from_left { n } else { stack.len() - 1 - n };
+            let target = stack.remove(pos);
+            opts.print_dir = true;
+            let status = change_directory(&target, opts, state, world, host)?;
+            if status.is_success() {
+                if state.core.options.get(osh_core::OptId::AutoPushd) {
+                    state.session.dir_stack.clear();
+                    for d in stack.into_iter().rev() {
+                        push_dir_stack(state, d);
+                    }
+                } else if pos > 0 {
+                    state.session.dir_stack.clear();
+                    for d in stack.into_iter().skip(1).rev() {
+                        state.session.dir_stack.push(d);
+                    }
+                }
+            }
+            return Ok(status);
+        }
         1 => {
             let raw = rest[0].as_bytes();
-            let can_cdpath = is_bash
-                && !raw.is_empty()
+            let eligible = !raw.is_empty()
                 && !raw.starts_with(b"/")
                 && !raw.starts_with(b"./")
                 && !raw.starts_with(b"../")
                 && raw != b"."
                 && raw != b"..";
+            let can_cdpath = eligible
+                && (is_bash
+                    || !NulFreeBytes::new(raw)
+                        .is_ok_and(|p| world.stat(&p).is_ok_and(|m| m.is_dir)));
             if can_cdpath && let Some((found, used_nonempty)) = resolve_cdpath(state, world, raw) {
                 if used_nonempty {
                     opts.print_dir = true;
@@ -222,6 +254,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let mut cdspell_printed: Option<SmallBytes> = None;
+    let mut cdable_label: Option<SmallBytes> = None;
     if let Err(err) = world.chdir(&nfb) {
         let is_bash = state.core.options.dialect == DialectId::Bash;
         let cdable_enabled = (is_bash && state.get_bash_shopt("cdable_vars") == Some(true))
@@ -241,6 +274,12 @@ pub(super) fn change_directory_as<W: OsWorld>(
             resolved_target = var_path;
             if is_bash {
                 opts.print_dir = true;
+            } else if state.core.interactive {
+                opts.print_dir = true;
+                cdable_label = Some(SmallBytes::from(format!(
+                    "~{}",
+                    String::from_utf8_lossy(target.as_bytes())
+                )));
             }
             recovered = true;
         }
@@ -313,8 +352,12 @@ pub(super) fn change_directory_as<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    if opts.print_dir && !opts.quiet {
-        let mut line = new_pwd.as_bytes().to_vec();
+    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let suppress_print =
+        opts.quiet || (!is_bash && state.core.options.get(osh_core::OptId::CdSilent));
+    if opts.print_dir && !suppress_print {
+        let label = cdable_label.as_ref().unwrap_or(&new_pwd);
+        let mut line = label.as_bytes().to_vec();
         line.push(b'\n');
         write_all_fd(world, Fd::STDOUT, &line)?;
     } else if let Some(corrected) = cdspell_printed

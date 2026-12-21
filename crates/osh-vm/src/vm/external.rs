@@ -1,6 +1,6 @@
 //! External commands: the search in `$PATH` and the start of the program.
 
-use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{LaunchError, ScopeKind};
 use osh_sys::{OsWorld, SysError};
 
@@ -336,4 +336,90 @@ fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
             .collect::<Vec<_>>()
             .join(&b' '),
     )
+}
+
+fn is_ascii_ident(bytes: &[u8]) -> bool {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_zsh_autocd_extra_target<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    cmd: &[u8],
+) -> bool {
+    let lookup_scalar = |name: &[u8]| -> Option<SmallBytes> {
+        let sym = ctx.state.core.interner.lookup(name)?;
+        ctx.state
+            .core
+            .scopes
+            .get(sym)?
+            .value
+            .as_ref()
+            .map(|v| v.to_scalar_bytes(b' '))
+    };
+    if let Some(cdpath) = lookup_scalar(b"CDPATH")
+        && !cdpath.is_empty()
+    {
+        for dir in cdpath.as_bytes().split(|&b| b == b':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let mut cand = Vec::with_capacity(dir.len() + 1 + cmd.len());
+            cand.extend_from_slice(dir);
+            if !cand.ends_with(b"/") {
+                cand.push(b'/');
+            }
+            cand.extend_from_slice(cmd);
+            if NulFreeBytes::new(cand.as_slice())
+                .is_ok_and(|p| ctx.world.stat(&p).is_ok_and(|m| m.is_dir))
+            {
+                return true;
+            }
+        }
+    }
+    ctx.state.core.options.get(osh_core::OptId::CdableVars)
+        && is_ascii_ident(cmd)
+        && lookup_scalar(cmd).is_some_and(|val| {
+            val.as_bytes().starts_with(b"/")
+                && NulFreeBytes::new(val.as_bytes())
+                    .is_ok_and(|p| ctx.world.stat(&p).is_ok_and(|m| m.is_dir))
+        })
+}
+
+pub(super) fn try_autocd<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    argv: &[SmallBytes],
+) -> Result<Option<ExitStatus>, VmError> {
+    let dialect = ctx.state.core.options.dialect;
+    if !ctx.state.core.interactive || argv.len() != 1 {
+        return Ok(None);
+    }
+    let enabled = (dialect == DialectId::Bash && ctx.state.get_bash_shopt("autocd") == Some(true))
+        || (dialect == DialectId::Zsh && ctx.state.core.options.get(osh_core::OptId::AutoCd));
+    let cmd = argv[0].as_bytes();
+    if !enabled || cmd.is_empty() || NulFreeBytes::new(cmd).is_err() {
+        return Ok(None);
+    }
+    let has_slash = cmd.contains(&b'/');
+    if !has_slash && resolve_command_path(ctx, cmd).is_some() {
+        return Ok(None);
+    }
+    let is_direct_dir =
+        NulFreeBytes::new(cmd).is_ok_and(|nfb| ctx.world.stat(&nfb).is_ok_and(|m| m.is_dir));
+    let is_target = is_direct_dir
+        || (dialect == DialectId::Zsh && !has_slash && is_zsh_autocd_extra_target(ctx, cmd));
+    if !is_target {
+        return Ok(None);
+    }
+    if dialect == DialectId::Bash {
+        let line = [b"cd -- ".as_slice(), cmd, b"\n".as_slice()].concat();
+        let _ = osh_sys::write_all_fd(ctx.world, Fd::STDERR, &line);
+    }
+    let cd_args = [SmallBytes::from("--"), argv[0].clone()];
+    Ok(Some(ctx.builtins.run_builtin(
+        b"cd", &cd_args, ctx.state, ctx.world, ctx.host,
+    )?))
 }

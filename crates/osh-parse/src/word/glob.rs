@@ -24,8 +24,14 @@ pub(super) fn parse_tilde<S: WordSyntax>(
         b"" => TildePrefix::Home,
         b"+" => TildePrefix::Pwd,
         b"-" => TildePrefix::OldPwd,
-        [b'+' | b'-', digits @ ..] if S::ZSH && digits.iter().all(u8::is_ascii_digit) => {
-            TildePrefix::DirStack { offset: offset()? }
+        [b'+' | b'-', digits @ ..]
+            if S::ZSH && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) =>
+        {
+            if name.starts_with(b"-") && digits.iter().all(|&b| b == b'0') {
+                TildePrefix::User(osh_core::SmallBytes::from_slice(name))
+            } else {
+                TildePrefix::DirStack { offset: offset()? }
+            }
         }
         _ if name
             .iter()

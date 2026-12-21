@@ -6,8 +6,8 @@ mod brace_stage;
 mod hist_subst;
 
 use bash_glob::{
-    compile_globignore, expand_bash_dirstack_tilde, finish_nomatch, has_glob_meta_field,
-    parse_bash_globsort,
+    compile_globignore, expand_bash_dirstack_tilde, expand_zsh_dirstack_tilde,
+    expand_zsh_user_or_named_tilde, finish_nomatch, has_glob_meta_field, parse_bash_globsort,
 };
 pub(crate) use brace::expand_brace;
 pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
@@ -51,6 +51,11 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 return dir;
             }
+            if ctx.state.core.options.dialect == DialectId::Zsh
+                && let Some(dir) = expand_zsh_user_or_named_tilde(ctx, user.as_bytes())
+            {
+                return dir;
+            }
             if lookup_scalar(b"USER").as_ref() == Some(user)
                 && let Some(home) = lookup_scalar(b"HOME")
             {
@@ -65,14 +70,11 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             SmallBytes::from(out)
         }
         TildePrefix::DirStack { offset } => {
-            let stack = &ctx.state.session.dir_stack;
-            let idx = if *offset >= 0 {
-                usize::try_from(*offset).ok()
-            } else {
-                stack.len().checked_sub(offset.unsigned_abs() as usize)
-            };
-            idx.and_then(|i| stack.get(i).cloned())
-                .unwrap_or_else(|| SmallBytes::from(format!("~{offset}")))
+            expand_zsh_dirstack_tilde(ctx, Some(*offset >= 0), offset.unsigned_abs() as usize)
+                .unwrap_or_else(|| {
+                    let sign = if *offset >= 0 { '+' } else { '-' };
+                    SmallBytes::from(format!("~{sign}{}", offset.unsigned_abs()))
+                })
         }
         TildePrefix::NamedDir(sym) => {
             if let Some(name) = ctx.state.core.interner.try_resolve(*sym)

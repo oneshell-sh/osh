@@ -53,6 +53,71 @@ pub(super) fn expand_bash_dirstack_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+pub(super) fn expand_zsh_dirstack_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    sign: Option<bool>,
+    idx: usize,
+) -> Option<SmallBytes> {
+    let stack = &ctx.state.session.dir_stack;
+    let total = 1 + stack.len();
+    if idx >= total {
+        return None;
+    }
+    let from_left = match sign {
+        None => true,
+        Some(is_plus) => is_plus ^ ctx.state.core.options.get(osh_core::OptId::PushdMinus),
+    };
+    let pos = if from_left { idx } else { total - 1 - idx };
+    if pos == 0 {
+        let cur = ctx
+            .state
+            .core
+            .interner
+            .lookup(b"PWD")
+            .and_then(|sym| ctx.state.core.scopes.get(sym))
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '))
+            .unwrap_or_else(|| {
+                ctx.world
+                    .getcwd()
+                    .map(|c| SmallBytes::from_slice(c.as_bytes()))
+                    .unwrap_or_else(|_| SmallBytes::from("."))
+            });
+        Some(cur)
+    } else {
+        stack.get(stack.len() - pos).cloned()
+    }
+}
+
+pub(super) fn expand_zsh_user_or_named_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    user: &[u8],
+) -> Option<SmallBytes> {
+    if let Some(rest) = user.strip_prefix(b"-")
+        && !rest.is_empty()
+        && rest.iter().all(|&b| b == b'0')
+    {
+        return expand_zsh_dirstack_tilde(ctx, Some(false), 0);
+    }
+    if !user.is_empty() && user.iter().all(u8::is_ascii_digit) {
+        let idx: usize = std::str::from_utf8(user).ok()?.parse().ok()?;
+        return expand_zsh_dirstack_tilde(ctx, None, idx);
+    }
+    if let Some(dir) = ctx.state.session.named_dirs.get(user) {
+        return Some(dir.clone());
+    }
+    let sym = ctx.state.core.interner.lookup(user)?;
+    let val = ctx
+        .state
+        .core
+        .scopes
+        .get(sym)?
+        .value
+        .as_ref()?
+        .to_scalar_bytes(b' ');
+    val.as_bytes().starts_with(b"/").then_some(val)
+}
+
 pub(super) fn finish_nomatch(
     dialect: DialectId,
     nomatch: NoMatchPolicy,

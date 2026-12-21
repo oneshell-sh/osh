@@ -140,10 +140,15 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     /// Returns the command for files whose names end like `word`.
     fn lookup_suffix_alias(&self, word: &[u8]) -> Option<&'view [u8]> {
         let has_suffixes = self.input.view.options.alias_mode == AliasMode::GlobalAndSuffix;
-        if !has_suffixes || word.contains(&b'/') || self.input.is_expanding(word) {
+        if !has_suffixes || self.input.is_expanding(word) {
             return None;
         }
-        let dot = word.iter().rposition(|&b| b == b'.').filter(|&i| i > 0)?;
+        let base_start = word.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        let dot = word[base_start..]
+            .iter()
+            .rposition(|&b| b == b'.')
+            .filter(|&i| i > 0)
+            .map(|i| base_start + i)?;
         let suffix = word.get(dot + 1..).filter(|s| !s.is_empty())?;
         self.input.view.aliases.lookup_suffix(suffix)
     }
