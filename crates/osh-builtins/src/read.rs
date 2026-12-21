@@ -115,7 +115,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
             b'i' if bash => match fp.take_arg_or_err(state, world, "read", b'i') {
                 Ok(text) => initial_text = Some(SmallBytes::from_slice(text)),
-                Err(st) => return Ok(st),
+                Err(_) => return Ok(ExitStatus::MISUSE),
             },
             b'p' if bash => match fp.take_arg_or_err(state, world, "read", b'p') {
                 Ok(prompt) => bash_prompt = Some(SmallBytes::from_slice(prompt)),
