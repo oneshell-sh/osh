@@ -452,6 +452,8 @@ fn bind_child_pipe_end<W: OsWorld>(world: &mut W, keep: Fd, drop_fd: Fd, dst: Fd
     }
 }
 
+const MAX_CMDSUBST_DEPTH: usize = 128;
+
 /// Captures command substitution `$(...)` / `` `...` `` / `${ ... }` / `${| ... }` output.
 pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -463,6 +465,18 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     if matches!(unit.stmt(body), Some((Stmt::Empty, _))) {
         ctx.state.core.last_status = ExitStatus::SUCCESS;
         return Ok(SmallBytes::empty());
+    }
+    let depth = ctx
+        .state
+        .core
+        .eval_context
+        .iter()
+        .filter(|s| s.as_bytes() == b"cmdsubst")
+        .count();
+    if depth >= MAX_CMDSUBST_DEPTH {
+        return Err(VmError::Runtime(
+            "command substitution recursion limit exceeded".to_owned(),
+        ));
     }
     ctx.state
         .core

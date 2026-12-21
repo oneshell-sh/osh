@@ -6,10 +6,13 @@ use osh_hir::{BraceExpr, HirUnit, ParamExpand, ParamOp, ParamTarget, WordPart, Z
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
+use crate::expand::bash_word::{
+    MAX_CARTESIAN_ITEMS, cartesian_product_checked, try_combine_atoms, try_reserve_items,
+};
 use crate::expand::glob_ifs::brace::{
     expand_brace, expand_char_seq, expand_int_seq, try_parse_dynamic_brace_seq,
 };
-use crate::expand::{AtomFragment, Segment, WordFragment, combine_atoms, expand_part};
+use crate::expand::{AtomFragment, Segment, WordFragment, expand_part};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -76,10 +79,22 @@ pub(crate) fn expand_parts_with_braces<W: OsWorld, B: BuiltinDispatcher<W>>(
         &mut atom_frags,
     )?;
     let bash_mode = ctx.state.core.options.dialect == DialectId::Bash;
-    let stage_a_words = combine_atoms(atom_frags);
-    let mut out = Vec::with_capacity(stage_a_words.len());
+    let stage_a_words = try_combine_atoms(atom_frags)?;
+    let mut out = Vec::new();
+    try_reserve_items(&mut out, stage_a_words.len())?;
     for word_atoms in stage_a_words {
-        out.extend(expand_braces_in_atoms(&word_atoms, bash_mode)?);
+        let expanded = expand_braces_in_atoms(&word_atoms, bash_mode)?;
+        if out
+            .len()
+            .checked_add(expanded.len())
+            .is_none_or(|n| n > MAX_CARTESIAN_ITEMS)
+        {
+            return Err(VmError::Runtime(
+                "brace expansion limit exceeded".to_owned(),
+            ));
+        }
+        try_reserve_items(&mut out, expanded.len())?;
+        out.extend(expanded);
     }
     Ok(out)
 }
@@ -372,10 +387,13 @@ fn expand_braces_in_atoms(
                 return Ok(vec![flatten_literal_atoms(atoms)]);
             };
             let suffixes = expand_braces_in_atoms(&atoms[op_idx + 1..], bash_mode)?;
-            let mut out = Vec::with_capacity(items.len() * suffixes.len());
+            let total = cartesian_product_checked(items.len(), suffixes.len())?;
+            let mut out = Vec::new();
+            try_reserve_items(&mut out, total)?;
             for item in items {
                 for suf in &suffixes {
-                    let mut w = Vec::with_capacity(prefix.len() + item.len() + suf.len());
+                    let mut w = Vec::new();
+                    try_reserve_items(&mut w, prefix.len() + item.len() + suf.len())?;
                     w.extend(prefix.iter().cloned());
                     w.extend(item.iter().cloned());
                     w.extend(suf.iter().cloned());
@@ -460,10 +478,13 @@ fn expand_braces_in_atoms(
                         items.push(lit);
                     }
                 }
-                let mut out = Vec::with_capacity(items.len() * suffixes.len());
+                let total = cartesian_product_checked(items.len(), suffixes.len())?;
+                let mut out = Vec::new();
+                try_reserve_items(&mut out, total)?;
                 for item in items {
                     for suf in &suffixes {
-                        let mut w = Vec::with_capacity(prefix.len() + item.len() + suf.len());
+                        let mut w = Vec::new();
+                        try_reserve_items(&mut w, prefix.len() + item.len() + suf.len())?;
                         w.extend(prefix.iter().cloned());
                         w.extend(item.iter().cloned());
                         w.extend(suf.iter().cloned());
@@ -488,9 +509,21 @@ fn expand_braces_in_atoms(
                 let mut out = Vec::new();
                 for alt in alts {
                     let alt_words = expand_braces_in_atoms(alt, bash_mode)?;
+                    let prod = cartesian_product_checked(alt_words.len(), suffixes.len())?;
+                    if out
+                        .len()
+                        .checked_add(prod)
+                        .is_none_or(|n| n > MAX_CARTESIAN_ITEMS)
+                    {
+                        return Err(VmError::Runtime(
+                            "brace expansion limit exceeded".to_owned(),
+                        ));
+                    }
+                    try_reserve_items(&mut out, prod)?;
                     for aw in alt_words {
                         for suf in &suffixes {
-                            let mut w = Vec::with_capacity(prefix.len() + aw.len() + suf.len());
+                            let mut w = Vec::new();
+                            try_reserve_items(&mut w, prefix.len() + aw.len() + suf.len())?;
                             w.extend(prefix.iter().cloned());
                             w.extend(aw.iter().cloned());
                             w.extend(suf.iter().cloned());

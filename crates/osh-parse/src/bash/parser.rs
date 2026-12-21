@@ -13,11 +13,43 @@ use smallvec::{SmallVec, smallvec};
 use crate::bash::lexer::Lexer;
 use crate::bash::word::{Bash, WordCtx};
 
+/// Nesting beyond this is reported instead of overflowing the stack.
+const MAX_PARSE_NESTING: u16 = 512;
+/// Caps recursive `parse_nested_stmt` (`$(...)` / `` `...` `` / `<(...)`) below debug stack limits
+/// while staying above runtime `MAX_CMDSUBST_DEPTH` (128).
+const MAX_CMDSUBST_PARSE_DEPTH: u16 = 192;
+
+thread_local! {
+    static CMDSUBST_PARSE_DEPTH: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+struct CmdSubstDepthGuard;
+
+impl CmdSubstDepthGuard {
+    fn enter() -> Option<Self> {
+        CMDSUBST_PARSE_DEPTH.with(|depth| {
+            let cur = depth.get();
+            if cur >= MAX_CMDSUBST_PARSE_DEPTH {
+                return None;
+            }
+            depth.set(cur + 1);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for CmdSubstDepthGuard {
+    fn drop(&mut self) {
+        CMDSUBST_PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// A recursive-descent parser that adds what it parses to a [`HirUnit`].
 pub(crate) struct BashParser<'src, 'view, 'b, 'c> {
     pub(crate) lexer: Lexer<'src, 'view, 'c>,
     pub(crate) interner: &'b mut Interner,
     pub(crate) unit: &'b mut HirUnit,
+    parse_depth: u16,
     heredocs: HereDocQueue,
     lookahead: Lookahead,
 }
@@ -99,6 +131,19 @@ impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for BashParser<'src, 'view, '_, '
     }
 
     fn parse_command(&mut self) -> Result<StmtId, Diagnostic> {
+        if self.parse_depth >= MAX_PARSE_NESTING {
+            let span = self.peek(true)?.span;
+            return Err(Diagnostic::new(span, "maximum nesting depth exceeded"));
+        }
+        self.parse_depth += 1;
+        let res = self.parse_command_inner();
+        self.parse_depth -= 1;
+        res
+    }
+}
+
+impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
+    fn parse_command_inner(&mut self) -> Result<StmtId, Diagnostic> {
         let is_bash = self.is_bash();
         let token = self.peek(true)?;
         match token.kind {
@@ -129,9 +174,7 @@ impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for BashParser<'src, 'view, '_, '
             _ => self.parse_simple_or_funcdef(),
         }
     }
-}
 
-impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
     pub(crate) fn new(
         cursor: &'c mut SourceCursor<'src>,
         view: SyntaxView<'view>,
@@ -142,6 +185,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
             lexer: Lexer::new(cursor, view),
             interner,
             unit,
+            parse_depth: 0,
             heredocs: HereDocQueue::new(),
             lookahead: None,
         }
@@ -371,6 +415,12 @@ pub(crate) fn parse_nested_stmt(
 ) -> Result<StmtId, Diagnostic> {
     let mut cursor = SourceCursor::of(source);
     let mut parser = BashParser::new(&mut cursor, *view, interner, unit);
+    let Some(_guard) = CmdSubstDepthGuard::enter() else {
+        return Err(Diagnostic::new(
+            parser.input().current_span(),
+            "maximum nesting depth exceeded",
+        ));
+    };
     let list = parser.parse_commands(|token| token.kind == TokenKind::Eof)?;
     if let Some(outer) = outer_heredocs {
         while let Some(hd) = parser.heredocs.pop_front() {

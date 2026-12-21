@@ -18,6 +18,9 @@ use crate::zsh::arith::helpers::{
 use crate::zsh::param::parse_braced_param;
 use crate::zsh::word::{SCAN, WordCtx, parse_word_expr, parse_word_no_glob};
 
+const MAX_ARITH_NESTING: u16 = 512;
+const RECURSION_ERR: &str = "expression recursion level exceeded";
+
 /// Parses a top-level Zsh `$((...))` / `((...))` expression, deferring math syntax errors
 /// into [`ArithExpr::Error`] so they fail at runtime with exit status `1` (matching Zsh).
 pub(crate) fn parse_arith_expr_deferred(
@@ -45,37 +48,42 @@ pub(crate) fn parse_arith_expr_mode(
     ctx: &mut WordCtx<'_, '_>,
     allow_dynamic: bool,
 ) -> Result<ArithId, Diagnostic> {
-    let zsh_id = parse_arith_expr_with_prec(input, span, ctx, false, allow_dynamic)?;
+    parse_arith_expr_nested(input, span, ctx, allow_dynamic, 0)
+}
+
+fn parse_arith_expr_nested(
+    input: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+    allow_dynamic: bool,
+    nesting: u16,
+) -> Result<ArithId, Diagnostic> {
+    if nesting >= MAX_ARITH_NESTING {
+        return Err(Diagnostic::new(span, RECURSION_ERR));
+    }
+    let parse = |c_precedences, ctx: &mut WordCtx<'_, '_>| {
+        let mut p = ArithParser {
+            input,
+            pos: 0,
+            span,
+            c_precedences,
+            is_posix: ctx.view.options.dialect == osh_core::DialectId::Posix,
+            allow_dynamic,
+            format: FormatSeen::default(),
+            format_error: None,
+            nesting,
+        };
+        let parsed = p.parse_whole(ctx);
+        p.format_error
+            .map_or(parsed, |msg| Err(Diagnostic::new(span, msg)))
+    };
+    let zsh_id = parse(false, ctx)?;
     if has_c_prec_sensitive_ops(input)
-        && let Ok(c_id) = parse_arith_expr_with_prec(input, span, ctx, true, allow_dynamic)
+        && let Ok(c_id) = parse(true, ctx)
     {
         ctx.unit.arith_c_prec.push((zsh_id, c_id));
     }
     Ok(zsh_id)
-}
-
-fn parse_arith_expr_with_prec(
-    input: &[u8],
-    span: Span,
-    ctx: &mut WordCtx<'_, '_>,
-    c_precedences: bool,
-    allow_dynamic: bool,
-) -> Result<ArithId, Diagnostic> {
-    let mut p = ArithParser {
-        input,
-        pos: 0,
-        span,
-        c_precedences,
-        is_posix: ctx.view.options.dialect == osh_core::DialectId::Posix,
-        allow_dynamic,
-        format: FormatSeen::default(),
-        format_error: None,
-    };
-    let parsed = p.parse_whole(ctx);
-    match p.format_error {
-        Some(message) => Err(Diagnostic::new(span, message)),
-        None => parsed,
-    }
 }
 
 /// The parts of an expression read so far that say how to show numbers.
@@ -94,9 +102,23 @@ struct ArithParser<'a> {
     allow_dynamic: bool,
     format: FormatSeen,
     format_error: Option<String>,
+    nesting: u16,
 }
 
 impl<'a> ArithParser<'a> {
+    fn nested<T>(
+        &mut self,
+        ctx: &mut WordCtx<'_, '_>,
+        parse: impl FnOnce(&mut Self, &mut WordCtx<'_, '_>) -> Result<T, Diagnostic>,
+    ) -> Result<T, Diagnostic> {
+        if self.nesting >= MAX_ARITH_NESTING {
+            return Err(Diagnostic::new(self.span, RECURSION_ERR));
+        }
+        self.nesting += 1;
+        let res = parse(self, ctx);
+        self.nesting -= 1;
+        res
+    }
     fn parse_whole(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {
         let span = self.span;
         self.skip_ws();
@@ -225,7 +247,7 @@ impl<'a> ArithParser<'a> {
         self.skip_ws();
         if let Some((ArithOperator::Assign(op), len)) = self.peek_operator() {
             self.pos += len;
-            let value = self.parse_assign(ctx)?;
+            let value = self.nested(ctx, Self::parse_assign)?;
             if let Ok((target, index)) = extract_lvalue(ctx, lhs, self.span) {
                 let store = ArithExpr::Assign {
                     op,
@@ -259,13 +281,13 @@ impl<'a> ArithParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'?') {
             self.pos += 1;
-            let then_expr = self.parse_comma(ctx)?;
+            let then_expr = self.nested(ctx, Self::parse_comma)?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(Diagnostic::new(self.span, "':' expected"));
             }
             self.pos += 1;
-            let else_expr = self.parse_ternary(ctx)?;
+            let else_expr = self.nested(ctx, Self::parse_ternary)?;
             return Ok(ctx.unit.alloc_arith(
                 ArithExpr::Ternary {
                     cond,
@@ -299,7 +321,7 @@ impl<'a> ArithParser<'a> {
             }
             self.pos += len;
             let next_min = precedence + u8::from(op != ArithBinOp::Pow);
-            let rhs = self.parse_binary(next_min, ctx)?;
+            let rhs = self.nested(ctx, |p, c| p.parse_binary(next_min, c))?;
             lhs = ctx
                 .unit
                 .alloc_arith(ArithExpr::Binary { op, lhs, rhs }, self.span);
@@ -352,7 +374,7 @@ impl<'a> ArithParser<'a> {
                 let sym = ctx.interner.intern(&self.input[ident_start..self.pos]);
                 return Ok(ctx.unit.alloc_arith(ArithExpr::CharCode(sym), self.span));
             }
-            let expr = self.parse_unary(ctx)?;
+            let expr = self.nested(ctx, Self::parse_unary)?;
             return Ok(ctx.unit.alloc_arith(
                 ArithExpr::Unary {
                     op: ArithUnaryOp::Plus,
@@ -370,7 +392,7 @@ impl<'a> ArithParser<'a> {
         };
         if let Some(op) = unary_op {
             self.pos += 1;
-            let expr = self.parse_unary(ctx)?;
+            let expr = self.nested(ctx, Self::parse_unary)?;
             return Ok(ctx
                 .unit
                 .alloc_arith(ArithExpr::Unary { op, expr }, self.span));
@@ -404,7 +426,7 @@ impl<'a> ArithParser<'a> {
         };
         if b == b'(' {
             self.pos += 1;
-            let inner = self.parse_comma(ctx)?;
+            let inner = self.nested(ctx, Self::parse_comma)?;
             self.skip_ws();
             if self.peek() != Some(b')') {
                 return Err(Diagnostic::new(
@@ -460,7 +482,7 @@ impl<'a> ArithParser<'a> {
                 let mut parsed_ok = true;
                 if self.peek() != Some(b')') {
                     loop {
-                        match self.parse_assign(ctx) {
+                        match self.nested(ctx, Self::parse_assign) {
                             Ok(arg) => call_args.push(arg),
                             Err(_) => {
                                 parsed_ok = false;
@@ -511,11 +533,17 @@ impl<'a> ArithParser<'a> {
                 let lb = self.pos;
                 if let Some(rb) = SCAN.find_matching_bracket(self.input, lb) {
                     let sub_slice = &self.input[lb + 1..rb];
-                    if let Ok(index) = parse_arith_expr(sub_slice, self.span, ctx) {
-                        self.pos = rb + 1;
-                        return Ok(ctx
-                            .unit
-                            .alloc_arith(ArithExpr::Subscript { var: sym, index }, self.span));
+                    match self.nested(ctx, |p, c| {
+                        parse_arith_expr_nested(sub_slice, p.span, c, true, p.nesting)
+                    }) {
+                        Ok(index) => {
+                            self.pos = rb + 1;
+                            return Ok(ctx
+                                .unit
+                                .alloc_arith(ArithExpr::Subscript { var: sym, index }, self.span));
+                        }
+                        Err(diag) if diag.message == RECURSION_ERR => return Err(diag),
+                        Err(_) => {}
                     }
                     if has_exact_only_sub_flag_prefix(sub_slice) {
                         let word = parse_word_expr(sub_slice, self.span, ctx)?;

@@ -2,8 +2,24 @@
 
 use osh_pattern::escape_pattern_bytes;
 
+use crate::error::VmError;
 use crate::expand::glob_ifs::{IfsSpec, split_field_by_ifs};
 use crate::expand::{Segment, WordFragment};
+
+/// Hard cap on Cartesian expansion products so expressions like `26x {a,b}` return a clean error.
+pub(crate) const MAX_CARTESIAN_ITEMS: usize = 1 << 20;
+
+/// Checks `lhs * rhs <= MAX_CARTESIAN_ITEMS` and reserves `extra` slots without aborting on OOM.
+pub(crate) fn cartesian_product_checked(lhs: usize, rhs: usize) -> Result<usize, VmError> {
+    lhs.checked_mul(rhs)
+        .filter(|&n| n <= MAX_CARTESIAN_ITEMS)
+        .ok_or_else(|| VmError::Runtime("brace expansion limit exceeded".to_owned()))
+}
+
+pub(crate) fn try_reserve_items<T>(out: &mut Vec<T>, additional: usize) -> Result<(), VmError> {
+    out.try_reserve(additional)
+        .map_err(|_| VmError::Runtime("brace expansion out of memory".to_owned()))
+}
 
 /// Generic fragment representation shared by Stage-A segment and deferred-brace combination.
 pub(crate) enum AtomFragment<T> {
@@ -38,8 +54,18 @@ pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment
 /// Combines Stage-A fragments with Zsh splice + `RC_EXPAND_PARAM` semantics:
 /// leading splice elements finalize before later Cartesian products, while active Cartesian
 /// elements attach to the first element of a following splice before trailing elements emit.
+///
+/// Direct callers that cannot propagate errors are still bounded at [`MAX_CARTESIAN_ITEMS`].
 #[must_use]
 pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Vec<T>> {
+    try_combine_atoms(fragments).unwrap_or_default()
+}
+
+/// Fallible variant of [`combine_atoms`] that enforces [`MAX_CARTESIAN_ITEMS`] using
+/// `checked_mul` and `try_reserve`, returning [`VmError`] instead of aborting on OOM.
+pub(crate) fn try_combine_atoms<T: Clone>(
+    fragments: Vec<AtomFragment<T>>,
+) -> Result<Vec<Vec<T>>, VmError> {
     let mut done: Vec<Vec<T>> = Vec::new();
     let mut active: Vec<Vec<T>> = vec![Vec::new()];
     let mut had_any_content = false;
@@ -108,10 +134,13 @@ pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Ve
                         if active.is_empty() {
                             active = items;
                         } else {
-                            let mut next = Vec::with_capacity(active.len() * items.len());
+                            let total = cartesian_product_checked(active.len(), items.len())?;
+                            let mut next = Vec::new();
+                            try_reserve_items(&mut next, total)?;
                             for base in &active {
                                 for item in &items {
-                                    let mut merged = Vec::with_capacity(base.len() + item.len());
+                                    let mut merged = Vec::new();
+                                    try_reserve_items(&mut merged, base.len() + item.len())?;
                                     merged.extend(base.iter().cloned());
                                     merged.extend(item.iter().cloned());
                                     next.push(merged);
@@ -126,7 +155,7 @@ pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Ve
     }
 
     done.extend(active);
-    done
+    Ok(done)
 }
 
 pub(super) fn split_fragment_with_ifs(frag: WordFragment, ifs: &IfsSpec) -> WordFragment {

@@ -374,6 +374,9 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err) => {
                 close_all_pipes(ctx.world, &pipes);
+                for pid in child_pids {
+                    let _ = wait_pid_blocking(ctx.world, pid, false);
+                }
                 return Err(VmError::Sys(err));
             }
         }
