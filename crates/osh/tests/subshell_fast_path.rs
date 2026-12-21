@@ -164,3 +164,72 @@ echo "$mut:$x"
     assert_eq!(code, 0, "err={err}");
     assert_eq!(out, "OFF_OK\nON_OK\n1:0\n");
 }
+
+#[test]
+fn disabled_builtin_forced_via_builtin_fails_in_subshell_and_cmd_subst() {
+    let (zcode, zout, _zerr) = run_osh(
+        "zsh",
+        r#"
+disable echo
+( builtin echo hi )
+echo "sub=$?"
+out=$(builtin echo hi)
+echo "cs=$?:$out"
+"#,
+    );
+    assert_eq!(zcode, 0);
+    assert_eq!(zout, "sub=1\ncs=1:\n");
+
+    let (bcode, bout, _berr) = run_osh(
+        "bash",
+        r#"
+enable -n echo
+( builtin echo hi )
+echo "sub=$?"
+out=$(builtin echo hi)
+echo "cs=$?:$out"
+"#,
+    );
+    assert_eq!(bcode, 0);
+    assert_eq!(bout, "sub=1\ncs=1:\n");
+}
+
+#[test]
+fn zsh_alias_g_cmd_subst_matches_direct_output() {
+    let (code, out, err) = run_osh(
+        "zsh",
+        r#"
+alias -g G='| grep'
+alias -g L='| less'
+got=$(alias -g)
+ref_file=$(mktemp)
+trap 'rm -f "$ref_file"' EXIT
+alias -g > "$ref_file"
+ref=$(<"$ref_file")
+[[ "$got" = "$ref" ]] && echo OK || echo "MISMATCH:$got:$ref"
+"#,
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(out, "OK\n");
+}
+
+#[test]
+fn zsh_print_p_subshell_parity_and_prompt_subst_isolation() {
+    let (code, out, err) = run_osh(
+        "zsh",
+        r#"
+ref_file=$(mktemp)
+sub_file=$(mktemp)
+trap 'rm -f "$ref_file" "$sub_file"' EXIT
+print -P "%n@%m" > "$ref_file"
+( print -P "%n@%m" ) > "$sub_file"
+[[ "$(<"$sub_file")" = "$(<"$ref_file")" ]] && echo PARITY_OK || echo PARITY_BAD
+setopt prompt_subst
+x=0
+( print -P '$((x=1))' ) >/dev/null
+echo "x=$x"
+"#,
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(out, "PARITY_OK\nx=0\n");
+}

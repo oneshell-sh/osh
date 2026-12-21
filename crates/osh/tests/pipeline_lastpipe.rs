@@ -133,3 +133,47 @@ echo "ext:$got2"
     assert_eq!(code, 0, "err={err}");
     assert_eq!(out, "inproc:errline\next:ext_err\n");
 }
+
+#[test]
+fn zsh_printf_sort_while_read_with_lastpipe() {
+    let (code, out, err) = run_osh(
+        "zsh",
+        r#"
+lines=()
+printf 'b\na\n' | sort | while read -r line; do
+    lines+=("$line")
+done
+echo "${(j:,:)lines}"
+"#,
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(out, "a,b\n");
+}
+
+#[test]
+fn bash_non_lastpipe_inproc_stage0_external_last_pipestatus() {
+    let (code, out, err) = run_osh(
+        "bash",
+        r#"
+echo hi | /bin/cat
+echo "ps:${PIPESTATUS[*]}"
+"#,
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(out, "hi\nps:0 0\n");
+}
+
+#[test]
+fn zsh_false_external_last_pipefail_and_pipestatus() {
+    let (code, out, err) = run_osh(
+        "zsh",
+        r#"
+setopt pipefail
+false | /bin/cat
+rc=$?
+echo "rc=$rc ps:${pipestatus[*]}"
+"#,
+    );
+    assert_eq!(code, 0, "err={err}");
+    assert_eq!(out, "rc=1 ps:1 0\n");
+}

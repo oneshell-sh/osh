@@ -20,7 +20,9 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
 use crate::vm::debug_trap::enter_child;
-use crate::vm::pipeline_lastpipe::try_exec_pipeline_fast;
+use crate::vm::pipeline_fast::{
+    pipefail_status, reap_children, run_parent_lastpipe_stage, try_exec_pipeline_fast,
+};
 use crate::vm::step::special::try_exec_subshell_inproc;
 use crate::vm::time_report::{Stopwatch, is_zsh_job};
 
@@ -82,13 +84,7 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         ctx.state.core.pipestatus = statuses.clone();
-        let raw = if ctx.state.core.options.get(osh_core::OptId::PipeFail) {
-            statuses.iter().rev().find(|st| !st.is_success())
-        } else {
-            statuses.last()
-        }
-        .copied()
-        .unwrap_or(ExitStatus::SUCCESS);
+        let raw = pipefail_status(ctx.state, &statuses);
         (raw, stmt_id)
     };
 
@@ -280,41 +276,19 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
         if let Some(w) = pipes[n - 2].1.take() {
             let _ = ctx.world.close_fd(w);
         }
-        let mut saved = SavedFdFrame::new();
-        let setup = saved
-            .save_fd(ctx.state, ctx.world, Fd::STDIN)
-            .and_then(|()| ctx.world.dup2(last_read, Fd::STDIN).map_err(VmError::Sys));
-        let _ = ctx.world.close_fd(last_read);
-        if let Err(err) = setup {
-            let _ = saved.restore(ctx.state, ctx.world);
-            for p in child_pids {
-                let _ = wait_for_exit_status(ctx.world, p);
-            }
-            return Err(err);
-        }
-        let prev = (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out);
-        (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (true, false);
-        let res = ctx.exec_substatement_in_current_shell(unit, stages[n - 1]);
-        (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = prev;
-        let _ = saved.restore(ctx.state, ctx.world);
-        Some(res)
+        Some(run_parent_lastpipe_stage(
+            ctx,
+            unit,
+            stages[n - 1],
+            last_read,
+        ))
     } else {
         close_opt_pipes(ctx.world, pipes);
         None
     };
 
-    let mut statuses = match fg.as_mut() {
-        Some(job) => {
-            let entries: Vec<_> = child_pids.into_iter().map(Ok).collect();
-            job.wait_children(ctx.state, ctx.world, &entries, false, |st| {
-                SmallBytes::from(format_zsh_stmt(unit, stmt_id, &st.core.interner))
-            })
-        }
-        None => child_pids
-            .into_iter()
-            .map(|p| wait_for_exit_status(ctx.world, p))
-            .collect(),
-    };
+    let entries: Vec<_> = child_pids.into_iter().map(Ok).collect();
+    let mut statuses = reap_children(ctx, unit, stmt_id, fg.as_mut(), entries);
     if let Some(res) = last_res {
         statuses.push(res?);
     }
