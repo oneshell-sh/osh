@@ -3,12 +3,13 @@
 
 use osh_core::SmallBytes;
 use osh_hir::{HirUnit, ReplaceMode, TrimSide, WordId, ZshFlags};
-use osh_pattern::{CompiledPattern, PatternOpts, compile_pattern_bytes};
+use osh_pattern::CompiledPattern;
 use osh_sys::OsWorld;
 
 use crate::arith::eval_arith;
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
+use crate::expand::locale::compile_shell_pattern_ext;
 use crate::expand::param::backref::{
     has_backref_or_match_flag, record_trim_captures, replace_with_backrefs,
 };
@@ -71,17 +72,9 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         (false, false)
     };
-    let pat = compile_pattern_bytes(
-        pat_bytes.as_bytes(),
-        PatternOpts {
-            extended_glob: ext_glob,
-            ..PatternOpts::of(
-                &ctx.state.syntax_view(),
-                ctx.state.core.options.glob_nocase(),
-            )
-        },
-    )
-    .with_multibyte(utf8_pat);
+    let nocase = ctx.state.core.options.glob_nocase();
+    let pat = compile_shell_pattern_ext(ctx.state, pat_bytes.as_bytes(), ext_glob, nocase)
+        .with_multibyte(utf8_pat);
     if special_trim || set_b || set_m {
         return apply_substring_trim_op(
             ctx,
@@ -172,14 +165,8 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .collect();
             return Ok(apply_literal_replace(val, lit, &rep, mode));
         }
-        let pat = compile_pattern_bytes(
-            lit,
-            PatternOpts {
-                extended_glob: ext_glob,
-                ..PatternOpts::of(&ctx.state.syntax_view(), nocase)
-            },
-        )
-        .with_multibyte(active_str_indexing(ctx).is_utf8());
+        let pat = compile_shell_pattern_ext(ctx.state, lit, ext_glob, nocase)
+            .with_multibyte(active_str_indexing(ctx).is_utf8());
         return Ok(val.map_strings(|s| {
             pat.replace_with(s.as_bytes(), mode, |matched, out| {
                 emit_bash_replace_template(&tmpl, matched, out);
@@ -219,14 +206,8 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         expand_bash_replace_scalar(ctx, unit, replacement)?
     };
-    let pat = compile_pattern_bytes(
-        pat_slice,
-        PatternOpts {
-            extended_glob: ext_glob,
-            ..PatternOpts::of(&ctx.state.syntax_view(), nocase)
-        },
-    )
-    .with_multibyte(active_str_indexing(ctx).is_utf8());
+    let pat = compile_shell_pattern_ext(ctx.state, pat_slice, ext_glob, nocase)
+        .with_multibyte(active_str_indexing(ctx).is_utf8());
     if let Some(ref tmpl) = rep_template {
         return Ok(val.map_strings(|s| {
             pat.replace_with(s.as_bytes(), eff_mode, |matched, out| {

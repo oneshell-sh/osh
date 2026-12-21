@@ -120,12 +120,14 @@ pub struct PatternCompileFlags {
 }
 
 /// Runtime shell environment variables referenced by Zsh named character classes
-/// (`[[:IFS:]]`, `[[:IFSSPACE:]]`, `[[:WORD:]]`).
+/// (`[[:IFS:]]`, `[[:IFSSPACE:]]`, `[[:WORD:]]`) and Bash locale-collated bracket ranges.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct PatternEnv<'a> {
     pub ifs: &'a [u8],
     pub wordchars: &'a [u8],
     pub posix_identifiers: bool,
+    /// Optional `LC_COLLATE` locale for Bash `shopt -u globasciiranges` bracket ranges.
+    pub collate_locale: Option<&'a [u8]>,
 }
 
 impl Default for PatternEnv<'static> {
@@ -134,6 +136,7 @@ impl Default for PatternEnv<'static> {
             ifs: b" \t\n\0",
             wordchars: b"*?_-.[]~=/&;!#$%^(){}<>",
             posix_identifiers: false,
+            collate_locale: None,
         }
     }
 }

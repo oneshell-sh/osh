@@ -111,6 +111,8 @@ pub(super) fn parse_bracket(
     let mut unicode_ranges: Vec<(char, char)> = Vec::new();
     let mut named = ClassMask::default();
     let mut needs_unicode = negated;
+    let range_collate = env.collate_locale.filter(|l| !is_c_or_posix_locale(l));
+    let mut collate: Option<osh_sys::CollateLocale> = None;
 
     while i < src.len() {
         if pathname && src[i] == b'/' {
@@ -201,8 +203,26 @@ pub(super) fn parse_bracket(
             match (lo, hi) {
                 (BracketItem::Invalid, _) | (_, BracketItem::Invalid) => {}
                 (BracketItem::Byte(a), BracketItem::Byte(b)) => {
-                    byte_set.insert_range(a, b);
-                    positive_raw_bytes.insert_range(a, b);
+                    if let Some(loc_bytes) = range_collate {
+                        let loc = collate
+                            .get_or_insert_with(|| osh_sys::CollateLocale::new(Some(loc_bytes)));
+                        if loc.cmp_bytes(&[a], &[b]) != std::cmp::Ordering::Greater {
+                            for c in 1u8..=127u8 {
+                                if pathname && c == b'/' {
+                                    continue;
+                                }
+                                if loc.cmp_bytes(&[a], &[c]) != std::cmp::Ordering::Greater
+                                    && loc.cmp_bytes(&[c], &[b]) != std::cmp::Ordering::Greater
+                                {
+                                    byte_set.insert(c);
+                                    positive_raw_bytes.insert(c);
+                                }
+                            }
+                        }
+                    } else {
+                        byte_set.insert_range(a, b);
+                        positive_raw_bytes.insert_range(a, b);
+                    }
                 }
                 (lo_item, hi_item) => {
                     needs_unicode = true;
@@ -287,5 +307,45 @@ fn read_bracket_item(
             *idx += 1;
             Some(BracketItem::Byte(b))
         }
+    }
+}
+
+fn is_c_or_posix_locale(loc: &[u8]) -> bool {
+    loc.is_empty()
+        || loc == b"C"
+        || loc == b"POSIX"
+        || loc.eq_ignore_ascii_case(b"C.UTF-8")
+        || loc.eq_ignore_ascii_case(b"C.utf8")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiled::{
+        PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_full,
+    };
+
+    #[test]
+    fn bracket_range_respects_optional_collate_locale() {
+        let compile = |loc: Option<&[u8]>| {
+            compile_pattern_bytes_full(
+                b"[A-Z]",
+                PatternOpts::default(),
+                PatternEnv {
+                    collate_locale: loc,
+                    ..PatternEnv::default()
+                },
+                PatternCompileFlags::default(),
+            )
+        };
+        let ascii = compile(None);
+        assert!(ascii.is_match(b"A") && ascii.is_match(b"Z"));
+        assert!(!ascii.is_match(b"b") && !ascii.is_match(b"a"));
+
+        let c_loc = compile(Some(b"C"));
+        assert!(c_loc.is_match(b"A") && !c_loc.is_match(b"b"));
+
+        let en_loc = compile(Some(b"en_US.UTF-8"));
+        assert!(en_loc.is_match(b"A") && en_loc.is_match(b"b") && en_loc.is_match(b"z"));
+        assert!(!en_loc.is_match(b"a"));
     }
 }

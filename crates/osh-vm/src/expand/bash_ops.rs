@@ -7,7 +7,7 @@ pub(crate) use transform::{apply_bash_transform, resolve_bash_nameref_cycle_expa
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{CaseMode, HirUnit, WordId};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_pattern::PatternOpts;
 use osh_state::ScopeCell;
 use osh_sys::OsWorld;
 
@@ -350,7 +350,8 @@ pub(crate) fn apply_bash_case_mod<W: OsWorld, B: BuiltinDispatcher<W>>(
     let compiled = if let Some(pat_id) = pattern {
         let pat_bytes = expand_word_pattern(ctx, unit, pat_id)?;
         Some(
-            compile_pattern_bytes(
+            crate::expand::locale::compile_shell_pattern(
+                ctx.state,
                 pat_bytes.as_bytes(),
                 PatternOpts::of(&ctx.state.syntax_view(), false),
             )

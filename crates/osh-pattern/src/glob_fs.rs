@@ -56,6 +56,8 @@ pub struct GlobFsOpts {
     /// Optional Bash `GLOBSORT` specification `(key, reverse)` (`b'N'` = nosort, `b'n'` = name,
     /// `b'L'` = size, `b'm'`/`b'a'`/`b'c'` = timestamps).
     pub bash_sort: Option<(u8, bool)>,
+    /// Use `collate_locale` for bracket ranges (Bash `shopt -u globasciiranges`).
+    pub locale_ranges: bool,
 }
 
 impl Default for GlobFsOpts {
@@ -73,6 +75,7 @@ impl Default for GlobFsOpts {
             bash_mode: false,
             include_dot_entries: false,
             bash_sort: None,
+            locale_ranges: false,
         }
     }
 }
@@ -139,6 +142,10 @@ where
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
+    let range_collate = opts
+        .locale_ranges
+        .then(|| opts.collate_locale.as_ref().map(SmallBytes::as_bytes))
+        .flatten();
     let (segments, collapsed_globstar) = split_path_segments(
         include_pat,
         opts.recursion,
@@ -146,6 +153,7 @@ where
         opts.multibyte,
         opts.bash_mode,
         qual.dotglob,
+        range_collate,
     );
     let bash_trailing_globstar_slash = opts.bash_mode
         && !trailing_slash
@@ -263,6 +271,10 @@ where
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
+    let range_collate = opts
+        .locale_ranges
+        .then(|| opts.collate_locale.as_ref().map(SmallBytes::as_bytes))
+        .flatten();
     let (segments, collapsed_globstar) = split_path_segments(
         include_pat,
         opts.recursion,
@@ -270,6 +282,7 @@ where
         opts.multibyte,
         opts.bash_mode,
         qual.dotglob,
+        range_collate,
     );
     let bash_trailing_globstar_slash = opts.bash_mode
         && !trailing_slash

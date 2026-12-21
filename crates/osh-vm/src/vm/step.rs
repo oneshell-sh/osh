@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use osh_core::ExitStatus;
 use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_pattern::PatternOpts;
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 
@@ -603,7 +603,11 @@ impl ShellVm {
                 if crate::vm::xtrace::is_xtrace_active(ctx.state) {
                     tried.push(pat_bytes.clone());
                 }
-                let pat = compile_pattern_bytes(pat_bytes.as_bytes(), opts);
+                let pat = crate::expand::locale::compile_shell_pattern(
+                    ctx.state,
+                    pat_bytes.as_bytes(),
+                    opts,
+                );
                 if pat.is_match(scrutinee.as_bytes()) {
                     matched = true;
                     break;

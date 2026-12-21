@@ -415,6 +415,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let env_wc = needs_char_class_env
                 .then(|| env_scalar(b"WORDCHARS"))
                 .flatten();
+            let range_loc = crate::expand::locale::bash_range_collate_locale(ctx.state);
             let def = PatternEnv::default();
             let penv = PatternEnv {
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
@@ -424,6 +425,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .core
                     .options
                     .get(osh_core::OptId::PosixIdentifiers),
+                collate_locale: range_loc.as_ref().map(SmallBytes::as_bytes),
             };
             let mb = crate::expand::locale::active_str_indexing(ctx).is_utf8();
             let pat =

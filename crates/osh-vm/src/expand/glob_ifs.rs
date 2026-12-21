@@ -365,6 +365,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         bash_mode: is_bash,
         include_dot_entries: is_bash && globignore_raw.is_none() && !globskipdots,
         bash_sort,
+        locale_ranges: is_bash && ctx.state.get_bash_shopt("globasciiranges") == Some(false),
     };
     let ignore_pats = globignore_raw
         .as_ref()

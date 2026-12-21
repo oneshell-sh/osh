@@ -1,6 +1,8 @@
 //! Splits a path pattern into the components that the directory walk follows.
 
-use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
+use crate::compiled::{
+    Pattern, PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_full,
+};
 
 /// Where `**` searches directories recursively. Elsewhere it is the same as `*`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -66,6 +68,7 @@ pub(super) fn split_path_segments(
     multibyte: bool,
     bash_mode: bool,
     dotglob: bool,
+    range_collate: Option<&[u8]>,
 ) -> (Vec<PathSeg>, bool) {
     let mut segs: Vec<PathSeg> = Vec::new();
     let mut collapsed_globstar = false;
@@ -94,7 +97,13 @@ pub(super) fn split_path_segments(
             let Some(name) = name else { continue };
             raw = name;
         }
-        let mut compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
+        let env = PatternEnv {
+            collate_locale: range_collate,
+            ..PatternEnv::default()
+        };
+        let mut compiled =
+            compile_pattern_bytes_full(raw, pat_opts, env, PatternCompileFlags::default())
+                .with_multibyte(multibyte);
         if bash_mode && !dotglob {
             compiled = compiled.with_period(true);
         }

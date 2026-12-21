@@ -331,3 +331,48 @@ pub(crate) fn split_field_by_ifs_utf8(
         out.push(cur);
     }
 }
+
+/// Returns the active `LC_COLLATE` locale for Bash bracket ranges when `globasciiranges` is off.
+#[inline]
+pub(crate) fn bash_range_collate_locale(state: &ShellState) -> Option<SmallBytes> {
+    if state.core.options.dialect == osh_core::DialectId::Bash
+        && state.get_bash_shopt("globasciiranges") == Some(false)
+    {
+        effective_lc_collate(state)
+    } else {
+        None
+    }
+}
+
+/// Compiles a shell pattern honoring Bash `shopt -u globasciiranges` locale-collated ranges.
+pub(crate) fn compile_shell_pattern(
+    state: &ShellState,
+    pat: &[u8],
+    opts: osh_pattern::PatternOpts,
+) -> osh_pattern::Pattern {
+    let loc = bash_range_collate_locale(state);
+    let env = osh_pattern::PatternEnv {
+        collate_locale: loc.as_ref().map(SmallBytes::as_bytes),
+        ..osh_pattern::PatternEnv::default()
+    };
+    osh_pattern::compile_pattern_bytes_full(
+        pat,
+        opts,
+        env,
+        osh_pattern::PatternCompileFlags::default(),
+    )
+}
+
+/// Compiles a pattern with explicit `extended_glob` and `nocase` overrides.
+pub(crate) fn compile_shell_pattern_ext(
+    state: &ShellState,
+    pat: &[u8],
+    extended_glob: bool,
+    nocase: bool,
+) -> osh_pattern::Pattern {
+    let opts = osh_pattern::PatternOpts {
+        extended_glob,
+        ..osh_pattern::PatternOpts::of(&state.syntax_view(), nocase)
+    };
+    compile_shell_pattern(state, pat, opts)
+}
