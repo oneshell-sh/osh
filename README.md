@@ -1,6 +1,6 @@
 # OneShell (`osh`)
 
-A single-binary, BusyBox-style multicall shell written in Rust supporting **Zsh 5.9.2**, **Bash 5.3**, and **POSIX `sh`/`dash`**, featuring an interactive ZLE line editor, programmable completion, and an optional Tier-2 Forge JIT compiler.
+A single-binary, BusyBox-style multicall shell written in Rust supporting **Zsh 5.9.2**, **Bash 5.3**, and **POSIX `sh`/`dash`**, featuring an interactive ZLE line editor, programmable completion, and a built-in Tier-2 Forge JIT compiler.
 
 ## Compatibility Highlights
 
