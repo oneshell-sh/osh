@@ -300,6 +300,7 @@ impl ShellState {
             return Err(format!("{name}: invalid shell option name"));
         };
         match spec.opt {
+            OptId::ShoptRestrictedShell if !value => return Ok(()),
             OptId::CaseGlob => self.core.options.set_explicit(OptId::CaseGlob, !value),
             OptId::ShoptNocasematch => {
                 self.core

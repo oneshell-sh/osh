@@ -99,6 +99,9 @@ impl ShellState {
         if self.core.interactive {
             letters.push(b'i');
         }
+        if self.core.options.get(OptId::Restricted) {
+            letters.push(b'r');
+        }
         letters.sort_unstable_by_key(|letter| (letter.is_ascii_uppercase(), *letter));
         match self.core.command_source {
             CommandSource::File => {}

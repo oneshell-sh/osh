@@ -522,6 +522,34 @@ pub(super) fn shell_pid<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W
 
 /// The value of `$-`: the letters of the options that are on.
 pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
+    if state.core.options.dialect == DialectId::Posix
+        || state.core.options.emulation == osh_state::EmulationMode::Sh
+    {
+        let opts = &state.core.options;
+        let table: [(char, bool); 11] = [
+            ('C', !opts.get(OptId::Clobber)),
+            ('a', opts.get(OptId::AllExport)),
+            ('e', opts.get(OptId::ErrExit)),
+            ('f', !opts.get(OptId::Glob)),
+            ('i', state.core.interactive),
+            ('m', opts.get(OptId::Monitor)),
+            ('n', opts.no_exec()),
+            (
+                's',
+                state.core.command_source == osh_state::CommandSource::Stdin,
+            ),
+            ('u', opts.nounset()),
+            ('v', opts.get(OptId::Verbose)),
+            ('x', opts.get(OptId::Xtrace)),
+        ];
+        let mut flags = String::with_capacity(11);
+        for (ch, on) in table {
+            if on {
+                flags.push(ch);
+            }
+        }
+        return SmallBytes::from(flags);
+    }
     if state.core.options.dialect != DialectId::Zsh {
         return state.bash_flag_letters();
     }

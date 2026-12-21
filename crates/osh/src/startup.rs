@@ -50,6 +50,7 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
     let interactive = config.resolve_interactive(world.isatty(Fd::STDIN), world.isatty(Fd::STDERR));
     let (session_dialect, effective_emulate) = resolve_argv0_emulation(&config);
     let skip_zsh_rcs = config.no_rcs
+        || session_dialect == DialectId::Posix
         || matches!(
             effective_emulate,
             Some(EmulationMode::Sh | EmulationMode::Ksh)
@@ -87,6 +88,16 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
 
     if is_bash {
         apply_bash_startup_env(&mut session, &config, interactive, &env_bash);
+        if let RunMode::Command(ref cmd) = config.mode {
+            let sym = session.state.intern(b"BASH_EXECUTION_STRING");
+            let policy = session.state.core.options;
+            let _ = session.state.core.scopes.set_var(
+                sym,
+                Value::Scalar(cmd.clone()),
+                AssignScope::Global,
+                &policy,
+            );
+        }
     }
     if let Some(mode) = effective_emulate {
         session.state.emulate(mode, false);
@@ -109,6 +120,11 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
         if config.restricted && config.login {
             session.state.set_bash_restricted(true);
         }
+    } else if interactive
+        && !config.no_rcs
+        && (session_dialect == DialectId::Posix || effective_emulate == Some(EmulationMode::Sh))
+    {
+        source_posix_env(&mut session);
     } else {
         source_zsh_startup_rcs(&mut session, skip_zsh_rcs, config.login, interactive);
     }
@@ -308,7 +324,12 @@ fn apply_cli_options(
                     session.probe_tty_for_cli_monitor(interactive, opt_name);
                     if let Err(err) = session.state.set_zsh_option(opt_name, *enable) {
                         let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
-                        return Err(ExitStatus::FAILURE.code());
+                        let status = if session.state.core.options.dialect == DialectId::Posix {
+                            ExitStatus::MISUSE
+                        } else {
+                            ExitStatus::FAILURE
+                        };
+                        return Err(status.code());
                     }
                 }
             }
@@ -350,6 +371,16 @@ fn source_bash_startup_rcs(
             session.source_rc_if_exists(&join_rc(&home, b".bashrc"));
         }
     }
+}
+
+fn source_posix_env(session: &mut ShellSession<UnixWorld>) {
+    let Some(env_path) = lookup_non_empty_var(&session.state, b"ENV") else {
+        return;
+    };
+    if session.state.core.options.get(OptId::Restricted) && env_path.contains(&b'/') {
+        return;
+    }
+    session.source_rc_if_exists(&env_path);
 }
 
 fn source_zsh_startup_rcs(

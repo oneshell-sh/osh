@@ -313,8 +313,15 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ctx.state.core.last_status = ExitStatus(2);
                 return Ok(crate::error::ControlFlow::Normal);
             }
-            let code =
-                eval_opt_num(ctx, *w)?.map_or(ctx.state.core.last_status, |n| ExitStatus(n as i32));
+            let mask_byte = ctx.state.core.options.dialect == osh_core::DialectId::Posix
+                || ctx.state.core.options.emulation == osh_state::EmulationMode::Sh;
+            let code = eval_opt_num(ctx, *w)?.map_or(ctx.state.core.last_status, |n| {
+                ExitStatus(if mask_byte {
+                    (n & 0xff) as i32
+                } else {
+                    n as i32
+                })
+            });
             ctx.state.core.zerr_already_fired = false;
             ctx.state.core.last_status = code;
             Ok(crate::error::ControlFlow::Return(code))

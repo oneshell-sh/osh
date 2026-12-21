@@ -117,6 +117,21 @@ pub(super) fn split_name_val(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
+fn posix_special_abort(
+    state: &mut ShellState,
+    cmd_name: &str,
+    st: ExitStatus,
+) -> Result<(), VmError> {
+    if !state.core.interactive
+        && state.core.options.posix_builtins()
+        && matches!(cmd_name, "readonly" | "export")
+    {
+        state.core.last_status = st;
+        return Err(VmError::Exit(st));
+    }
+    Ok(())
+}
+
 pub(super) fn apply_typeset_args<W: OsWorld>(
     cmd_name: &str,
     rest: &[SmallBytes],
@@ -234,13 +249,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 name_b
             };
             super::nameref::report_invalid_ident(state, world, cmd_name, tb, name_b);
-            if is_bash
-                && matches!(cmd_name, "readonly" | "export")
-                && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-                    || state.core.options.get(osh_core::OptId::BashPosix))
-            {
-                return Err(VmError::Exit(ExitStatus::FAILURE));
-            }
+            posix_special_abort(state, cmd_name, ExitStatus::FAILURE)?;
             status = ExitStatus::FAILURE;
             continue;
         }
@@ -290,13 +299,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 name_b = resolved_name_buf.as_bytes();
                 if !is_valid_ident(name_b) {
                     super::nameref::report_invalid_ident(state, world, cmd_name, name_b, name_b);
-                    if is_bash
-                        && matches!(cmd_name, "readonly" | "export")
-                        && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-                            || state.core.options.get(osh_core::OptId::BashPosix))
-                    {
-                        return Err(VmError::Exit(ExitStatus::FAILURE));
-                    }
+                    posix_special_abort(state, cmd_name, ExitStatus::FAILURE)?;
                     status = ExitStatus::FAILURE;
                     continue;
                 }
@@ -406,13 +409,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 opts.array || opts.assoc,
                 &osh_state::StateError::ReadonlyVariable { name: sym },
             );
-            if is_bash
-                && matches!(cmd_name, "readonly" | "export")
-                && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-                    || state.core.options.get(osh_core::OptId::BashPosix))
-            {
-                return Err(VmError::Exit(ExitStatus::FAILURE));
-            }
+            posix_special_abort(state, cmd_name, ExitStatus::FAILURE)?;
             status = ExitStatus::FAILURE;
             continue;
         }
@@ -559,13 +556,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 )?
             {
                 if !st.is_success() {
-                    if is_bash
-                        && matches!(cmd_name, "readonly" | "export")
-                        && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-                            || state.core.options.get(osh_core::OptId::BashPosix))
-                    {
-                        return Err(VmError::Exit(st));
-                    }
+                    posix_special_abort(state, cmd_name, st)?;
                     status = st;
                 }
                 continue;
@@ -644,13 +635,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 )
             {
                 if !st.is_success() {
-                    if is_bash
-                        && matches!(cmd_name, "readonly" | "export")
-                        && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-                            || state.core.options.get(osh_core::OptId::BashPosix))
-                    {
-                        return Err(VmError::Exit(st));
-                    }
+                    posix_special_abort(state, cmd_name, st)?;
                     status = st;
                 }
                 continue;
@@ -667,13 +652,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 };
                 if let Err(err) = state.core.scopes.set_var(sym, val, scope, &policy) {
                     report_var_state_err(state, world, cmd_name, &err);
-                    if is_bash
-                        && matches!(cmd_name, "readonly" | "export")
-                        && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-                            || state.core.options.get(osh_core::OptId::BashPosix))
-                    {
-                        return Err(VmError::Exit(ExitStatus::FAILURE));
-                    }
+                    posix_special_abort(state, cmd_name, ExitStatus::FAILURE)?;
                     status = ExitStatus::FAILURE;
                     continue;
                 }

@@ -144,18 +144,17 @@ pub(crate) fn builtin_return<W: OsWorld>(
             }
             _ => state.core.last_status,
         },
-        CountArg::Number(n) if state.core.options.dialect == DialectId::Zsh => {
+        CountArg::Number(n)
+            if state.core.options.dialect == DialectId::Zsh
+                && state.core.options.emulation != osh_state::EmulationMode::Sh =>
+        {
             // The result of a function that `functions -M` made callable in arithmetic.
             state.core.last_arith_val = (n, false, 0.0);
             ExitStatus(n as i32)
         }
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
         CountArg::Invalid => {
-            if !state.core.interactive
-                && (state.core.options.dialect == DialectId::Posix
-                    || (state.core.options.dialect == DialectId::Bash
-                        && state.core.options.get(osh_core::OptId::BashPosix)))
-            {
+            if !state.core.interactive && state.core.options.posix_mode() {
                 state.core.last_status = ExitStatus::MISUSE;
                 return Err(VmError::Exit(ExitStatus::MISUSE));
             }
@@ -300,14 +299,16 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         }
         Err(VmError::SyntaxError(msg)) => {
             if msg.starts_with("(eval):") {
-                let mut line = Vec::with_capacity(msg.len() + 1);
-                line.extend_from_slice(msg.as_bytes());
-                line.push(b'\n');
-                let _ = write_all_fd(world, Fd::STDERR, &line);
+                let _ = write_all_fd(world, Fd::STDERR, format!("{msg}\n").as_bytes());
             } else {
                 write_shell_stderr(state, world, &msg);
             }
-            Ok(ExitStatus::FAILURE)
+            if !state.core.interactive && state.core.options.posix_builtins() {
+                state.core.last_status = ExitStatus::MISUSE;
+                Err(VmError::Exit(ExitStatus::MISUSE))
+            } else {
+                Ok(ExitStatus::FAILURE)
+            }
         }
         Err(err) => Err(err),
     };

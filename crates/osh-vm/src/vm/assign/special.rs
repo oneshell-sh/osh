@@ -342,9 +342,24 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
     true
 }
 
-/// Emits a `WARN_NESTED_VAR` or `WARN_CREATE_GLOBAL` warning when assigning inside a function
-/// to a parameter not local to the current function frame.
+fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
+    state.core.options.dialect == DialectId::Posix
+        || (!state.in_function()
+            && matches!(
+                state.core.options.emulation,
+                osh_state::EmulationMode::Sh | osh_state::EmulationMode::Ksh
+            ))
+        || (state.core.options.get(osh_core::OptId::PosixBuiltins)
+            && state.core.options.word_split_default()
+            && !state.core.options.local_options()
+            && !state.in_function())
+}
+
+/// Lazily ties built-in Zsh special scalar/array parameter pairs (`PATH`/`path`, etc.) on write.
 pub(crate) fn ensure_special_tied_on_assign(state: &mut ShellState, name: &[u8]) {
+    if is_posix_sh_startup_emulation(state) {
+        return;
+    }
     let pair: (&[u8], &[u8]) = match name {
         b"PATH" | b"path" => (b"PATH", b"path"),
         b"MANPATH" | b"manpath" => (b"MANPATH", b"manpath"),

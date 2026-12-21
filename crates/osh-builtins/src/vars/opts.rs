@@ -15,6 +15,11 @@ use crate::vars::bash_list::list_assignments;
 use crate::vars::bash_set::builtin_bash_set;
 use crate::vars::print_vars_matching;
 
+#[inline]
+fn is_posix_special_fatal(state: &ShellState) -> bool {
+    !state.core.interactive && state.core.options.posix_builtins()
+}
+
 /// `unset [-fvm] [-n] [name ...]`
 pub(crate) fn builtin_unset<W: OsWorld>(
     args: &[SmallBytes],
@@ -65,7 +70,14 @@ fn run_unset<W: OsWorld>(
             }
             b'm' => pattern_mode = true,
             b'n' if state.core.options.dialect == DialectId::Bash => unset_nameref = true,
-            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
+            _ => {
+                let st = fp.bad_option(state, world, cmd_name, c);
+                if is_posix_special_fatal(state) {
+                    state.core.last_status = st;
+                    return Err(VmError::Exit(st));
+                }
+                return Ok(st);
+            }
         }
     }
     let funcs = func_mode.unwrap_or(false);
@@ -221,11 +233,8 @@ fn run_unset<W: OsWorld>(
         }
     }
 
-    if state.core.options.dialect == DialectId::Bash
-        && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-            || state.core.options.get(osh_core::OptId::BashPosix))
-        && !status.is_success()
-    {
+    if is_posix_special_fatal(state) && !status.is_success() {
+        state.core.last_status = status;
         return Err(VmError::Exit(status));
     }
     Ok(status)
@@ -264,7 +273,12 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         if c == b'p' {
             pop_end = true;
         } else {
-            return Ok(fp.bad_option(state, world, "shift", c));
+            let st = fp.bad_option(state, world, "shift", c);
+            if is_posix_special_fatal(state) {
+                state.core.last_status = st;
+                return Err(VmError::Exit(st));
+            }
+            return Ok(st);
         }
     }
 
@@ -278,6 +292,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     } else {
         count_arg("shift", rest, state, world, host)?
     };
+    let posix_fatal = is_posix_special_fatal(state);
     let is_bash_posix =
         state.core.options.dialect == DialectId::Bash && state.core.options.posix_builtins();
     let (count, targets): (usize, &[SmallBytes]) = match count {
@@ -285,18 +300,24 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         CountArg::Number(n) if n >= 0 => (n as usize, &rest[1..]),
         CountArg::Number(_) if is_zsh => {
             write_builtin_stderr(state, world, "shift", "negative shift count");
+            if posix_fatal {
+                state.core.last_status = ExitStatus::FAILURE;
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
             return Ok(ExitStatus::FAILURE);
         }
         CountArg::Number(n) => {
             let msg = format!("{n}: shift count out of range");
             write_builtin_stderr(state, world, "shift", &msg);
-            if is_bash_posix {
+            if posix_fatal {
+                state.core.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
             return Ok(ExitStatus::FAILURE);
         }
         CountArg::Invalid => {
-            if is_bash_posix {
+            if posix_fatal {
+                state.core.last_status = ExitStatus::MISUSE;
                 return Err(VmError::Exit(ExitStatus::MISUSE));
             }
             return Ok(ExitStatus::MISUSE);
@@ -315,8 +336,11 @@ pub(crate) fn builtin_shift<W: OsWorld>(
                     "shift",
                     &format!("{count}: shift count out of range"),
                 );
+            } else if posix_fatal {
+                write_builtin_stderr(state, world, "shift", "can't shift that many");
             }
-            if is_bash_posix {
+            if posix_fatal {
+                state.core.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
             return Ok(ExitStatus::FAILURE);
@@ -363,11 +387,8 @@ pub(crate) fn builtin_shift<W: OsWorld>(
             .scopes
             .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;
     }
-    if state.core.options.dialect == DialectId::Bash
-        && (state.core.options.get(osh_core::OptId::PosixBuiltins)
-            || state.core.options.get(osh_core::OptId::BashPosix))
-        && !status.is_success()
-    {
+    if is_posix_special_fatal(state) && !status.is_success() {
+        state.core.last_status = status;
         return Err(VmError::Exit(status));
     }
     Ok(status)
@@ -424,7 +445,16 @@ pub(crate) fn builtin_set<W: OsWorld>(
                     if let Err(err) = state.set_zsh_option(&opt_s, enable) {
                         let msg = format_opt_err(err);
                         write_builtin_stderr(state, world, "set", &msg);
-                        return Ok(ExitStatus::FAILURE);
+                        let st = if state.core.options.dialect == DialectId::Posix {
+                            ExitStatus::MISUSE
+                        } else {
+                            ExitStatus::FAILURE
+                        };
+                        if is_posix_special_fatal(state) {
+                            state.core.last_status = st;
+                            return Err(VmError::Exit(st));
+                        }
+                        return Ok(st);
                     }
                 }
             },
@@ -447,7 +477,16 @@ pub(crate) fn builtin_set<W: OsWorld>(
                             other as char
                         ),
                     );
-                    return Ok(ExitStatus::FAILURE);
+                    let st = if state.core.options.dialect == DialectId::Posix {
+                        ExitStatus::MISUSE
+                    } else {
+                        ExitStatus::FAILURE
+                    };
+                    if is_posix_special_fatal(state) {
+                        state.core.last_status = st;
+                        return Err(VmError::Exit(st));
+                    }
+                    return Ok(st);
                 }
             }
         }

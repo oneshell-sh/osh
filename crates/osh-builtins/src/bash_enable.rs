@@ -61,6 +61,10 @@ pub(crate) fn builtin_bash_enable<W: OsWorld>(
     }
 
     if delete_dynamic {
+        if state.core.options.get(osh_core::OptId::Restricted) {
+            write_builtin_stderr(state, world, "enable", "restricted");
+            return Ok(ExitStatus::FAILURE);
+        }
         let mut status = ExitStatus::SUCCESS;
         for name in rest {
             let bytes = name.as_bytes();

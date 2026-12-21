@@ -196,6 +196,10 @@ pub(crate) fn builtin_popd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.core.options.get(osh_core::OptId::Restricted) {
+        write_builtin_stderr(state, world, "popd", "restricted");
+        return Ok(ExitStatus::FAILURE);
+    }
     if state.core.options.dialect == DialectId::Bash {
         return bash_popd(args, state, world, host);
     }
