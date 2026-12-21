@@ -106,6 +106,9 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
 
     if is_bash {
         source_bash_startup_rcs(&mut session, &config, interactive);
+        if config.restricted && config.login {
+            session.state.set_bash_restricted(true);
+        }
     } else {
         source_zsh_startup_rcs(&mut session, skip_zsh_rcs, config.login, interactive);
     }
@@ -221,7 +224,7 @@ fn apply_bash_startup_env(
         set_default_bash_prompt(&mut session.state, "PS1", b"\\s-\\v\\$ ");
         set_default_bash_prompt(&mut session.state, "PS2", b"> ");
     }
-    if config.restricted {
+    if config.restricted && !config.login {
         session.state.set_bash_restricted(true);
     }
     if config.login {

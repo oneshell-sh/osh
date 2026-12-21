@@ -16,8 +16,8 @@ use crate::zsh_ext::{HistoryEntry, HistoryStore};
 
 use self::io::{
     DiskHistState, FileStamp, atomic_rewrite, disk_matches_imported, format_entries,
-    inspect_disk_hist, read_fd_from_offset, select_entries_for_save, suffix_prefix_overlap,
-    write_file,
+    inspect_disk_hist, open_append_regular_checked, read_fd_from_offset, select_entries_for_save,
+    suffix_prefix_overlap, write_fd_all, write_file,
 };
 use self::lock::{HistFileLock, open_hist_lock};
 use self::trace::emit;
@@ -318,7 +318,7 @@ impl HistFileTracker {
                 self.imported_file_size,
             )
         };
-        if write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &payload).is_err() {
+        if !self.try_append_regular(lock.world_mut(), &path, &payload) {
             emit(
                 &self.observer,
                 HistTraceEvent::PostCommandAppend {
@@ -528,6 +528,48 @@ impl HistFileTracker {
                 unsynced_local_len: self.unsynced_local_cmds.len(),
             },
         );
+    }
+
+    fn try_append_regular<W: OsWorld>(
+        &mut self,
+        world: &mut W,
+        path: &NulFreeBytes,
+        payload: &[u8],
+    ) -> bool {
+        let meta = match world.lstat(path) {
+            Ok(lm) if !lm.is_symlink => Some(lm),
+            Ok(_) => world.stat(path).ok(),
+            Err(_) => None,
+        };
+        if let Some(m) = meta {
+            let fid = Some((m.dev, m.ino));
+            if !m.is_file {
+                self.record_unreadable(fid, path.as_bytes());
+                return false;
+            }
+            if self.is_write_protected(fid, path.as_bytes()) {
+                return false;
+            }
+        } else if self.is_write_protected(None, path.as_bytes()) {
+            return false;
+        }
+        match open_append_regular_checked(world, path) {
+            Ok((fd, fid)) if !self.is_write_protected(fid, path.as_bytes()) => {
+                write_fd_all(world, fd, payload)
+                    .and(world.close_fd(fd))
+                    .is_ok()
+            }
+            Ok((fd, _)) => {
+                let _ = world.close_fd(fd);
+                false
+            }
+            Err(fid) => {
+                if fid.is_some() && world.stat(path).is_ok_and(|m| !m.is_file) {
+                    self.record_unreadable(fid, path.as_bytes());
+                }
+                false
+            }
+        }
     }
 
     fn sync_locked<W: OsWorld>(

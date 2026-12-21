@@ -318,23 +318,25 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
                     state.set_bash_hist_cursor(state.session.history.entries().len());
                 }
             }
-            b'a' => {
-                let cur = state.bash_hist_cursor().min(total);
-                let slice = &state.session.history.entries()[cur..];
-                let with_ts = get_var_scalar(state, b"HISTTIMEFORMAT").is_some();
-                if let Err(err) =
-                    append_bash_histfile_entries(path.as_bytes(), slice, true, with_ts, world)
-                {
-                    write_builtin_stderr(state, world, "history", &err);
+            b'a' | b'w' => {
+                if state.core.options.get(osh_core::OptId::Restricted) {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "history",
+                        &format!("{}: restricted", String::from_utf8_lossy(path.as_bytes())),
+                    );
                     return Ok(ExitStatus::FAILURE);
                 }
-                state.set_bash_hist_cursor(total);
-            }
-            b'w' => {
-                let slice = state.session.history.entries();
+                let (slice, append) = if m == b'a' {
+                    let cur = state.bash_hist_cursor().min(total);
+                    (&state.session.history.entries()[cur..], true)
+                } else {
+                    (state.session.history.entries(), false)
+                };
                 let with_ts = get_var_scalar(state, b"HISTTIMEFORMAT").is_some();
                 if let Err(err) =
-                    append_bash_histfile_entries(path.as_bytes(), slice, false, with_ts, world)
+                    append_bash_histfile_entries(path.as_bytes(), slice, append, with_ts, world)
                 {
                     write_builtin_stderr(state, world, "history", &err);
                     return Ok(ExitStatus::FAILURE);

@@ -192,16 +192,23 @@ impl SessionHost {
             && let Some(fctx) = file_ctx
             && fctx.meta.is_file
         {
-            let zwc_hit = load_zwc_or_warn(
-                world,
-                fctx.diag_prefix,
-                fctx.path,
-                fctx.meta,
-                source,
-                source_id,
-                Arc::make_mut(&mut state.core.interner),
-            )
-            .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
+            let zwc_allowed = state.core.options.dialect == DialectId::Zsh
+                && self.bc_cache.is_eligible(usize::MAX)
+                && !std::env::var_os("OSH_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0");
+            let zwc_hit = zwc_allowed
+                .then(|| {
+                    load_zwc_or_warn(
+                        world,
+                        fctx.diag_prefix,
+                        fctx.path,
+                        fctx.meta,
+                        source,
+                        source_id,
+                        Arc::make_mut(&mut state.core.interner),
+                    )
+                })
+                .flatten()
+                .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
             let cached_entries = if zwc_hit.is_some() {
                 zwc_hit
             } else {

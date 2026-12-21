@@ -1,14 +1,14 @@
 //! Bash 5.x `fc` builtin (`fc [-e ename] [-lnr] [first] [last]` / `fc -s [pat=rep] [cmd]`).
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, OptId, SmallBytes};
 use osh_state::{HistoryEntry, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::modules::bash_history::{
-    load_bash_histfile_bytes, rebuild_history_preserving_base, record_bash_history_entry,
-};
+use crate::modules::bash_history::{rebuild_history_preserving_base, record_bash_history_entry};
 use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 pub(crate) fn builtin_fc_bash<W: OsWorld>(
@@ -35,6 +35,14 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
             },
             _ => return Ok(fp.bad_option(state, world, "fc", c)),
         }
+    }
+    if !list_mode
+        && !subst_mode
+        && editor.as_ref().is_some_and(|e| e.as_bytes() != b"-")
+        && state.core.options.get(OptId::Restricted)
+    {
+        write_builtin_stderr(state, world, "fc", "restricted");
+        return Ok(ExitStatus::FAILURE);
     }
     let rest = fp.rest();
     let has_trailing_entry =
@@ -198,40 +206,29 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     if let Some(ref ed) = editor
         && ed.as_bytes() != b"-"
     {
-        let tmp_dir = get_var_scalar(state, b"TMPDIR").unwrap_or_else(|| SmallBytes::from("/tmp"));
-        let tmp_leaf = format!("osh-fc-{}", world.pid().0);
-        let mut tmp_path = tmp_dir.as_bytes().to_vec();
-        if !tmp_path.ends_with(b"/") {
-            tmp_path.push(b'/');
-        }
-        tmp_path.extend_from_slice(tmp_leaf.as_bytes());
-        let unlink_tmp = |w: &mut W| {
-            if let Ok(dn) = NulFreeBytes::new(tmp_dir.as_bytes())
-                && let Ok(ln) = NulFreeBytes::new(tmp_leaf.as_bytes())
-                && let Ok(dfd) = w.open_fd(&dn, OpenFlags::READ_ONLY, 0)
-            {
-                let _ = w.unlink_at(dfd, &ln);
-                let _ = w.close_fd(dfd);
+        let (dirfd, leaf, tmp_path) = match create_fc_temp_file(state, world, &cmd_buf) {
+            Ok(t) => t,
+            Err(msg) => {
+                write_builtin_stderr(state, world, "fc", &msg);
+                return Ok(ExitStatus::FAILURE);
             }
         };
-        if let Ok(nfb) = NulFreeBytes::new(tmp_path.as_slice())
-            && let Ok(fd) = world.open_fd(&nfb, OpenFlags::WRITE_CREATE, 0o600)
-        {
-            let _ = world.ftruncate_fd(fd, 0);
-            let _ = write_all_fd(world, fd, &cmd_buf);
-            let _ = world.close_fd(fd);
-            let mut edit_cmd = ed.as_bytes().to_vec();
-            edit_cmd.push(b' ');
-            edit_cmd.extend_from_slice(&tmp_path);
-            let ed_st = host.eval_bytes(state, world, DialectId::Bash, &edit_cmd)?;
-            if !ed_st.is_success() {
-                unlink_tmp(world);
-                return Ok(ed_st);
-            }
-            if let Ok(updated) = load_bash_histfile_bytes(&tmp_path, world) {
-                cmd_buf = updated;
-            }
-            unlink_tmp(world);
+        let mut edit_cmd = ed.as_bytes().to_vec();
+        edit_cmd.push(b' ');
+        edit_cmd.extend_from_slice(&tmp_path);
+        let eval_res = host.eval_bytes(state, world, DialectId::Bash, &edit_cmd);
+        let updated = match &eval_res {
+            Ok(st) if st.is_success() => read_fc_temp_file(world, dirfd, &leaf),
+            _ => None,
+        };
+        let _ = world.unlink_at(dirfd, &leaf);
+        let _ = world.close_fd(dirfd);
+        let ed_st = eval_res?;
+        if !ed_st.is_success() {
+            return Ok(ed_st);
+        }
+        if let Some(bytes) = updated {
+            cmd_buf = bytes;
         }
     }
     let trimmed = cmd_buf.trim_ascii_end();
@@ -241,6 +238,82 @@ pub(crate) fn builtin_fc_bash<W: OsWorld>(
     }
     write_all_fd(world, Fd::STDERR, &cmd_buf)?;
     host.eval_bytes(state, world, DialectId::Bash, &cmd_buf)
+}
+
+fn create_fc_temp_file<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    data: &[u8],
+) -> Result<(Fd, NulFreeBytes, Vec<u8>), String> {
+    static FC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_ATTEMPTS: usize = 64;
+    const EXCL_FLAGS: OpenFlags = OpenFlags {
+        excl: true,
+        ..OpenFlags::WRITE_CREATE
+    };
+    let tmp_dir = get_var_scalar(state, b"TMPDIR").unwrap_or_else(|| SmallBytes::from("/tmp"));
+    let dir_nfb = NulFreeBytes::new(tmp_dir.as_bytes()).map_err(|_| "invalid TMPDIR".to_owned())?;
+    let dirfd = world.open_dir_fd(&dir_nfb).map_err(|e| e.to_string())?;
+    let pid = world.pid().0;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = FC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rnd = state.core.rng.next_zsh_random();
+        let leaf_str = format!("osh-fc-{pid}-{seq}-{rnd:04x}");
+        let Ok(leaf) = NulFreeBytes::new(leaf_str.as_bytes()) else {
+            let _ = world.close_fd(dirfd);
+            return Err("invalid temp file name".to_owned());
+        };
+        match world.open_fd_at(dirfd, &leaf, EXCL_FLAGS, 0o600) {
+            Ok(fd) => {
+                let wr = write_all_fd(world, fd, data);
+                let cl = world.close_fd(fd);
+                if let Err(err) = wr.and(cl) {
+                    let _ = world.unlink_at(dirfd, &leaf);
+                    let _ = world.close_fd(dirfd);
+                    return Err(err.to_string());
+                }
+                let mut tmp_path = tmp_dir.as_bytes().to_vec();
+                if !tmp_path.ends_with(b"/") {
+                    tmp_path.push(b'/');
+                }
+                tmp_path.extend_from_slice(leaf.as_bytes());
+                return Ok((dirfd, leaf, tmp_path));
+            }
+            Err(e) if e.to_io_error().kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = world.close_fd(dirfd);
+                return Err(e.to_string());
+            }
+        }
+    }
+    let _ = world.close_fd(dirfd);
+    Err("cannot create temp file for document".to_owned())
+}
+
+fn read_fc_temp_file<W: OsWorld>(world: &mut W, dirfd: Fd, leaf: &NulFreeBytes) -> Option<Vec<u8>> {
+    let fd = world
+        .open_fd_at(dirfd, leaf, OpenFlags::READ_ONLY_NONBLOCK, 0)
+        .ok()?;
+    let meta = world.fstat_fd(fd).ok()?;
+    if !meta.is_file {
+        let _ = world.close_fd(fd);
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) if e.is_interrupted() => continue,
+            Err(_) => {
+                let _ = world.close_fd(fd);
+                return None;
+            }
+        }
+    }
+    let _ = world.close_fd(fd);
+    Some(data)
 }
 
 fn resolve_fc_idx(entries: &[HistoryEntry], n: i64) -> Option<usize> {

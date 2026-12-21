@@ -48,10 +48,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
-    if use_default_path
-        && state.core.options.dialect == DialectId::Bash
-        && state.core.options.get(osh_core::OptId::Restricted)
-    {
+    if use_default_path && state.core.options.get(osh_core::OptId::Restricted) {
         write_builtin_stderr(state, world, "command", "-p: restricted");
         return Ok(ExitStatus::FAILURE);
     }
@@ -259,10 +256,7 @@ fn spawn_external_direct<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
-    if cmd.contains(&b'/')
-        && state.core.options.dialect == DialectId::Bash
-        && state.core.options.get(osh_core::OptId::Restricted)
-    {
+    if cmd.contains(&b'/') && state.core.options.get(osh_core::OptId::Restricted) {
         let text = format!(
             "{}: restricted: cannot specify `/' in command names",
             String::from_utf8_lossy(cmd)

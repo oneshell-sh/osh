@@ -4,7 +4,7 @@ mod alias;
 
 pub(crate) use alias::{builtin_alias, builtin_unalias};
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, OptId, SmallBytes};
 use osh_state::{CallSite, Message, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SysError};
 use osh_vm::{ControlFlow, EvalHost, VmError};
@@ -393,20 +393,21 @@ fn run_source<W: OsWorld>(
     let mut arg_idx = 0usize;
     let mut explicit_dialect = None;
     let mut explicit_path: Option<SmallBytes> = None;
+    let restricted = state.core.options.get(OptId::Restricted);
     while let Some(arg) = args.get(arg_idx) {
         let b = arg.as_bytes();
         if let Some(rest) = b.strip_prefix(b"--dialect=") {
+            if restricted {
+                write_builtin_stderr(state, world, cmd_name, "--dialect: restricted");
+                return Ok(ExitStatus::FAILURE);
+            }
             explicit_dialect = match rest {
                 b"zsh" => Some(DialectId::Zsh),
                 b"bash" => Some(DialectId::Bash),
                 b"posix" | b"sh" => Some(DialectId::Posix),
                 _ => {
-                    write_builtin_stderr(
-                        state,
-                        world,
-                        cmd_name,
-                        &format!("unknown dialect: {}", String::from_utf8_lossy(rest)),
-                    );
+                    let msg = format!("unknown dialect: {}", String::from_utf8_lossy(rest));
+                    write_builtin_stderr(state, world, cmd_name, &msg);
                     return Ok(ExitStatus::FAILURE);
                 }
             };
@@ -414,6 +415,10 @@ fn run_source<W: OsWorld>(
             continue;
         }
         if state.core.options.dialect == DialectId::Bash && b == b"-p" {
+            if restricted {
+                write_builtin_stderr(state, world, cmd_name, "-p: restricted");
+                return Ok(ExitStatus::FAILURE);
+            }
             let Some(p) = args.get(arg_idx + 1) else {
                 write_builtin_stderr(state, world, cmd_name, "-p: option requires an argument");
                 return Ok(ExitStatus::MISUSE);
@@ -452,16 +457,9 @@ fn run_source<W: OsWorld>(
         }
         return Ok(st);
     };
-    if state.core.options.dialect == DialectId::Bash
-        && state.core.options.get(osh_core::OptId::Restricted)
-        && file.as_bytes().contains(&b'/')
-    {
-        write_builtin_stderr(
-            state,
-            world,
-            cmd_name,
-            &format!("{}: restricted", String::from_utf8_lossy(file.as_bytes())),
-        );
+    if restricted && file.as_bytes().contains(&b'/') {
+        let msg = format!("{}: restricted", String::from_utf8_lossy(file.as_bytes()));
+        write_builtin_stderr(state, world, cmd_name, &msg);
         return Ok(ExitStatus::FAILURE);
     }
     let Some(resolved) = resolve_source_path(

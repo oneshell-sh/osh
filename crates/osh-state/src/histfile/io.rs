@@ -137,25 +137,70 @@ pub(crate) fn read_fd_from_offset<W: OsWorld>(
     }
 }
 
+pub(crate) fn write_fd_all<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
+    mut buf: &[u8],
+) -> Result<(), SysError> {
+    loop {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match world.write_fd(fd, buf) {
+            Ok(0) => return Err(SysError::broken_pipe("write")),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.is_interrupted() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) fn write_file<W: OsWorld>(
     world: &mut W,
     path: &NulFreeBytes,
     flags: OpenFlags,
-    mut buf: &[u8],
+    buf: &[u8],
 ) -> Result<(), SysError> {
     let fd: Fd = world.open_fd(path, flags, 0o600)?;
-    let res = loop {
-        if buf.is_empty() {
-            break Ok(());
-        }
-        match world.write_fd(fd, buf) {
-            Ok(0) => break Err(SysError::broken_pipe("write")),
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.is_interrupted() => continue,
-            Err(e) => break Err(e),
-        }
+    write_fd_all(world, fd, buf).and(world.close_fd(fd))
+}
+
+pub(crate) type FileId = (u64, u64);
+
+pub(crate) fn open_append_regular_checked<W: OsWorld>(
+    world: &mut W,
+    path: &NulFreeBytes,
+) -> Result<(Fd, Option<FileId>), Option<FileId>> {
+    if let Ok(meta) = world.stat(path)
+        && !meta.is_file
+    {
+        return Err(Some((meta.dev, meta.ino)));
+    }
+    let flags = OpenFlags {
+        nonblock: true,
+        ..OpenFlags::WRITE_APPEND
     };
-    res.and(world.close_fd(fd))
+    let Ok(fd) = world.open_fd(path, flags, 0o600) else {
+        return Err(world.stat(path).ok().map(|m| (m.dev, m.ino)));
+    };
+    let Ok(meta) = world.fstat_fd(fd) else {
+        let _ = world.close_fd(fd);
+        return Err(None);
+    };
+    if !meta.is_file {
+        let _ = world.close_fd(fd);
+        return Err(Some((meta.dev, meta.ino)));
+    }
+    Ok((fd, Some((meta.dev, meta.ino))))
+}
+
+#[cfg(unix)]
+fn split_parent_and_leaf(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        None => (b".", path),
+        Some(0) => (b"/", &path[1..]),
+        Some(slash) => (&path[..slash], &path[slash + 1..]),
+    }
 }
 
 pub(crate) fn atomic_rewrite<W: OsWorld>(
@@ -169,19 +214,72 @@ pub(crate) fn atomic_rewrite<W: OsWorld>(
     #[cfg(unix)]
     {
         use std::ffi::OsStr;
+        use std::io::ErrorKind;
         use std::os::unix::ffi::OsStrExt;
-        let sfx = format!(".osh.tmp.{}", world.pid().0);
-        let tmp = NulFreeBytes::new([path.as_bytes(), sfx.as_bytes()].concat())
-            .map_err(|_| SysError::invalid("open"))?;
-        let tmp_os = OsStr::from_bytes(tmp.as_bytes());
-        write_file(world, &tmp, OpenFlags::WRITE_TRUNC, data)
-            .and_then(|()| {
-                std::fs::rename(tmp_os, OsStr::from_bytes(path.as_bytes()))
-                    .map_err(|e| SysError::from_io(e, "rename"))
-            })
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(tmp_os);
-            })
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        const EXCL_FLAGS: OpenFlags = OpenFlags {
+            excl: true,
+            ..OpenFlags::WRITE_CREATE
+        };
+        let (dir_bytes, base_bytes) = split_parent_and_leaf(path.as_bytes());
+        let dir_nfb = NulFreeBytes::new(dir_bytes).map_err(|_| SysError::invalid("open"))?;
+        let dirfd = world.open_dir_fd(&dir_nfb)?;
+        let pid = world.pid().0;
+        let mut chosen = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let now = world.realtime_now();
+            let leaf = [
+                base_bytes,
+                format!(".osh.tmp.{pid}.{seq}.{:x}", now.1).as_bytes(),
+            ]
+            .concat();
+            let leaf_nfb = match NulFreeBytes::new(leaf) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = world.close_fd(dirfd);
+                    return Err(SysError::invalid("open"));
+                }
+            };
+            match world.open_fd_at(dirfd, &leaf_nfb, EXCL_FLAGS, 0o600) {
+                Ok(fd) => {
+                    chosen = Some((fd, leaf_nfb));
+                    break;
+                }
+                Err(e) if e.to_io_error().kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    let _ = world.close_fd(dirfd);
+                    return Err(e);
+                }
+            }
+        }
+        let Some((fd, leaf_nfb)) = chosen else {
+            let _ = world.close_fd(dirfd);
+            return Err(SysError::from_io(ErrorKind::AlreadyExists.into(), "open"));
+        };
+        let write_res = write_fd_all(world, fd, data).and(world.close_fd(fd));
+        if let Err(e) = write_res {
+            let _ = world.unlink_at(dirfd, &leaf_nfb);
+            let _ = world.close_fd(dirfd);
+            return Err(e);
+        }
+        let sep = if dir_bytes.ends_with(b"/") {
+            b"".as_slice()
+        } else {
+            b"/".as_slice()
+        };
+        let tmp_path = [dir_bytes, sep, leaf_nfb.as_bytes()].concat();
+        let rename_res = std::fs::rename(
+            OsStr::from_bytes(&tmp_path),
+            OsStr::from_bytes(path.as_bytes()),
+        )
+        .map_err(|e| SysError::from_io(e, "rename"));
+        if rename_res.is_err() {
+            let _ = world.unlink_at(dirfd, &leaf_nfb);
+        }
+        let _ = world.close_fd(dirfd);
+        rename_res
     }
     #[cfg(not(unix))]
     write_file(world, path, OpenFlags::WRITE_TRUNC, data)

@@ -126,6 +126,8 @@ pub(crate) fn format_file_syntax_error(
     )
 }
 
+const MAX_ZWC_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Checks for a fresh `<src_path>.zwc` sibling compiled by `zcompile` and validates/decodes it.
 pub(crate) fn try_load_zwc<W: OsWorld>(
     world: &mut W,
@@ -155,25 +157,43 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         };
         n
     };
-    let Ok(zwc_meta) = world.stat(&nfb) else {
+    let euid = world.euid();
+    let is_trusted = |m: FileMeta| {
+        m.is_file && m.uid == euid && (m.mode & 0o022) == 0 && m.size <= MAX_ZWC_BYTES
+    };
+    let Ok(zwc_meta) = world.lstat(&nfb) else {
         return ZwcLoadResult::Absent;
     };
-    if !zwc_meta.is_file {
+    if zwc_meta.is_symlink || !is_trusted(zwc_meta) {
         return ZwcLoadResult::Absent;
     }
     if (zwc_meta.mtime_sec, zwc_meta.mtime_nsec) < (src_meta.mtime_sec, src_meta.mtime_nsec) {
         return ZwcLoadResult::Stale;
     }
-    let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
+    let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY_NONBLOCK, 0) else {
         return ZwcLoadResult::Absent;
     };
-    let mut raw = Vec::with_capacity(zwc_meta.size.min(4 * 1024 * 1024) as usize);
+    let Ok(fd_meta) = world.fstat_fd(fd) else {
+        let _ = world.close_fd(fd);
+        return ZwcLoadResult::Absent;
+    };
+    if fd_meta.dev != zwc_meta.dev || fd_meta.ino != zwc_meta.ino || !is_trusted(fd_meta) {
+        let _ = world.close_fd(fd);
+        return ZwcLoadResult::Absent;
+    }
+    let mut raw = Vec::with_capacity(fd_meta.size.min(4 * 1024 * 1024) as usize);
     let mut buf = [0u8; 8192];
     let mut ok = true;
     loop {
         match world.read_fd(fd, &mut buf) {
             Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                if (raw.len() as u64).saturating_add(n as u64) > MAX_ZWC_BYTES {
+                    ok = false;
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
             Err(err) if err.is_interrupted() => continue,
             Err(_) => {
                 ok = false;
