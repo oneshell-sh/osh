@@ -52,6 +52,15 @@ pub(super) fn complete_bash_word<W: OsWorld>(
 ) -> Vec<CompletionItem> {
     let cursor = cursor.min(line.len());
     let ctx = build_context(line, cursor);
+    if ctx.is_cmd_pos
+        && ctx.cur.is_empty()
+        && state.get_bash_shopt("no_empty_cmd_completion") == Some(true)
+    {
+        return Vec::new();
+    }
+    if state.get_bash_shopt("progcomp") == Some(false) {
+        return fallback_complete(host, state, world, &ctx, line, cursor);
+    }
 
     let has_explicit_cmd_spec = ctx
         .cmd
@@ -442,6 +451,11 @@ fn lookup_command_slot(state: &ShellState, cmd: &[u8]) -> Option<(SpecSlot, Bash
                 spec.clone(),
             ));
         }
+    }
+    if let Some(tok) = super::resolve_bash_comp_alias_target(state, cmd)
+        && let Some(spec) = bash.get(tok)
+    {
+        return Some((SpecSlot::Command(SmallBytes::from_slice(tok)), spec.clone()));
     }
     None
 }

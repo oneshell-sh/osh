@@ -178,6 +178,37 @@ pub fn check_interactive_exit_jobs<W: OsWorld>(
         .collect();
 
     let prog = shell_prog_name(state);
+    let is_bash = state.core.options.dialect == osh_core::DialectId::Bash;
+    if is_bash {
+        if allow_warn && !state.session.jobs.warned_on_exit() {
+            if !stopped.is_empty() {
+                let _ = write_all_fd(world, Fd::STDERR, b"There are stopped jobs.\n");
+                state.session.jobs.set_exit_warning();
+                return false;
+            }
+            if !running.is_empty() && state.get_bash_shopt("checkjobs") == Some(true) {
+                let _ = write_all_fd(world, Fd::STDERR, b"There are running jobs.\n");
+                state.session.jobs.set_exit_warning();
+                return false;
+            }
+        }
+        let send_hup = state.get_bash_shopt("huponexit") == Some(true)
+            && state.core.options.get(osh_core::OptId::Login);
+        if send_hup && !running.is_empty() {
+            for job in &running {
+                if world
+                    .send_signal(KillTarget::Pgid(job.pgid), Signal(1))
+                    .is_err()
+                {
+                    for &pid in &job.pids {
+                        let _ = world.send_signal(KillTarget::Pid(pid), Signal(1));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     let check_jobs = state.get_zsh_option("checkjobs") != Some(false);
     let check_running = state.get_zsh_option("checkrunningjobs") != Some(false);
     if allow_warn && check_jobs && !state.session.jobs.warned_on_exit() {

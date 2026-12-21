@@ -299,6 +299,11 @@ impl MockWorld {
         self.fs.set_nlink(path.as_ref(), nlink)
     }
 
+    /// Sets the mock `wait_pid` status for a synthetic child PID.
+    pub fn set_child_status(&mut self, pid: Pid, status: crate::types::WaitStatus) {
+        self.child_statuses.insert(pid, status);
+    }
+
     pub(super) fn relay_fds(&mut self, inputs: &[Fd], outputs: &[Fd]) -> Result<Pid, SysError> {
         use crate::types::{FdIo, WaitStatus};
         use osh_core::ExitStatus;

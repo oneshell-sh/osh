@@ -84,11 +84,15 @@ impl<W: OsWorld> ShellSession<W> {
                 );
             }
             let precmd_exit = if is_bash {
+                crate::zle_host::sync_bash_winsize(&mut self.state, &self.world);
                 self.run_bash_prompt_commands()
             } else {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
-                if let Some(period) = read_period_secs(&self.state) {
+                zle_host.run_due_sched_events(&mut self.state, &mut self.world);
+                if zle_host.exit_requested().is_none()
+                    && let Some(period) = read_period_secs(&self.state)
+                {
                     let now = self.world.realtime_now().0;
                     if now.saturating_sub(last_periodic_sec) >= period {
                         last_periodic_sec = now;

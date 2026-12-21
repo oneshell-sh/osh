@@ -76,6 +76,78 @@ impl<'a> SessionZleHost<'a> {
             Err(_) => 1,
         }
     }
+
+    /// Executes any `zsh/sched` events whose timestamp has passed, keeping future ones queued.
+    pub(crate) fn run_due_sched_events<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+    ) {
+        if state.session.sched_events.is_empty() {
+            return;
+        }
+        let now = world.realtime_now().0;
+        let mut due = Vec::new();
+        let mut pending = Vec::with_capacity(state.session.sched_events.len());
+        for ev in state.session.sched_events.drain(..) {
+            if ev.timestamp <= now {
+                due.push(ev);
+            } else {
+                pending.push(ev);
+            }
+        }
+        state.session.sched_events = pending;
+        if due.is_empty() {
+            return;
+        }
+        let saved_status = state.core.last_status;
+        for ev in due {
+            match self
+                .host
+                .eval_bytes(state, world, DialectId::Zsh, ev.command.as_bytes())
+            {
+                Ok(_) => {}
+                Err(VmError::Exit(status)) => {
+                    state.core.last_status = status;
+                    self.exit_requested = Some(status);
+                    return;
+                }
+                Err(_) => {}
+            }
+            if self.exit_requested.is_some() {
+                return;
+            }
+        }
+        state.core.last_status = saved_status;
+    }
+}
+
+/// Updates Bash `COLUMNS` and `LINES` from the terminal when `shopt -s checkwinsize` is active.
+pub(crate) fn sync_bash_winsize<W: OsWorld>(state: &mut ShellState, world: &W) {
+    if state.get_bash_shopt("checkwinsize") != Some(true) {
+        return;
+    }
+    let Some((cols, rows)) = world
+        .term_size(Fd::STDERR)
+        .or_else(|| world.term_size(Fd::STDIN))
+    else {
+        return;
+    };
+    let policy = state.core.options;
+    let cols_sym = state.intern_str("COLUMNS");
+    let _ = state.core.scopes.set_var(
+        cols_sym,
+        Value::Scalar(SmallBytes::from(cols.to_string())),
+        osh_hir::AssignScope::Global,
+        &policy,
+    );
+    let lines_sym = state.intern_str("LINES");
+    let _ = state.core.scopes.set_var(
+        lines_sym,
+        Value::Scalar(SmallBytes::from(rows.to_string())),
+        osh_hir::AssignScope::Global,
+        &policy,
+    );
 }
 
 impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
@@ -418,6 +490,29 @@ impl SessionZleHost<'_> {
             Err(_) => 1,
         }
     }
+}
+
+/// Resolves the first word of a Bash normal alias when `progcomp_alias` and `expand_aliases` are on.
+pub(super) fn resolve_bash_comp_alias_target<'a>(
+    state: &'a ShellState,
+    cmd: &[u8],
+) -> Option<&'a [u8]> {
+    if state.get_bash_shopt("progcomp_alias") != Some(true)
+        || state.get_bash_shopt("expand_aliases") != Some(true)
+    {
+        return None;
+    }
+    let val = state
+        .core
+        .interner
+        .lookup(cmd)
+        .and_then(|s| state.core.aliases.get_normal(s))?;
+    let tok = val
+        .as_bytes()
+        .trim_ascii_start()
+        .split(u8::is_ascii_whitespace)
+        .next()?;
+    (!tok.is_empty()).then_some(tok)
 }
 
 fn complete_bare_var_names(state: &ShellState, prefix: &[u8]) -> Vec<CompletionItem> {
