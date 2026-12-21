@@ -1,46 +1,56 @@
-# OneShell (`osh`)
+# OneShell (osh)
 
-A single-binary, BusyBox-style multicall shell written in Rust supporting **Zsh 5.9.2**, **Bash 5.3**, and **POSIX `sh`/`dash`**, featuring an interactive ZLE line editor, programmable completion, and a built-in Tier-2 Forge JIT compiler.
+OneShell (`osh`) is a single-binary, BusyBox-style multicall shell written in Rust. It supports Zsh 5.9.2, Bash 5.3, and POSIX `sh` and `dash`, with an interactive ZLE line editor, programmable completion, and a built-in Tier-2 Forge JIT compiler (`osh-forge-*`) that needs no LLVM runtime library.
 
-## Compatibility Highlights
+## Compatibility and verification
 
-- **Zsh 5.9.2**
-  - Upstream `.ztst` differential suite: **1443/1443 (100.0%, 0 timeouts)**
-  - Official upstream `Test/ztst.zsh` harness: **59 pass, 1 skip** (`P01privileged.ztst`, root-only) across 65 files, including full `V11db_gdbm.ztst` (29/29)
-  - Live parity with `/usr/bin/zsh`: zero missing `$builtins`, zero `$options` differences, exact `zmodload -Ld` dependency table
-  - Full standard module coverage including `zsh/zprof`, `zsh/watch`, `zsh/attr`, `zsh/clone`, `zsh/net/tcp`, `zsh/net/socket`, `zsh/zftp`, `zsh/curses`, `zsh/db/gdbm`, `zsh/sched`, `zsh/pcre`, `zsh/regex`, `zsh/datetime`, `zsh/stat`, `zsh/system`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`, `zsh/mathfunc`, `zsh/parameter`, `zsh/param/private`, `zsh/termcap`, `zsh/terminfo`, `zsh/nearcolor`, and `zsh/zleparameter`
-- **GNU Bash 5.3**
-  - Official Bash 5.3 test suite: **86/86 pass, 0 differing lines**
-  - Interactive support for `PROMPT_COMMAND` (string and array), `checkjobs`, `huponexit`, `checkwinsize`, `progcomp`, `progcomp_alias`, `no_empty_cmd_completion`, `globasciiranges`, `BASH_MONOSECONDS`, `BASH_LOADABLES_PATH`, and `gnu_errfmt`
-- **Safety & Formal Verification**
-  - `#![forbid(unsafe_code)]` across all crates except `osh-sys` and `osh-jit`
-  - 7/7 TLA+ state-machine specs verified via `everystate`, 20/20 negative-control mutants, real Rust trace conformance (`everystate conform`), and Miri Tree Borrows checks
+- Zsh 5.9.2 differential `.ztst` suite passes `1443/1443` cases (`100.0%`, zero timeouts).
+- Official upstream Zsh 5.9.2 `Test/ztst.zsh` reports `59 pass`, `1 skip` (`P01privileged.ztst`, root only), `1` known gap (`A05execution.ztst`, 1 case), and `4` `xpass_only` files where `osh` passes upstream `XFail` cases (`D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`).
+- Live comparison with `/usr/bin/zsh` shows zero missing `$builtins`, zero `$options` differences, and an identical `zmodload -Ld` dependency table.
+- Standard Zsh modules include `zsh/zprof`, `zsh/watch`, `zsh/attr`, `zsh/clone`, `zsh/net/tcp`, `zsh/net/socket`, `zsh/zftp`, `zsh/curses`, `zsh/db/gdbm`, `zsh/sched`, `zsh/pcre`, `zsh/regex`, `zsh/datetime`, `zsh/stat`, `zsh/system`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`, `zsh/mathfunc`, `zsh/parameter`, `zsh/param/private`, `zsh/termcap`, `zsh/terminfo`, `zsh/nearcolor`, and `zsh/zleparameter`.
+- Interactive Zsh navigation supports `AUTO_CD` (with `$CDPATH` and `CDABLE_VARS`), `AUTO_PUSHD`, `PUSHD_MINUS`, `PUSHD_SILENT`, `CD_SILENT`, `cd +N` and `cd -N`, path-bearing suffix aliases (`alias -s`), `hash -d` named directories, `AUTO_NAME_DIRS`, and dirstack tilde expansion (`~N`, `~+N`, `~-N`, and `~-0`).
+- GNU Bash 5.3 official test suite passes `86/86` tests with `0` differing lines.
+- Interactive Bash support includes `PROMPT_COMMAND` (string and array forms), `checkjobs`, `huponexit`, `checkwinsize`, `progcomp`, `progcomp_alias`, `no_empty_cmd_completion`, `globasciiranges`, `BASH_MONOSECONDS`, `BASH_LOADABLES_PATH`, and `gnu_errfmt`.
+- Nine of the eleven crates enforce `#![forbid(unsafe_code)]`. Only `osh-sys` and `osh-jit` contain `unsafe` code.
+- Seven TLA+ state-machine models and 20 negative-control mutants pass with `everystate`. Live Rust trace conformance (`everystate conform`) and Miri Tree Borrows checks (`osh-core`, `osh-hir`, `osh-zle`, and `osh-jit`) pass with zero undefined behavior.
 
-## Quick Start
+## Install
 
-### Install from a GitHub Release
+### Install a prebuilt release
+
+Run the installer script to download a GitHub Release archive, verify its SHA256 checksum, and install `osh` with multicall shims.
 
 ```sh
-scripts/install.sh --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/main/scripts/install.sh | bash -s -- --version v0.1.0
 ```
 
-Supports `--dest <dir>` (default `~/.local/bin`), `--shims-dir <dir>`, `--no-shims`, and `--dry-run`. For private repositories, export `GITHUB_TOKEN` or `GH_TOKEN`, or ensure `gh` is authenticated.
+You can also run [scripts/install.sh](scripts/install.sh) from a checkout. It accepts `--version`, `--dest` (default `~/.local/bin`), `--shims-dir`, `--no-shims`, and `--dry-run`. Export `GITHUB_TOKEN` or `GH_TOKEN` if you hit GitHub API rate limits or download from a private repository.
 
-### Build and Install from Source
+### Build from source
+
+Building from source requires Rust 1.88 or later. Run the local installer to compile with fat LTO and `-C target-cpu=native`.
 
 ```sh
 scripts/install-local.sh
 ```
 
-Uses native `~/.cargo/bin/cargo` with full LTO and `-C target-cpu=native` (supports `--pgo`, `--dest`, `--shims-dir`, `--no-shims`, `--dry-run`).
+Pass `--pgo` to run a two-stage profile-guided build with `llvm-profdata`, or pass `--dest`, `--shims-dir`, `--no-shims`, or `--dry-run`. To produce a portable release binary without `target-cpu=native`, run Cargo directly.
 
-### Activate Multicall Shims
+```sh
+cargo build --release --locked --bin osh
+```
+
+## Usage
+
+Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash`.
 
 ```sh
 export PATH="$HOME/.local/libexec/osh:$PATH"
 ```
 
-You can also invoke dialects explicitly:
+To create shims in a custom directory, run `osh --install-shims <dir>`.
+
+You can also invoke each dialect through the `osh` binary.
 
 ```sh
 osh --version
@@ -50,34 +60,49 @@ osh sh -c 'echo posix-via-zsh-emulation'
 osh dash -c 'echo strict-posix'
 ```
 
-## Workspace Layout
+## Documentation
 
-| Crate | Purpose |
+| Document | Contents |
 | --- | --- |
-| `osh-core` | Branded IDs, `SmallBytes`, `NulFreeBytes`, interner, dialect options |
-| `osh-sys` | Isolated OS syscall boundary (`UnixWorld` and safe `MockWorld`) |
-| `osh-hir` | Arena-based typed HIR and binary archive codec |
-| `osh-pattern` | Glob, extglob, bracket, locale collation, and regex/PCRE matching |
-| `osh-parse` | Multi-dialect lexer and parser (Zsh / Bash / POSIX) |
-| `osh-state` | Per-session runtime state, scopes, jobs, modules, `zprof`, `zcurses`, `zgdbm`, `zftp` |
-| `osh-jit` | MIR, optimizations, and Tier-2 Forge JIT backend |
-| `osh-vm` | Bytecode compiler, stackless frame VM, expansion, assignments, OSR bridge |
-| `osh-builtins` | Builtins and standard Zsh/Bash loadable module implementations |
-| `osh-zle` | Interactive line editor, highlighting, keymaps, FD watch, and completion UI |
-| `osh` | Multicall CLI entry point and interactive host wiring |
+| [docs/architecture.md](docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |
+| [docs/ir-spec.md](docs/ir-spec.md) | Reference for core types, options, state, HIR, bytecode cache, and JIT |
+| [docs/roadmap.md](docs/roadmap.md) | Shipped `0.1.0` scope, upcoming milestones, and non-goals |
+| [CHANGELOG.md](CHANGELOG.md) | Unreleased changes and `0.1.0` release notes |
+| [SECURITY.md](SECURITY.md) | Supported versions and private vulnerability reporting |
 
-## Verification Commands
+## Workspace layout
+
+| Crate | Responsibility |
+| --- | --- |
+| `osh-core` | Branded IDs, `SmallBytes`, `NulFreeBytes`, interner, `ShellOptions`, and `BashQuoter` |
+| `osh-sys` | Isolated OS syscall boundary (`UnixWorld` and `MockWorld`) |
+| `osh-hir` | Arena-based typed HIR and lazy `rkyv` binary archive |
+| `osh-pattern` | Glob, extglob, bracket, locale collation, ERE, and PCRE matching |
+| `osh-parse` | Multi-dialect lexer and parser for Zsh, Bash, and POSIX |
+| `osh-state` | Runtime state, scopes, jobs, history sync, modules, `zprof`, `zcurses`, `zgdbm`, and `zftp` |
+| `osh-jit` | Compact SSA MIR, six optimization passes, and Tier-2 Forge JIT backend |
+| `osh-vm` | Bytecode compiler, stackless frame VM, expansion, assignments, and OSR bridge |
+| `osh-builtins` | Builtins and standard Zsh and Bash loadable module implementations |
+| `osh-zle` | Interactive line editor, syntax highlighting, keymaps, FD watch, and completion UI |
+| `osh` | Multicall CLI entry point, session wiring, and disk bytecode cache |
+
+## Verification
+
+Run the local verification suite from the repository root.
 
 ```sh
 bash scripts/check-structure.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --locked
 bash scripts/check-formal.sh --all
 bash scripts/check-ztst.sh --osh target/release/osh
 python3 scripts/run-bash-tests.py --shell target/release/osh
+cargo audit
+cargo deny --offline check licenses bans sources advisories
 ```
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
+OneShell is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

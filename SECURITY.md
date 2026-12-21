@@ -1,25 +1,28 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
 | Version | Supported |
 | --- | --- |
 | `0.1.x` | Yes |
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-Please report security vulnerabilities privately through GitHub Security Advisories:
+Report suspected vulnerabilities privately through GitHub Security Advisories at https://github.com/oneshell-sh/osh/security/advisories/new. Do not open public issues for security bugs.
 
-https://github.com/oneshell-sh/osh/security/advisories/new
+Include these details in your report:
 
-Do not open public issues for suspected security vulnerabilities. Include a minimal reproduction script, the `osh --version` output, your platform/architecture, and the observed impact.
+- A minimal reproduction script.
+- The output of `osh --version`.
+- Your operating system and CPU architecture.
+- The observed impact.
 
-We will acknowledge receipt within 72 hours and coordinate a fix and disclosure timeline with you.
+Maintainers acknowledge reports within 72 hours and coordinate fixes and disclosure timelines with the reporter.
 
-## Security Boundaries in Scope
+## Security boundaries in scope
 
-- Multi-dialect lexer, parser, expansion engine, and bytecode VM safety
-- `osh-sys` syscall boundary and privilege/file-descriptor isolation
-- `osh-jit` W^X code-arena protection and OSR deoptimization bridge
-- Private file-descriptor table isolation and `SavedFdFrame` rollback semantics
-- Interactive ZLE terminal raw-mode handling and watched-FD dispatch
+- Multi-dialect lexer, parser, expansion engine, and bytecode VM safety.
+- `osh-sys` syscall boundary, privilege handling, and file-descriptor isolation.
+- `osh-jit` W^X code-arena protection and OSR deoptimization bridge.
+- Private file-descriptor table isolation and `SavedFdFrame` rollback behavior.
+- Interactive ZLE terminal raw-mode handling and watched file-descriptor dispatch.
