@@ -5,7 +5,18 @@
 use std::io::Write;
 use std::process;
 
-use osh::{RunMode, help_text, parse_args, run_cli, version_banner};
+use osh::{
+    RunMode, help_text_for, install_shims, parse_args, resolve_shims_dir, run_cli,
+    version_banner_for,
+};
+
+fn prog_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "osh".to_owned())
+}
 
 fn main() {
     osh_sys::register_bash_strmatch(osh_builtins::bash_strmatch);
@@ -17,24 +28,45 @@ fn main() {
     let config = match parse_args(std::env::args_os()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            let prog = std::env::args_os()
-                .next()
-                .and_then(|s| s.into_string().ok())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "osh".to_owned());
-            let _ = writeln!(std::io::stderr(), "{prog}: {err}");
+            let _ = writeln!(std::io::stderr(), "{}: {err}", prog_name());
             process::exit(err.exit_code);
         }
     };
 
     match config.mode {
         RunMode::Version => {
-            let _ = std::io::stdout().write_all(version_banner().as_bytes());
+            let _ = std::io::stdout().write_all(version_banner_for(&config).as_bytes());
             process::exit(0);
         }
         RunMode::Help => {
-            let _ = std::io::stdout().write_all(help_text().as_bytes());
+            let _ = std::io::stdout().write_all(help_text_for(&config).as_bytes());
             process::exit(0);
+        }
+        RunMode::ShimsDir => match resolve_shims_dir(config.raw_argv0.as_bytes()) {
+            Ok(dir) => {
+                let _ = writeln!(std::io::stdout(), "{}", dir.display());
+                process::exit(0);
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "{}: {err}", prog_name());
+                process::exit(err.exit_code);
+            }
+        },
+        RunMode::InstallShims(ref dir) => {
+            match install_shims(config.raw_argv0.as_bytes(), dir.as_deref()) {
+                Ok(installed) => {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "Installed shims in {}: zsh bash rbash sh dash",
+                        installed.display()
+                    );
+                    process::exit(0);
+                }
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr(), "{}: {err}", prog_name());
+                    process::exit(err.exit_code);
+                }
+            }
         }
         _ => process::exit(run_cli(config)),
     }

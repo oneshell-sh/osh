@@ -7,7 +7,7 @@ use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, OptId, SmallBytes};
 use osh_state::{CommandSource, EmulationMode, ShellState};
 use osh_sys::{OpenFlags, OsWorld, TtyOps, UnixWorld, os_environ_count, visit_os_environ};
 
-use crate::cli::{CliConfig, RunMode};
+use crate::cli::{CliConfig, CliOption, RunMode};
 use crate::session::ShellSession;
 
 /// Zsh/POSIX RC startup file stages executed in order around the main command stream.
@@ -57,14 +57,15 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
     if interactive {
         session.state.core.has_tty = Some(true);
     }
-    session.set_jit_enabled(config.jit_enabled);
+    session.set_jit_enabled(config.jit_enabled && !crate::invocation::env_disables_jit());
     session.set_disk_cache_enabled(true);
 
     let is_zsh = session_dialect == DialectId::Zsh;
     let is_bash = session_dialect == DialectId::Bash;
     let env_bash = import_process_env(&mut session, verified_pwd.as_deref(), is_zsh, is_bash);
 
-    session.init_params();
+    session.set_raw_argv0(config.raw_argv0.clone());
+    session.init_params_with_pwd(verified_pwd.as_deref());
     if interactive {
         session.init_interactive_signals();
         session.init_terminal_size();
@@ -80,7 +81,6 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
     } else {
         config.arg0.clone()
     };
-    session.set_raw_argv0(config.raw_argv0.clone());
     session.set_invocation_args(effective_arg0, std::mem::take(&mut config.positional));
 
     if is_bash {
@@ -245,40 +245,41 @@ fn apply_cli_options(
     interactive: bool,
     is_bash: bool,
 ) -> Result<(), i32> {
-    let sh_letters = session
-        .state
-        .get_zsh_option("shoptionletters")
-        .unwrap_or(config.dialect == DialectId::Posix);
-    for &(flag, enable) in &config.short_opts {
-        if is_bash {
-            if let Some(opt_name) = ShellState::bash_option_for_letter(flag) {
-                session.probe_tty_for_cli_monitor(interactive, opt_name);
-                let _ = session.state.set_bash_option(opt_name, enable);
+    let sh_letters = config.sh_letters;
+    for opt in &config.cli_opts {
+        match opt {
+            CliOption::Short(flag, enable) => {
+                if is_bash {
+                    if let Some(opt_name) = ShellState::bash_option_for_letter(*flag) {
+                        session.probe_tty_for_cli_monitor(interactive, opt_name);
+                        let _ = session.state.set_bash_option(opt_name, *enable);
+                    }
+                } else if let Some(opt_name) =
+                    osh_state::zsh_options::resolve_short_option(*flag, sh_letters)
+                {
+                    session.probe_tty_for_cli_monitor(interactive, opt_name);
+                    let _ = session.state.set_zsh_option(opt_name, *enable);
+                }
             }
-        } else if let Some(opt_name) =
-            osh_state::zsh_options::resolve_short_option(flag, sh_letters)
-        {
-            session.probe_tty_for_cli_monitor(interactive, opt_name);
-            let _ = session.state.set_zsh_option(opt_name, enable);
-        }
-    }
-    for (opt_name, enable) in &config.named_opts {
-        if is_bash {
-            session.probe_tty_for_cli_monitor(interactive, opt_name);
-            if !session.state.set_bash_option(opt_name, *enable) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{}: -o: {}: invalid option name",
-                    session.prog_basename(),
-                    opt_name
-                );
-                return Err(ExitStatus::MISUSE.code());
-            }
-        } else {
-            session.probe_tty_for_cli_monitor(interactive, opt_name);
-            if let Err(err) = session.state.set_zsh_option(opt_name, *enable) {
-                let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
-                return Err(ExitStatus::FAILURE.code());
+            CliOption::Named(opt_name, enable) => {
+                if is_bash {
+                    session.probe_tty_for_cli_monitor(interactive, opt_name);
+                    if !session.state.set_bash_option(opt_name, *enable) {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "{}: -o: {}: invalid option name",
+                            session.prog_basename(),
+                            opt_name
+                        );
+                        return Err(ExitStatus::MISUSE.code());
+                    }
+                } else {
+                    session.probe_tty_for_cli_monitor(interactive, opt_name);
+                    if let Err(err) = session.state.set_zsh_option(opt_name, *enable) {
+                        let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
+                        return Err(ExitStatus::FAILURE.code());
+                    }
+                }
             }
         }
     }
@@ -366,7 +367,9 @@ fn dispatch_mode(
             session.state.core.command_source = CommandSource::Stdin;
             session.run_stdin()
         }
-        RunMode::Version | RunMode::Help => ExitStatus::SUCCESS,
+        RunMode::Version | RunMode::Help | RunMode::ShimsDir | RunMode::InstallShims(_) => {
+            ExitStatus::SUCCESS
+        }
     }
 }
 
@@ -374,15 +377,7 @@ fn dispatch_mode(
 #[must_use]
 pub fn resolve_argv0_emulation(config: &CliConfig) -> (DialectId, Option<EmulationMode>) {
     let argv0_emul = (!config.dialect_explicit && config.emulate.is_none())
-        .then(|| {
-            let raw = config.raw_argv0.as_bytes();
-            let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
-            match base.strip_prefix(b"-").unwrap_or(base) {
-                b"sh" => Some(EmulationMode::Sh),
-                b"ksh" => Some(EmulationMode::Ksh),
-                _ => None,
-            }
-        })
+        .then_some(config.invocation.argv0_emulate)
         .flatten();
     let effective_emulate = config.emulate.or(argv0_emul);
     let session_dialect = if argv0_emul.is_some() {

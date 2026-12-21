@@ -1,10 +1,18 @@
-//! Zero-dependency Zsh-compatible CLI argument parser for `osh`.
+//! Zero-dependency multi-dialect CLI argument parser for `osh`.
+//!
+//! Parsing runs in two phases:
+//! 1. Lock [`InvocationIdentity`] from `argv[0]` and consume leading `osh`-private options
+//!    (`--dialect`, `--no-jit`) only when permitted by [`EntryKind`].
+//! 2. Parse shell flags strictly according to the locked dialect (`zsh`, `bash`, or `posix`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::{DialectId, OptId, SmallBytes};
 use osh_state::EmulationMode;
+
+use crate::invocation::{EntryKind, InvocationIdentity, resolve_invocation};
 
 /// Primary execution mode selected by CLI arguments.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -19,6 +27,17 @@ pub enum RunMode {
     Version,
     /// Print usage summary and exit 0.
     Help,
+    /// Print the compatibility shims directory and exit 0.
+    ShimsDir,
+    /// Install compatibility shell symlinks into the explicit or default directory.
+    InstallShims(Option<PathBuf>),
+}
+
+/// Shell option parsed from CLI flags, preserving encounter order.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum CliOption {
+    Short(u8, bool),
+    Named(String, bool),
 }
 
 const BASH_INVOCATION_USAGE: &str = "\
@@ -45,10 +64,36 @@ Shell options:\n\
 \t-ilrsD or -c command or -O shopt_option\t\t(invocation only)\n\
 \t-abefhkmnptuvxBCEHPT or -o option";
 
+const BASH_HELP_TEXT: &str = "\
+GNU bash, version 5.3.0(1)-osh\n\
+Usage:\tbash [GNU long option] [option] ...\n\
+\tbash [GNU long option] [option] script-file ...\n\
+GNU long options:\n\
+\t--debug\n\
+\t--debugger\n\
+\t--dump-po-strings\n\
+\t--dump-strings\n\
+\t--help\n\
+\t--init-file\n\
+\t--login\n\
+\t--noediting\n\
+\t--noprofile\n\
+\t--norc\n\
+\t--posix\n\
+\t--pretty-print\n\
+\t--rcfile\n\
+\t--restricted\n\
+\t--verbose\n\
+\t--version\n\
+Shell options:\n\
+\t-ilrsD or -c command or -O shopt_option\t\t(invocation only)\n\
+\t-abefhkmnptuvxBCEHPT or -o option\n";
+
 /// Parsed CLI configuration for an `osh` invocation.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct CliConfig {
     pub mode: RunMode,
+    pub invocation: InvocationIdentity,
     pub dialect: DialectId,
     pub dialect_explicit: bool,
     pub emulate: Option<EmulationMode>,
@@ -66,8 +111,8 @@ pub struct CliConfig {
     pub raw_argv0: SmallBytes,
     pub arg0: SmallBytes,
     pub positional: Vec<SmallBytes>,
-    pub short_opts: Vec<(u8, bool)>,
-    pub named_opts: Vec<(String, bool)>,
+    pub sh_letters: bool,
+    pub cli_opts: Vec<CliOption>,
     pub bash_shopts: Vec<(String, bool)>,
 }
 
@@ -99,27 +144,78 @@ impl std::fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
-/// Detects default dialect from `argv[0]` basename for BusyBox-style symlink dispatch
-/// (`-sh`/`/bin/sh` -> POSIX, `-bash`/`bash` -> Bash, else Zsh).
-fn dialect_from_argv0(raw_arg0: &[u8]) -> Result<DialectId, CliError> {
-    let base = raw_arg0.rsplit(|&b| b == b'/').next().unwrap_or(raw_arg0);
-    let name = base.strip_prefix(b"-").unwrap_or(base);
-    match name {
-        b"sh" | b"dash" => Ok(DialectId::Posix),
-        b"bash" | b"rbash" => Ok(DialectId::Bash),
-        b"fish" => Err(CliError {
-            message: "the fish dialect is not supported".to_owned(),
-            exit_code: 2,
-        }),
-        _ => Ok(DialectId::Zsh),
+struct ParserState {
+    invocation: InvocationIdentity,
+    dialect: DialectId,
+    dialect_explicit: bool,
+    emulate: Option<EmulationMode>,
+    sh_letters: bool,
+    err_code: i32,
+    no_rcs: bool,
+    no_profile: bool,
+    no_editing: bool,
+    restricted: bool,
+    pretty_print: bool,
+    init_file: Option<SmallBytes>,
+    interactive: bool,
+    interactive_explicit: Option<bool>,
+    login: bool,
+    read_stdin: bool,
+    jit_enabled: bool,
+    cmd_flag: bool,
+    cli_opts: Vec<CliOption>,
+    bash_shopts: Vec<(String, bool)>,
+    raw_arg0: SmallBytes,
+}
+
+impl ParserState {
+    fn finish(self, mode: RunMode, arg0: SmallBytes, positional: Vec<SmallBytes>) -> CliConfig {
+        let is_info = matches!(
+            mode,
+            RunMode::Version | RunMode::Help | RunMode::ShimsDir | RunMode::InstallShims(_)
+        );
+        CliConfig {
+            mode,
+            invocation: self.invocation,
+            dialect: self.dialect,
+            dialect_explicit: self.dialect_explicit,
+            emulate: self.emulate,
+            no_rcs: self.no_rcs || is_info,
+            no_profile: self.no_profile,
+            no_editing: self.no_editing,
+            restricted: self.restricted,
+            pretty_print: self.pretty_print,
+            init_file: self.init_file,
+            interactive: if is_info { false } else { self.interactive },
+            interactive_explicit: if is_info {
+                Some(false)
+            } else {
+                self.interactive_explicit
+            },
+            login: if is_info { false } else { self.login },
+            jit_enabled: self.jit_enabled,
+            raw_argv0: self.raw_arg0,
+            arg0,
+            positional,
+            sh_letters: self.sh_letters,
+            cli_opts: self.cli_opts,
+            bash_shopts: self.bash_shopts,
+        }
     }
 }
 
-/// Parses Zsh-compatible `osh` command-line arguments from `args` (including `argv[0]`).
+enum LongOptOutcome {
+    Continue(usize),
+    EarlyReturn(RunMode),
+}
+
+/// Parses `osh` command-line arguments from `args` (including `argv[0]`) in two phases.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] on unknown options or missing option arguments (`-c`, `-o`, `--dialect`).
+/// Returns [`CliError`] on unknown options, disallowed `osh`-private flags in strict
+/// compatibility shim mode, or missing option arguments (`-c`, `-o`, `-O`, `--dialect`,
+/// `--emulate`, `--init-file`, `--rcfile`).
 pub fn parse_args<I>(args: I) -> Result<CliConfig, CliError>
 where
     I: IntoIterator<Item = OsString>,
@@ -133,97 +229,324 @@ where
         .first()
         .cloned()
         .unwrap_or_else(|| SmallBytes::from("osh"));
-    let mut login = raw_arg0.as_bytes().starts_with(b"-");
-    let mut dialect = dialect_from_argv0(raw_arg0.as_bytes())?;
-    let mut dialect_explicit = false;
-    let mut emulate: Option<EmulationMode> = None;
-    let base_name = raw_arg0
-        .as_bytes()
-        .rsplit(|&b| b == b'/')
-        .next()
-        .unwrap_or(raw_arg0.as_bytes());
-    let mut sh_letters =
-        dialect == DialectId::Posix || base_name.strip_prefix(b"-").unwrap_or(base_name) == b"ksh";
-    let err_code = if dialect == DialectId::Zsh { 1 } else { 2 };
-    let mut no_rcs = false;
-    let mut no_profile = false;
-    let mut no_editing = false;
-    let mut restricted = base_name.strip_prefix(b"-").unwrap_or(base_name) == b"rbash";
-    let mut pretty_print = false;
-    let mut init_file: Option<SmallBytes> = None;
-    let mut interactive = false;
-    let mut interactive_explicit: Option<bool> = None;
-    let mut read_stdin = false;
-    let mut jit_enabled = true;
-    let mut cmd_flag = false;
-    let mut short_opts: Vec<(u8, bool)> = Vec::new();
-    let mut named_opts: Vec<(String, bool)> = Vec::new();
-    let mut bash_shopts: Vec<(String, bool)> = Vec::new();
+    let invocation = resolve_invocation(raw_arg0.as_bytes())?;
 
-    let mut idx = 1usize;
+    let mut st = ParserState {
+        invocation,
+        dialect: invocation.dialect,
+        dialect_explicit: false,
+        emulate: None,
+        sh_letters: invocation.sh_letters,
+        err_code: 1,
+        no_rcs: false,
+        no_profile: false,
+        no_editing: false,
+        restricted: invocation.restricted,
+        pretty_print: false,
+        init_file: None,
+        interactive: false,
+        interactive_explicit: None,
+        login: invocation.login,
+        read_stdin: false,
+        jit_enabled: true,
+        cmd_flag: false,
+        cli_opts: Vec::new(),
+        bash_shopts: Vec::new(),
+        raw_arg0,
+    };
+
+    // Phase 1: handle exclusive shim commands and leading `osh`-private flags (NativeOsh only).
+    if let Some(mode) = parse_exclusive_shim_cmd(st.invocation.entry, &raw_args)? {
+        let arg0 = st.raw_arg0.clone();
+        return Ok(st.finish(mode, arg0, Vec::new()));
+    }
+    let mut idx = parse_private_prefix(&mut st, &raw_args)?;
+    let shell_opt_start = idx;
+    st.err_code = if st.dialect == DialectId::Zsh { 1 } else { 2 };
+
+    // Phase 2: parse shell options strictly for the locked dialect.
+    let mut seen_short_opt = false;
     while idx < raw_args.len() {
         let bytes = raw_args[idx].as_bytes();
         if bytes == b"--" || bytes == b"-" {
             idx += 1;
             break;
         }
-        if bytes == b"--version" {
-            return Ok(CliConfig {
-                mode: RunMode::Version,
-                dialect,
-                dialect_explicit,
-                emulate,
-                no_rcs: true,
-                no_profile,
-                no_editing,
-                restricted,
-                pretty_print,
-                init_file,
-                interactive: false,
-                interactive_explicit: Some(false),
-                login: false,
-                jit_enabled,
-                raw_argv0: raw_arg0.clone(),
-                arg0: raw_arg0,
-                positional: Vec::new(),
-                short_opts,
-                named_opts,
-                bash_shopts,
+        if bytes.starts_with(b"--") {
+            let outcome = match st.dialect {
+                DialectId::Bash => parse_bash_long_opt(&mut st, &raw_args, idx, seen_short_opt)?,
+                DialectId::Posix => parse_posix_long_opt(&st, bytes)?,
+                DialectId::Zsh => parse_zsh_long_opt(&mut st, &raw_args, idx, shell_opt_start)?,
+            };
+            match outcome {
+                LongOptOutcome::Continue(next_idx) => {
+                    idx = next_idx;
+                    continue;
+                }
+                LongOptOutcome::EarlyReturn(mode) => {
+                    let arg0 = st.raw_arg0.clone();
+                    return Ok(st.finish(mode, arg0, Vec::new()));
+                }
+            }
+        }
+        if bytes.len() >= 2 && (bytes[0] == b'-' || bytes[0] == b'+') {
+            seen_short_opt = true;
+            let (next_idx, end_options) = parse_short_cluster(&mut st, &raw_args, idx)?;
+            idx = next_idx;
+            if end_options {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if st.cmd_flag {
+        let Some(cmd) = raw_args.get(idx).cloned() else {
+            return Err(CliError {
+                message: if st.dialect == DialectId::Bash {
+                    "-c: option requires an argument".to_owned()
+                } else {
+                    "string expected after -c".to_owned()
+                },
+                exit_code: st.err_code,
+            });
+        };
+        let rest = &raw_args[idx + 1..];
+        let (arg0, positional) = if let Some((first, tail)) = rest.split_first() {
+            (first.clone(), tail.to_vec())
+        } else {
+            (st.raw_arg0.clone(), Vec::new())
+        };
+        return Ok(st.finish(RunMode::Command(cmd), arg0, positional));
+    }
+
+    if !st.read_stdin
+        && let Some((script, tail)) = raw_args[idx..].split_first()
+    {
+        return Ok(st.finish(
+            RunMode::Script(script.clone()),
+            script.clone(),
+            tail.to_vec(),
+        ));
+    }
+
+    let arg0 = st.raw_arg0.clone();
+    Ok(st.finish(RunMode::Stdin, arg0, raw_args[idx..].to_vec()))
+}
+
+fn parse_exclusive_shim_cmd(
+    entry: EntryKind,
+    raw_args: &[SmallBytes],
+) -> Result<Option<RunMode>, CliError> {
+    if entry != EntryKind::NativeOsh {
+        return Ok(None);
+    }
+    let Some(first) = raw_args.get(1) else {
+        return Ok(None);
+    };
+    let bytes = first.as_bytes();
+    if bytes == b"--shims-dir" {
+        if raw_args.len() != 2 {
+            return Err(CliError {
+                message: "--shims-dir takes no arguments".to_owned(),
+                exit_code: 2,
             });
         }
-        if bytes == b"--help" {
-            return Ok(CliConfig {
-                mode: RunMode::Help,
-                dialect,
-                dialect_explicit,
-                emulate,
-                no_rcs: true,
-                no_profile,
-                no_editing,
-                restricted,
-                pretty_print,
-                init_file,
-                interactive: false,
-                interactive_explicit: Some(false),
-                login: false,
-                jit_enabled,
-                raw_argv0: raw_arg0.clone(),
-                arg0: raw_arg0,
-                positional: Vec::new(),
-                short_opts,
-                named_opts,
-                bash_shopts,
+        return Ok(Some(RunMode::ShimsDir));
+    }
+    if bytes == b"--install-shims" {
+        if raw_args.len() > 3 {
+            return Err(CliError {
+                message: "--install-shims accepts at most one directory argument".to_owned(),
+                exit_code: 2,
             });
         }
-        if bytes == b"--emulate" {
-            if idx != 1 {
+        let target = match raw_args.get(2) {
+            Some(arg) if arg.is_empty() => {
+                return Err(CliError {
+                    message: "--install-shims: directory argument cannot be empty".to_owned(),
+                    exit_code: 2,
+                });
+            }
+            Some(arg) => Some(PathBuf::from(OsStr::from_bytes(arg.as_bytes()))),
+            None => None,
+        };
+        return Ok(Some(RunMode::InstallShims(target)));
+    }
+    if let Some(rest) = bytes.strip_prefix(b"--install-shims=") {
+        if raw_args.len() > 2 {
+            return Err(CliError {
+                message: "--install-shims accepts at most one directory argument".to_owned(),
+                exit_code: 2,
+            });
+        }
+        if rest.is_empty() {
+            return Err(CliError {
+                message: "--install-shims: directory argument cannot be empty".to_owned(),
+                exit_code: 2,
+            });
+        }
+        return Ok(Some(RunMode::InstallShims(Some(PathBuf::from(
+            OsStr::from_bytes(rest),
+        )))));
+    }
+    Ok(None)
+}
+
+fn parse_private_prefix(st: &mut ParserState, raw_args: &[SmallBytes]) -> Result<usize, CliError> {
+    let mut idx = 1usize;
+    if st.invocation.entry == EntryKind::NativeOsh {
+        while idx < raw_args.len() {
+            let bytes = raw_args[idx].as_bytes();
+            if bytes == b"--no-jit" {
+                st.jit_enabled = false;
+                idx += 1;
+                continue;
+            }
+            if bytes == b"--dialect" {
+                idx += 1;
+                let Some(val) = raw_args.get(idx) else {
+                    return Err(CliError {
+                        message: "option requires an argument: --dialect".to_owned(),
+                        exit_code: 1,
+                    });
+                };
+                st.dialect = parse_dialect(val.as_bytes(), 1)?;
+                st.dialect_explicit = true;
+                st.sh_letters = st.dialect == DialectId::Posix;
+                idx += 1;
+                continue;
+            }
+            if let Some(rest) = bytes.strip_prefix(b"--dialect=") {
+                st.dialect = parse_dialect(rest, 1)?;
+                st.dialect_explicit = true;
+                st.sh_letters = st.dialect == DialectId::Posix;
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    Ok(idx)
+}
+
+fn parse_bash_long_opt(
+    st: &mut ParserState,
+    raw_args: &[SmallBytes],
+    idx: usize,
+    seen_short_opt: bool,
+) -> Result<LongOptOutcome, CliError> {
+    let bytes = raw_args[idx].as_bytes();
+    if !seen_short_opt {
+        match bytes {
+            b"--version" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Version)),
+            b"--help" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Help)),
+            b"--login" => {
+                st.login = true;
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--posix" => {
+                st.cli_opts.push(CliOption::Named("posix".to_owned(), true));
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--restricted" => {
+                st.restricted = true;
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--pretty-print" => {
+                st.pretty_print = true;
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--norc" => {
+                st.no_rcs = true;
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--noprofile" => {
+                st.no_profile = true;
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--noediting" => {
+                st.no_editing = true;
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--verbose" => {
+                st.cli_opts.push(CliOption::Short(b'v', true));
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--debug" | b"--debugger" => {
+                return Ok(LongOptOutcome::Continue(idx + 1));
+            }
+            b"--dump-po-strings" | b"--dump-strings" => {
+                let opt = String::from_utf8_lossy(bytes);
+                return Err(CliError {
+                    message: format!("{opt}: not supported (refusing to execute script)"),
+                    exit_code: 2,
+                });
+            }
+            b"--init-file" | b"--rcfile" => {
+                let Some(val) = raw_args.get(idx + 1) else {
+                    return Err(CliError {
+                        message: format!(
+                            "option `{}` requires an argument",
+                            String::from_utf8_lossy(bytes)
+                        ),
+                        exit_code: 2,
+                    });
+                };
+                st.init_file = Some(val.clone());
+                return Ok(LongOptOutcome::Continue(idx + 2));
+            }
+            _ => {}
+        }
+    }
+    let opt = String::from_utf8_lossy(bytes);
+    Err(CliError {
+        message: format!("{opt}: invalid option\n{BASH_INVOCATION_USAGE}"),
+        exit_code: 2,
+    })
+}
+
+fn parse_posix_long_opt(st: &ParserState, bytes: &[u8]) -> Result<LongOptOutcome, CliError> {
+    if st.invocation.entry != EntryKind::CompatShim {
+        match bytes {
+            b"--version" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Version)),
+            b"--help" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Help)),
+            _ => {}
+        }
+    }
+    Err(CliError {
+        message: format!("unknown option: {}", String::from_utf8_lossy(bytes)),
+        exit_code: 2,
+    })
+}
+
+fn parse_zsh_long_opt(
+    st: &mut ParserState,
+    raw_args: &[SmallBytes],
+    idx: usize,
+    shell_opt_start: usize,
+) -> Result<LongOptOutcome, CliError> {
+    let bytes = raw_args[idx].as_bytes();
+    match bytes {
+        b"--version" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Version)),
+        b"--help" => return Ok(LongOptOutcome::EarlyReturn(RunMode::Help)),
+        b"--login" => {
+            st.login = true;
+            return Ok(LongOptOutcome::Continue(idx + 1));
+        }
+        b"--no-rcs" => {
+            st.no_rcs = true;
+            return Ok(LongOptOutcome::Continue(idx + 1));
+        }
+        b"--emulate" => {
+            if idx != shell_opt_start {
                 return Err(CliError {
                     message: "--emulate: must precede other options".to_owned(),
                     exit_code: 1,
                 });
             }
-            idx += 1;
-            let Some(val) = raw_args.get(idx) else {
+            let Some(val) = raw_args.get(idx + 1) else {
                 return Err(CliError {
                     message: "--emulate: argument required".to_owned(),
                     exit_code: 1,
@@ -231,315 +554,136 @@ where
             };
             let name = val.as_bytes();
             let mode = EmulationMode::from_shell_name(name.strip_prefix(b"-").unwrap_or(name));
-            emulate = Some(mode);
-            sh_letters = matches!(mode, EmulationMode::Sh | EmulationMode::Ksh);
-            idx += 1;
-            continue;
+            st.emulate = Some(mode);
+            st.sh_letters = matches!(mode, EmulationMode::Sh | EmulationMode::Ksh);
+            return Ok(LongOptOutcome::Continue(idx + 2));
         }
-        if bytes == b"--no-rcs" {
-            no_rcs = true;
-            idx += 1;
-            continue;
-        }
-        if bytes == b"--login" {
-            login = true;
-            idx += 1;
-            continue;
-        }
-        if bytes == b"--no-jit" {
-            jit_enabled = false;
-            idx += 1;
-            continue;
-        }
-        if bytes == b"--dialect" {
-            idx += 1;
-            let Some(val) = raw_args.get(idx) else {
-                return Err(CliError {
-                    message: "option requires an argument: --dialect".to_owned(),
-                    exit_code: err_code,
-                });
-            };
-            dialect = parse_dialect(val.as_bytes(), err_code)?;
-            dialect_explicit = true;
-            sh_letters = dialect == DialectId::Posix;
-            idx += 1;
-            continue;
-        }
-        if let Some(rest) = bytes.strip_prefix(b"--dialect=") {
-            dialect = parse_dialect(rest, err_code)?;
-            dialect_explicit = true;
-            sh_letters = dialect == DialectId::Posix;
-            idx += 1;
-            continue;
-        }
-        if dialect == DialectId::Bash {
-            match bytes {
-                b"--posix" => {
-                    named_opts.push(("posix".to_owned(), true));
-                    idx += 1;
-                    continue;
-                }
-                b"--restricted" => {
-                    restricted = true;
-                    idx += 1;
-                    continue;
-                }
-                b"--pretty-print" => {
-                    pretty_print = true;
-                    idx += 1;
-                    continue;
-                }
-                b"--norc" => {
-                    no_rcs = true;
-                    idx += 1;
-                    continue;
-                }
-                b"--noprofile" => {
-                    no_profile = true;
-                    idx += 1;
-                    continue;
-                }
-                b"--noediting" => {
-                    no_editing = true;
-                    idx += 1;
-                    continue;
-                }
-                b"--verbose" => {
-                    short_opts.push((b'v', true));
-                    idx += 1;
-                    continue;
-                }
-                b"--debug" | b"--debugger" | b"--dump-po-strings" | b"--dump-strings" => {
-                    idx += 1;
-                    continue;
-                }
-                b"--init-file" | b"--rcfile" => {
-                    idx += 1;
-                    let Some(val) = raw_args.get(idx) else {
-                        return Err(CliError {
-                            message: format!(
-                                "option `{}` requires an argument",
-                                String::from_utf8_lossy(bytes)
-                            ),
-                            exit_code: 2,
-                        });
-                    };
-                    init_file = Some(val.clone());
-                    idx += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if bytes.starts_with(b"--") {
-            let opt = String::from_utf8_lossy(bytes);
-            let message = if dialect == DialectId::Bash {
-                format!("{opt}: invalid option\n{BASH_INVOCATION_USAGE}")
-            } else {
-                format!("unknown option: {opt}")
-            };
-            return Err(CliError {
-                message,
-                exit_code: if dialect == DialectId::Bash {
-                    2
-                } else {
-                    err_code
-                },
-            });
-        }
+        _ => {}
+    }
 
-        if bytes.len() >= 2 && (bytes[0] == b'-' || bytes[0] == b'+') {
-            let enable = bytes[0] == b'-';
-            let mut ci = 1usize;
-            let mut consumed_next = false;
-            let mut end_options = false;
-            while ci < bytes.len() {
-                match bytes[ci] {
-                    b'b' if enable && !sh_letters => {
-                        end_options = true;
-                        break;
-                    }
-                    b'c' if enable => cmd_flag = true,
-                    b'f' if !sh_letters => {
-                        if dialect == DialectId::Bash {
-                            short_opts.push((b'f', enable));
-                        } else {
-                            no_rcs = enable;
-                        }
-                    }
-                    b'i' => {
-                        interactive = enable;
-                        interactive_explicit = Some(enable);
-                    }
-                    b'l' => login = enable,
-                    b's' => read_stdin = enable,
-                    b'o' => {
-                        let opt = if ci + 1 < bytes.len() {
-                            String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
-                        } else if let Some(next) = raw_args.get(idx + 1) {
-                            consumed_next = true;
-                            String::from_utf8_lossy(next.as_bytes()).into_owned()
-                        } else {
-                            return Err(CliError {
-                                message: "option requires an argument: -o".to_owned(),
-                                exit_code: err_code,
-                            });
-                        };
-                        named_opts.push((opt, enable));
-                        break;
-                    }
-                    b'O' if dialect == DialectId::Bash => {
-                        let opt = if ci + 1 < bytes.len() {
-                            String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
-                        } else if let Some(next) = raw_args.get(idx + 1) {
-                            consumed_next = true;
-                            String::from_utf8_lossy(next.as_bytes()).into_owned()
-                        } else {
-                            return Err(CliError {
-                                message: "option requires an argument: -O".to_owned(),
-                                exit_code: 2,
-                            });
-                        };
-                        bash_shopts.push((opt, enable));
-                        break;
-                    }
-                    b'r' if dialect == DialectId::Bash && enable => {
-                        restricted = true;
-                    }
-                    b'D' if dialect == DialectId::Bash && enable => {}
-                    other
-                        if dialect == DialectId::Bash
-                            && osh_state::ShellState::bash_option_for_letter(other).is_some() =>
-                    {
-                        short_opts.push((other, enable));
-                    }
-                    other
-                        if dialect != DialectId::Bash
-                            && osh_state::zsh_options::resolve_short_option(other, sh_letters)
-                                .is_some() =>
-                    {
-                        short_opts.push((other, enable));
-                    }
-                    other => {
-                        let flag = format!("{}{}", if enable { '-' } else { '+' }, other as char);
-                        let (message, code) = if dialect == DialectId::Bash {
-                            (
-                                format!("{flag}: invalid option\n{BASH_INVOCATION_USAGE}"),
-                                2,
-                            )
-                        } else {
-                            (format!("unknown option: {flag}"), err_code)
-                        };
-                        return Err(CliError {
-                            message,
-                            exit_code: code,
-                        });
-                    }
-                }
-                ci += 1;
+    let rest = bytes.strip_prefix(b"--").unwrap_or(bytes);
+    if !rest.is_empty()
+        && rest != b"dialect"
+        && !rest.starts_with(b"dialect=")
+        && rest != b"no-jit"
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        let normalized: String = rest
+            .iter()
+            .filter(|&&b| b != b'-' && b != b'_')
+            .map(|&b| b.to_ascii_lowercase() as char)
+            .collect();
+        if let Some(resolved) = osh_state::zsh_options::resolve_option(&normalized) {
+            if resolved.option == OptId::Rcs {
+                st.no_rcs = resolved.negated;
             }
-            idx += if consumed_next { 2 } else { 1 };
-            if end_options {
+            st.cli_opts.push(CliOption::Named(normalized, true));
+            return Ok(LongOptOutcome::Continue(idx + 1));
+        }
+    }
+
+    Err(CliError {
+        message: format!("unknown option: {}", String::from_utf8_lossy(bytes)),
+        exit_code: 1,
+    })
+}
+
+fn parse_short_cluster(
+    st: &mut ParserState,
+    raw_args: &[SmallBytes],
+    idx: usize,
+) -> Result<(usize, bool), CliError> {
+    let bytes = raw_args[idx].as_bytes();
+    let enable = bytes[0] == b'-';
+    let mut ci = 1usize;
+    let mut consumed_next = false;
+    let mut end_options = false;
+    while ci < bytes.len() {
+        match bytes[ci] {
+            b'b' if enable && st.dialect == DialectId::Zsh && !st.sh_letters => {
+                end_options = true;
                 break;
             }
-            continue;
+            b'c' if enable => st.cmd_flag = true,
+            b'f' if st.dialect == DialectId::Zsh && !st.sh_letters => {
+                st.no_rcs = enable;
+            }
+            b'i' => {
+                st.interactive = enable;
+                st.interactive_explicit = Some(enable);
+            }
+            b'l' => st.login = enable,
+            b's' => st.read_stdin = enable,
+            b'o' => {
+                let opt = if ci + 1 < bytes.len() {
+                    String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
+                } else if let Some(next) = raw_args.get(idx + 1) {
+                    consumed_next = true;
+                    String::from_utf8_lossy(next.as_bytes()).into_owned()
+                } else {
+                    return Err(CliError {
+                        message: "option requires an argument: -o".to_owned(),
+                        exit_code: st.err_code,
+                    });
+                };
+                st.cli_opts.push(CliOption::Named(opt, enable));
+                break;
+            }
+            b'O' if st.dialect == DialectId::Bash => {
+                let opt = if ci + 1 < bytes.len() {
+                    String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
+                } else if let Some(next) = raw_args.get(idx + 1) {
+                    consumed_next = true;
+                    String::from_utf8_lossy(next.as_bytes()).into_owned()
+                } else {
+                    return Err(CliError {
+                        message: "option requires an argument: -O".to_owned(),
+                        exit_code: 2,
+                    });
+                };
+                st.bash_shopts.push((opt, enable));
+                break;
+            }
+            b'r' if st.dialect == DialectId::Bash && enable => {
+                st.restricted = true;
+            }
+            b'D' if st.dialect == DialectId::Bash && enable => {
+                return Err(CliError {
+                    message: "-D: not supported (refusing to execute script)".to_owned(),
+                    exit_code: 2,
+                });
+            }
+            other
+                if st.dialect == DialectId::Bash
+                    && osh_state::ShellState::bash_option_for_letter(other).is_some() =>
+            {
+                st.cli_opts.push(CliOption::Short(other, enable));
+            }
+            other
+                if st.dialect != DialectId::Bash
+                    && osh_state::zsh_options::resolve_short_option(other, st.sh_letters)
+                        .is_some() =>
+            {
+                st.cli_opts.push(CliOption::Short(other, enable));
+            }
+            other => {
+                let flag = format!("{}{}", if enable { '-' } else { '+' }, other as char);
+                let message = if st.dialect == DialectId::Bash {
+                    format!("{flag}: invalid option\n{BASH_INVOCATION_USAGE}")
+                } else {
+                    format!("unknown option: {flag}")
+                };
+                return Err(CliError {
+                    message,
+                    exit_code: st.err_code,
+                });
+            }
         }
-
-        break;
+        ci += 1;
     }
-
-    if cmd_flag {
-        let Some(cmd) = raw_args.get(idx).cloned() else {
-            return Err(CliError {
-                message: if dialect == DialectId::Bash {
-                    "-c: option requires an argument".to_owned()
-                } else {
-                    "string expected after -c".to_owned()
-                },
-                exit_code: if dialect == DialectId::Bash {
-                    2
-                } else {
-                    err_code
-                },
-            });
-        };
-        let rest = &raw_args[idx + 1..];
-        let (arg0, positional) = if let Some((first, tail)) = rest.split_first() {
-            (first.clone(), tail.to_vec())
-        } else {
-            (raw_arg0.clone(), Vec::new())
-        };
-        return Ok(CliConfig {
-            mode: RunMode::Command(cmd),
-            dialect,
-            dialect_explicit,
-            emulate,
-            no_rcs,
-            no_profile,
-            no_editing,
-            restricted,
-            pretty_print,
-            init_file,
-            interactive,
-            interactive_explicit,
-            login,
-            jit_enabled,
-            raw_argv0: raw_arg0,
-            arg0,
-            positional,
-            short_opts,
-            named_opts,
-            bash_shopts,
-        });
-    }
-
-    if !read_stdin && let Some((script, tail)) = raw_args[idx..].split_first() {
-        return Ok(CliConfig {
-            mode: RunMode::Script(script.clone()),
-            dialect,
-            dialect_explicit,
-            emulate,
-            no_rcs,
-            no_profile,
-            no_editing,
-            restricted,
-            pretty_print,
-            init_file,
-            interactive,
-            interactive_explicit,
-            login,
-            jit_enabled,
-            raw_argv0: raw_arg0,
-            arg0: script.clone(),
-            positional: tail.to_vec(),
-            short_opts,
-            named_opts,
-            bash_shopts,
-        });
-    }
-
-    Ok(CliConfig {
-        mode: RunMode::Stdin,
-        dialect,
-        dialect_explicit,
-        emulate,
-        no_rcs,
-        no_profile,
-        no_editing,
-        restricted,
-        pretty_print,
-        init_file,
-        interactive,
-        interactive_explicit,
-        login,
-        jit_enabled,
-        raw_argv0: raw_arg0.clone(),
-        arg0: raw_arg0,
-        positional: raw_args[idx..].to_vec(),
-        short_opts,
-        named_opts,
-        bash_shopts,
-    })
+    Ok((idx + if consumed_next { 2 } else { 1 }, end_options))
 }
 
 fn parse_dialect(raw: &[u8], exit_code: i32) -> Result<DialectId, CliError> {
@@ -560,20 +704,42 @@ pub const fn version_banner() -> &'static str {
     "osh 0.1.0 (zsh 5.9.2 compatible)\n"
 }
 
+/// Returns the `--version` banner matching the invocation's entry kind and dialect.
+#[must_use]
+pub const fn version_banner_for(config: &CliConfig) -> &'static str {
+    match (config.invocation.entry, config.dialect) {
+        (EntryKind::CompatShim, DialectId::Bash) => "GNU bash, version 5.3.0(1)-osh\n",
+        (EntryKind::CompatShim, DialectId::Zsh) => "zsh 5.9.2 (osh 0.1.0)\n",
+        _ => version_banner(),
+    }
+}
+
 /// Returns a concise `osh --help` usage summary.
 #[must_use]
 pub const fn help_text() -> &'static str {
-    "Usage: osh [options] [script [args...]]\n\
+    "Usage: osh [--dialect <name>] [--no-jit] [options] [script [args...]]\n\
+     Commands:\n\
+       --shims-dir            Print the compatibility shims directory (OSH_SHIMS_DIR override)\n\
+       --install-shims [dir]  Install zsh, bash, rbash, sh, dash symlinks into [dir]\n\
      Options:\n\
-       -c <cmd>           Execute command string\n\
-       -f, --no-rcs       Skip startup RC files\n\
-       -i                 Interactive shell\n\
-       -l, --login        Login shell\n\
-       -s                 Read commands from stdin\n\
-       -e / +e            Enable/disable errexit\n\
-       -u / +u            Enable/disable nounset\n\
-       -o <opt> / +o <opt> Enable/disable named Zsh option\n\
-       --dialect <name>   Select dialect (zsh|posix|bash)\n\
-       --no-jit           Disable Tier-2 JIT\n\
-       --version          Show version\n"
+       --dialect <name>       Select dialect before shell options (zsh|posix|bash)\n\
+       --no-jit               Disable Tier-2 JIT before shell options (or set OSH_NO_JIT=1)\n\
+       -c <cmd>               Execute command string\n\
+       -f, --no-rcs           Skip startup RC files\n\
+       -i                     Interactive shell\n\
+       -l, --login            Login shell\n\
+       -s                     Read commands from stdin\n\
+       -e / +e                Enable/disable errexit\n\
+       -u / +u                Enable/disable nounset\n\
+       -o <opt> / +o <opt>    Enable/disable named shell option\n\
+       --version              Show version\n"
+}
+
+/// Returns the `--help` output matching the invocation's entry kind and dialect.
+#[must_use]
+pub const fn help_text_for(config: &CliConfig) -> &'static str {
+    match (config.invocation.entry, config.dialect) {
+        (EntryKind::CompatShim, DialectId::Bash) => BASH_HELP_TEXT,
+        _ => help_text(),
+    }
 }

@@ -82,6 +82,7 @@ pub struct CoreState {
     pub arg0: SmallBytes,
     pub arg0_explicit: bool,
     pub zsh_argzero: SmallBytes,
+    pub zsh_name: SmallBytes,
     pub script_name: Option<SmallBytes>,
     pub current_source_file: Option<SmallBytes>,
     /// `$$`, which stays the same in subshells. `None` if the session has not recorded it.
@@ -153,6 +154,7 @@ impl CoreState {
             arg0: SmallBytes::empty(),
             arg0_explicit: false,
             zsh_argzero: SmallBytes::empty(),
+            zsh_name: SmallBytes::empty(),
             script_name: None,
             current_source_file: None,
             shell_pid: None,

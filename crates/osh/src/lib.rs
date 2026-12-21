@@ -13,18 +13,28 @@ pub mod dialect_dispatch;
 mod eval_cache;
 pub mod histfile_trace;
 pub mod interactive;
+pub mod invocation;
 pub mod session;
 mod session_host;
 mod session_host_batch;
 mod session_host_eval;
+pub mod shims;
 pub mod startup;
 mod stdin_loop;
 mod zle_host;
 
-pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};
+pub use cli::{
+    CliConfig, CliError, CliOption, RunMode, help_text, help_text_for, parse_args, version_banner,
+    version_banner_for,
+};
 pub use dialect_dispatch::AnyFrontend;
 pub use histfile_trace::{HistDiskKind, HistObserver, HistTraceEvent};
+pub use invocation::{
+    EntryKind, InvocationIdentity, argv0_basename, env_disables_jit, env_disables_jit_value,
+    resolve_invocation, resolve_shell_program_path, resolve_shims_dir,
+};
 pub use session::{AliasAdapter, ShellSession};
+pub use shims::{SHIM_NAMES, canonicalize_prospective_dir, install_shims};
 pub use startup::{RcStage, resolve_argv0_emulation, resolve_startup_pwd, run_cli};
 
 #[cfg(test)]
@@ -64,7 +74,10 @@ mod tests {
         .unwrap();
         assert_eq!(cfg2.dialect, DialectId::Posix);
         assert!(!cfg2.jit_enabled);
-        assert_eq!(cfg2.named_opts, vec![("pipefail".to_owned(), true)]);
+        assert_eq!(
+            cfg2.cli_opts,
+            vec![CliOption::Named("pipefail".to_owned(), true)]
+        );
         assert_eq!(cfg2.mode, RunMode::Script(SmallBytes::from("script.sh")));
         assert_eq!(cfg2.positional, vec![SmallBytes::from("x")]);
 
@@ -76,9 +89,11 @@ mod tests {
         assert_eq!(cfg_login_sh.dialect, DialectId::Posix);
         assert!(cfg_login_sh.login);
 
-        let cfg_bash = parse_args(os_args(&["-bash", "--dialect", "zsh", "-c", ":"])).unwrap();
-        assert_eq!(cfg_bash.dialect, DialectId::Zsh);
-        assert!(cfg_bash.login);
+        let cfg_zsh = parse_args(os_args(&["osh", "--dialect", "zsh", "-c", ":"])).unwrap();
+        assert_eq!(cfg_zsh.dialect, DialectId::Zsh);
+
+        let err_bash = parse_args(os_args(&["-bash", "--dialect", "zsh", "-c", ":"])).unwrap_err();
+        assert_eq!(err_bash.exit_code, 2);
     }
 
     #[test]

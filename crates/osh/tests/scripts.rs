@@ -12,9 +12,10 @@ fn check(dialect: &str, name: &str) {
     let script = format!("{name}.{dialect}");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts");
     let expected = std::fs::read_to_string(dir.join(format!("{script}.out"))).expect("recorded");
+    let no_rc = if dialect == "bash" { "--norc" } else { "-f" };
     let output = Command::new("/bin/sh")
         .args(["-c", "exec \"$@\" 2>&1", "sh", env!("CARGO_BIN_EXE_osh")])
-        .args(["-f", &format!("--dialect={dialect}"), &script])
+        .args([&format!("--dialect={dialect}"), no_rc, &script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir(&dir)

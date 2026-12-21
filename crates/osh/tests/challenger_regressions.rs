@@ -18,7 +18,6 @@ fn run_osh_bash(script: &str, restricted: bool, use_rbash_arg0: bool) -> Output 
         cmd.arg0("rbash");
     } else {
         cmd.arg0("bash");
-        cmd.arg("--dialect").arg("bash");
         if restricted {
             cmd.arg("-r");
         }
@@ -231,8 +230,6 @@ fn multibyte_big5_and_sjis_strlen_and_slice_count_characters() {
         let out = Command::new(OSH_BIN)
             .arg0("bash")
             .args([
-                "--dialect",
-                "bash",
                 "-c",
                 "x=$'\\xa3\\x5cAB'; printf '%s:%s' \"${#x}\" \"${x:0:1}\"",
             ])
@@ -251,8 +248,6 @@ fn multibyte_big5_and_sjis_strlen_and_slice_count_characters() {
         let out = Command::new(OSH_BIN)
             .arg0("bash")
             .args([
-                "--dialect",
-                "bash",
                 "-c",
                 "x=$'\\x95\\x5cZ'; printf '%s:%s' \"${#x}\" \"${x:0:1}\"",
             ])

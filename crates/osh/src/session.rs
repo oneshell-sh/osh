@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
-use osh_state::bash_params::HostFacts;
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, JitDisableReason, ShellVm, VmError};
@@ -12,6 +11,7 @@ use osh_vm::{ControlFlow, EvalHost, JitDisableReason, ShellVm, VmError};
 pub use crate::alias_snapshot::AliasAdapter;
 use crate::bc_cache::{FileCacheCtx, write_stderr_all};
 use crate::dialect_dispatch::AnyFrontend;
+use crate::invocation::{argv0_basename, init_session_params};
 use crate::session_host::{ParseOrigin, SessionHost, read_file_with_meta_via_world};
 
 /// Complete `osh` shell session wiring [`ShellState`], [`ShellVm`], [`BuiltinRegistry`],
@@ -28,20 +28,6 @@ pub struct ShellSession<W: OsWorld> {
     pub(crate) host: SessionHost,
     raw_argv0: SmallBytes,
     exit_requested: bool,
-}
-
-fn init_params<W: OsWorld>(state: &mut ShellState, world: &W) {
-    state.init_defaults();
-    if state.core.options.dialect != DialectId::Zsh {
-        let program = std::env::current_exe().unwrap_or_default();
-        state.init_bash_params(&HostFacts {
-            shell: SmallBytes::from_slice(program.as_os_str().as_encoded_bytes()),
-            hostname: world.hostname(),
-            uid: world.uid(),
-            euid: world.euid(),
-            ppid: world.ppid().0,
-        });
-    }
 }
 
 impl<W: OsWorld> ShellSession<W> {
@@ -74,7 +60,7 @@ impl<W: OsWorld> ShellSession<W> {
         pairs: &[(SmallBytes, SmallBytes)],
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
-        init_params(&mut state, &world);
+        init_session_params(&mut state, &world, b"osh", None);
         state.core.shell_pid = Some(world.pid());
         let host = SessionHost::for_dialect(dialect);
         let mut vm = ShellVm::new_lazy_jit(true);
@@ -91,15 +77,28 @@ impl<W: OsWorld> ShellSession<W> {
         }
     }
 
-    /// Seeds the parameters and aliases that the dialect starts with, after the environment was
-    /// read.
+    /// Seeds dialect startup parameters after the environment has been imported.
     pub fn init_params(&mut self) {
-        init_params(&mut self.state, &self.world);
+        self.init_params_with_pwd(None);
     }
 
-    /// Records the original process `argv[0]` before script-name substitution.
+    /// Seeds dialect startup parameters using `verified_pwd` for symlink-preserving `$BASH`.
+    pub fn init_params_with_pwd(&mut self, verified_pwd: Option<&[u8]>) {
+        init_session_params(
+            &mut self.state,
+            &self.world,
+            self.raw_argv0.as_bytes(),
+            verified_pwd,
+        );
+    }
+
+    /// Records the original process `argv[0]` before script-name substitution and updates `$ZSH_NAME`.
     pub fn set_raw_argv0(&mut self, argv0: SmallBytes) {
         self.raw_argv0 = argv0;
+        let (base, _) = argv0_basename(self.raw_argv0.as_bytes());
+        if !base.is_empty() {
+            self.state.core.zsh_name = SmallBytes::from_slice(base);
+        }
     }
 
     /// Returns the shell's display program basename (matching Zsh diagnostic prefixing).
