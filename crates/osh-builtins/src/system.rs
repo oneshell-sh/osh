@@ -188,7 +188,7 @@ fn change_directory<W: OsWorld>(
 pub(super) fn change_directory_as<W: OsWorld>(
     builtin: &str,
     target: &SmallBytes,
-    opts: CdOpts,
+    mut opts: CdOpts,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -220,22 +220,40 @@ pub(super) fn change_directory_as<W: OsWorld>(
         write_builtin_stderr(state, world, builtin, "invalid path");
         return Ok(ExitStatus::FAILURE);
     };
+    let mut cdspell_printed: Option<SmallBytes> = None;
     if let Err(err) = world.chdir(&nfb) {
-        let mut cdable_ok = false;
-        if state.core.options.get(osh_core::OptId::CdableVars)
+        let is_bash = state.core.options.dialect == DialectId::Bash;
+        let cdable_enabled = (is_bash && state.get_bash_shopt("cdable_vars") == Some(true))
+            || (!is_bash && state.core.options.get(osh_core::OptId::CdableVars));
+        let mut recovered = false;
+        if cdable_enabled
             && !target.as_bytes().starts_with(b"/")
             && !target.as_bytes().starts_with(b".")
             && is_valid_ident(target.as_bytes())
             && let Some(var_path) = get_var_scalar(state, target.as_bytes())
-            && var_path.as_bytes().starts_with(b"/")
+            && !var_path.is_empty()
             && let Ok(var_nfb) = NulFreeBytes::new(var_path.as_bytes())
+            && world.stat(&var_nfb).is_ok_and(|m| m.is_dir)
             && world.chdir(&var_nfb).is_ok()
         {
             resolved_target = var_path;
-            cdable_ok = true;
+            opts.print_dir = true;
+            recovered = true;
         }
-        if !cdable_ok {
-            let subject = if state.core.options.dialect == DialectId::Bash {
+        if !recovered
+            && is_bash
+            && state.core.interactive
+            && state.get_bash_shopt("cdspell") == Some(true)
+            && let Some(corrected) = spell_correct_dir(world, target.as_bytes())
+            && let Ok(corr_nfb) = NulFreeBytes::new(corrected.as_bytes())
+            && world.chdir(&corr_nfb).is_ok()
+        {
+            resolved_target = corrected.clone();
+            cdspell_printed = Some(corrected);
+            recovered = true;
+        }
+        if !recovered {
+            let subject = if is_bash {
                 state.bash_quoter().ansi_c_if_unprintable(target.as_bytes())
             } else {
                 String::from_utf8_lossy(target.as_bytes())
@@ -295,12 +313,128 @@ pub(super) fn change_directory_as<W: OsWorld>(
         let mut line = new_pwd.as_bytes().to_vec();
         line.push(b'\n');
         write_all_fd(world, Fd::STDOUT, &line)?;
+    } else if let Some(corrected) = cdspell_printed
+        && !opts.quiet
+    {
+        let mut line = corrected.as_bytes().to_vec();
+        line.push(b'\n');
+        write_all_fd(world, Fd::STDOUT, &line)?;
     }
 
     if !opts.quiet {
         run_chpwd_hooks(state, world, host)?;
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn spell_correct_dir<W: OsWorld>(world: &W, target: &[u8]) -> Option<SmallBytes> {
+    if target.is_empty() {
+        return None;
+    }
+    let is_abs = target.starts_with(b"/");
+    let mut built: Vec<u8> = if is_abs { Vec::from(b"/") } else { Vec::new() };
+    let mut changed = false;
+
+    for comp in target.split(|&b| b == b'/') {
+        if comp.is_empty() {
+            continue;
+        }
+        let parent_slice: &[u8] = if built.is_empty() {
+            b"."
+        } else {
+            built.as_slice()
+        };
+        let mut exact = built.clone();
+        if !exact.is_empty() && !exact.ends_with(b"/") {
+            exact.push(b'/');
+        }
+        exact.extend_from_slice(comp);
+        if comp == b"."
+            || comp == b".."
+            || NulFreeBytes::new(exact.as_slice())
+                .is_ok_and(|p| world.stat(&p).is_ok_and(|m| m.is_dir))
+        {
+            built = exact;
+            continue;
+        }
+        let parent_nfb = NulFreeBytes::new(parent_slice).ok()?;
+        let entries = world.read_dir(&parent_nfb).ok()?;
+        let show_dot = comp.starts_with(b".");
+        let mut best: Option<(u8, SmallBytes)> = None;
+        for entry in entries {
+            let name = entry.name.as_bytes();
+            if name == b"." || name == b".." || (!show_dot && name.starts_with(b".")) {
+                continue;
+            }
+            let Some(dist) = spdist_one_edit(comp, name) else {
+                continue;
+            };
+            let mut cand = built.clone();
+            if !cand.is_empty() && !cand.ends_with(b"/") {
+                cand.push(b'/');
+            }
+            cand.extend_from_slice(name);
+            if !NulFreeBytes::new(cand.as_slice())
+                .is_ok_and(|p| world.stat(&p).is_ok_and(|m| m.is_dir))
+            {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
+                best = Some((dist, SmallBytes::from_slice(name)));
+                if dist == 1 {
+                    break;
+                }
+            }
+        }
+        let (_, matched) = best?;
+        if !built.is_empty() && !built.ends_with(b"/") {
+            built.push(b'/');
+        }
+        built.extend_from_slice(matched.as_bytes());
+        changed = true;
+    }
+
+    changed.then(|| SmallBytes::from(built))
+}
+
+/// GNU Bash `spdist`-style single-edit distance:
+/// `1` = adjacent transposition, `2` = single substitution, `3` = single insertion or deletion.
+fn spdist_one_edit(typed: &[u8], entry: &[u8]) -> Option<u8> {
+    if typed.len() == entry.len() {
+        let mut diffs = [0usize; 2];
+        let mut count = 0usize;
+        for (i, (&a, &b)) in typed.iter().zip(entry.iter()).enumerate() {
+            if a != b {
+                if count == 2 {
+                    return None;
+                }
+                diffs[count] = i;
+                count += 1;
+            }
+        }
+        return match count {
+            1 => Some(2),
+            2 if diffs[1] == diffs[0] + 1
+                && typed[diffs[0]] == entry[diffs[1]]
+                && typed[diffs[1]] == entry[diffs[0]] =>
+            {
+                Some(1)
+            }
+            _ => None,
+        };
+    }
+    let (shorter, longer) = if typed.len() + 1 == entry.len() {
+        (typed, entry)
+    } else if entry.len() + 1 == typed.len() {
+        (entry, typed)
+    } else {
+        return None;
+    };
+    let mut i = 0;
+    while i < shorter.len() && shorter[i] == longer[i] {
+        i += 1;
+    }
+    (shorter[i..] == longer[i + 1..]).then_some(3)
 }
 
 fn path_has_symlink<W: OsWorld>(world: &W, abs_path: &[u8]) -> bool {

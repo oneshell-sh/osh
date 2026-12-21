@@ -23,6 +23,21 @@ pub struct DisplayRequest {
     pub clear_list: bool,
 }
 
+/// Lazily initialized Bash GNU Readline state backing the `bind` builtin.
+#[derive(Clone, Debug, Default)]
+pub struct BashReadlineState {
+    pub initialized: bool,
+    pub active_keymap: SmallBytes,
+    /// `keymap -> (keyseq -> readline-function-name)`
+    pub bindings: BTreeMap<SmallBytes, BTreeMap<SmallBytes, SmallBytes>>,
+    /// `keymap -> (keyseq -> macro-string)`
+    pub macros: BTreeMap<SmallBytes, BTreeMap<SmallBytes, SmallBytes>>,
+    /// `keymap -> (keyseq -> shell-command)` (`bind -x`)
+    pub x_bindings: BTreeMap<SmallBytes, BTreeMap<SmallBytes, SmallBytes>>,
+    /// Readline variable name -> value (`bind -v` / `bind -V` / `bind 'set var val'`).
+    pub vars: BTreeMap<SmallBytes, SmallBytes>,
+}
+
 /// Widgets, key bindings and the requests that builtins leave for the editor.
 ///
 /// [`crate::ShellState`] shares it with logical subshells until one of them writes to it.
@@ -32,6 +47,8 @@ pub struct ZleState {
     pub keymaps: KeymapTable,
     /// `zle -F` handlers by file descriptor.
     pub fd_handlers: BTreeMap<i32, SmallBytes>,
+    /// Bash readline bindings, macros, `-x` commands and variables (allocated on first `bind`).
+    pub bash_rl: Option<Box<BashReadlineState>>,
     /// A widget function is running.
     pub active: bool,
     /// Editor lent by `osh-zle` while a user widget runs.
@@ -44,6 +61,11 @@ pub struct ZleState {
 }
 
 impl ZleState {
+    /// Lazily allocates and returns mutable Bash readline state.
+    pub fn ensure_bash_rl_mut(&mut self) -> &mut BashReadlineState {
+        self.bash_rl.get_or_insert_with(Default::default)
+    }
+
     /// Asks the editor to end the line. An interrupt is not undone by a later accept.
     pub fn end_line(&mut self, end: LineEnd) {
         if self.line_end != Some(LineEnd::Interrupt) {

@@ -691,6 +691,13 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         ));
     }
 
+    // 6b. Interactive `autocd`: a lone word naming a directory changes into it.
+    if let Some(status) = try_autocd(ctx, argv)? {
+        saved_redirs.restore(ctx.state, ctx.world)?;
+        ctx.state.core.last_status = status;
+        return Ok(SimpleOutcome::Done(status));
+    }
+
     // 7. External command dispatch via cached PATH lookup + `OsWorld::spawn_external`.
     let no_pending_sub_cleanup = ctx.vm.proc_sub_scopes.last().is_none_or(Vec::is_empty)
         && ctx.vm.temp_file_scopes.last().is_none_or(Vec::is_empty);
@@ -702,4 +709,34 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     restore_res?;
     ctx.state.core.last_status = status;
     Ok(SimpleOutcome::Done(status))
+}
+
+fn try_autocd<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    argv: &[SmallBytes],
+) -> Result<Option<ExitStatus>, VmError> {
+    let dialect = ctx.state.core.options.dialect;
+    if !ctx.state.core.interactive || argv.len() != 1 {
+        return Ok(None);
+    }
+    let enabled = (dialect == DialectId::Bash && ctx.state.get_bash_shopt("autocd") == Some(true))
+        || (dialect == DialectId::Zsh && ctx.state.core.options.get(osh_core::OptId::AutoCd));
+    let cmd = argv[0].as_bytes();
+    let Ok(nfb) = NulFreeBytes::new(cmd) else {
+        return Ok(None);
+    };
+    if !enabled || cmd.is_empty() || !ctx.world.stat(&nfb).is_ok_and(|m| m.is_dir) {
+        return Ok(None);
+    }
+    if !cmd.contains(&b'/') && resolve_command_path(ctx, cmd).is_some() {
+        return Ok(None);
+    }
+    if dialect == DialectId::Bash {
+        let line = [b"cd -- ".as_slice(), cmd, b"\n".as_slice()].concat();
+        let _ = osh_sys::write_all_fd(ctx.world, Fd::STDERR, &line);
+    }
+    let cd_args = [SmallBytes::from("--"), argv[0].clone()];
+    Ok(Some(ctx.builtins.run_builtin(
+        b"cd", &cd_args, ctx.state, ctx.world, ctx.host,
+    )?))
 }

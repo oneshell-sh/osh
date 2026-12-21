@@ -1,4 +1,7 @@
-//! Extended Bash 5.x builtins: `caller` and `compgen`.
+//! Extended Bash 5.x builtins: `caller`, `compgen`, and `bind`.
+
+#[path = "bash_bind.rs"]
+mod bash_bind;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
@@ -471,24 +474,4 @@ fn collect_fs_candidates<W: OsWorld>(
     }
 }
 
-/// Bash `bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [keyseq:readline-function | readline-command]`
-pub(crate) fn builtin_bind<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    let mut fp = FlagParser::new(args);
-    while let Some((_, c)) = fp.next_flag() {
-        match c {
-            b'l' | b'p' | b's' | b'v' | b'P' | b'S' | b'V' | b'X' => {}
-            b'm' | b'f' | b'q' | b'u' | b'r' | b'x' => {
-                if let Err(st) = fp.take_arg_or_err(state, world, "bind", c) {
-                    return Ok(st);
-                }
-            }
-            _ => return Ok(fp.bad_option(state, world, "bind", c)),
-        }
-    }
-    Ok(ExitStatus::SUCCESS)
-}
+pub(crate) use bash_bind::builtin_bind;

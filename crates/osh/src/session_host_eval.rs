@@ -46,6 +46,29 @@ impl SessionHost {
     }
 }
 
+/// Joins a relative path onto an absolute `base` directory and collapses `.` / `..` lexically.
+fn normalize_abs_path(base: &[u8], rel: &[u8]) -> SmallBytes {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for comp in base.split(|&b| b == b'/').chain(rel.split(|&b| b == b'/')) {
+        match comp {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return SmallBytes::from("/");
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        out.push(b'/');
+        out.extend_from_slice(p);
+    }
+    SmallBytes::from(out)
+}
+
 impl<W: OsWorld> EvalHost<W> for SessionHost {
     fn eval_bytes(
         &mut self,
@@ -91,8 +114,19 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         self.enter_eval()?;
         let zwc_prefix = state.diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.core.options.dialect);
-        let prev_source = state.core.current_source_file.replace(path.clone());
-        let prev_script_name = state.core.script_name.replace(path.clone());
+        let source_path = if state.core.options.dialect == DialectId::Bash
+            && state.get_bash_shopt("bash_source_fullpath") == Some(true)
+            && !path.as_bytes().starts_with(b"/")
+        {
+            world
+                .getcwd()
+                .map(|cwd| normalize_abs_path(cwd.as_bytes(), path.as_bytes()))
+                .unwrap_or_else(|_| path.clone())
+        } else {
+            path.clone()
+        };
+        let prev_source = state.core.current_source_file.replace(source_path.clone());
+        let prev_script_name = state.core.script_name.replace(source_path);
         let prev_lineno = state.core.current_lineno;
         state.core.current_lineno = 1;
         let prev_line_base = std::mem::take(&mut state.core.text_line_base);
