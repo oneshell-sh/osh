@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `24de2e3` (audited from `1afce50` across all 7 state machines and re-verified after Wave 3 integration). Verified clean with `everystate 0.4.13` against all 7 TLA+ specs, 20 negative-control mutants, and 8 live observer-driven Rust conformance tests under `crates/osh/tests/tla_conformance/`.
+- `sync_commit`: `dfd309a` (audited from `24de2e3` across Waves 4–7 including `crates/osh-zle/src/editor.rs` commits `f02b195`, `97d292c`, `0c2e61c` with no `RawModeGuard`/`fd_watch` state-machine drift). Verified clean with `everystate 0.4.13` against all 7 TLA+ specs, 20 negative-control mutants, 8 live observer-driven Rust conformance tests under `crates/osh/tests/tla_conformance/`, and `./scripts/check-formal.sh --miri` (Tree Borrows: `osh-core` 20+4, `osh-hir` 18+1, `osh-jit` 29/29).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
