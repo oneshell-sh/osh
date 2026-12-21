@@ -441,19 +441,39 @@ impl FdIo for MockWorld {
     }
 
     fn seek_fd_rel(&mut self, fd: Fd, delta: i64) -> Result<u64, SysError> {
+        self.seek_fd(fd, delta, crate::SeekWhence::Current)
+    }
+
+    fn seek_fd(&mut self, fd: Fd, delta: i64, whence: crate::SeekWhence) -> Result<u64, SysError> {
         let slot = *self
             .fds
             .get(&fd)
             .ok_or_else(|| SysError::new(libc::EBADF, "lseek"))?;
-        let offset = match &mut self.descs[slot.desc_id].desc {
-            MockDesc::File { offset, .. } | MockDesc::Buffer { offset, .. } => offset,
+        let base: i128 = match &self.descs[slot.desc_id].desc {
+            MockDesc::File { path, offset, .. } => match whence {
+                crate::SeekWhence::Start => 0,
+                crate::SeekWhence::Current => *offset as i128,
+                crate::SeekWhence::End => self
+                    .fs
+                    .file_bytes(path)
+                    .ok_or_else(|| SysError::new(libc::EBADF, "lseek"))?
+                    .len() as i128,
+            },
+            MockDesc::Buffer { data, offset, .. } => match whence {
+                crate::SeekWhence::Start => 0,
+                crate::SeekWhence::Current => *offset as i128,
+                crate::SeekWhence::End => data.len() as i128,
+            },
             _ => return Err(SysError::new(libc::ESPIPE, "lseek")),
         };
-        let next = (*offset as i128)
+        let next = base
             .checked_add(i128::from(delta))
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| SysError::new(libc::EINVAL, "lseek"))?;
-        *offset = next;
+        match &mut self.descs[slot.desc_id].desc {
+            MockDesc::File { offset, .. } | MockDesc::Buffer { offset, .. } => *offset = next,
+            _ => return Err(SysError::new(libc::ESPIPE, "lseek")),
+        }
         Ok(next as u64)
     }
 

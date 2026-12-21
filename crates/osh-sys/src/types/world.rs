@@ -59,6 +59,11 @@ pub trait FdIo {
     fn seek_fd_rel(&mut self, _fd: Fd, _offset: i64) -> Result<u64, SysError> {
         Err(SysError::new(libc::ESPIPE, "lseek"))
     }
+    /// Repositions `fd`'s file offset according to `offset` and `whence`, returning the new offset.
+    fn seek_fd(&mut self, fd: Fd, offset: i64, whence: crate::SeekWhence) -> Result<u64, SysError> {
+        let _ = (fd, offset, whence);
+        Err(SysError::new(libc::ESPIPE, "lseek"))
+    }
     /// Buffered read up to `delim` on seekable FDs (`Ok(None)` if non-seekable).
     fn read_until_byte_buffered(
         &mut self,

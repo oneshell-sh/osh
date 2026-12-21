@@ -292,8 +292,14 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (b"suspend", modules::builtin_suspend, DialectMask::BASH_ONLY),
+    (
+        b"syserror",
+        modules::builtin_syserror,
+        DialectMask::ZSH_ONLY
+    ),
     (b"sysopen", modules::builtin_sysopen, DialectMask::ZSH_ONLY),
     (b"sysread", modules::builtin_sysread, DialectMask::ZSH_ONLY),
+    (b"sysseek", modules::builtin_sysseek, DialectMask::ZSH_ONLY),
     (
         b"syswrite",
         modules::builtin_syswrite,

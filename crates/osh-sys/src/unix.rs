@@ -253,9 +253,19 @@ impl FdIo for UnixWorld {
     }
 
     fn seek_fd_rel(&mut self, fd: Fd, offset: i64) -> Result<u64, SysError> {
+        self.seek_fd(fd, offset, crate::SeekWhence::Current)
+    }
+
+    fn seek_fd(&mut self, fd: Fd, offset: i64, whence: crate::SeekWhence) -> Result<u64, SysError> {
         self.read_bufs.unix_flush_fd(fd);
+        let raw_whence = match whence {
+            crate::SeekWhence::Start => libc::SEEK_SET,
+            crate::SeekWhence::Current => libc::SEEK_CUR,
+            crate::SeekWhence::End => libc::SEEK_END,
+        };
+        let raw_off = libc::off_t::try_from(offset).map_err(|_| SysError::invalid("lseek"))?;
         // SAFETY: `lseek` operates solely on the OS fd table entry without touching Rust memory.
-        let pos = unsafe { libc::lseek(fd.as_raw(), offset, libc::SEEK_CUR) };
+        let pos = unsafe { libc::lseek(fd.as_raw(), raw_off, raw_whence) };
         if pos < 0 {
             return Err(SysError::last_os_error("lseek"));
         }

@@ -13,6 +13,7 @@ mod limit;
 mod pcre;
 mod stat;
 mod sys;
+mod sys_extra;
 mod terminfo;
 mod zpty;
 mod zsh_misc;
@@ -35,6 +36,7 @@ pub(crate) use stat::builtin_zstat;
 pub(crate) use sys::{
     builtin_sysopen, builtin_sysread, builtin_syswrite, builtin_zselect, builtin_zsystem,
 };
+pub(crate) use sys_extra::{builtin_syserror, builtin_sysseek};
 pub(crate) use terminfo::{
     build_termcap_assoc, build_terminfo_assoc, builtin_echotc, builtin_echoti,
 };

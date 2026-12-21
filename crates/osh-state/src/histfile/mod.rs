@@ -52,10 +52,17 @@ pub struct HistFileTracker {
     protected_unreadable_inodes: HashSet<(u64, u64)>,
     /// Raw-path fallback used ONLY when `stat(2)`/`fstat(2)` also failed to yield `(dev, ino)`.
     protected_unreadable_paths: HashSet<SmallBytes>,
+    /// In-memory-only history entry IDs (e.g. `zshaddhistory` returning `2`).
+    ephemeral_ids: HashSet<u64>,
     observer: HistObserverSlot,
 }
 
 impl HistFileTracker {
+    /// Marks a history entry ID as ephemeral (excluded from `$HISTFILE` writes).
+    pub fn mark_ephemeral(&mut self, id: u64) {
+        self.ephemeral_ids.insert(id);
+    }
+
     /// Installs or clears an optional trace observer on this tracker.
     pub fn set_observer(&mut self, observer: Option<HistObserver>) {
         self.observer.0 = observer;
@@ -490,10 +497,21 @@ impl HistFileTracker {
             }
         }
 
+        let filtered: Vec<HistoryEntry>;
         let source: &[HistoryEntry] = if !append_mode
             || (disk_n == 0 && self.last_persisted_id.max(self.last_imported_id) > 0)
         {
-            history.entries()
+            if self.ephemeral_ids.is_empty() {
+                history.entries()
+            } else {
+                filtered = history
+                    .entries()
+                    .iter()
+                    .filter(|e| !self.ephemeral_ids.contains(&e.id))
+                    .cloned()
+                    .collect();
+                &filtered
+            }
         } else {
             unsaved.iter().for_each(|e| {
                 merged.push(e.timestamp, e.command.clone());
@@ -667,7 +685,11 @@ impl HistFileTracker {
         history
             .entries()
             .iter()
-            .filter(|e| e.id > self.last_persisted_id && !self.imported_ids.contains(&e.id))
+            .filter(|e| {
+                e.id > self.last_persisted_id
+                    && !self.imported_ids.contains(&e.id)
+                    && !self.ephemeral_ids.contains(&e.id)
+            })
             .collect()
     }
 

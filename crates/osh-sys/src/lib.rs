@@ -26,6 +26,14 @@ pub use locale::{
 };
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
+/// Origin for [`FdIo::seek_fd`] (`SEEK_SET`, `SEEK_CUR`, `SEEK_END`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum SeekWhence {
+    Start,
+    Current,
+    End,
+}
+
 /// File kind reported directly by `readdir` (`d_type`) without an extra `stat`/`lstat`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum DirEntryKind {

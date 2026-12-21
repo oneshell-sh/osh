@@ -71,7 +71,6 @@ impl<W: OsWorld> ShellSession<W> {
             self.state.session.histfile.set_interactive_enabled(true);
         }
         let mut last_periodic_sec = self.world.realtime_now().0;
-        let mut ephemeral_hist_ids: Vec<u64> = Vec::new();
         let mut exit_override: Option<ExitStatus> = None;
         let mut editor = ZleEditor::new();
 
@@ -146,7 +145,10 @@ impl<W: OsWorld> ShellSession<W> {
                             if addhist_rc == 2 {
                                 skip_persist = true;
                                 if hist_pushed {
-                                    ephemeral_hist_ids.push(self.state.session.history.last_id());
+                                    self.state
+                                        .session
+                                        .histfile
+                                        .mark_ephemeral(self.state.session.history.last_id());
                                 }
                             } else if addhist_rc != 0
                                 && hist_pushed
@@ -222,25 +224,11 @@ impl<W: OsWorld> ShellSession<W> {
         if is_bash {
             osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
         } else {
-            if ephemeral_hist_ids.is_empty() {
-                self.state.session.histfile.on_exit(
-                    &self.state.core,
-                    &mut self.state.session.history,
-                    &mut self.world,
-                );
-            } else {
-                let mut filtered = osh_state::zsh_ext::HistoryStore::new();
-                for entry in self.state.session.history.entries() {
-                    if !ephemeral_hist_ids.contains(&entry.id) {
-                        filtered.push(entry.timestamp, entry.command.clone());
-                    }
-                }
-                self.state.session.histfile.on_exit(
-                    &self.state.core,
-                    &mut filtered,
-                    &mut self.world,
-                );
-            }
+            self.state.session.histfile.on_exit(
+                &self.state.core,
+                &mut self.state.session.history,
+                &mut self.world,
+            );
             self.state.session.histfile.set_interactive_enabled(false);
         }
         exit_override.unwrap_or(self.state.core.last_status)

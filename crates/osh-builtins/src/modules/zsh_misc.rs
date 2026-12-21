@@ -525,14 +525,16 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut prompt: Option<SmallBytes> = None;
     let mut create = false;
+    let mut push_history = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'c' => create = true,
+            b'h' => push_history = true,
             b'p' => prompt = fp.take_arg().map(SmallBytes::from_slice),
             b'r' | b'M' | b'm' | b'i' | b'f' => {
                 let _ = fp.take_arg();
@@ -549,12 +551,16 @@ pub(crate) fn builtin_vared<W: OsWorld>(
         write_builtin_stderr(state, world, "vared", "invalid variable name");
         return Ok(ExitStatus::FAILURE);
     }
-    let exists = state
+    let existing = state
         .core
         .interner
         .lookup(var.as_bytes())
-        .and_then(|s| state.core.scopes.get(s))
-        .is_some();
+        .and_then(|s| state.core.scopes.get(s));
+    let exists = existing.is_some();
+    let existing_is_array = matches!(
+        existing.and_then(|slot| slot.value.as_ref()),
+        Some(Value::DenseArray(_))
+    );
     if !exists && !create {
         write_builtin_stderr(
             state,
@@ -569,7 +575,8 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     }
 
     if let Some(ref p) = prompt {
-        let _ = write_all_fd(world, Fd::STDERR, p.as_bytes());
+        let expanded = osh_vm::expand_prompt_with_host(p.as_bytes(), state, world, host);
+        let _ = write_all_fd(world, Fd::STDERR, expanded.as_bytes());
     }
 
     let mut line = Vec::new();
@@ -595,13 +602,28 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     if !saw_any {
         return Ok(ExitStatus::FAILURE);
     }
+    if push_history && !line.is_empty() {
+        let now = world.realtime_now().0;
+        state
+            .session
+            .history
+            .push(now, SmallBytes::from_slice(&line));
+    }
+    let value = if existing_is_array {
+        let elems = line
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|tok| !tok.is_empty())
+            .map(SmallBytes::from_slice)
+            .collect();
+        Value::DenseArray(elems)
+    } else {
+        Value::Scalar(SmallBytes::from(line))
+    };
     let sym = state.intern(var.as_bytes());
     let policy = state.core.options;
-    state.core.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(line)),
-        AssignScope::Default,
-        &policy,
-    )?;
+    state
+        .core
+        .scopes
+        .set_var(sym, value, AssignScope::Default, &policy)?;
     Ok(ExitStatus::SUCCESS)
 }
