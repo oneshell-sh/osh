@@ -54,6 +54,7 @@
     "W03jobparameters.ztst",
     "X02zlevi.ztst",
     "X03zlebindkey.ztst",
+    "X04zlehighlight.ztst",
     "Y01completion.ztst",
     "Y02compmatch.ztst",
     "Y03arguments.ztst",
@@ -100,8 +101,7 @@
   },
   "allowed_skip": {
     "P01privileged.ztst": "Requires root privileges (skipped identically under /usr/bin/zsh)",
-    "V11db_gdbm.ztst": "Requires optional zsh/db/gdbm module (skipped identically under /usr/bin/zsh)",
-    "X04zlehighlight.ztst": "Requires 256-color termcap/zle highlight module"
+    "V11db_gdbm.ztst": "Requires optional zsh/db/gdbm module (skipped identically under /usr/bin/zsh)"
   },
   "known_gaps": {
     "A05execution.ztst": {
