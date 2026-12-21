@@ -145,6 +145,7 @@ pub struct SpawnSpec {
     pub fd_actions: Vec<FdAction>,
     pub pgid: Option<Pgid>,
     pub reset_signals: SignalSet,
+    /// Optional `(executable_path, child_argv0)` override for `ENOEXEC` script fallback.
     pub script_shell: Option<(NulFreeBytes, NulFreeBytes)>,
 }
 

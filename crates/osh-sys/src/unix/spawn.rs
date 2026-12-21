@@ -476,9 +476,13 @@ pub(super) fn script_shell_argv<'a>(
     argv: &[*mut libc::c_char],
 ) -> (&'a CStr, Vec<*mut libc::c_char>) {
     let mut shell_argv = Vec::with_capacity(argv.len() + 4);
-    let shell_prog = if let Some((exe, flag)) = spec.script_shell.as_ref() {
-        shell_argv.push(exe.as_c_str().as_ptr().cast_mut());
-        shell_argv.push(flag.as_c_str().as_ptr().cast_mut());
+    let shell_prog = if let Some((exe, child_argv0)) = spec.script_shell.as_ref() {
+        let argv0 = if child_argv0.as_bytes().is_empty() {
+            exe
+        } else {
+            child_argv0
+        };
+        shell_argv.push(argv0.as_c_str().as_ptr().cast_mut());
         shell_argv.push(c"--".as_ptr().cast_mut());
         exe.as_c_str()
     } else {

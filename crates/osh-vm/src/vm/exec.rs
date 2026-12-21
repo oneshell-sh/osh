@@ -76,13 +76,14 @@ pub(crate) fn build_external_spawn_spec(
 fn bash_script_shell() -> Option<(NulFreeBytes, NulFreeBytes)> {
     use std::os::unix::ffi::OsStrExt;
     use std::sync::OnceLock;
-    static EXE: OnceLock<Option<NulFreeBytes>> = OnceLock::new();
-    let exe = EXE.get_or_init(|| {
-        let path = std::env::current_exe().ok()?;
-        NulFreeBytes::new(path.as_os_str().as_bytes()).ok()
-    });
-    let flag = NulFreeBytes::new(b"--dialect=bash").ok()?;
-    Some((exe.clone()?, flag))
+    static SHELL: OnceLock<Option<(NulFreeBytes, NulFreeBytes)>> = OnceLock::new();
+    SHELL
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?;
+            let exe = NulFreeBytes::new(path.as_os_str().as_bytes()).ok()?;
+            Some((exe, NulFreeBytes::new(b"bash").ok()?))
+        })
+        .clone()
 }
 
 pub(crate) use crate::vm::external::resolve_command_path;
