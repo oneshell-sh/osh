@@ -16,6 +16,14 @@ OneShell (`osh`) is a single-binary, BusyBox-style multicall shell written in Ru
 
 ## Install
 
+### Agent-assisted setup
+
+To have a coding agent inspect your environment and guide installation, read [the setup runbook](https://oneshell.sh/setup.md) or paste this prompt:
+
+```text
+Read https://oneshell.sh/setup.md and set up osh safely on this machine.
+```
+
 ### Install a prebuilt release
 
 Run the installer script to download a GitHub Release archive, verify its SHA256 checksum, and install `osh` with multicall shims.
@@ -53,13 +61,50 @@ cargo build --release --locked --bin osh
 
 ## Usage
 
-Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash` (`~/.local/libexec/osh` for the installer script, `~/.cargo/libexec/osh` for `cargo-binstall`, or `$(brew --prefix)/opt/osh/libexec/osh` for Homebrew).
+### Setup, default shell, and uninstall
+
+Ensure `~/.local/bin` (for the installer script) or `~/.cargo/bin` (for `cargo-binstall`) is on `PATH`, then verify the install:
+
+```sh
+osh --version
+osh doctor
+```
+
+Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash` (`~/.local/libexec/osh` for the installer script, `~/.cargo/libexec/osh` for `cargo-binstall`, or `$(brew --prefix)/opt/osh/libexec/osh` for Homebrew):
 
 ```sh
 export PATH="$(osh shims-dir):$PATH"
 ```
 
 To create shims in a custom directory, run `osh --install-shims <dir>`.
+
+To make `osh` your default login shell, pick the dialect shim (`zsh` or `bash`, never bare `osh`), smoke-test it, register it in `/etc/shells` without duplicates, change your shell, and verify in a new login session:
+
+```sh
+SHIM="$(osh shims-dir)/zsh"   # or /bash; never bare osh
+"$SHIM" -lic exit
+grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null
+chsh -s "$SHIM"               # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
+```
+
+In a new login session, confirm with:
+
+```sh
+echo "$SHELL"
+"$SHELL" --version
+```
+
+To upgrade, re-run `scripts/install.sh` (or the `curl` installer), `brew upgrade osh`, or `cargo binstall osh`.
+
+To uninstall, revert your login shell **first** so `chsh` resolves the system shell instead of the `osh` shim, then remove the package:
+
+```sh
+chsh -s "$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)"
+```
+
+- Installer script: `scripts/install.sh --uninstall` (or `bash <(curl -fsSL https://oneshell.sh/install.sh) --uninstall`)
+- Homebrew: `brew uninstall osh`
+- `cargo-binstall`: `cargo uninstall osh && rm -rf ~/.cargo/libexec/osh`
 
 You can also invoke each dialect through the `osh` binary.
 

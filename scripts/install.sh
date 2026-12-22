@@ -183,7 +183,7 @@ run_uninstall() {
             echo "warning: login shell (${active_shell}) points to osh; revert with chsh before uninstalling"
         else
             echo "install.sh: refusing to uninstall while login shell (${active_shell}) points to osh." >&2
-            echo "Revert first: chsh -s \"\$(command -v zsh || command -v bash || echo /bin/sh)\"" >&2
+            echo "Revert first: chsh -s \"\$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)\"" >&2
             exit 1
         fi
     fi
