@@ -79,6 +79,10 @@ fn zstat_strftime_and_sys_builtins_on_mock_world() {
     assert_eq!(world.stdout_bytes(), b"10\n");
 
     assert_eq!(
+        run(&mut reg, b"export", &["TZ=UTC"], &mut state, &mut world),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
         run(
             &mut reg,
             b"strftime",
@@ -92,6 +96,33 @@ fn zstat_strftime_and_sys_builtins_on_mock_world() {
         get_var(&state, "now_fmt"),
         Some(Value::Scalar(SmallBytes::from(
             "2023-11-14 22:13:20 Tue Nov UTC"
+        )))
+    );
+
+    assert_eq!(
+        run(
+            &mut reg,
+            b"export",
+            &["TZ=Asia/Tokyo"],
+            &mut state,
+            &mut world
+        ),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
+        run(
+            &mut reg,
+            b"strftime",
+            &["-s", "tokyo_fmt", "%F %T %z %Z", "0"],
+            &mut state,
+            &mut world
+        ),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
+        get_var(&state, "tokyo_fmt"),
+        Some(Value::Scalar(SmallBytes::from(
+            "1970-01-01 09:00:00 +0900 JST"
         )))
     );
 

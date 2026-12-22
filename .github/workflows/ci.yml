@@ -218,7 +218,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq autoconf libncurses-dev libpcre2-dev locales
-          sudo locale-gen en_US.UTF-8
+          sudo locale-gen en_US.UTF-8 ja_JP.UTF-8
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
       - uses: mozilla-actions/sccache-action@v0.0.9

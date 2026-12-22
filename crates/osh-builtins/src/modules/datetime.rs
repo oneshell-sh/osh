@@ -114,7 +114,17 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
             }
             None => world.realtime_now(),
         };
-        match format_epoch_utc_bytes(fmt.as_bytes(), epoch, nsecs) {
+        let tz = crate::util::get_var_scalar(state, b"TZ");
+        let lc_time = [b"LC_ALL".as_slice(), b"LC_TIME", b"LANG"]
+            .into_iter()
+            .find_map(|key| crate::util::get_var_scalar(state, key).filter(|v| !v.is_empty()));
+        match format_epoch_localized_bytes(
+            fmt.as_bytes(),
+            epoch,
+            nsecs,
+            tz.as_ref().map(SmallBytes::as_bytes),
+            lc_time.as_ref().map(SmallBytes::as_bytes),
+        ) {
             Ok(bytes) => bytes,
             Err(msg) => return fail_strftime(state, world, quiet, msg),
         }
@@ -227,6 +237,135 @@ struct FmtMods {
 pub(crate) fn format_epoch_utc(fmt: &[u8], epoch: i64) -> String {
     let bytes = format_epoch_utc_bytes(fmt, epoch, 0).unwrap_or_default();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn format_unpadded_tz_field(
+    spec: &[u8],
+    epoch: i64,
+    tz: Option<&[u8]>,
+    lc_time: Option<&[u8]>,
+    fallback: impl FnOnce() -> String,
+) -> Vec<u8> {
+    if let Some(raw) = osh_sys::format_strftime_with_tz(spec, epoch, tz, lc_time) {
+        let trimmed = raw
+            .iter()
+            .position(|&b| b != b'0')
+            .map_or(b"0".as_slice(), |pos| &raw[pos..]);
+        return trimmed.to_vec();
+    }
+    fallback().into_bytes()
+}
+
+fn format_epoch_localized_bytes(
+    fmt: &[u8],
+    epoch: i64,
+    nsecs: u32,
+    tz: Option<&[u8]>,
+    lc_time: Option<&[u8]>,
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(fmt.len() + 16);
+    for (seg_idx, seg) in fmt.split(|&b| b == 0).enumerate() {
+        if seg_idx > 0 {
+            out.push(0);
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        let mut pre = Vec::with_capacity(seg.len() + 16);
+        let mut needs_libc = false;
+        let mut i = 0usize;
+        while i < seg.len() {
+            if seg[i] != b'%' || i + 1 >= seg.len() {
+                pre.push(seg[i]);
+                i += 1;
+                continue;
+            }
+            let dir_start = i;
+            i += 1;
+            while i < seg.len() && matches!(seg[i], b'-' | b'_' | b'0' | b'^' | b'#') {
+                i += 1;
+            }
+            let width_start = i;
+            let mut width: Option<usize> = None;
+            if i < seg.len() && seg[i].is_ascii_digit() {
+                let mut w: usize = 0;
+                while i < seg.len() && seg[i].is_ascii_digit() {
+                    w = w
+                        .saturating_mul(10)
+                        .saturating_add((seg[i] - b'0') as usize);
+                    i += 1;
+                }
+                if w > MAX_STRFTIME_WIDTH {
+                    return Err("format width too large");
+                }
+                width = Some(w);
+            }
+            let has_modifier =
+                if i < seg.len() && matches!(seg[i], b'E' | b'O') && i + 1 < seg.len() {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+            if i >= seg.len() {
+                pre.extend_from_slice(&seg[dir_start..]);
+                needs_libc = true;
+                break;
+            }
+            let spec = seg[i];
+            i += 1;
+            if !has_modifier {
+                match spec {
+                    b'%' if width_start == dir_start + 1 && width.is_none() => {
+                        pre.extend_from_slice(b"%%");
+                        needs_libc = true;
+                        continue;
+                    }
+                    b'.' => {
+                        pre.extend_from_slice(format_subseconds(nsecs, width).as_bytes());
+                        continue;
+                    }
+                    b'N' => {
+                        pre.extend_from_slice(format!("{nsecs:09}").as_bytes());
+                        continue;
+                    }
+                    b'f' => {
+                        let f = format_unpadded_tz_field(b"%d", epoch, tz, lc_time, || {
+                            epoch_to_utc(epoch).day.to_string()
+                        });
+                        pre.extend_from_slice(&f);
+                        continue;
+                    }
+                    b'K' => {
+                        let f = format_unpadded_tz_field(b"%H", epoch, tz, lc_time, || {
+                            epoch_to_utc(epoch).hour.to_string()
+                        });
+                        pre.extend_from_slice(&f);
+                        continue;
+                    }
+                    b'L' => {
+                        let f = format_unpadded_tz_field(b"%I", epoch, tz, lc_time, || {
+                            let h = epoch_to_utc(epoch).hour;
+                            if h.is_multiple_of(12) { 12 } else { h % 12 }.to_string()
+                        });
+                        pre.extend_from_slice(&f);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            pre.extend_from_slice(&seg[dir_start..i]);
+            needs_libc = true;
+        }
+        if !needs_libc {
+            out.extend_from_slice(&pre);
+        } else if let Some(rendered) = osh_sys::format_strftime_with_tz(&pre, epoch, tz, lc_time) {
+            out.extend_from_slice(&rendered);
+        } else {
+            out.extend_from_slice(&format_epoch_utc_bytes(seg, epoch, nsecs)?);
+        }
+    }
+    Ok(out)
 }
 
 fn format_epoch_utc_bytes(fmt: &[u8], epoch: i64, nsecs: u32) -> Result<Vec<u8>, &'static str> {
