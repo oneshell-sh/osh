@@ -6,8 +6,8 @@ use std::io::Write;
 use std::process;
 
 use osh::{
-    RunMode, argv0_basename, help_text_for, install_shims, parse_args, resolve_shims_dir, run_cli,
-    version_banner_for,
+    RunMode, argv0_basename, help_text_for, install_shims, parse_args, resolve_shims_dir,
+    run_cli_and_exit, version_banner_for,
 };
 
 fn prog_name() -> String {
@@ -71,6 +71,6 @@ fn main() {
                 }
             }
         }
-        _ => process::exit(run_cli(config)),
+        _ => run_cli_and_exit(config),
     }
 }

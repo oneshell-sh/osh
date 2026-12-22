@@ -350,8 +350,8 @@ impl SessionHost {
                         Arc::make_mut(&mut state.core.interner),
                     )
                 })
-                .flatten()
-                .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
+                .flatten();
+            let from_zwc = zwc_hit.is_some();
             let cached = if zwc_hit.is_some() {
                 zwc_hit
             } else {
@@ -372,9 +372,10 @@ impl SessionHost {
             };
 
             if let Some(entries) = cached
-                && entries
-                    .iter()
-                    .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
+                && (from_zwc
+                    || entries
+                        .iter()
+                        .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp)))
             {
                 return self.exec_cached_entries(state, world, vm, builtins, entries, None);
             }

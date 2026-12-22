@@ -310,3 +310,109 @@ rc_eof=$?
         Some(Value::Scalar(SmallBytes::from("untouched")))
     );
 }
+
+#[test]
+fn zcompile_zwc_loads_uncalled_functions_lazily() {
+    let dir = std::env::temp_dir().join(format!(
+        "osh-lazy-zwc-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let lib = dir.join("lib.zsh");
+    let zwc = dir.join("lib.zsh.zwc");
+    let top_out = dir.join("top.out");
+    std::fs::write(
+        &lib,
+        format!(
+            "echo top_ok > '{}'\nused_fn() {{ USED_OUT=ok; }}\nunused_fn() {{ UNUSED_OUT=lazy_ok; }}\n",
+            top_out.display()
+        ),
+    )
+    .expect("write lib.zsh");
+
+    let mut sess = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, false);
+    sess.set_disk_cache_enabled(true);
+    let compile_cmd = format!("zcompile -U '{}'", lib.display());
+    assert_eq!(
+        sess.eval_source(compile_cmd.as_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert!(zwc.exists(), "expected lib.zsh.zwc");
+
+    // Fresh session defines a caller alias, then sources lib.zsh (hitting lib.zsh.zwc lazily).
+    // Upstream zsh ignores caller aliases when sourcing a fresh zcompile -U bundle.
+    let mut sess2 = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, false);
+    sess2.set_disk_cache_enabled(true);
+    assert_eq!(
+        sess2.eval_source(b"alias echo='print CALLER_ALIAS'"),
+        ExitStatus::SUCCESS
+    );
+    let src_cmd = format!("source '{}'", lib.display());
+    assert_eq!(sess2.eval_source(src_cmd.as_bytes()), ExitStatus::SUCCESS);
+    assert_eq!(
+        std::fs::read_to_string(&top_out).expect("read top.out"),
+        "top_ok\n",
+        "zcompile -U .zwc must ignore caller aliases for direct commands"
+    );
+    let get_scalar = |s: &ShellSession<osh_sys::UnixWorld>, name: &str| {
+        let sym = s.state.core.interner.lookup(name.as_bytes())?;
+        s.state
+            .core
+            .scopes
+            .get(sym)?
+            .value
+            .as_ref()
+            .map(|v| String::from_utf8_lossy(v.to_scalar_bytes(b' ').as_bytes()).into_owned())
+    };
+    let used_sym = sess2.state.intern_str("used_fn");
+    let unused_sym = sess2.state.intern_str("unused_fn");
+    assert!(
+        sess2
+            .state
+            .core
+            .functions
+            .get(used_sym)
+            .expect("used_fn registered")
+            .is_lazy_unloaded(),
+        "uncalled used_fn from .zwc must remain lazy after source"
+    );
+    assert!(
+        sess2
+            .state
+            .core
+            .functions
+            .get(unused_sym)
+            .expect("unused_fn registered")
+            .is_lazy_unloaded(),
+        "uncalled unused_fn from .zwc must remain lazy after source"
+    );
+
+    assert_eq!(sess2.eval_source(b"used_fn"), ExitStatus::SUCCESS);
+    assert_eq!(get_scalar(&sess2, "USED_OUT").as_deref(), Some("ok"));
+    assert!(
+        sess2
+            .state
+            .core
+            .functions
+            .get(unused_sym)
+            .expect("unused_fn registered")
+            .is_lazy_unloaded(),
+        "calling used_fn must leave unused_fn lazy"
+    );
+
+    assert_eq!(sess2.eval_source(b"unused_fn"), ExitStatus::SUCCESS);
+    assert_eq!(get_scalar(&sess2, "UNUSED_OUT").as_deref(), Some("lazy_ok"));
+    assert!(
+        !sess2
+            .state
+            .core
+            .functions
+            .get(unused_sym)
+            .expect("unused_fn registered")
+            .is_lazy_unloaded()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

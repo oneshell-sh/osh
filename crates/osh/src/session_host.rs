@@ -7,7 +7,7 @@ use osh_core::{DialectId, ExitStatus, SourceId};
 use osh_parse::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
+use osh_vm::bytecode::codec::exec_cached_entry;
 use osh_vm::vm::SharedChunkCache;
 use osh_vm::{FileStamp, SharedJitRuntime, ShellVm, VmError, compile_hir};
 
@@ -220,8 +220,8 @@ impl SessionHost {
                         Arc::make_mut(&mut state.core.interner),
                     )
                 })
-                .flatten()
-                .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
+                .flatten();
+            let from_zwc = zwc_hit.is_some();
             let cached_entries = if zwc_hit.is_some() {
                 zwc_hit
             } else if bash_hist_is_active(state) {
@@ -253,15 +253,19 @@ impl SessionHost {
                 let mut fallback_pos: Option<usize> = None;
                 let mut last_end_and_comments: Option<(u32, bool)> = None;
                 for entry in cached_entries {
-                    let mut cur_opts = state.syntax_view();
-                    if force_comments {
-                        cur_opts.interactive_comments = true;
-                    }
-                    let cur_alias_fp = self.current_alias_content_fp(state);
-                    let cur_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
-                    if !bash_hist_is_active(state)
-                        && entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp)
-                    {
+                    let guard_ok = if from_zwc {
+                        true
+                    } else {
+                        let mut cur_opts = state.syntax_view();
+                        if force_comments {
+                            cur_opts.interactive_comments = true;
+                        }
+                        let cur_alias_fp = self.current_alias_content_fp(state);
+                        let cur_dis_fp = disabled_reswords_fp(&state.core.disabled_reswords);
+                        !bash_hist_is_active(state)
+                            && entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp)
+                    };
+                    if guard_ok {
                         last_end_and_comments =
                             Some((entry.end_byte(), entry.syntax_opts().interactive_comments));
                         let result = exec_cached_entry(vm, state, world, builtins, self, entry);
@@ -272,7 +276,8 @@ impl SessionHost {
                         break;
                     }
                 }
-                if fallback_pos.is_none()
+                if !from_zwc
+                    && fallback_pos.is_none()
                     && let Some((end_byte, prev_comments)) = last_end_and_comments
                     && (end_byte as usize) < source.len()
                 {

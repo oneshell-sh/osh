@@ -1,9 +1,14 @@
 //! `.zwc` compiled dump validation, file-backed parse-error formatting, and `OsWorld` file I/O.
 
+use std::sync::Arc;
+
 use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_parse::diag::zsh_unclosed_message;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
-use osh_vm::{CachedChunk, VmError, decode_bytecode_bundle, fast_hash64};
+use osh_vm::bytecode::codec::{
+    CachedEntry, aligned_bundle_with_capacity, decode_bytecode_bundle_lazy,
+};
+use osh_vm::{VmError, fast_hash64};
 
 /// Outcome of probing a `<src_path>.zwc` sibling compiled by `zcompile`.
 pub(crate) enum ZwcLoadResult {
@@ -13,8 +18,8 @@ pub(crate) enum ZwcLoadResult {
     Stale,
     /// Valid foreign Zsh C `.zwc` dump (silently fall back to source / `bc-v1`).
     ForeignValid,
-    /// Valid fresh `OSHB` `.zwc` bytecode bundle.
-    Valid(Vec<CachedChunk>),
+    /// Valid fresh `OSHB` `.zwc` bytecode bundle (lazy function bodies deferred).
+    Valid(Vec<CachedEntry>),
     /// Existing non-stale `.zwc` failed structural header or checksum validation.
     Corrupted {
         zwc_path: SmallBytes,
@@ -181,8 +186,8 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         let _ = world.close_fd(fd);
         return ZwcLoadResult::Absent;
     }
-    let mut raw = Vec::with_capacity(fd_meta.size.min(4 * 1024 * 1024) as usize);
-    let mut buf = [0u8; 8192];
+    let mut raw = aligned_bundle_with_capacity(fd_meta.size.min(4 * 1024 * 1024) as usize);
+    let mut buf = [0u8; 32768];
     let mut ok = true;
     loop {
         match world.read_fd(fd, &mut buf) {
@@ -213,14 +218,15 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         }
     };
     if raw.starts_with(b"OSHB") {
-        let Ok((stamp, chunks)) = decode_bytecode_bundle(&raw, None, source, source_id, interner)
+        let Ok((stamp, entries)) =
+            decode_bytecode_bundle_lazy(Arc::new(raw), None, source, source_id, interner)
         else {
             return make_corrupted();
         };
         if stamp.size != source.len() as u64 || stamp.content_hash != fast_hash64(source) {
             return ZwcLoadResult::Stale;
         }
-        return ZwcLoadResult::Valid(chunks);
+        return ZwcLoadResult::Valid(entries);
     }
     if let Some(valid) = validate_zsh_zwc_header(&raw) {
         return if valid {
@@ -241,9 +247,9 @@ pub(crate) fn load_zwc_or_warn<W: OsWorld>(
     source: &[u8],
     source_id: SourceId,
     interner: &mut Interner,
-) -> Option<Vec<CachedChunk>> {
+) -> Option<Vec<CachedEntry>> {
     match try_load_zwc(world, src_path, src_meta, source, source_id, interner) {
-        ZwcLoadResult::Valid(chunks) => Some(chunks),
+        ZwcLoadResult::Valid(entries) => Some(entries),
         ZwcLoadResult::Corrupted { zwc_path, name } => {
             write_zwc_corrupted_diag(world, diag_prefix, zwc_path.as_bytes(), name.as_bytes());
             None

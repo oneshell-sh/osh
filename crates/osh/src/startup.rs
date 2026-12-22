@@ -44,7 +44,18 @@ impl RcStage {
 
 /// Runs a parsed [`CliConfig`] against a live [`UnixWorld`], returning the final exit code.
 #[must_use]
-pub fn run_cli(mut config: CliConfig) -> i32 {
+pub fn run_cli(config: CliConfig) -> i32 {
+    run_cli_inner(config, false)
+}
+
+/// Runs a parsed [`CliConfig`] and exits the process directly after logout scripts, `EXIT` traps,
+/// and stdio flushes, skipping recursive heap destructors so the kernel reclaims pages in bulk.
+pub fn run_cli_and_exit(config: CliConfig) -> ! {
+    let code = run_cli_inner(config, true);
+    std::process::exit(code);
+}
+
+fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
     let world = UnixWorld::new();
     let verified_pwd = resolve_startup_pwd(&world);
     let interactive = config.resolve_interactive(world.isatty(Fd::STDIN), world.isatty(Fd::STDERR));
@@ -147,6 +158,15 @@ pub fn run_cli(mut config: CliConfig) -> i32 {
     session.state.core.last_status = exit_status;
 
     let final_status = session.run_exit_traps();
+    if fast_exit {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // Drop `UnixWorld` so `SeekableReadBufCache::drop` flushes inherited seekable stdin
+        // offsets back to the OS fd, while still skipping recursive `ShellState`/VM teardown.
+        drop(std::mem::replace(&mut session.world, UnixWorld::new()));
+        std::mem::forget(session);
+        std::process::exit(final_status.code());
+    }
     drop(session);
     final_status.code()
 }

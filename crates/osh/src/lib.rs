@@ -36,7 +36,9 @@ pub use invocation::{
 };
 pub use session::{AliasAdapter, ShellSession};
 pub use shims::{SHIM_NAMES, canonicalize_prospective_dir, install_shims};
-pub use startup::{RcStage, resolve_argv0_emulation, resolve_startup_pwd, run_cli};
+pub use startup::{
+    RcStage, resolve_argv0_emulation, resolve_startup_pwd, run_cli, run_cli_and_exit,
+};
 
 #[cfg(test)]
 mod tests {

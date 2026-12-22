@@ -440,6 +440,13 @@ pub fn encode_bytecode_bundle_with_zwc(
     out
 }
 
+/// Allocates a 16-byte-aligned buffer for reading `.oshbc` / `.zwc` bundles.
+#[inline]
+#[must_use]
+pub fn aligned_bundle_with_capacity(cap: usize) -> AlignedVec<16> {
+    AlignedVec::<16>::with_capacity(cap)
+}
+
 /// Reads a bounded private 16-byte-aligned snapshot of an `OSHB` bundle from `reader`.
 ///
 /// Pre-sizes an [`AlignedVec`] from `size_hint` (clamped to `max_bytes`) and caps total bytes read
