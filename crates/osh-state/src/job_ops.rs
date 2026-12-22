@@ -196,14 +196,7 @@ pub fn check_interactive_exit_jobs<W: OsWorld>(
             && state.core.options.get(osh_core::OptId::Login);
         if send_hup && !running.is_empty() {
             for job in &running {
-                if world
-                    .send_signal(KillTarget::Pgid(job.pgid), Signal(1))
-                    .is_err()
-                {
-                    for &pid in &job.pids {
-                        let _ = world.send_signal(KillTarget::Pid(pid), Signal(1));
-                    }
-                }
+                send_hup_to_job(world, job);
             }
         }
         return true;
@@ -229,19 +222,25 @@ pub fn check_interactive_exit_jobs<W: OsWorld>(
     let send_hup = state.get_zsh_option("hup") != Some(false);
     if send_hup && !running.is_empty() {
         for job in &running {
-            if world
-                .send_signal(KillTarget::Pgid(job.pgid), Signal(1))
-                .is_err()
-            {
-                for &pid in &job.pids {
-                    let _ = world.send_signal(KillTarget::Pid(pid), Signal(1));
-                }
-            }
+            send_hup_to_job(world, job);
         }
         let msg = format!("{prog}: warning: {} jobs SIGHUPed\n", running.len());
         let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
     }
     true
+}
+
+fn send_hup_to_job<W: OsWorld>(world: &mut W, job: &JobEntry) {
+    if job.job_control
+        && world
+            .send_signal(KillTarget::Pgid(job.pgid), Signal(1))
+            .is_ok()
+    {
+        return;
+    }
+    for &pid in &job.pids {
+        let _ = world.send_signal(KillTarget::Pid(pid), Signal(1));
+    }
 }
 
 fn shell_prog_name(state: &ShellState) -> String {
@@ -255,5 +254,227 @@ fn shell_prog_name(state: &ShellState) -> String {
         "osh".to_owned()
     } else {
         String::from_utf8_lossy(clean).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+    use osh_sys::{
+        DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, NetOps,
+        OpenFlags, ProcessOps, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError, TtyOps,
+        WaitOpts, WaitStatus,
+    };
+
+    use super::check_interactive_exit_jobs;
+    use crate::{OptId, ShellState};
+
+    struct RecordingSignalWorld {
+        inner: MockWorld,
+        sent: Vec<(KillTarget, Signal)>,
+        fail_pgid: bool,
+    }
+
+    impl RecordingSignalWorld {
+        fn new(fail_pgid: bool) -> Self {
+            Self {
+                inner: MockWorld::new(),
+                sent: Vec::new(),
+                fail_pgid,
+            }
+        }
+    }
+
+    impl FdIo for RecordingSignalWorld {
+        fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
+            self.inner.pipe_cloexec()
+        }
+        fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+            self.inner.dup_high_cloexec(fd, min_fd)
+        }
+        fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
+            self.inner.open_fd(p, f, m)
+        }
+        fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+            self.inner.dup2(from, to)
+        }
+        fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+            self.inner.close_fd(fd)
+        }
+        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+            self.inner.read_fd(fd, buf)
+        }
+        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+            self.inner.write_fd(fd, buf)
+        }
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+            self.inner.fstat_fd(fd)
+        }
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+            self.inner.ftruncate_fd(fd, len)
+        }
+    }
+
+    impl FsOps for RecordingSignalWorld {
+        fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
+            self.inner.getcwd()
+        }
+        fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+            self.inner.chdir(path)
+        }
+        fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+            self.inner.stat(path)
+        }
+        fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+            self.inner.lstat(path)
+        }
+        fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
+            self.inner.read_dir(path)
+        }
+        fn umask(&mut self, mask: Option<u32>) -> u32 {
+            self.inner.umask(mask)
+        }
+    }
+
+    impl ProcessOps for RecordingSignalWorld {
+        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+            self.inner.spawn_external(spec)
+        }
+        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+            self.inner.fork_subshell()
+        }
+        fn exit_subshell(&mut self, status: ExitStatus) -> ! {
+            self.inner.exit_subshell(status)
+        }
+        fn wait_pid(&mut self, _pid: Pid, _opts: WaitOpts) -> Result<WaitStatus, SysError> {
+            Ok(WaitStatus::Running)
+        }
+        fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError> {
+            self.inner.spawn_multio_tee(i, o)
+        }
+        fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError> {
+            self.inner.spawn_multio_cat(i, o)
+        }
+    }
+
+    impl SignalOps for RecordingSignalWorld {
+        fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
+            self.sent.push((target, sig));
+            if self.fail_pgid && matches!(target, KillTarget::Pgid(_)) {
+                return Err(SysError::new(3, "kill"));
+            }
+            self.inner.send_signal(target, sig)
+        }
+        fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError> {
+            self.inner.set_signal_disposition(sig, disp)
+        }
+        fn take_pending_signals(&mut self) -> SignalSet {
+            self.inner.take_pending_signals()
+        }
+        fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+            self.inner.take_pending_signals_masked(mask)
+        }
+        fn pending_signals_atomic(&self) -> &AtomicU64 {
+            self.inner.pending_signals_atomic()
+        }
+    }
+
+    impl TtyOps for RecordingSignalWorld {}
+
+    impl HostInfo for RecordingSignalWorld {
+        fn pid(&self) -> Pid {
+            self.inner.pid()
+        }
+    }
+
+    impl NetOps for RecordingSignalWorld {}
+
+    #[test]
+    fn zsh_exit_hup_signals_pids_directly_without_job_control() {
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        let id = state.session.jobs.insert(
+            Pgid(501),
+            vec![Pid(501), Pid(502)],
+            SmallBytes::from("sleep 10 | cat"),
+            true,
+        );
+        state.session.jobs.set_job_control(id, false);
+        let mut world = RecordingSignalWorld::new(false);
+
+        assert!(check_interactive_exit_jobs(&mut state, &mut world, false));
+        assert_eq!(
+            world.sent,
+            vec![
+                (KillTarget::Pid(Pid(501)), Signal(1)),
+                (KillTarget::Pid(Pid(502)), Signal(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn bash_huponexit_signals_pids_without_job_control_and_pgid_with_fallback() {
+        let mut state = ShellState::new(DialectId::Bash, true);
+        state.core.options.set(OptId::Login, true);
+        state
+            .set_bash_shopt("huponexit", true)
+            .expect("enable huponexit");
+        let id_non_jc = state.session.jobs.insert(
+            Pgid(601),
+            vec![Pid(601), Pid(602)],
+            SmallBytes::from("sleep 10 | cat"),
+            true,
+        );
+        state.session.jobs.set_job_control(id_non_jc, false);
+        let mut world = RecordingSignalWorld::new(false);
+
+        assert!(check_interactive_exit_jobs(&mut state, &mut world, false));
+        assert_eq!(
+            world.sent,
+            vec![
+                (KillTarget::Pid(Pid(601)), Signal(1)),
+                (KillTarget::Pid(Pid(602)), Signal(1)),
+            ]
+        );
+
+        let mut state_jc = ShellState::new(DialectId::Bash, true);
+        state_jc.core.options.set(OptId::Login, true);
+        state_jc
+            .set_bash_shopt("huponexit", true)
+            .expect("enable huponexit");
+        let id_jc = state_jc.session.jobs.insert(
+            Pgid(701),
+            vec![Pid(701), Pid(702)],
+            SmallBytes::from("sleep 10 | cat"),
+            true,
+        );
+        state_jc.session.jobs.set_job_control(id_jc, true);
+
+        let mut ok_world = RecordingSignalWorld::new(false);
+        assert!(check_interactive_exit_jobs(
+            &mut state_jc,
+            &mut ok_world,
+            false
+        ));
+        assert_eq!(
+            ok_world.sent,
+            vec![(KillTarget::Pgid(Pgid(701)), Signal(1))]
+        );
+
+        let mut fallback_world = RecordingSignalWorld::new(true);
+        assert!(check_interactive_exit_jobs(
+            &mut state_jc,
+            &mut fallback_world,
+            false
+        ));
+        assert_eq!(
+            fallback_world.sent,
+            vec![
+                (KillTarget::Pgid(Pgid(701)), Signal(1)),
+                (KillTarget::Pid(Pid(701)), Signal(1)),
+                (KillTarget::Pid(Pid(702)), Signal(1)),
+            ]
+        );
     }
 }

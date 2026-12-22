@@ -163,9 +163,13 @@ fn send_to<W: OsWorld>(
             && let Some(job) = state.session.jobs.get(id).cloned()
         {
             // Without job control, the processes of a job stay in the group of the shell.
-            let mut sent = world
-                .send_signal(KillTarget::Pgid(job.pgid), signal)
-                .is_ok();
+            let mut sent = if job.job_control {
+                world
+                    .send_signal(KillTarget::Pgid(job.pgid), signal)
+                    .is_ok()
+            } else {
+                false
+            };
             if !sent {
                 for &pid in &job.pids {
                     sent |= world.send_signal(KillTarget::Pid(pid), signal).is_ok();
@@ -273,4 +277,205 @@ fn list_signals<W: OsWorld>(
         _ if is_zsh => ExitStatus(failures),
         _ => ExitStatus::FAILURE,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+    use osh_state::ShellState;
+    use osh_sys::{
+        DirEntry, FdIo, FileMeta, ForkOutcome, FsOps, HostInfo, KillTarget, MockWorld, NetOps,
+        OpenFlags, ProcessOps, SigDisp, SignalOps, SignalSet, SpawnSpec, SysError, TtyOps,
+        WaitOpts, WaitStatus,
+    };
+    use osh_vm::NoopEvalHost;
+
+    use super::builtin_kill;
+
+    struct RecordingSignalWorld {
+        inner: MockWorld,
+        sent: Vec<(KillTarget, Signal)>,
+        fail_pgid: bool,
+    }
+
+    impl RecordingSignalWorld {
+        fn new(fail_pgid: bool) -> Self {
+            Self {
+                inner: MockWorld::new(),
+                sent: Vec::new(),
+                fail_pgid,
+            }
+        }
+    }
+
+    impl FdIo for RecordingSignalWorld {
+        fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
+            self.inner.pipe_cloexec()
+        }
+        fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+            self.inner.dup_high_cloexec(fd, min_fd)
+        }
+        fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
+            self.inner.open_fd(p, f, m)
+        }
+        fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+            self.inner.dup2(from, to)
+        }
+        fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+            self.inner.close_fd(fd)
+        }
+        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+            self.inner.read_fd(fd, buf)
+        }
+        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+            self.inner.write_fd(fd, buf)
+        }
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+            self.inner.fstat_fd(fd)
+        }
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+            self.inner.ftruncate_fd(fd, len)
+        }
+    }
+
+    impl FsOps for RecordingSignalWorld {
+        fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
+            self.inner.getcwd()
+        }
+        fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+            self.inner.chdir(path)
+        }
+        fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+            self.inner.stat(path)
+        }
+        fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+            self.inner.lstat(path)
+        }
+        fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
+            self.inner.read_dir(path)
+        }
+        fn umask(&mut self, mask: Option<u32>) -> u32 {
+            self.inner.umask(mask)
+        }
+    }
+
+    impl ProcessOps for RecordingSignalWorld {
+        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+            self.inner.spawn_external(spec)
+        }
+        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+            self.inner.fork_subshell()
+        }
+        fn exit_subshell(&mut self, status: ExitStatus) -> ! {
+            self.inner.exit_subshell(status)
+        }
+        fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
+            self.inner.wait_pid(pid, opts)
+        }
+        fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError> {
+            self.inner.spawn_multio_tee(i, o)
+        }
+        fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError> {
+            self.inner.spawn_multio_cat(i, o)
+        }
+    }
+
+    impl SignalOps for RecordingSignalWorld {
+        fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
+            self.sent.push((target, sig));
+            if self.fail_pgid && matches!(target, KillTarget::Pgid(_)) {
+                return Err(SysError::new(3, "kill"));
+            }
+            self.inner.send_signal(target, sig)
+        }
+        fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError> {
+            self.inner.set_signal_disposition(sig, disp)
+        }
+        fn take_pending_signals(&mut self) -> SignalSet {
+            self.inner.take_pending_signals()
+        }
+        fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+            self.inner.take_pending_signals_masked(mask)
+        }
+        fn pending_signals_atomic(&self) -> &AtomicU64 {
+            self.inner.pending_signals_atomic()
+        }
+    }
+
+    impl TtyOps for RecordingSignalWorld {}
+
+    impl HostInfo for RecordingSignalWorld {
+        fn pid(&self) -> Pid {
+            self.inner.pid()
+        }
+    }
+
+    impl NetOps for RecordingSignalWorld {}
+
+    #[test]
+    fn kill_jobspec_signals_pids_directly_without_job_control() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let id = state.session.jobs.insert(
+            Pgid(301),
+            vec![Pid(301), Pid(302)],
+            SmallBytes::from("sleep 10 | cat"),
+            true,
+        );
+        state.session.jobs.set_job_control(id, false);
+        let mut world = RecordingSignalWorld::new(false);
+        let mut host = NoopEvalHost;
+
+        let st = builtin_kill(&[SmallBytes::from("%1")], &mut state, &mut world, &mut host)
+            .expect("kill %1");
+        assert_eq!(st, ExitStatus::SUCCESS);
+        assert_eq!(
+            world.sent,
+            vec![
+                (KillTarget::Pid(Pid(301)), Signal::TERM),
+                (KillTarget::Pid(Pid(302)), Signal::TERM),
+            ]
+        );
+    }
+
+    #[test]
+    fn kill_jobspec_uses_pgid_with_pid_fallback_when_job_control_enabled() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let id = state.session.jobs.insert(
+            Pgid(401),
+            vec![Pid(401), Pid(402)],
+            SmallBytes::from("sleep 10 | cat"),
+            true,
+        );
+        state.session.jobs.set_job_control(id, true);
+        let mut host = NoopEvalHost;
+
+        let mut world = RecordingSignalWorld::new(false);
+        let st = builtin_kill(&[SmallBytes::from("%1")], &mut state, &mut world, &mut host)
+            .expect("kill %1");
+        assert_eq!(st, ExitStatus::SUCCESS);
+        assert_eq!(
+            world.sent,
+            vec![(KillTarget::Pgid(Pgid(401)), Signal::TERM)]
+        );
+
+        let mut fallback_world = RecordingSignalWorld::new(true);
+        let st = builtin_kill(
+            &[SmallBytes::from("%1")],
+            &mut state,
+            &mut fallback_world,
+            &mut host,
+        )
+        .expect("kill %1 fallback");
+        assert_eq!(st, ExitStatus::SUCCESS);
+        assert_eq!(
+            fallback_world.sent,
+            vec![
+                (KillTarget::Pgid(Pgid(401)), Signal::TERM),
+                (KillTarget::Pid(Pid(401)), Signal::TERM),
+                (KillTarget::Pid(Pid(402)), Signal::TERM),
+            ]
+        );
+    }
 }

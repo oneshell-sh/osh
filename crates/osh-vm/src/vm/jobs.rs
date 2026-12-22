@@ -118,10 +118,6 @@ impl FgJobControl {
     ///
     /// Calling `tcsetpgrp` while `SIGTTOU` is still ignored avoids self-stop if the child wins
     /// the `fork` race against the parent's `attach_child`.
-    #[allow(
-        dead_code,
-        reason = "foreground fork helper awaiting opt-in from unowned pipeline.rs"
-    )]
     pub(crate) fn init_forked_fg_child<W: OsWorld>(
         &self,
         state: &ShellState,

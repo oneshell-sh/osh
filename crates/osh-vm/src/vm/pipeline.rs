@@ -213,11 +213,10 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut child_pids: Vec<Pid> = Vec::with_capacity(fork_count);
 
     for i in 0..fork_count {
-        let child_pgid = fg.as_ref().map(FgJobControl::next_spawn_pgid);
         match ctx.world.fork_subshell() {
             Ok(ForkOutcome::Child) => {
-                if let Some(pg) = child_pgid {
-                    FgJobControl::init_forked_child(ctx.state, ctx.world, pg);
+                if let Some(job) = fg.as_ref() {
+                    job.init_forked_fg_child(ctx.state, ctx.world, !run_last_in_parent);
                 }
                 ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
                 ctx.state.reset_subshell_exit_traps();
@@ -384,7 +383,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     let st = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             if let Some(job) = fg.as_ref() {
-                FgJobControl::init_forked_child(ctx.state, ctx.world, job.next_spawn_pgid());
+                job.init_forked_fg_child(ctx.state, ctx.world, true);
             }
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
