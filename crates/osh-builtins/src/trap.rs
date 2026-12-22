@@ -19,7 +19,9 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     if state.core.options.dialect == DialectId::Bash {
         return builtin_bash_trap(args, state, world);
     }
-    if args.is_empty() || (args.len() == 1 && args[0].as_bytes() == b"-p") {
+    let list_mode =
+        args.is_empty() || (args.len() == 1 && matches!(args[0].as_bytes(), b"-p" | b"--"));
+    if list_mode {
         probe_all_startup_signals_ignored(state, world);
         let mut entries: Vec<(TrapTrigger, &TrapAction)> =
             state.core.traps.iter().map(|(&t, a)| (t, a)).collect();
@@ -60,6 +62,12 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         write_all_fd(world, Fd::STDOUT, &out)?;
         return Ok(ExitStatus::SUCCESS);
     }
+
+    let args = if args.first().is_some_and(|a| a.as_bytes() == b"--") {
+        &args[1..]
+    } else {
+        args
+    };
 
     if args.len() == 1 && args[0].as_bytes() == b"-" {
         let triggers: Vec<TrapTrigger> = state.core.traps.iter().map(|(&t, _)| t).collect();

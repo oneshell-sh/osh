@@ -161,3 +161,42 @@ fn doctor_and_cache_commands_report_and_clear_safely() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zsh_trap_honors_double_dash_end_of_options() {
+    let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+    let script = r#"
+trap -- '' SIGINT
+trap -- 'echo bye' EXIT
+listed=$(trap --)
+print -r -- "LISTED=$listed"
+trap -- - SIGINT
+print -r -- "AFTER_CLEAR=$(trap --)"
+eval "$listed"
+trap -- - EXIT
+print -r -- "AFTER_EVAL_CLEAR=$(trap --)"
+"#;
+    assert_eq!(sess.eval_source(script.as_bytes()), ExitStatus::SUCCESS);
+    let out = String::from_utf8_lossy(sess.world.stdout_bytes()).into_owned();
+    assert!(out.contains("trap -- '' INT"), "missing INT trap: {out:?}");
+    assert!(
+        out.contains("trap -- 'echo bye' EXIT"),
+        "missing EXIT trap: {out:?}"
+    );
+    assert!(
+        out.contains("AFTER_CLEAR=trap -- 'echo bye' EXIT"),
+        "expected EXIT retained after clearing SIGINT: {out:?}"
+    );
+    assert!(
+        out.contains("AFTER_EVAL_CLEAR=trap -- '' INT"),
+        "expected INT restored after eval: {out:?}"
+    );
+
+    let mut bad = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+    assert_ne!(bad.eval_source(b"trap -- -p"), ExitStatus::SUCCESS);
+    let err = String::from_utf8_lossy(bad.world.stderr_bytes());
+    assert!(
+        err.contains("undefined signal: -p"),
+        "unexpected stderr: {err:?}"
+    );
+}
