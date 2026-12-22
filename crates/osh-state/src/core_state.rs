@@ -200,6 +200,9 @@ impl CoreState {
     #[must_use]
     pub fn fork_logical(&self) -> Self {
         let mut child = self.clone();
+        if let Some(functions) = self.functions.detach_unloaded_lazy() {
+            child.functions = Arc::new(functions);
+        }
         child.read_scratch = Vec::new();
         child.subshell_depth = child.subshell_depth.saturating_add(1);
         child

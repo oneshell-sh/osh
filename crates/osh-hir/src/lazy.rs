@@ -263,6 +263,35 @@ impl LazyHirArchive {
         self
     }
 
+    /// Returns `true` if decoding this archive interns symbols into the caller's [`Interner`].
+    #[inline]
+    #[must_use]
+    pub const fn has_self_contained_symbols(&self) -> bool {
+        self.self_contained_symbols
+    }
+
+    /// Returns `true` if this archive carries self-contained symbols and has not been decoded yet.
+    #[inline]
+    #[must_use]
+    pub fn is_unloaded_self_contained(&self) -> bool {
+        self.self_contained_symbols && self.decoded.get().is_none()
+    }
+
+    /// Returns a fresh unloaded handle sharing the same zero-copy [`LazyArchiveContext`].
+    #[must_use]
+    pub fn clone_unloaded(&self) -> Self {
+        Self {
+            ctx: Arc::clone(&self.ctx),
+            offset: self.offset,
+            len: self.len,
+            expected_roots: self.expected_roots.clone(),
+            source: self.source.clone(),
+            body_checksum: self.body_checksum,
+            self_contained_symbols: self.self_contained_symbols,
+            decoded: OnceLock::new(),
+        }
+    }
+
     /// Replaces the archive's deferred source backing (e.g. with [`LazySource::FileSlice`]).
     #[inline]
     #[must_use]
@@ -344,6 +373,13 @@ impl LazyHirArchive {
         self.decoded.get().is_some_and(Result::is_ok)
     }
 
+    /// Returns the archived [`HirUnit`] if already decoded `Ok`, without triggering decoding.
+    #[inline]
+    #[must_use]
+    pub fn try_loaded(&self) -> Option<&Arc<HirUnit>> {
+        self.decoded.get()?.as_ref().ok()
+    }
+
     /// Returns the materialized [`HirUnit`], hitting `OnceLock` if already decoded.
     ///
     /// # Errors
@@ -377,6 +413,9 @@ impl LazyHirArchive {
 
     #[cold]
     fn try_get_slow(&self, interner: Option<&mut Interner>) -> Result<&Arc<HirUnit>, CodecError> {
+        if self.self_contained_symbols && interner.is_none() {
+            return Err(CodecError::InvalidArchive);
+        }
         self.decoded
             .get_or_init(|| self.decode_now_with_interner(interner))
             .as_ref()

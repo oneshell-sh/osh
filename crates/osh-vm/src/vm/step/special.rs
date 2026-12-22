@@ -183,15 +183,21 @@ pub(crate) fn step_select_next<W: OsWorld>(
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         let mut got_any = false;
-        while let Ok(n) = world.read_fd(Fd::STDIN, &mut byte) {
-            if n == 0 {
-                break;
+        loop {
+            match world.read_fd(Fd::STDIN, &mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    got_any = true;
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                }
+                Err(err) if err.is_interrupted() => {
+                    poll_select_signal_traps(state, world, host)?;
+                }
+                Err(_) => break,
             }
-            got_any = true;
-            if byte[0] == b'\n' {
-                break;
-            }
-            line.push(byte[0]);
         }
         if !got_any {
             if state.core.options.dialect == DialectId::Zsh {
@@ -233,6 +239,58 @@ pub(crate) fn step_select_next<W: OsWorld>(
         }
         return Ok(());
     }
+}
+
+fn poll_select_signal_traps<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    let pending = world.take_pending_signals();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let saved_status = state.core.last_status;
+    let mut interrupt_unhandled = false;
+    for sig in pending {
+        let runs = if sig == osh_core::Signal::CHLD {
+            let jobs = osh_state::reap_completed_bg_jobs(state, world);
+            if state.core.options.dialect != DialectId::Zsh {
+                jobs.max(1)
+            } else {
+                jobs
+            }
+        } else {
+            1
+        };
+        for _ in 0..runs {
+            let trigger = osh_state::TrapTrigger::Signal(sig);
+            let action = state.core.traps.get(trigger).cloned();
+            if let Some(osh_state::TrapAction::Run { source, dialect }) = action {
+                crate::vm::traps::run_trap_text(state, world, host, trigger, dialect, &source)?;
+            } else if let Some(sym) = state.trap_fn(sig) {
+                let fn_name = state.core.interner.resolve_small(sym).clone();
+                let _ = host.call_function(
+                    state,
+                    world,
+                    fn_name.as_bytes(),
+                    &[osh_state::signal_arg(sig)],
+                )?;
+            } else if sig == osh_core::Signal::INT
+                && state.core.interactive
+                && !matches!(action, Some(osh_state::TrapAction::Ignore))
+            {
+                interrupt_unhandled = true;
+            }
+        }
+    }
+    if interrupt_unhandled {
+        let status = ExitStatus(130);
+        state.core.last_status = status;
+        return Err(VmError::Aborted(status));
+    }
+    state.core.last_status = saved_status;
+    Ok(())
 }
 
 /// Advances the top `ForIn` iterator into `var` (plus any extra Zsh multi-var loop variables).
@@ -339,7 +397,7 @@ pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
                             _ => None,
                         })
                         .and_then(|entry| {
-                            let hir = entry.try_hir().ok()?;
+                            let hir = entry.try_loaded_hir()?;
                             let (_, sp) = hir.stmt(entry.root)?;
                             hir.file_line_at_offset(sp.start)
                         })

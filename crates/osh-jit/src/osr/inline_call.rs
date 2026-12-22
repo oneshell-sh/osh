@@ -45,7 +45,7 @@ pub(super) fn try_analyze_inline_call(
         return None;
     }
 
-    let callee_hir = entry.try_hir().ok()?;
+    let callee_hir = entry.try_loaded_hir()?;
     let outer_ints: FxHashSet<Symbol> = analyzer
         .hints
         .ints

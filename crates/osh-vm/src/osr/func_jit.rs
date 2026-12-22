@@ -397,7 +397,7 @@ impl ShellVm {
         compile_count: u32,
         slot: JitSlotTarget,
     ) -> Option<CompiledJitFunc> {
-        let hir = entry.try_hir().ok()?;
+        let hir = entry.try_loaded_hir()?;
         let plan = analyze_function(hir, entry.root, entry.id, state, &feedback)?;
         let (mir, mut layout) =
             build_func_mir(hir, &plan, entry.name, hir.dialect, settings.array_base)?;

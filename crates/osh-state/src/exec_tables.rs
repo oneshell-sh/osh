@@ -21,29 +21,23 @@ enum FuncBody {
 
 impl FuncBody {
     #[inline]
-    fn try_hir(&self) -> Result<&Arc<HirUnit>, CodecError> {
+    fn lazy_archive(&self) -> Option<&LazyHirArchive> {
         match self {
-            Self::Loaded(hir) => Ok(hir),
-            Self::Lazy(archive) => archive.try_get(),
-            Self::LazyInline(archive) => archive.try_get(),
+            Self::Loaded(_) => None,
+            Self::Lazy(a) => Some(a),
+            Self::LazyInline(a) => Some(a),
         }
     }
 
-    #[inline]
-    fn try_hir_with_interner(&self, interner: &mut Interner) -> Result<&Arc<HirUnit>, CodecError> {
+    fn detach_unloaded_self_contained(&self) -> Option<Self> {
+        let cloned = self
+            .lazy_archive()
+            .filter(|a| a.is_unloaded_self_contained())?
+            .clone_unloaded();
         match self {
-            Self::Loaded(hir) => Ok(hir),
-            Self::Lazy(archive) => archive.try_get_with_interner(interner),
-            Self::LazyInline(archive) => archive.try_get_with_interner(interner),
-        }
-    }
-
-    #[inline]
-    fn is_lazy_unloaded(&self) -> bool {
-        match self {
-            Self::Loaded(_) => false,
-            Self::Lazy(archive) => !archive.is_loaded(),
-            Self::LazyInline(archive) => !archive.is_loaded(),
+            Self::Lazy(_) => Some(Self::Lazy(Arc::new(cloned))),
+            Self::LazyInline(_) => Some(Self::LazyInline(cloned)),
+            Self::Loaded(_) => None,
         }
     }
 }
@@ -134,7 +128,11 @@ impl FunctionEntry {
     /// Returns [`CodecError`] if a lazy `.oshbc` archive fails validation or deserialization.
     #[inline]
     pub fn try_hir(&self) -> Result<&Arc<HirUnit>, CodecError> {
-        self.body.try_hir()
+        match &self.body {
+            FuncBody::Loaded(hir) => Ok(hir),
+            FuncBody::Lazy(a) => a.try_get(),
+            FuncBody::LazyInline(a) => a.try_get(),
+        }
     }
 
     /// Returns the materialized [`HirUnit`], interning self-contained lazy symbols if needed.
@@ -147,14 +145,29 @@ impl FunctionEntry {
         &self,
         interner: &mut Interner,
     ) -> Result<&Arc<HirUnit>, CodecError> {
-        self.body.try_hir_with_interner(interner)
+        match &self.body {
+            FuncBody::Loaded(hir) => Ok(hir),
+            FuncBody::Lazy(a) => a.try_get_with_interner(interner),
+            FuncBody::LazyInline(a) => a.try_get_with_interner(interner),
+        }
+    }
+
+    /// Returns the [`HirUnit`] if already in memory or decoded `Ok`, without triggering decoding.
+    #[inline]
+    #[must_use]
+    pub fn try_loaded_hir(&self) -> Option<&Arc<HirUnit>> {
+        match &self.body {
+            FuncBody::Loaded(hir) => Some(hir),
+            FuncBody::Lazy(a) => a.try_loaded(),
+            FuncBody::LazyInline(a) => a.try_loaded(),
+        }
     }
 
     /// Returns `true` if this entry is backed by a not-yet-deserialized lazy `.oshbc` archive.
     #[inline]
     #[must_use]
     pub fn is_lazy_unloaded(&self) -> bool {
-        self.body.is_lazy_unloaded()
+        self.body.lazy_archive().is_some_and(|a| !a.is_loaded())
     }
 
     /// Atomically increments the call counter (saturating) with zero `Arc::make_mut` cloning.
@@ -190,6 +203,7 @@ pub struct FuncTable {
     next_id: u64,
     epoch: u64,
     invalidation_epoch: u64,
+    lazy_sc_count: usize,
     has_warn_nested: bool,
 }
 
@@ -222,6 +236,44 @@ impl FuncTable {
     #[inline]
     fn bump_invalidation_epoch(&mut self) {
         self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+    }
+
+    fn insert_tracked(&mut self, name: Symbol, entry: Arc<FunctionEntry>) {
+        let is_sc = |e: &FunctionEntry| {
+            e.body
+                .lazy_archive()
+                .is_some_and(LazyHirArchive::has_self_contained_symbols)
+        };
+        if is_sc(&entry) {
+            self.lazy_sc_count = self.lazy_sc_count.saturating_add(1);
+        }
+        if let Some(prev) = self.entries.insert(name, entry) {
+            if is_sc(&prev) {
+                self.lazy_sc_count = self.lazy_sc_count.saturating_sub(1);
+            }
+            self.bump_invalidation_epoch();
+        }
+        self.bump_epoch();
+    }
+
+    /// Returns a clone with unloaded `self_contained_symbols` lazy archives detached so subshells
+    /// cannot leak child `Symbol` IDs into the parent's `OnceLock`. Skips scanning in O(1) when
+    /// no self-contained lazy functions exist.
+    #[must_use]
+    pub fn detach_unloaded_lazy(&self) -> Option<Self> {
+        if self.lazy_sc_count == 0 {
+            return None;
+        }
+        let mut detached: Option<Self> = None;
+        for (&name, entry) in &self.entries {
+            if let Some(body) = entry.body.detach_unloaded_self_contained() {
+                let table = detached.get_or_insert_with(|| self.clone());
+                let mut cloned = (**entry).clone();
+                cloned.body = body;
+                table.entries.insert(name, Arc::new(cloned));
+            }
+        }
+        detached
     }
 
     /// Defines or redefines a shell function, assigning a fresh monotonic `id`.
@@ -301,16 +353,21 @@ impl FuncTable {
             defined_at,
             source_text,
         );
-        entry.source_file = source_file;
-        entry.source_line = source_line;
-        entry.traced = traced;
-        entry.trace_local = trace_local;
-        entry.sticky_emulation = sticky_emulation;
+        (
+            entry.source_file,
+            entry.source_line,
+            entry.traced,
+            entry.trace_local,
+            entry.sticky_emulation,
+        ) = (
+            source_file,
+            source_line,
+            traced,
+            trace_local,
+            sticky_emulation,
+        );
         let arc = Arc::new(entry);
-        if self.entries.insert(name, Arc::clone(&arc)).is_some() {
-            self.bump_invalidation_epoch();
-        }
-        self.bump_epoch();
+        self.insert_tracked(name, Arc::clone(&arc));
         arc
     }
 
@@ -336,7 +393,7 @@ impl FuncTable {
         trace_local: bool,
         sticky_emulation: Option<Box<StickyEmulation>>,
     ) {
-        let arc = Arc::new(FunctionEntry {
+        let entry = FunctionEntry {
             id: self.alloc_id(),
             name,
             dialect,
@@ -352,14 +409,11 @@ impl FuncTable {
             trace_local,
             warn_nested_var: false,
             sticky_emulation,
-        });
-        if self.entries.insert(name, arc).is_some() {
-            self.bump_invalidation_epoch();
-        }
-        self.bump_epoch();
+        };
+        self.insert_tracked(name, Arc::new(entry));
     }
 
-    /// Registers a lazy `.oshbc`-backed function without returning a cloned `Arc`.
+    /// Registers a lazy `.oshbc`-backed function.
     #[allow(clippy::too_many_arguments, reason = "fused lazy define")]
     pub fn define_lazy_insert(
         &mut self,
@@ -375,27 +429,19 @@ impl FuncTable {
         trace_local: bool,
         sticky_emulation: Option<Box<StickyEmulation>>,
     ) {
-        let arc = Arc::new(FunctionEntry {
-            id: self.alloc_id(),
+        let _ = self.define_lazy(
             name,
             dialect,
-            body: FuncBody::Lazy(archive),
+            archive,
             root,
             func_line_base,
-            call_count: AtomicU32::new(0),
             defined_at,
-            source_text: None,
             source_file,
             source_line,
             traced,
             trace_local,
-            warn_nested_var: false,
             sticky_emulation,
-        });
-        if self.entries.insert(name, arc).is_some() {
-            self.bump_invalidation_epoch();
-        }
-        self.bump_epoch();
+        );
     }
 
     /// Registers a lazy `.oshbc`-backed function with zero [`HirUnit`] allocation or decoding.
@@ -431,10 +477,7 @@ impl FuncTable {
             warn_nested_var: false,
             sticky_emulation,
         });
-        if self.entries.insert(name, Arc::clone(&arc)).is_some() {
-            self.bump_invalidation_epoch();
-        }
-        self.bump_epoch();
+        self.insert_tracked(name, Arc::clone(&arc));
         arc
     }
 
@@ -453,20 +496,22 @@ impl FuncTable {
 
     /// Inserts a pre-built function entry (used for `LOCAL_TRAPS` and `functions -c`).
     pub fn insert_entry(&mut self, name: Symbol, entry: Arc<FunctionEntry>) {
-        if self.entries.insert(name, entry).is_some() {
-            self.bump_invalidation_epoch();
-        }
-        self.bump_epoch();
+        self.insert_tracked(name, entry);
     }
 
     /// Removes a function definition (`unfunction` / `unset -f`).
     pub fn remove(&mut self, name: Symbol) -> Option<Arc<FunctionEntry>> {
-        let removed = self.entries.remove(&name);
-        if removed.is_some() {
-            self.bump_invalidation_epoch();
-            self.bump_epoch();
+        let removed = self.entries.remove(&name)?;
+        if removed
+            .body
+            .lazy_archive()
+            .is_some_and(LazyHirArchive::has_self_contained_symbols)
+        {
+            self.lazy_sc_count = self.lazy_sc_count.saturating_sub(1);
         }
-        removed
+        self.bump_invalidation_epoch();
+        self.bump_epoch();
+        Some(removed)
     }
 
     /// Returns `true` if `name` is defined.
@@ -481,6 +526,15 @@ impl FuncTable {
         Some(self.entries.get(&name)?.record_call())
     }
 
+    fn update_entry(&mut self, name: Symbol, f: impl FnOnce(&mut FunctionEntry)) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        f(Arc::make_mut(entry));
+        self.bump_epoch();
+        true
+    }
+
     /// Records the source file and 1-based line where `name` was defined (`$functions_source`).
     pub fn set_source(
         &mut self,
@@ -488,26 +542,18 @@ impl FuncTable {
         source_file: Option<SmallBytes>,
         source_line: u32,
     ) -> bool {
-        let Some(entry) = self.entries.get_mut(&name) else {
-            return false;
-        };
-        let inner = Arc::make_mut(entry);
-        inner.source_file = source_file;
-        inner.source_line = source_line;
-        self.bump_epoch();
-        true
+        self.update_entry(name, |e| {
+            e.source_file = source_file;
+            e.source_line = source_line;
+        })
     }
 
     /// Updates function tracing flags (`functions -t`/`-T`/`+t`/`+T` and `function -T`).
     pub fn set_trace(&mut self, name: Symbol, traced: bool, trace_local: bool) -> bool {
-        let Some(entry) = self.entries.get_mut(&name) else {
-            return false;
-        };
-        let inner = Arc::make_mut(entry);
-        inner.traced = traced;
-        inner.trace_local = trace_local;
-        self.bump_epoch();
-        true
+        self.update_entry(name, |e| {
+            e.traced = traced;
+            e.trace_local = trace_local;
+        })
     }
 
     /// Returns `true` if any function has ever been marked with `functions -W`.
@@ -519,25 +565,14 @@ impl FuncTable {
 
     /// Updates per-function `WARN_NESTED_VAR` attribute (`functions -W` / `+W`).
     pub fn set_warn_nested_var(&mut self, name: Symbol, warn_nested_var: bool) -> bool {
-        let Some(entry) = self.entries.get_mut(&name) else {
-            return false;
-        };
-        if warn_nested_var {
-            self.has_warn_nested = true;
-        }
-        Arc::make_mut(entry).warn_nested_var = warn_nested_var;
-        self.bump_epoch();
-        true
+        let updated = self.update_entry(name, |e| e.warn_nested_var = warn_nested_var);
+        self.has_warn_nested |= updated && warn_nested_var;
+        updated
     }
 
     /// Attaches or clears a sticky emulation profile (`emulate <mode> -c`) on `name`.
     pub fn set_sticky_emulation(&mut self, name: Symbol, sticky: Option<StickyEmulation>) -> bool {
-        let Some(entry) = self.entries.get_mut(&name) else {
-            return false;
-        };
-        Arc::make_mut(entry).sticky_emulation = sticky.map(Box::new);
-        self.bump_epoch();
-        true
+        self.update_entry(name, |e| e.sticky_emulation = sticky.map(Box::new))
     }
 
     /// Iterates over all defined functions.
