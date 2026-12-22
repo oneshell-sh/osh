@@ -106,26 +106,111 @@ detect_account_login_shell() {
     esac
 }
 
-is_osh_shell_path() {
-    local candidate="${1%/}"
-    local bin_path="${2%/}"
-    local target_shims="${3%/}"
-    [[ -n "$candidate" ]] || return 1
-    if [[ "$candidate" == "$bin_path" ]]; then
+normalize_dir_path() {
+    local p="$1"
+    if [[ -z "$p" ]]; then
+        printf '%s\n' ""
+        return
+    fi
+    if [[ -d "$p" ]]; then
+        (cd -P -- "$p" 2>/dev/null && pwd -P) && return
+    fi
+    while [[ "$p" == *"/./"* ]]; do
+        p="${p//\/.\//\/}"
+    done
+    while [[ "$p" == *"//"* ]]; do
+        p="${p//\/\//\/}"
+    done
+    if [[ "$p" == */. ]]; then
+        p="${p%/.}"
+    fi
+    while [[ "$p" != "/" && "$p" == */ ]]; do
+        p="${p%/}"
+    done
+    if [[ -z "$p" ]]; then
+        p="/"
+    fi
+    printf '%s\n' "$p"
+}
+
+normalize_file_path() {
+    local p="$1"
+    local dir base dir_norm
+    if [[ -z "$p" ]]; then
+        printf '%s\n' ""
+        return
+    fi
+    dir="$(dirname -- "$p")"
+    base="$(basename -- "$p")"
+    dir_norm="$(normalize_dir_path "$dir")"
+    if [[ "$dir_norm" == "/" ]]; then
+        printf '/%s\n' "$base"
+    else
+        printf '%s/%s\n' "$dir_norm" "$base"
+    fi
+}
+
+paths_refer_same_file() {
+    local a="$1"
+    local b="$2"
+    [[ -n "$a" && -n "$b" ]] || return 1
+    if [[ -e "$a" && -e "$b" && "$a" -ef "$b" ]]; then
         return 0
     fi
-    if [[ -n "$target_shims" && "$candidate" == "${target_shims}/"* ]]; then
+    [[ "$(normalize_file_path "$a")" == "$(normalize_file_path "$b")" ]]
+}
+
+shim_belongs_to_bin() {
+    local link_path="$1"
+    local bin_path="$2"
+    local link_target resolved link_dir
+    [[ -L "$link_path" ]] || return 1
+    if [[ -e "$bin_path" && "$link_path" -ef "$bin_path" ]]; then
         return 0
+    fi
+    link_target="$(readlink "$link_path")"
+    if [[ "$link_target" == /* ]]; then
+        resolved="$link_target"
+    else
+        link_dir="$(dirname -- "$link_path")"
+        resolved="${link_dir}/${link_target}"
+    fi
+    [[ "$(normalize_file_path "$resolved")" == "$(normalize_file_path "$bin_path")" ]]
+}
+
+is_osh_shell_path() {
+    local candidate="$1"
+    local bin_path="$2"
+    local target_shims="$3"
+    local shims_norm cand_dir name
+    [[ -n "$candidate" ]] || return 1
+    if paths_refer_same_file "$candidate" "$bin_path"; then
+        return 0
+    fi
+    if [[ -n "$target_shims" ]]; then
+        shims_norm="$(normalize_dir_path "$target_shims")"
+        cand_dir="$(normalize_dir_path "$(dirname -- "$candidate")")"
+        if [[ "$cand_dir" == "$shims_norm" ]]; then
+            return 0
+        fi
+        for name in zsh bash rbash sh dash; do
+            if paths_refer_same_file "$candidate" "${shims_norm}/${name}"; then
+                return 0
+            fi
+        done
     fi
     return 1
 }
 
 preflight_install() {
-    local dest_dir="${1%/}"
-    local bin_dest="$2"
-    local with_shims="$3"
-    local target_shims="${4%/}"
-    local bin_target sys_dir sys_norm
+    local dest_dir bin_dest with_shims target_shims
+    local dest_norm shims_norm bin_target sys_dir sys_norm
+    local name entry entry_target
+    dest_dir="$1"
+    bin_dest="$2"
+    with_shims="$3"
+    target_shims="$4"
+    dest_norm="$(normalize_dir_path "$dest_dir")"
 
     if [[ ( -e "$dest_dir" || -L "$dest_dir" ) && ! -d "$dest_dir" ]]; then
         echo "install.sh: install directory ${dest_dir} exists and is not a directory" >&2
@@ -146,37 +231,58 @@ preflight_install() {
     fi
 
     if [[ "$with_shims" -eq 1 ]]; then
+        shims_norm="$(normalize_dir_path "$target_shims")"
         if [[ ( -e "$target_shims" || -L "$target_shims" ) && ! -d "$target_shims" ]]; then
             echo "install.sh: shims directory ${target_shims} exists and is not a directory" >&2
             exit 2
         fi
-        if [[ "$target_shims" == "$dest_dir" ]]; then
+        if [[ "$shims_norm" == "$dest_norm" ]]; then
             echo "install.sh: --shims-dir (${target_shims}) must differ from --dest (${dest_dir})" >&2
             exit 2
         fi
         for sys_dir in ${SYSTEM_BIN_DIRS[@]+"${SYSTEM_BIN_DIRS[@]}"}; do
-            sys_norm="${sys_dir%/}"
-            if [[ "$target_shims" == "$sys_dir" || "$target_shims" == "$sys_norm" ]]; then
+            sys_norm="$(normalize_dir_path "$sys_dir")"
+            if [[ "$shims_norm" == "$sys_norm" ]]; then
                 echo "install.sh: refusing to install shims into system bin directory ${target_shims}" >&2
                 exit 2
             fi
         done
+        if [[ -d "$target_shims" ]]; then
+            for name in zsh bash rbash sh dash; do
+                entry="${shims_norm}/${name}"
+                if [[ -e "$entry" || -L "$entry" ]]; then
+                    if [[ ! -L "$entry" ]]; then
+                        echo "install.sh: refusing to overwrite non-symlink ${entry}" >&2
+                        exit 2
+                    fi
+                    entry_target="$(readlink "$entry")"
+                    if [[ "${entry_target##*/}" != "osh" ]] && ! shim_belongs_to_bin "$entry" "$bin_dest"; then
+                        echo "install.sh: refusing to overwrite symlink ${entry} -> ${entry_target} (target is not osh)" >&2
+                        exit 2
+                    fi
+                fi
+            done
+        fi
     fi
 }
 
 run_uninstall() {
-    local target_shims bin_path name link_path link_target removed=0
+    local target_shims dest_norm shims_norm bin_path name link_path link_target removed=0
     local account_shell active_shell="" candidate
+    dest_norm="$(normalize_dir_path "$DEST")"
+    bin_path="${dest_norm}/osh"
     target_shims="$(resolve_shims_dir)"
-    bin_path="${DEST%/}/osh"
+    shims_norm="$(normalize_dir_path "$target_shims")"
 
     account_shell="$(detect_account_login_shell)"
-    for candidate in "$account_shell" "${SHELL:-}"; do
-        if is_osh_shell_path "$candidate" "$bin_path" "$target_shims"; then
-            active_shell="$candidate"
-            break
-        fi
-    done
+    if [[ -n "$account_shell" ]]; then
+        candidate="$account_shell"
+    else
+        candidate="${SHELL:-}"
+    fi
+    if [[ -n "$candidate" ]] && is_osh_shell_path "$candidate" "$bin_path" "$shims_norm"; then
+        active_shell="$candidate"
+    fi
 
     if [[ -n "$active_shell" ]]; then
         if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -195,34 +301,29 @@ run_uninstall() {
         else
             echo "not present: $bin_path"
         fi
-        if [[ -d "$target_shims" ]]; then
+        if [[ -d "$shims_norm" ]]; then
             for name in zsh bash rbash sh dash; do
-                link_path="${target_shims}/${name}"
-                if [[ -L "$link_path" ]]; then
+                link_path="${shims_norm}/${name}"
+                if [[ -L "$link_path" ]] && shim_belongs_to_bin "$link_path" "$bin_path"; then
                     link_target="$(readlink "$link_path")"
-                    if [[ "$link_target" == "osh" || "$link_target" == */osh ]]; then
-                        echo "would remove shim: $link_path -> $link_target"
-                    fi
+                    echo "would remove shim: $link_path -> $link_target"
                 fi
             done
         fi
-        echo "note: remove any PATH export for ${target_shims} from your shell profile."
+        echo "note: remove any PATH export for ${shims_norm} from your shell profile."
         return 0
     fi
 
-    if [[ -d "$target_shims" ]]; then
+    if [[ -d "$shims_norm" ]]; then
         for name in zsh bash rbash sh dash; do
-            link_path="${target_shims}/${name}"
-            if [[ -L "$link_path" ]]; then
-                link_target="$(readlink "$link_path")"
-                if [[ "$link_target" == "osh" || "$link_target" == */osh ]]; then
-                    rm -f "$link_path"
-                    echo "Removed shim ${link_path}"
-                    removed=1
-                fi
+            link_path="${shims_norm}/${name}"
+            if [[ -L "$link_path" ]] && shim_belongs_to_bin "$link_path" "$bin_path"; then
+                rm -f "$link_path"
+                echo "Removed shim ${link_path}"
+                removed=1
             fi
         done
-        rmdir "$target_shims" 2>/dev/null || true
+        rmdir "$shims_norm" 2>/dev/null || true
     fi
 
     if [[ -e "$bin_path" || -L "$bin_path" ]]; then
@@ -232,7 +333,7 @@ run_uninstall() {
     fi
 
     if [[ "$removed" -eq 0 ]]; then
-        echo "Nothing to remove in ${DEST} or ${target_shims}"
+        echo "Nothing to remove in ${dest_norm} or ${shims_norm}"
     fi
     echo "Remove any PATH export for ${target_shims} from your shell profile if present."
 }
@@ -311,6 +412,15 @@ main() {
 
     target="$(detect_target)"
     tag="$VERSION"
+    if [[ "$tag" != "latest" && "$tag" != v* ]]; then
+        tag="v${tag}"
+    fi
+
+    target_shims=""
+    if [[ "$WITH_SHIMS" -eq 1 ]]; then
+        target_shims="$(resolve_shims_dir)"
+    fi
+    preflight_install "$DEST" "${DEST%/}/osh" "$WITH_SHIMS" "$target_shims"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "repo: $REPO"
@@ -323,7 +433,7 @@ main() {
         fi
         echo "dest: $DEST/osh"
         if [[ "$WITH_SHIMS" -eq 1 ]]; then
-            echo "shims-dir: $(resolve_shims_dir)"
+            echo "shims-dir: ${target_shims}"
         else
             echo "shims: disabled"
         fi
@@ -375,18 +485,13 @@ main() {
     fi
     [[ -f "$bin_src" ]] || { echo "install.sh: extracted archive missing osh binary" >&2; exit 1; }
 
-    target_shims=""
-    if [[ "$WITH_SHIMS" -eq 1 ]]; then
-        target_shims="$(resolve_shims_dir)"
-    fi
-    preflight_install "$DEST" "${DEST%/}/osh" "$WITH_SHIMS" "$target_shims"
-
     mkdir -p "$DEST"
     TMP_BIN="${DEST%/}/osh.tmp.$$"
     install -m 0755 "$bin_src" "$TMP_BIN"
 
     if ! "$TMP_BIN" --version >/dev/null; then
         echo "install.sh: downloaded binary failed --version check; keeping any existing installation" >&2
+        echo "Note: prebuilt Linux binaries require glibc 2.35+. Build from source on older systems: https://github.com/oneshell-sh/osh/blob/main/docs/install.md#build-from-source" >&2
         exit 1
     fi
 
@@ -394,10 +499,17 @@ main() {
     TMP_BIN=""
     echo "Installed ${DEST%/}/osh (${tag}, ${target})"
 
+    local dest_norm
+    dest_norm="$(normalize_dir_path "$DEST")"
+    case ":${PATH}:" in
+        *":${dest_norm}:"*) ;;
+        *) echo "Add binary to PATH: export PATH=\"${DEST%/}:\$PATH\"" ;;
+    esac
+
     if [[ "$WITH_SHIMS" -eq 1 ]]; then
         "${DEST%/}/osh" --install-shims "$target_shims"
         echo "Installed shims in ${target_shims}"
-        echo "Add to PATH: export PATH=\"${target_shims}:\$PATH\""
+        echo "Optional (route zsh/bash/sh through osh): export PATH=\"${target_shims}:\$PATH\""
     fi
     echo "Try with your current config: ${DEST%/}/osh zsh"
     local help_out

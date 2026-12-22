@@ -31,8 +31,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --locked
 bash scripts/check-formal.sh --all
+cargo build --release --locked --bin osh
 bash scripts/check-ztst.sh --osh target/release/osh
 python3 scripts/run-bash-tests.py --shell target/release/osh
 cargo audit
 cargo deny --offline check licenses bans sources advisories
 ```
+
+On Linux, `check-ztst.sh` requires `zsh` and `run-bash-tests.py` requires `bwrap` (`bubblewrap`).

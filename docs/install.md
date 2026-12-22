@@ -38,7 +38,7 @@ Supported flags and environment variables:
 | `--uninstall` | Remove `osh` and matching symlinks from the shims directory |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Avoid GitHub API rate limits or download from a private repository (or authenticate `gh`) |
 
-Prebuilt archives are published for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. On Intel macOS (`x86_64-apple-darwin`), build from source with `scripts/install-local.sh`.
+Prebuilt archives are published for `x86_64-unknown-linux-gnu` (`glibc 2.35+`), `aarch64-unknown-linux-gnu` (`glibc 2.35+`), and `aarch64-apple-darwin`. Older Linux distributions and Intel macOS (`x86_64-apple-darwin`) should build from source with `scripts/install-local.sh`.
 
 ### Homebrew
 
@@ -121,9 +121,9 @@ Pick the dialect shim (`zsh` or `bash`, never bare `osh`), smoke-test it, regist
 
 ```sh
 SHIM="$(osh shims-dir)/zsh"   # or /bash; never bare osh
-"$SHIM" -lic exit
-grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null
-chsh -s "$SHIM"               # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
+"$SHIM" -lic exit \
+  && { grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null; } \
+  && chsh -s "$SHIM"             # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
 ```
 
 In a new login session, confirm with:
@@ -131,6 +131,9 @@ In a new login session, confirm with:
 ```sh
 echo "$SHELL"
 "$SHELL" --version
+# Zsh shim:  zsh 5.9.3 (osh 0.1.1)
+# Bash shim: GNU bash, version 5.3.0(1)-osh
+osh --version
 ```
 
 ## Upgrading
@@ -147,6 +150,8 @@ Re-run the command matching your install method:
 Revert your login shell **first** using `PATH=/usr/bin:/bin` so `chsh` resolves the system shell instead of the `osh` shim:
 
 ```sh
+chsh -s <recorded-shell>
+# Fallback if you did not record it:
 chsh -s "$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)"
 ```
 
@@ -154,4 +159,4 @@ Then remove the package and shims for your install method:
 
 - Installer script: `scripts/install.sh --uninstall` (or `bash <(curl -fsSL https://oneshell.sh/install.sh) --uninstall`)
 - Homebrew: `brew uninstall osh`
-- `cargo-binstall`: `cargo uninstall osh && rm -rf ~/.cargo/libexec/osh`
+- `cargo-binstall`: `SHIMS_DIR="$(osh shims-dir)" && cargo uninstall osh && rm -rf "$SHIMS_DIR"` (defaults to `${CARGO_HOME:-$HOME/.cargo}/libexec/osh`)

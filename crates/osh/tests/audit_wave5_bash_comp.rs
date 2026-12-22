@@ -88,10 +88,24 @@ def drain_and_close(master, proc):
                 break
         if proc.poll() is not None and not r:
             break
-    if proc.poll() is None:
-        os.killpg(proc.pid, signal.SIGKILL)
+    try:
         proc.wait(timeout=2)
-    os.close(master)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.close(master)
+    except OSError:
+        pass
 "#
 }
 
@@ -284,10 +298,8 @@ try:
     os.write(master, b"\r")
     pos = read_until(master, buf, b"B> ", start=pos)
     os.write(master, b"exit 0\r")
+finally:
     drain_and_close(master, proc)
-except Exception:
-    drain_and_close(master, proc)
-    raise
 transcript = buf.decode("utf-8", errors="replace")
 assert "CC:<p_pick_one_s>" in transcript, f"missing CC:<p_pick_one_s> in {{transcript!r}}"
 assert "skip_me" not in transcript, f"expected -X to filter skip_me in {{transcript!r}}"

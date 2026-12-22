@@ -28,10 +28,10 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" />
-    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison" width="720" />
+    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison: Zsh 50k calls 129x faster, Bash 200k loop 95x faster, zsh-syntax-highlighting 2.09x faster, Oh My Zsh startup 1.23x faster" width="720" />
   </picture>
   <br />
-  <sub>v0.1.1, warm JIT, AMD Ryzen 7 8845HS, Linux x86-64. Lower is better. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
+  <sub>Pre-release measurement at commit 0ee24b2 (0.1.0), warm JIT, AMD Ryzen 7 8845HS, Linux x86-64. Lower is better. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
 </p>
 
 ## Install
@@ -68,7 +68,7 @@ OneShell is a single BusyBox-style multicall binary with a built-in Tier-2 Forge
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454 (100.0%)` | `0` timeouts |
+| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454 executed (100.0%)` | `0` timeouts; `384` env skips (`1,838` parsed) |
 | Upstream `Test/ztst.zsh` (65 files) | `59 pass, 1 skip, 1 gap, 4 xpass` | Skip: `P01privileged`; gap: `A05execution` (1 case) |
 | Live `/usr/bin/zsh` parity | `0 diffs` | Builtins, options, `zmodload -Ld` |
 | GNU Bash 5.3 official suite | `86 / 86` | `0` differing lines |

@@ -156,9 +156,20 @@ while time.monotonic() - t0 < 8.0:
         sent_exit = True
     if p.poll() is not None:
         break
-if p.poll() is None:
-    os.killpg(p.pid, signal.SIGKILL)
+try:
     p.wait(timeout=2)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            p.kill()
+        except OSError:
+            pass
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 os.close(master)
 assert p.returncode == 0, f"rc={p.returncode} buf={bytes(buf)!r}"
 assert b"\x01" not in buf and b"\x02" not in buf, f"raw 0x01/0x02 leaked: {bytes(buf)!r}"

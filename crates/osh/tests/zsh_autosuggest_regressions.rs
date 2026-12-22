@@ -196,9 +196,20 @@ def run_session(action):
         os.write(master, b"\x03exit\r")
         drain(0.4)
     finally:
-        if p.poll() is None:
-            os.killpg(p.pid, signal.SIGKILL)
+        try:
             p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         os.close(master)
         shutil.rmtree(d, ignore_errors=True)
 

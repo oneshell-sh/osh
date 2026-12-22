@@ -208,9 +208,20 @@ while time.monotonic() - t0 < 5.0:
         buf.extend(d)
     if p.poll() is not None and not r:
         break
-if p.poll() is None:
-    os.killpg(p.pid, signal.SIGKILL)
-    p.wait(timeout=2)
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                p.kill()
+            except OSError:
+                pass
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 os.close(master)
 text = buf.decode("utf-8", errors="replace")
 assert p.returncode == 0, f"rc={p.returncode} text={text!r}"
