@@ -375,6 +375,9 @@ fn self_contained_lazy_body_defers_symbol_interning_until_decode() {
     let _ = interner2.intern_str("offset_0");
     let _ = interner2.intern_str("offset_1");
     assert_eq!(lazy.validate_archived_header(), Ok(()));
+    assert_eq!(lazy.try_get().unwrap_err(), CodecError::NeedsInterner);
+    assert_eq!(lazy.decode_now().unwrap_err(), CodecError::NeedsInterner);
+    assert!(!lazy.is_loaded());
     assert_eq!(interner2.lookup(b"deferred_sym_xyz"), None);
 
     let decoded = lazy.try_get_with_interner(&mut interner2).unwrap();

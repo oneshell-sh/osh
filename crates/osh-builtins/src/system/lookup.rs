@@ -16,6 +16,7 @@ use crate::util::{
     quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd,
     write_builtin_stderr,
 };
+use crate::vars::format::{format_autoload_entry, format_function_entry};
 
 /// Sorted table of Zsh 5.9.2 reserved words for `whence` / `type`.
 #[rustfmt::skip]
@@ -522,14 +523,16 @@ fn run_whence<W: OsWorld>(
                 if func_entry.is_some() || auto_entry.is_some() {
                     found = true;
                     if (csh || show_func) && !kind_only {
-                        if let Some(ref entry) = func_entry {
-                            crate::vars::format::format_function_entry(
-                                raw, entry, tab_spaces, state, &mut out,
-                            );
-                        } else if let Some(ref aspec) = auto_entry {
-                            crate::vars::format::format_autoload_entry(
-                                raw, aspec, tab_spaces, state, &mut out,
-                            );
+                        if let Some(ref entry) = func_entry
+                            && let Err(e) =
+                                format_function_entry(raw, entry, tab_spaces, state, &mut out)
+                        {
+                            write_builtin_stderr(state, world, "whence", &format!("{name_s}: {e}"));
+                            status = ExitStatus::FAILURE;
+                        } else if func_entry.is_none()
+                            && let Some(ref aspec) = auto_entry
+                        {
+                            format_autoload_entry(raw, aspec, tab_spaces, state, &mut out);
                         }
                     } else {
                         let (base_desc, src) = if let Some(ref entry) = func_entry {
@@ -680,14 +683,14 @@ fn format_symlink_chain(start: &[u8], full_chain: bool) -> Option<Vec<u8>> {
         return Some(Vec::new());
     }
     let mut out = Vec::new();
-    if full_chain {
-        for hop in hops {
-            out.extend_from_slice(b" -> ");
-            out.extend_from_slice(hop.to_string_lossy().as_bytes());
-        }
-    } else if let Some(last) = hops.last() {
+    let shown = if full_chain {
+        hops.as_slice()
+    } else {
+        hops.last().map_or(&[][..], std::slice::from_ref)
+    };
+    for hop in shown {
         out.extend_from_slice(b" -> ");
-        out.extend_from_slice(last.to_string_lossy().as_bytes());
+        out.extend_from_slice(hop.to_string_lossy().as_bytes());
     }
     Some(out)
 }

@@ -384,8 +384,9 @@ impl LazyHirArchive {
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError`] if validation, deserialization, symbol finalization, dialect/root
-    /// checks, or HIR verification fail (or if `self_contained_symbols` requires an interner).
+    /// Returns [`CodecError::NeedsInterner`] if `self_contained_symbols` requires an interner, or
+    /// another [`CodecError`] if validation, deserialization, symbol finalization, dialect/root
+    /// checks, or HIR verification fail.
     #[inline]
     pub fn try_get(&self) -> Result<&Arc<HirUnit>, CodecError> {
         if let Some(res) = self.decoded.get() {
@@ -414,7 +415,7 @@ impl LazyHirArchive {
     #[cold]
     fn try_get_slow(&self, interner: Option<&mut Interner>) -> Result<&Arc<HirUnit>, CodecError> {
         if self.self_contained_symbols && interner.is_none() {
-            return Err(CodecError::InvalidArchive);
+            return Err(CodecError::NeedsInterner);
         }
         self.decoded
             .get_or_init(|| self.decode_now_with_interner(interner))
@@ -426,7 +427,8 @@ impl LazyHirArchive {
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError`] if `rkyv` validation/deserialization, dialect/root checks,
+    /// Returns [`CodecError::NeedsInterner`] if `self_contained_symbols` requires an interner, or
+    /// another [`CodecError`] if `rkyv` validation/deserialization, dialect/root checks,
     /// symbol/FD finalization, or HIR verification fails.
     pub fn decode_now(&self) -> Result<Arc<HirUnit>, CodecError> {
         self.decode_now_with_interner(None)
@@ -437,7 +439,9 @@ impl LazyHirArchive {
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError`] on archive, checksum, dialect, root, symbol, or verification failure.
+    /// Returns [`CodecError::NeedsInterner`] when `self_contained_symbols` and `interner` is
+    /// `None`, or another [`CodecError`] on archive, checksum, dialect, root, symbol, or
+    /// verification failure.
     pub fn decode_now_with_interner(
         &self,
         interner: Option<&mut Interner>,
@@ -455,7 +459,7 @@ impl LazyHirArchive {
                 return Err(CodecError::InvalidArchive);
             }
             let Some(interner) = interner else {
-                return Err(CodecError::InvalidArchive);
+                return Err(CodecError::NeedsInterner);
             };
             let sym_count = archived.symbols.len();
             let additional = sym_count.saturating_sub(interner.len());

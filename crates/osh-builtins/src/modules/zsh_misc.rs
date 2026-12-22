@@ -188,7 +188,17 @@ pub(crate) fn builtin_functions<W: OsWorld>(
         } else if let Some(sym) = state.core.interner.lookup(name)
             && let Some(entry) = state.core.functions.get(sym).cloned()
         {
-            crate::vars::format::format_function_entry(name, &entry, tab_spaces, state, &mut out);
+            if let Err(err) = crate::vars::format::format_function_entry(
+                name, &entry, tab_spaces, state, &mut out,
+            ) {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "functions",
+                    &format!("{}: {err}", String::from_utf8_lossy(name)),
+                );
+                status = ExitStatus::FAILURE;
+            }
         } else {
             out.extend_from_slice(name);
             out.extend_from_slice(b" () {\n\t# function\n}\n");

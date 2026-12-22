@@ -71,7 +71,15 @@ pub(super) fn list_functions<W: OsWorld>(
         } else if let Some(sym) = state.core.interner.lookup(nb)
             && let Some(entry) = state.core.functions.get(sym).cloned()
         {
-            format_function_entry(nb, &entry, tab_spaces, state, &mut out);
+            if let Err(err) = format_function_entry(nb, &entry, tab_spaces, state, &mut out) {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "typeset",
+                    &format!("{}: {err}", String::from_utf8_lossy(nb)),
+                );
+                any_missing = true;
+            }
         } else if let Some(sym) = state.core.interner.lookup(nb)
             && let Some(spec) = state.session.autoloads.get(sym)
         {
@@ -153,14 +161,25 @@ pub(super) fn export_bash_functions<W: OsWorld>(
             continue;
         };
         let interner = std::sync::Arc::make_mut(&mut state.core.interner);
-        if let Ok(hir) = entry.try_hir_with_interner(interner) {
-            let formatted =
-                osh_hir::bash_text::format_bash_function(b"", hir, entry.root, interner);
-            let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
-            state
-                .core
-                .scopes
-                .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+        match entry.try_hir_with_interner(interner) {
+            Ok(hir) => {
+                let formatted =
+                    osh_hir::bash_text::format_bash_function(b"", hir, entry.root, interner);
+                let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
+                state
+                    .core
+                    .scopes
+                    .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+            }
+            Err(err) => {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "export",
+                    &format!("{}: {err}", String::from_utf8_lossy(name)),
+                );
+                status = ExitStatus::FAILURE;
+            }
         }
     }
     Ok(status)
@@ -217,8 +236,17 @@ pub(super) fn list_bash_functions<W: OsWorld>(
             if want_tr && !is_tr {
                 continue;
             }
-            if !names_only {
-                format_function_entry(name, &entry, None, state, &mut out);
+            if !names_only
+                && let Err(err) = format_function_entry(name, &entry, None, state, &mut out)
+            {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    cmd_name,
+                    &format!("{}: {err}", String::from_utf8_lossy(name)),
+                );
+                status = ExitStatus::FAILURE;
+                continue;
             }
             if names_only || is_ro || is_tr || is_ex {
                 out.extend_from_slice(b"declare -f");
@@ -274,14 +302,26 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 state.core.scopes.remove_exported_bash_func(sym);
             } else if want_ex {
                 let interner = std::sync::Arc::make_mut(&mut state.core.interner);
-                if let Ok(hir) = entry.try_hir_with_interner(interner) {
-                    let formatted =
-                        osh_hir::bash_text::format_bash_function(b"", hir, entry.root, interner);
-                    let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
-                    state
-                        .core
-                        .scopes
-                        .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+                match entry.try_hir_with_interner(interner) {
+                    Ok(hir) => {
+                        let formatted = osh_hir::bash_text::format_bash_function(
+                            b"", hir, entry.root, interner,
+                        );
+                        let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
+                        state
+                            .core
+                            .scopes
+                            .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+                    }
+                    Err(err) => {
+                        write_builtin_stderr(
+                            state,
+                            world,
+                            cmd_name,
+                            &format!("{}: {err}", String::from_utf8_lossy(nb)),
+                        );
+                        status = ExitStatus::FAILURE;
+                    }
                 }
             }
         }
@@ -295,7 +335,19 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 out.extend_from_slice(name.as_bytes());
                 out.push(b'\n');
             }
-            Some(entry) => format_function_entry(name.as_bytes(), &entry, None, state, &mut out),
+            Some(entry) => {
+                if let Err(err) =
+                    format_function_entry(name.as_bytes(), &entry, None, state, &mut out)
+                {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        cmd_name,
+                        &format!("{}: {err}", String::from_utf8_lossy(name.as_bytes())),
+                    );
+                    status = ExitStatus::FAILURE;
+                }
+            }
             None => {
                 if print_mode {
                     let msg = format!("{}: not found", String::from_utf8_lossy(name.as_bytes()));

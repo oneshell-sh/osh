@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use osh::ShellSession;
 use osh_core::{DialectId, ExitStatus, Interner, SourceId, Span};
 use osh_hir::{
-    AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit, LazyHirArchive, ParamExpand,
-    SimpleCmd, Stmt, StmtId, WordExpr, WordPart, encode_lazy_hir_body_aligned,
+    AssignRhs, AssignScope, AssignTarget, Assignment, CodecError, HirUnit, LazyHirArchive,
+    ParamExpand, SimpleCmd, Stmt, StmtId, WordExpr, WordPart, encode_lazy_hir_body_aligned,
 };
 use osh_sys::{MockWorld, UnixWorld};
 
@@ -88,9 +88,15 @@ fn p1_1_try_get_without_interner_does_not_poison_oncelock() {
     assert!(archive.is_unloaded_self_contained());
     assert!(archive.try_loaded().is_none());
 
-    assert!(
-        archive.try_get().is_err(),
-        "internerless try_get() on self_contained_symbols archive must fail"
+    assert_eq!(
+        archive.try_get().unwrap_err(),
+        CodecError::NeedsInterner,
+        "internerless try_get() on self_contained_symbols archive must fail with NeedsInterner"
+    );
+    assert_eq!(
+        archive.decode_now().unwrap_err(),
+        CodecError::NeedsInterner,
+        "internerless decode_now() on self_contained_symbols archive must fail with NeedsInterner"
     );
     assert!(
         archive.is_unloaded_self_contained(),
@@ -452,4 +458,108 @@ fn p1_2_zero_lazy_fork_logical_shares_func_table_arc() {
         Arc::ptr_eq(&core.functions, &child.functions),
         "fork_logical must share Arc<FuncTable> in O(1) when no self-contained lazy fns exist"
     );
+}
+
+#[test]
+fn corrupt_lazy_function_format_and_export_report_error_without_empty_stub() {
+    let dir = unique_tmp_dir("corrupt-lazy-diag");
+    let zwc_path = dir.join("bad.zwc");
+    let (bad_zsh, zsh_root) = build_self_contained_assign_archive("w15_bad_out", "w15_bad_in");
+    let bad_zsh = bad_zsh.with_body_checksum(0xDEAD_BEEF_CAFE_BABE);
+
+    let mut zsh = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+    let fn_sym = zsh.state.intern_str("bad_fn");
+    let sp = Span::new(SourceId(0), 0, 1);
+    Arc::make_mut(&mut zsh.state.core.functions).define_lazy_inline(
+        fn_sym,
+        DialectId::Zsh,
+        bad_zsh,
+        zsh_root,
+        None,
+        sp,
+        None,
+        0,
+        false,
+        false,
+        None,
+    );
+
+    let zcompile_cmd = format!("zcompile -c '{}' bad_fn", zwc_path.display());
+    for cmd in [
+        "functions bad_fn",
+        "typeset -f bad_fn",
+        "whence -f bad_fn",
+        zcompile_cmd.as_str(),
+    ] {
+        let out_off = zsh.world.stdout_bytes().len();
+        let err_off = zsh.world.stderr_bytes().len();
+        assert_eq!(
+            zsh.eval_source(cmd.as_bytes()),
+            ExitStatus::FAILURE,
+            "expected failure for `{cmd}`"
+        );
+        let stdout = String::from_utf8_lossy(&zsh.world.stdout_bytes()[out_off..]).into_owned();
+        let stderr = String::from_utf8_lossy(&zsh.world.stderr_bytes()[err_off..]).into_owned();
+        assert!(
+            !stdout.contains("bad_fn ()"),
+            "must not emit empty stub on stdout for `{cmd}`, got {stdout:?}"
+        );
+        assert!(
+            stderr.contains("bad_fn") && stderr.contains("corrupt or invalid archived HIR payload"),
+            "expected stderr diagnostic for `{cmd}`, got {stderr:?}"
+        );
+    }
+    assert!(
+        !zwc_path.exists(),
+        "zcompile -c must abort without creating .zwc when lazy body fails to decode"
+    );
+
+    let (bad_bash, bash_root) = build_self_contained_assign_archive("w15_bbad_out", "w15_bbad_in");
+    let bad_bash = bad_bash.with_body_checksum(0xDEAD_BEEF_CAFE_BABE);
+    let mut bash = ShellSession::new_fast(MockWorld::new(), DialectId::Bash, false);
+    let bfn_sym = bash.state.intern_str("bad_fn");
+    Arc::make_mut(&mut bash.state.core.functions).define_lazy_inline(
+        bfn_sym,
+        DialectId::Bash,
+        bad_bash,
+        bash_root,
+        None,
+        sp,
+        None,
+        0,
+        false,
+        false,
+        None,
+    );
+
+    for cmd in [
+        "declare -f bad_fn",
+        "declare -f",
+        "type bad_fn",
+        "export -f bad_fn",
+        "declare -xf bad_fn",
+    ] {
+        let out_off = bash.world.stdout_bytes().len();
+        let err_off = bash.world.stderr_bytes().len();
+        assert_eq!(
+            bash.eval_source(cmd.as_bytes()),
+            ExitStatus::FAILURE,
+            "expected failure for `{cmd}`"
+        );
+        let stdout = String::from_utf8_lossy(&bash.world.stdout_bytes()[out_off..]).into_owned();
+        let stderr = String::from_utf8_lossy(&bash.world.stderr_bytes()[err_off..]).into_owned();
+        assert!(
+            !stdout.contains("bad_fn ()"),
+            "must not emit empty stub on stdout for `{cmd}`, got {stdout:?}"
+        );
+        assert!(
+            stderr.contains("bad_fn") && stderr.contains("corrupt or invalid archived HIR payload"),
+            "expected stderr diagnostic for `{cmd}`, got {stderr:?}"
+        );
+    }
+    assert!(
+        !bash.state.core.scopes.is_exported_bash_func(bfn_sym),
+        "failed export -f / declare -xf must not mark corrupt function exported"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

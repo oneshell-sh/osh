@@ -253,6 +253,7 @@ fn describe<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut any_found = false;
     let mut all_found = true;
+    let mut any_error = false;
     for name in names {
         let name = name.as_bytes();
         let mut out = Vec::new();
@@ -269,8 +270,16 @@ fn describe<W: OsWorld>(
         };
         for (line, deferred_fn) in segments {
             out.extend_from_slice(&line);
-            if let Some(entry) = deferred_fn {
-                format_function_entry(name, &entry, None, state, &mut out);
+            if let Some(entry) = deferred_fn
+                && let Err(err) = format_function_entry(name, &entry, None, state, &mut out)
+            {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    builtin,
+                    &format!("{}: {err}", String::from_utf8_lossy(name)),
+                );
+                any_error = true;
             }
         }
         if hit_hashed
@@ -290,11 +299,13 @@ fn describe<W: OsWorld>(
         }
     }
     // `command` is content with one name that it finds.
-    Ok(if all_found || (any_found && builtin == "command") {
-        ExitStatus::SUCCESS
-    } else {
-        ExitStatus::FAILURE
-    })
+    Ok(
+        if !any_error && (all_found || (any_found && builtin == "command")) {
+            ExitStatus::SUCCESS
+        } else {
+            ExitStatus::FAILURE
+        },
+    )
 }
 
 /// `alias [-p] [name[=value] ...]`

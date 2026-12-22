@@ -220,7 +220,17 @@ fn collect_zcompile_funcs<W: OsWorld>(
         let sym = state.core.interner.lookup(raw);
         if compile_funcs && let Some(entry) = sym.and_then(|s| state.core.functions.get(s).cloned())
         {
-            crate::vars::format::format_function_entry(raw, &entry, None, state, &mut out);
+            if let Err(err) =
+                crate::vars::format::format_function_entry(raw, &entry, None, state, &mut out)
+            {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "zcompile",
+                    &format!("{}: {err}", String::from_utf8_lossy(raw)),
+                );
+                return None;
+            }
         } else if compile_autoloads && let Some(body) = find_autoload_on_fpath(state, world, raw) {
             out.extend_from_slice(raw);
             out.extend_from_slice(b" () {\n");
@@ -236,7 +246,17 @@ fn collect_zcompile_funcs<W: OsWorld>(
         } else if compile_autoloads
             && let Some(entry) = sym.and_then(|s| state.core.functions.get(s).cloned())
         {
-            crate::vars::format::format_function_entry(raw, &entry, None, state, &mut out);
+            if let Err(err) =
+                crate::vars::format::format_function_entry(raw, &entry, None, state, &mut out)
+            {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "zcompile",
+                    &format!("{}: {err}", String::from_utf8_lossy(raw)),
+                );
+                return None;
+            }
         } else {
             let msg = format!("can't find function: {}", String::from_utf8_lossy(raw));
             write_builtin_stderr(state, world, "zcompile", &msg);

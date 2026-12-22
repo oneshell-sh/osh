@@ -87,24 +87,28 @@ fn is_bash_assignment_func_name(name: &[u8]) -> bool {
 }
 
 /// Formats a shell function definition the way the shell of the dialect prints it.
+///
+/// # Errors
+///
+/// Returns [`osh_hir::CodecError`] if a lazy function body fails to decode, without writing
+/// any partial output into `out`.
 pub(crate) fn format_function_entry(
     name: &[u8],
     entry: &FunctionEntry,
     tab_spaces: Option<usize>,
     state: &mut ShellState,
     out: &mut Vec<u8>,
-) {
+) -> Result<(), osh_hir::CodecError> {
     let interner = std::sync::Arc::make_mut(&mut state.core.interner);
+    let hir = entry.try_hir_with_interner(interner)?;
     if state.core.options.dialect != DialectId::Zsh {
-        if let Ok(hir) = entry.try_hir_with_interner(interner) {
-            let text = format_bash_function(name, hir, entry.root, interner);
-            if is_bash_assignment_func_name(name) && !text.starts_with(b"function ") {
-                out.extend_from_slice(b"function ");
-            }
-            out.extend_from_slice(&text);
-            out.push(b'\n');
+        let text = format_bash_function(name, hir, entry.root, interner);
+        if is_bash_assignment_func_name(name) && !text.starts_with(b"function ") {
+            out.extend_from_slice(b"function ");
         }
-        return;
+        out.extend_from_slice(&text);
+        out.push(b'\n');
+        return Ok(());
     }
     let indent = make_indent(tab_spaces);
     format_func_name(name, state, out);
@@ -113,12 +117,6 @@ pub(crate) fn format_function_entry(
         out.extend_from_slice(&indent);
         out.extend_from_slice(b"# traced\n");
     }
-
-    let interner = std::sync::Arc::make_mut(&mut state.core.interner);
-    let Ok(hir) = entry.try_hir_with_interner(interner) else {
-        out.extend_from_slice(b"}\n");
-        return;
-    };
     let has_trailing_redirs = matches!(
         hir.stmt(entry.root),
         Some((
@@ -150,4 +148,5 @@ pub(crate) fn format_function_entry(
         }
         out.extend_from_slice(b"}\n");
     }
+    Ok(())
 }

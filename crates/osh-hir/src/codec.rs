@@ -33,6 +33,7 @@ pub enum CodecError {
     InvalidSymbolId,
     InvalidSourceRange,
     InvalidArchive,
+    NeedsInterner,
 }
 
 impl fmt::Display for CodecError {
@@ -43,6 +44,9 @@ impl fmt::Display for CodecError {
             Self::InvalidSymbolId => f.write_str("out-of-bounds local symbol ID in HIR payload"),
             Self::InvalidSourceRange => f.write_str("unit byte range exceeds source buffer bounds"),
             Self::InvalidArchive => f.write_str("corrupt or invalid archived HIR payload"),
+            Self::NeedsInterner => {
+                f.write_str("self-contained lazy HIR payload requires an interner")
+            }
         }
     }
 }
