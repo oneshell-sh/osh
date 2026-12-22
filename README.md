@@ -21,10 +21,10 @@ OneShell (`osh`) is a single-binary, BusyBox-style multicall shell written in Ru
 Run the installer script to download a GitHub Release archive, verify its SHA256 checksum, and install `osh` with multicall shims.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/main/scripts/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://oneshell.sh/install.sh | bash
 ```
 
-You can also run [scripts/install.sh](scripts/install.sh) from a checkout. It accepts `--version`, `--dest` (default `~/.local/bin`), `--shims-dir`, `--no-shims`, and `--dry-run`. Export `GITHUB_TOKEN` or `GH_TOKEN` if you hit GitHub API rate limits or download from a private repository.
+You can also run [scripts/install.sh](scripts/install.sh) from a checkout. It accepts `--version`, `--dest` (default `~/.local/bin`), `--shims-dir`, `--no-shims`, `--dry-run`, and `--uninstall`. Export `GITHUB_TOKEN` or `GH_TOKEN` if you hit GitHub API rate limits or download from a private repository.
 
 ### Install with cargo-binstall
 

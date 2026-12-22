@@ -311,8 +311,10 @@ pub fn resolve_shell_program_path_with_host(
 
 /// Resolves the compatibility shims directory for `osh --shims-dir` and `--install-shims`.
 ///
-/// Order: `OSH_SHIMS_DIR`, `<prefix>/libexec/osh` when the verified logical `osh` path sits in
-/// `<prefix>/bin`, then `$HOME/.local/libexec/osh`.
+/// Order: `OSH_SHIMS_DIR`, `<prefix>/libexec/osh` when present, Homebrew's
+/// `<prefix>/opt/osh/libexec/osh` when `<prefix>/opt/osh/bin/osh` matches the running binary,
+/// canonical `<real_prefix>/libexec/osh` when present, the derived `<prefix>/libexec/osh` path
+/// when the logical `osh` path sits in `<prefix>/bin`, then `$HOME/.local/libexec/osh`.
 ///
 /// # Errors
 ///
@@ -328,7 +330,27 @@ pub fn resolve_shims_dir(raw_argv0: &[u8]) -> Result<PathBuf, CliError> {
         && parent.file_name() == Some(std::ffi::OsStr::new("bin"))
         && let Some(prefix) = parent.parent()
     {
-        return Ok(prefix.join("libexec").join("osh"));
+        let derived = prefix.join("libexec").join("osh");
+        if derived.is_dir() {
+            return Ok(derived);
+        }
+        let brew_opt = prefix.join("opt").join("osh");
+        let brew_opt_bin = brew_opt.join("bin").join("osh");
+        let brew_opt_shims = brew_opt.join("libexec").join("osh");
+        if brew_opt_shims.is_dir() && path_matches_exe(&brew_opt_bin, osh_path) {
+            return Ok(brew_opt_shims);
+        }
+        if let Ok(real_osh) = std::fs::canonicalize(osh_path)
+            && let Some(real_parent) = real_osh.parent()
+            && real_parent.file_name() == Some(std::ffi::OsStr::new("bin"))
+            && let Some(real_prefix) = real_parent.parent()
+        {
+            let real_shims = real_prefix.join("libexec").join("osh");
+            if real_shims.is_dir() {
+                return Ok(real_shims);
+            }
+        }
+        return Ok(derived);
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(home)
@@ -342,6 +364,21 @@ pub fn resolve_shims_dir(raw_argv0: &[u8]) -> Result<PathBuf, CliError> {
                 .to_owned(),
         exit_code: 1,
     })
+}
+
+fn path_matches_exe(candidate: &Path, expected_exe: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let expected_id = std::fs::metadata(expected_exe)
+            .ok()
+            .map(|m| file_dev_ino(&m));
+        matches_running_exe(candidate, false, expected_id)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_exe;
+        matches_running_exe(candidate, false)
+    }
 }
 
 #[cfg(unix)]

@@ -604,6 +604,66 @@ fn shims_dir_and_install_shims_enforce_safety_and_idempotency() {
 }
 
 #[test]
+fn shims_dir_detects_homebrew_opt_and_cellar_layouts() {
+    let dir = make_temp_dir("shims-brew");
+    let brew = dir.join("homebrew");
+    let cellar = brew.join("Cellar").join("osh").join("0.1.0");
+    let cellar_bin = cellar.join("bin");
+    let cellar_shims = cellar.join("libexec").join("osh");
+    let brew_bin = brew.join("bin");
+    let brew_opt = brew.join("opt");
+    std::fs::create_dir_all(&cellar_bin).expect("mkdir cellar bin");
+    std::fs::create_dir_all(&cellar_shims).expect("mkdir cellar shims");
+    std::fs::create_dir_all(&brew_bin).expect("mkdir brew bin");
+    std::fs::create_dir_all(&brew_opt).expect("mkdir brew opt");
+
+    let cellar_osh = cellar_bin.join("osh");
+    std::fs::copy(OSH_BIN, &cellar_osh).expect("copy osh into cellar");
+    std::fs::set_permissions(&cellar_osh, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod cellar osh");
+
+    let brew_osh_link = link_to(&cellar_osh, &brew_bin, "osh");
+    let opt_osh_link = brew_opt.join("osh");
+    std::os::unix::fs::symlink(&cellar, &opt_osh_link).expect("symlink opt/osh -> Cellar");
+
+    let out_opt = Command::new(&brew_osh_link)
+        .env_remove("OSH_SHIMS_DIR")
+        .arg("shims-dir")
+        .output()
+        .expect("run brew shims-dir");
+    assert_eq!(
+        out_opt.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_opt.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_opt.stdout).trim(),
+        opt_osh_link.join("libexec").join("osh").to_string_lossy()
+    );
+
+    // Without `opt/osh`, fall back to canonical Cellar `libexec/osh`.
+    std::fs::remove_file(&opt_osh_link).expect("remove opt/osh symlink");
+    let out_cellar = Command::new(&brew_osh_link)
+        .env_remove("OSH_SHIMS_DIR")
+        .arg("shims-dir")
+        .output()
+        .expect("run cellar shims-dir");
+    assert_eq!(
+        out_cellar.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_cellar.stderr)
+    );
+    let expected_cellar = std::fs::canonicalize(&cellar_shims).expect("canonicalize cellar shims");
+    let actual_cellar = std::fs::canonicalize(String::from_utf8_lossy(&out_cellar.stdout).trim())
+        .expect("canonicalize actual cellar shims");
+    assert_eq!(actual_cellar, expected_cellar);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn osh_no_jit_disables_osr_compilation_including_nested_eval() {
     assert!(!env_disables_jit_value(None));
     assert!(!env_disables_jit_value(Some(OsStr::new(""))));
