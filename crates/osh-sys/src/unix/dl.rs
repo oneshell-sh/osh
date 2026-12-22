@@ -144,6 +144,24 @@ impl Drop for LoadedBuiltins {
     }
 }
 
+fn replace_entry(
+    entries: &mut BTreeMap<Vec<u8>, LoadedEntry>,
+    name: &[u8],
+    entry: LoadedEntry,
+    invoke_load: impl FnOnce() -> bool,
+) -> bool {
+    // Unload any previously registered entry for `name` before calling the new load hook so the
+    // old unload hook cannot tear down or clobber state initialized by the replacement.
+    if let Some(old) = entries.remove(name) {
+        close_entry(name, old);
+    }
+    if !invoke_load() {
+        return false;
+    }
+    entries.insert(name.to_vec(), entry);
+    true
+}
+
 impl LoadedBuiltins {
     /// Creates an empty registry with zero allocations.
     #[inline]
@@ -209,23 +227,14 @@ impl LoadedBuiltins {
         let mut load_sym = Vec::with_capacity(name.len() + 14);
         load_sym.extend_from_slice(name);
         load_sym.extend_from_slice(b"_builtin_load");
-        if let Ok(c_load) = CString::new(load_sym) {
+        let load_fn = CString::new(load_sym).ok().and_then(|c_load| {
             // SAFETY: `handle` is valid and `c_load` is NUL-terminated.
             let load_ptr = unsafe { libc::dlsym(handle, c_load.as_ptr()) };
-            if !load_ptr.is_null() {
+            (!load_ptr.is_null()).then(|| {
                 // SAFETY: Optional Bash load hook has signature `int (*)(char *)`.
-                let load_fn: LoadCFn = unsafe { std::mem::transmute(load_ptr) };
-                // SAFETY: `c_name` is a valid NUL-terminated builtin name string.
-                let ok = unsafe { load_fn(c_name.as_ptr()) };
-                if ok == 0 {
-                    // SAFETY: `handle` failed its load hook and is not retained.
-                    unsafe {
-                        libc::dlclose(handle);
-                    }
-                    return Err(format!("{}: load failed", String::from_utf8_lossy(name)));
-                }
-            }
-        }
+                unsafe { std::mem::transmute::<*mut libc::c_void, LoadCFn>(load_ptr) }
+            })
+        });
 
         let mut unload_sym = Vec::with_capacity(name.len() + 16);
         unload_sym.extend_from_slice(name);
@@ -242,8 +251,19 @@ impl LoadedBuiltins {
             unload_fn,
         };
 
-        if let Some(old) = self.entries.insert(name.to_vec(), entry) {
-            close_entry(name, old);
+        let loaded = replace_entry(&mut self.entries, name, entry, || match load_fn {
+            Some(f) => {
+                // SAFETY: `c_name` is a valid NUL-terminated builtin name string.
+                unsafe { f(c_name.as_ptr()) != 0 }
+            }
+            None => true,
+        });
+        if !loaded {
+            // SAFETY: `handle` failed its load hook and is not stored in `self.entries`.
+            unsafe {
+                libc::dlclose(handle);
+            }
+            return Err(format!("{}: load failed", String::from_utf8_lossy(name)));
         }
         Ok(())
     }
@@ -379,5 +399,80 @@ mod tests {
             assert_eq!(CStr::from_ptr((*(*third_node).word).word).to_bytes(), b"be");
             assert!((*third_node).next.is_null());
         }
+    }
+
+    #[test]
+    fn reload_unloads_old_entry_before_new_load_and_preserves_on_dlopen_error() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn old_unload(_name: *const libc::c_char) {
+            EVENTS.with(|e| e.borrow_mut().push("old_unload"));
+        }
+
+        EVENTS.with(|e| e.borrow_mut().clear());
+        let mut builtins = LoadedBuiltins::new();
+        builtins.entries.insert(
+            b"demo".to_vec(),
+            LoadedEntry {
+                handle: 0,
+                func: 1,
+                unload_fn: Some(old_unload as *const () as usize),
+            },
+        );
+
+        // Failed `dlopen` must leave the existing entry untouched.
+        assert!(
+            builtins
+                .load(b"/nonexistent/osh_missing.so", b"demo")
+                .is_err()
+        );
+        assert!(builtins.contains(b"demo"));
+        EVENTS.with(|e| assert!(e.borrow().is_empty()));
+
+        // Reload runs `old_unload` strictly before `new_load`.
+        let new_entry = LoadedEntry {
+            handle: 0,
+            func: 2,
+            unload_fn: None,
+        };
+        assert!(replace_entry(
+            &mut builtins.entries,
+            b"demo",
+            new_entry,
+            || {
+                EVENTS.with(|e| e.borrow_mut().push("new_load"));
+                true
+            }
+        ));
+        EVENTS.with(|e| assert_eq!(*e.borrow(), vec!["old_unload", "new_load"]));
+        assert_eq!(
+            builtins.entries.get(b"demo".as_slice()).map(|e| e.func),
+            Some(2)
+        );
+
+        // If the replacement load hook fails, the old entry is already unloaded and not replaced.
+        EVENTS.with(|e| e.borrow_mut().clear());
+        builtins.entries.insert(
+            b"demo".to_vec(),
+            LoadedEntry {
+                handle: 0,
+                func: 3,
+                unload_fn: Some(old_unload as *const () as usize),
+            },
+        );
+        assert!(!replace_entry(
+            &mut builtins.entries,
+            b"demo",
+            new_entry,
+            || {
+                EVENTS.with(|e| e.borrow_mut().push("new_load_fail"));
+                false
+            }
+        ));
+        EVENTS.with(|e| assert_eq!(*e.borrow(), vec!["old_unload", "new_load_fail"]));
+        assert!(!builtins.contains(b"demo"));
     }
 }

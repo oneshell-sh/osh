@@ -112,6 +112,32 @@ impl FgJobControl {
         }
     }
 
+    /// Initializes a forked foreground child: joins `pgid`, acquires the controlling TTY for the
+    /// job leader before resetting `SIGTTOU`/`SIGTTIN`/`SIGTSTP` (and `SIGINT`/`SIGQUIT`), then
+    /// restores default dispositions for `child_reset_signals(state)`.
+    ///
+    /// Calling `tcsetpgrp` while `SIGTTOU` is still ignored avoids self-stop if the child wins
+    /// the `fork` race against the parent's `attach_child`.
+    #[allow(
+        dead_code,
+        reason = "foreground fork helper awaiting opt-in from unowned pipeline.rs"
+    )]
+    pub(crate) fn init_forked_fg_child<W: OsWorld>(
+        &self,
+        state: &ShellState,
+        world: &mut W,
+        give_tty: bool,
+    ) {
+        let pgid = self.next_spawn_pgid();
+        let _ = world.setpgid(Pid(0), pgid);
+        if give_tty && pgid.0 == 0 && world.isatty(self.tty_fd) {
+            let _ = world.tcsetpgrp(self.tty_fd, Pgid(world.pid().0));
+        }
+        for sig in child_reset_signals(state) {
+            let _ = world.set_signal_disposition(sig, SigDisp::Default);
+        }
+    }
+
     pub(crate) fn wait_single<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
@@ -451,4 +477,205 @@ fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {
     }
     line.push('\n');
     let _ = write_all_fd(world, Fd::STDOUT, line.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osh_sys::{
+        DirEntry, FdIo, FileMeta, FsOps, HostInfo, KillTarget, MockWorld, NetOps, ProcessOps,
+        SignalOps, SignalSet, SpawnSpec, SysError, TtyOps,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Debug, Clone, Eq, PartialEq)]
+    enum Call {
+        SetPgid(Pid, Pgid),
+        TcSetPgrp(Fd, Pgid),
+        ResetSig(Signal),
+    }
+
+    struct RecordingWorld {
+        inner: MockWorld,
+        calls: Vec<Call>,
+    }
+
+    impl RecordingWorld {
+        fn new_tty(pid: Pid, shell_pgid: Pgid) -> Self {
+            let mut inner = MockWorld::new();
+            inner.set_pid(pid);
+            inner.set_tty(Fd::STDIN, "/dev/pts/0");
+            let _ = inner.tcsetpgrp(Fd::STDIN, shell_pgid);
+            Self {
+                inner,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl FdIo for RecordingWorld {
+        fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
+            self.inner.pipe_cloexec()
+        }
+        fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+            self.inner.dup_high_cloexec(fd, min_fd)
+        }
+        fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
+            self.inner.open_fd(p, f, m)
+        }
+        fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+            self.inner.dup2(from, to)
+        }
+        fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+            self.inner.close_fd(fd)
+        }
+        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+            self.inner.read_fd(fd, buf)
+        }
+        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+            self.inner.write_fd(fd, buf)
+        }
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+            self.inner.fstat_fd(fd)
+        }
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+            self.inner.ftruncate_fd(fd, len)
+        }
+    }
+
+    impl FsOps for RecordingWorld {
+        fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
+            self.inner.getcwd()
+        }
+        fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+            self.inner.chdir(path)
+        }
+        fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+            self.inner.stat(path)
+        }
+        fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+            self.inner.lstat(path)
+        }
+        fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
+            self.inner.read_dir(path)
+        }
+        fn umask(&mut self, mask: Option<u32>) -> u32 {
+            self.inner.umask(mask)
+        }
+    }
+
+    impl ProcessOps for RecordingWorld {
+        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+            self.inner.spawn_external(spec)
+        }
+        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+            self.inner.fork_subshell()
+        }
+        fn exit_subshell(&mut self, status: ExitStatus) -> ! {
+            self.inner.exit_subshell(status)
+        }
+        fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
+            self.inner.wait_pid(pid, opts)
+        }
+        fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError> {
+            self.inner.spawn_multio_tee(i, o)
+        }
+        fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError> {
+            self.inner.spawn_multio_cat(i, o)
+        }
+    }
+
+    impl SignalOps for RecordingWorld {
+        fn send_signal(&mut self, t: KillTarget, sig: Signal) -> Result<(), SysError> {
+            self.inner.send_signal(t, sig)
+        }
+        fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError> {
+            if disp == SigDisp::Default {
+                self.calls.push(Call::ResetSig(sig));
+            }
+            self.inner.set_signal_disposition(sig, disp)
+        }
+        fn take_pending_signals(&mut self) -> SignalSet {
+            self.inner.take_pending_signals()
+        }
+        fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+            self.inner.take_pending_signals_masked(mask)
+        }
+        fn pending_signals_atomic(&self) -> &AtomicU64 {
+            self.inner.pending_signals_atomic()
+        }
+    }
+
+    impl TtyOps for RecordingWorld {
+        fn isatty(&self, fd: Fd) -> bool {
+            self.inner.isatty(fd)
+        }
+        fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
+            self.calls.push(Call::SetPgid(pid, pgid));
+            self.inner.setpgid(pid, pgid)
+        }
+        fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
+            self.inner.tcgetpgrp(fd)
+        }
+        fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
+            self.calls.push(Call::TcSetPgrp(fd, pgid));
+            self.inner.tcsetpgrp(fd, pgid)
+        }
+    }
+
+    impl HostInfo for RecordingWorld {
+        fn pid(&self) -> Pid {
+            self.inner.pid()
+        }
+    }
+
+    impl NetOps for RecordingWorld {}
+
+    #[test]
+    fn init_forked_fg_child_acquires_tty_before_signal_reset() {
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        state.core.options.set(OptId::Monitor, true);
+        let mut world = RecordingWorld::new_tty(Pid(42), Pgid(10));
+        let fg = FgJobControl::enter_observed(&state, &world, None).expect("fg");
+
+        fg.init_forked_fg_child(&state, &mut world, true);
+
+        assert_eq!(world.calls[0], Call::SetPgid(Pid(0), Pgid(0)));
+        assert_eq!(world.calls[1], Call::TcSetPgrp(Fd::STDIN, Pgid(42)));
+        assert!(
+            world.calls[2..]
+                .iter()
+                .all(|c| matches!(c, Call::ResetSig(_)))
+        );
+        assert!(world.calls[2..].contains(&Call::ResetSig(Signal::TTOU)));
+        assert!(world.calls[2..].contains(&Call::ResetSig(Signal::TTIN)));
+        assert!(world.calls[2..].contains(&Call::ResetSig(Signal::TSTP)));
+    }
+
+    #[test]
+    fn init_forked_fg_child_skips_tty_when_not_granted_or_not_leader() {
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        state.core.options.set(OptId::Monitor, true);
+        let mut world = RecordingWorld::new_tty(Pid(42), Pgid(10));
+        let mut fg = FgJobControl::enter_observed(&state, &world, None).expect("fg");
+
+        fg.init_forked_fg_child(&state, &mut world, false);
+        assert!(
+            !world
+                .calls
+                .iter()
+                .any(|c| matches!(c, Call::TcSetPgrp(_, _)))
+        );
+
+        world.calls.clear();
+        fg.job_pgid = Some(Pgid(41));
+        fg.init_forked_fg_child(&state, &mut world, true);
+        assert_eq!(world.calls[0], Call::SetPgid(Pid(0), Pgid(41)));
+        assert!(
+            !world
+                .calls
+                .iter()
+                .any(|c| matches!(c, Call::TcSetPgrp(_, _)))
+        );
+    }
 }

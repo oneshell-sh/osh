@@ -214,51 +214,119 @@ fn sorted_keep_fds(single: Fd, slice: &[Fd]) -> Vec<u32> {
 ///
 /// Async-signal-safe and allocation-free; intended solely for forked relay children.
 fn close_all_except(keep: &[u32]) {
+    #[cfg(target_os = "linux")]
+    if close_all_via_close_range(keep) || close_all_via_proc_self_fd(keep) {
+        return;
+    }
+    close_all_via_rlimit_loop(keep);
+}
+
+#[cfg(target_os = "linux")]
+fn close_all_via_close_range(keep: &[u32]) -> bool {
+    let range = |lo: u32, hi: u32| {
+        // SAFETY: `SYS_close_range` closes descriptors in `[lo, hi]` with flags `0`.
+        unsafe { libc::syscall(libc::SYS_close_range, lo, hi, 0 as libc::c_uint) == 0 }
+    };
     let mut next_lo: u32 = 0;
     for &fd in keep {
-        if next_lo < fd {
-            close_fd_range(next_lo, fd - 1);
+        if next_lo < fd && !range(next_lo, fd - 1) {
+            return false;
         }
         next_lo = fd.saturating_add(1);
     }
-    if next_lo < u32::MAX {
-        close_fd_range(next_lo, u32::MAX);
+    next_lo == u32::MAX || range(next_lo, u32::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn close_all_via_proc_self_fd(keep: &[u32]) -> bool {
+    const FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let (mut buf, mut batch) = ([0u8; 4096], [0 as libc::c_int; 256]);
+    loop {
+        // SAFETY: Static NUL-terminated path; `O_CLOEXEC` prevents leaking `dir_fd`.
+        let dir_fd = unsafe { libc::open(c"/proc/self/fd".as_ptr(), FLAGS) };
+        if dir_fd < 0 {
+            return false;
+        }
+        let (mut count, mut overflow) = (0usize, false);
+        let read_ok = 'scan: loop {
+            // SAFETY: `dir_fd` is open and `buf` is valid writable stack storage.
+            let n =
+                unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
+            if n <= 0 {
+                if n < 0 && raw_errno() == libc::EINTR {
+                    continue;
+                }
+                break 'scan n == 0;
+            }
+            let (mut off, end) = (0usize, n as usize);
+            while off + 20 <= end {
+                let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                if reclen < 20 || off + reclen > end {
+                    break 'scan false;
+                }
+                let name = &buf[off + 19..off + reclen];
+                let parsed = (name[0] != 0)
+                    .then(|| {
+                        name.iter()
+                            .take_while(|&&b| b != 0)
+                            .try_fold(0u32, |acc, &b| {
+                                let d = b.is_ascii_digit().then(|| u32::from(b - b'0'))?;
+                                acc.checked_mul(10)?.checked_add(d)
+                            })
+                    })
+                    .flatten();
+                if let Some(fd) = parsed
+                    && fd != dir_fd as u32
+                    && keep.binary_search(&fd).is_err()
+                    && let Ok(raw) = libc::c_int::try_from(fd)
+                {
+                    if count < batch.len() {
+                        batch[count] = raw;
+                        count += 1;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                off += reclen;
+            }
+        };
+        // SAFETY: `dir_fd` was opened above and is excluded from `batch`.
+        let _ = unsafe { libc::close(dir_fd) };
+        if !read_ok {
+            return false;
+        }
+        // SAFETY: Best-effort close of unused descriptors in forked child.
+        let closed = batch[..count]
+            .iter()
+            .filter(|&&raw| unsafe { libc::close(raw) } == 0)
+            .count();
+        if !overflow || closed == 0 {
+            return true;
+        }
     }
 }
 
-fn close_fd_range(lo: u32, hi: u32) {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `SYS_close_range` closes file descriptors in `[lo, hi]` with flags `0`.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                lo as libc::c_uint,
-                hi as libc::c_uint,
-                0 as libc::c_uint,
-            )
-        };
-        if rc == 0 {
-            return;
-        }
-    }
-
-    let fallback_cap = {
-        let mut rlim = MaybeUninit::<libc::rlimit>::uninit();
-        // SAFETY: `rlim` is valid writable storage for `getrlimit(RLIMIT_NOFILE, ...)`.
-        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, rlim.as_mut_ptr()) };
-        if rc == 0 {
-            // SAFETY: `getrlimit` returned 0 so `rlim` is initialized.
-            let cur = unsafe { rlim.assume_init().rlim_cur };
-            u32::try_from(cur).unwrap_or(65536).clamp(4096, 65536)
-        } else {
-            4096
-        }
+fn close_all_via_rlimit_loop(keep: &[u32]) {
+    // Bounded fallback when neither `close_range` nor `/proc/self/fd` is available (e.g. macOS
+    // or restricted chroots). Capped at 65536 so huge soft limits cannot stall the forked child.
+    let mut rlim = MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: `rlim` is valid writable storage for `getrlimit(RLIMIT_NOFILE, ...)`.
+    let cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, rlim.as_mut_ptr()) } == 0 {
+        // SAFETY: `getrlimit` returned 0 so `rlim` is initialized.
+        let cur = unsafe { rlim.assume_init().rlim_cur };
+        u32::try_from(cur).unwrap_or(65536).clamp(4096, 65536)
+    } else {
+        4096
     };
-    let capped_hi = hi.min(fallback_cap);
-    for fd in lo..=capped_hi {
-        // SAFETY: Best-effort close of unused descriptor in forked child.
-        let _ = unsafe { libc::close(fd as libc::c_int) };
+    let mut next_lo: u32 = 0;
+    for &fd in keep.iter().chain(std::iter::once(&cap.saturating_add(1))) {
+        if next_lo < fd {
+            for raw in next_lo..=(fd - 1).min(cap) {
+                // SAFETY: Best-effort close of unused descriptor in forked child.
+                let _ = unsafe { libc::close(raw as libc::c_int) };
+            }
+        }
+        next_lo = fd.saturating_add(1);
     }
 }
 
