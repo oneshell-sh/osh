@@ -1,5 +1,7 @@
 //! `zsh/datetime` (`strftime`) builtin and pure-Rust UTC civil calendar conversion.
 
+mod localize;
+
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
@@ -9,7 +11,7 @@ use osh_vm::{EvalHost, VmError};
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr};
 
-const MAX_STRFTIME_WIDTH: usize = 256;
+pub(super) const MAX_STRFTIME_WIDTH: usize = 256;
 
 #[rustfmt::skip]
 const WEEKDAY_SHORT: &[&str] = &["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -118,7 +120,7 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
         let lc_time = [b"LC_ALL".as_slice(), b"LC_TIME", b"LANG"]
             .into_iter()
             .find_map(|key| crate::util::get_var_scalar(state, key).filter(|v| !v.is_empty()));
-        match format_epoch_localized_bytes(
+        match localize::format_epoch_localized_bytes(
             fmt.as_bytes(),
             epoch,
             nsecs,
@@ -165,7 +167,7 @@ fn parse_nanoseconds(raw: &[u8]) -> Option<u32> {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct CivilDateTime {
+pub(super) struct CivilDateTime {
     year: i64,
     month: u32,
     day: u32,
@@ -176,7 +178,7 @@ struct CivilDateTime {
     yday: u32,
 }
 
-fn epoch_to_utc(epoch: i64) -> CivilDateTime {
+pub(super) fn epoch_to_utc(epoch: i64) -> CivilDateTime {
     let days = epoch.div_euclid(86_400);
     let secs_of_day = epoch.rem_euclid(86_400) as u32;
     let hour = secs_of_day / 3600;
@@ -224,13 +226,25 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 #[derive(Copy, Clone, Default)]
-struct FmtMods {
-    no_pad: bool,
-    space_pad: bool,
-    zero_pad: bool,
-    upper: bool,
-    swap_case: bool,
-    width: Option<usize>,
+pub(super) struct FmtMods {
+    pub(super) no_pad: bool,
+    pub(super) space_pad: bool,
+    pub(super) zero_pad: bool,
+    pub(super) upper: bool,
+    pub(super) swap_case: bool,
+    pub(super) width: Option<usize>,
+}
+
+impl FmtMods {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) const fn has_gnu_mods(self) -> bool {
+        self.no_pad
+            || self.space_pad
+            || self.zero_pad
+            || self.upper
+            || self.swap_case
+            || self.width.is_some()
+    }
 }
 
 /// Formats `epoch` (Unix seconds) using POSIX/Zsh `strftime` specifiers in UTC.
@@ -239,136 +253,11 @@ pub(crate) fn format_epoch_utc(fmt: &[u8], epoch: i64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn format_unpadded_tz_field(
-    spec: &[u8],
-    epoch: i64,
-    tz: Option<&[u8]>,
-    lc_time: Option<&[u8]>,
-    fallback: impl FnOnce() -> String,
-) -> Vec<u8> {
-    if let Some(raw) = osh_sys::format_strftime_with_tz(spec, epoch, tz, lc_time) {
-        let trimmed = raw
-            .iter()
-            .position(|&b| b != b'0')
-            .map_or(b"0".as_slice(), |pos| &raw[pos..]);
-        return trimmed.to_vec();
-    }
-    fallback().into_bytes()
-}
-
-fn format_epoch_localized_bytes(
+pub(super) fn format_epoch_utc_bytes(
     fmt: &[u8],
     epoch: i64,
     nsecs: u32,
-    tz: Option<&[u8]>,
-    lc_time: Option<&[u8]>,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(fmt.len() + 16);
-    for (seg_idx, seg) in fmt.split(|&b| b == 0).enumerate() {
-        if seg_idx > 0 {
-            out.push(0);
-        }
-        if seg.is_empty() {
-            continue;
-        }
-        let mut pre = Vec::with_capacity(seg.len() + 16);
-        let mut needs_libc = false;
-        let mut i = 0usize;
-        while i < seg.len() {
-            if seg[i] != b'%' || i + 1 >= seg.len() {
-                pre.push(seg[i]);
-                i += 1;
-                continue;
-            }
-            let dir_start = i;
-            i += 1;
-            while i < seg.len() && matches!(seg[i], b'-' | b'_' | b'0' | b'^' | b'#') {
-                i += 1;
-            }
-            let width_start = i;
-            let mut width: Option<usize> = None;
-            if i < seg.len() && seg[i].is_ascii_digit() {
-                let mut w: usize = 0;
-                while i < seg.len() && seg[i].is_ascii_digit() {
-                    w = w
-                        .saturating_mul(10)
-                        .saturating_add((seg[i] - b'0') as usize);
-                    i += 1;
-                }
-                if w > MAX_STRFTIME_WIDTH {
-                    return Err("format width too large");
-                }
-                width = Some(w);
-            }
-            let has_modifier =
-                if i < seg.len() && matches!(seg[i], b'E' | b'O') && i + 1 < seg.len() {
-                    i += 1;
-                    true
-                } else {
-                    false
-                };
-            if i >= seg.len() {
-                pre.extend_from_slice(&seg[dir_start..]);
-                needs_libc = true;
-                break;
-            }
-            let spec = seg[i];
-            i += 1;
-            if !has_modifier {
-                match spec {
-                    b'%' if width_start == dir_start + 1 && width.is_none() => {
-                        pre.extend_from_slice(b"%%");
-                        needs_libc = true;
-                        continue;
-                    }
-                    b'.' => {
-                        pre.extend_from_slice(format_subseconds(nsecs, width).as_bytes());
-                        continue;
-                    }
-                    b'N' => {
-                        pre.extend_from_slice(format!("{nsecs:09}").as_bytes());
-                        continue;
-                    }
-                    b'f' => {
-                        let f = format_unpadded_tz_field(b"%d", epoch, tz, lc_time, || {
-                            epoch_to_utc(epoch).day.to_string()
-                        });
-                        pre.extend_from_slice(&f);
-                        continue;
-                    }
-                    b'K' => {
-                        let f = format_unpadded_tz_field(b"%H", epoch, tz, lc_time, || {
-                            epoch_to_utc(epoch).hour.to_string()
-                        });
-                        pre.extend_from_slice(&f);
-                        continue;
-                    }
-                    b'L' => {
-                        let f = format_unpadded_tz_field(b"%I", epoch, tz, lc_time, || {
-                            let h = epoch_to_utc(epoch).hour;
-                            if h.is_multiple_of(12) { 12 } else { h % 12 }.to_string()
-                        });
-                        pre.extend_from_slice(&f);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            pre.extend_from_slice(&seg[dir_start..i]);
-            needs_libc = true;
-        }
-        if !needs_libc {
-            out.extend_from_slice(&pre);
-        } else if let Some(rendered) = osh_sys::format_strftime_with_tz(&pre, epoch, tz, lc_time) {
-            out.extend_from_slice(&rendered);
-        } else {
-            out.extend_from_slice(&format_epoch_utc_bytes(seg, epoch, nsecs)?);
-        }
-    }
-    Ok(out)
-}
-
-fn format_epoch_utc_bytes(fmt: &[u8], epoch: i64, nsecs: u32) -> Result<Vec<u8>, &'static str> {
     let dt = epoch_to_utc(epoch);
     let mut out = Vec::with_capacity(fmt.len() + 16);
     let mut i = 0usize;
@@ -420,7 +309,13 @@ fn format_epoch_utc_bytes(fmt: &[u8], epoch: i64, nsecs: u32) -> Result<Vec<u8>,
     Ok(out)
 }
 
-fn format_specifier(spec: u8, dt: CivilDateTime, epoch: i64, nsecs: u32, mods: FmtMods) -> String {
+pub(super) fn format_specifier(
+    spec: u8,
+    dt: CivilDateTime,
+    epoch: i64,
+    nsecs: u32,
+    mods: FmtMods,
+) -> String {
     let h12 = if dt.hour.is_multiple_of(12) {
         12
     } else {
@@ -501,7 +396,7 @@ fn format_specifier(spec: u8, dt: CivilDateTime, epoch: i64, nsecs: u32, mods: F
     }
 }
 
-fn pad_left(raw: String, width: usize, pad: char) -> String {
+pub(super) fn pad_left(raw: String, width: usize, pad: char) -> String {
     if raw.len() >= width {
         return raw;
     }
@@ -528,7 +423,7 @@ fn format_num_default(val: u32, default_width: usize, default_pad: char, mods: F
     pad_left(raw, mods.width.unwrap_or(default_width), pad)
 }
 
-fn format_subseconds(nsecs: u32, width: Option<usize>) -> String {
+pub(super) fn format_subseconds(nsecs: u32, width: Option<usize>) -> String {
     let digits = width.unwrap_or(3).clamp(1, 9);
     let div = 10u64.pow((9 - digits) as u32);
     let max_val = 10u64.pow(digits as u32) - 1;

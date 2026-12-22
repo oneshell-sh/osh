@@ -311,6 +311,17 @@ fn zregexparse_zmodload_features_private_zstyle_and_strftime_extensions() {
     let mut w_dt = MockWorld::new();
     assert_eq!(
         reg.run_builtin(
+            b"export",
+            &sb(&["TZ=UTC"]),
+            &mut state,
+            &mut w_dt,
+            &mut host
+        )
+        .unwrap(),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
+        reg.run_builtin(
             b"strftime",
             &sb(&["-n", "%#A|%3.", "0", "999999"]),
             &mut state,
