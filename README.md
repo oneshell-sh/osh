@@ -26,6 +26,15 @@ curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/main/scripts/instal
 
 You can also run [scripts/install.sh](scripts/install.sh) from a checkout. It accepts `--version`, `--dest` (default `~/.local/bin`), `--shims-dir`, `--no-shims`, and `--dry-run`. Export `GITHUB_TOKEN` or `GH_TOKEN` if you hit GitHub API rate limits or download from a private repository.
 
+### Install with cargo-binstall
+
+Install the prebuilt GitHub Release binary into `~/.cargo/bin/osh` (falling back to building from source when no prebuilt archive exists for your target), then create the multicall shims.
+
+```sh
+cargo binstall osh
+osh install-shims
+```
+
 ### Build from source
 
 Building from source requires Rust 1.88 or later. Run the local installer to compile with fat LTO and `-C target-cpu=native`.
