@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.88"
@@ -34,16 +34,16 @@ allow_attributes_without_reason = "warn"
 mod_module_files = "warn"
 
 [workspace.dependencies]
-osh-core = { version = "0.1.0", path = "crates/osh-core" }
-osh-sys = { version = "0.1.0", path = "crates/osh-sys" }
-osh-hir = { version = "0.1.0", path = "crates/osh-hir" }
-osh-jit = { version = "0.1.0", path = "crates/osh-jit" }
-osh-pattern = { version = "0.1.0", path = "crates/osh-pattern" }
-osh-state = { version = "0.1.0", path = "crates/osh-state" }
-osh-parse = { version = "0.1.0", path = "crates/osh-parse" }
-osh-vm = { version = "0.1.0", path = "crates/osh-vm" }
-osh-builtins = { version = "0.1.0", path = "crates/osh-builtins" }
-osh-zle = { version = "0.1.0", path = "crates/osh-zle" }
+osh-core = { version = "0.1.1", path = "crates/osh-core" }
+osh-sys = { version = "0.1.1", path = "crates/osh-sys" }
+osh-hir = { version = "0.1.1", path = "crates/osh-hir" }
+osh-jit = { version = "0.1.1", path = "crates/osh-jit" }
+osh-pattern = { version = "0.1.1", path = "crates/osh-pattern" }
+osh-state = { version = "0.1.1", path = "crates/osh-state" }
+osh-parse = { version = "0.1.1", path = "crates/osh-parse" }
+osh-vm = { version = "0.1.1", path = "crates/osh-vm" }
+osh-builtins = { version = "0.1.1", path = "crates/osh-builtins" }
+osh-zle = { version = "0.1.1", path = "crates/osh-zle" }
 
 bitflags = "2.9"
 fancy-regex = "0.21"

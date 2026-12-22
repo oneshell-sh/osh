@@ -28,12 +28,14 @@ You can also run [scripts/install.sh](scripts/install.sh) from a checkout. It ac
 
 ### Install with cargo-binstall
 
-Install the prebuilt GitHub Release binary into `~/.cargo/bin/osh` (falling back to building from source when no prebuilt archive exists for your target), then create the multicall shims.
+Install the prebuilt GitHub Release binary into `~/.cargo/bin/osh` (or `$CARGO_HOME/bin/osh`, falling back to building from source when no prebuilt archive exists for your target), then create the multicall shims.
 
 ```sh
 cargo binstall osh
 osh install-shims
 ```
+
+Because the binary lives in `~/.cargo/bin/osh`, `osh install-shims` creates shims in `~/.cargo/libexec/osh` (not `~/.local/libexec/osh`; run `osh shims-dir` to confirm).
 
 ### Build from source
 
@@ -51,10 +53,10 @@ cargo build --release --locked --bin osh
 
 ## Usage
 
-Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash`.
+Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash` (`~/.local/libexec/osh` for the installer script, `~/.cargo/libexec/osh` for `cargo-binstall`, or `$(brew --prefix)/opt/osh/libexec/osh` for Homebrew).
 
 ```sh
-export PATH="$HOME/.local/libexec/osh:$PATH"
+export PATH="$(osh shims-dir):$PATH"
 ```
 
 To create shims in a custom directory, run `osh --install-shims <dir>`.
@@ -75,8 +77,8 @@ osh dash -c 'echo strict-posix'
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |
 | [docs/ir-spec.md](docs/ir-spec.md) | Reference for core types, options, state, HIR, bytecode cache, and JIT |
-| [docs/roadmap.md](docs/roadmap.md) | Shipped `0.1.0` scope, upcoming milestones, and non-goals |
-| [CHANGELOG.md](CHANGELOG.md) | Unreleased changes and `0.1.0` release notes |
+| [docs/roadmap.md](docs/roadmap.md) | Shipped `0.1.1` scope, upcoming milestones, and non-goals |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for `0.1.1` and `0.1.0` |
 | [SECURITY.md](SECURITY.md) | Supported versions and private vulnerability reporting |
 
 ## Workspace layout

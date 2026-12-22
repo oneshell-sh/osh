@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use osh_core::{DialectId, OptId, SmallBytes};
 use osh_state::EmulationMode;
 
+use crate::cli_text::{BASH_HELP_TEXT, BASH_INVOCATION_USAGE};
 use crate::invocation::{EntryKind, InvocationIdentity, resolve_applet, resolve_invocation};
 
 /// Primary execution mode selected by CLI arguments.
@@ -44,55 +45,6 @@ pub enum CliOption {
     Short(u8, bool),
     Named(String, bool),
 }
-
-const BASH_INVOCATION_USAGE: &str = "\
-bash [GNU long option] [option] ...\n\
-bash [GNU long option] [option] script-file ...\n\
-GNU long options:\n\
-\t--debug\n\
-\t--debugger\n\
-\t--dump-po-strings\n\
-\t--dump-strings\n\
-\t--help\n\
-\t--init-file\n\
-\t--login\n\
-\t--noediting\n\
-\t--noprofile\n\
-\t--norc\n\
-\t--posix\n\
-\t--pretty-print\n\
-\t--rcfile\n\
-\t--restricted\n\
-\t--verbose\n\
-\t--version\n\
-Shell options:\n\
-\t-ilrsD or -c command or -O shopt_option\t\t(invocation only)\n\
-\t-abefhkmnptuvxBCEHPT or -o option";
-
-const BASH_HELP_TEXT: &str = "\
-GNU bash, version 5.3.0(1)-osh\n\
-Usage:\tbash [GNU long option] [option] ...\n\
-\tbash [GNU long option] [option] script-file ...\n\
-GNU long options:\n\
-\t--debug\n\
-\t--debugger\n\
-\t--dump-po-strings\n\
-\t--dump-strings\n\
-\t--help\n\
-\t--init-file\n\
-\t--login\n\
-\t--noediting\n\
-\t--noprofile\n\
-\t--norc\n\
-\t--posix\n\
-\t--pretty-print\n\
-\t--rcfile\n\
-\t--restricted\n\
-\t--verbose\n\
-\t--version\n\
-Shell options:\n\
-\t-ilrsD or -c command or -O shopt_option\t\t(invocation only)\n\
-\t-abefhkmnptuvxBCEHPT or -o option\n";
 
 /// Parsed CLI configuration for an `osh` invocation.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -707,7 +659,11 @@ fn parse_short_cluster(
 /// Returns the formatted `osh version` banner.
 #[must_use]
 pub const fn version_banner() -> &'static str {
-    "osh 0.1.0 (multicall: zsh 5.9.3, bash 5.3, posix sh)\n"
+    concat!(
+        "osh ",
+        env!("CARGO_PKG_VERSION"),
+        " (multicall: zsh 5.9.3, bash 5.3, posix sh)\n"
+    )
 }
 
 /// Returns the `--version` banner matching the invocation's entry kind and dialect.
@@ -715,7 +671,9 @@ pub const fn version_banner() -> &'static str {
 pub const fn version_banner_for(config: &CliConfig) -> &'static str {
     match (config.invocation.entry, config.dialect) {
         (EntryKind::Applet, DialectId::Bash) => "GNU bash, version 5.3.0(1)-osh\n",
-        (EntryKind::Applet, DialectId::Zsh) => "zsh 5.9.3 (osh 0.1.0)\n",
+        (EntryKind::Applet, DialectId::Zsh) => {
+            concat!("zsh 5.9.3 (osh ", env!("CARGO_PKG_VERSION"), ")\n")
+        }
         _ => version_banner(),
     }
 }

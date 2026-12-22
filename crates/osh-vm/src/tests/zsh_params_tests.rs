@@ -97,32 +97,20 @@ fn lazy_scalars_and_virtual_tables() {
         .unwrap();
 
     let mut unit = HirUnit::new(DialectId::Zsh);
-    let scalar_words: Vec<WordId> = [
-        "ZSH_VERSION",
-        "ZSH_PATCHLEVEL",
-        "ZSH_NAME",
-        "ZSH_ARGZERO",
-        "HOST",
-        "UID",
-        "EUID",
-        "GID",
-        "EGID",
-        "PPID",
-        "TTY",
-        "LINENO",
-        "EPOCHSECONDS",
-        "EPOCHREALTIME",
-        "FPATH",
-    ]
-    .iter()
-    .map(|name| {
-        let sym = state.intern_str(name);
-        param_word(&mut unit, ParamExpand::named(sym))
-    })
-    .collect();
+    let scalar_words: Vec<WordId> = "ZSH_VERSION ZSH_PATCHLEVEL ZSH_NAME ZSH_ARGZERO HOST UID EUID GID EGID PPID TTY LINENO EPOCHSECONDS EPOCHREALTIME FPATH"
+        .split_ascii_whitespace()
+        .map(|name| {
+            let sym = state.intern_str(name);
+            param_word(&mut unit, ParamExpand::named(sym))
+        })
+        .collect();
     assert_eq!(
         run_echo(&mut state, &mut world, unit, scalar_words),
-        "5.9.3 osh-0.1.0 zsh /bin/zsh zenbook 1000 1000 100 100 4242 /dev/pts/1 99 1700000123 1700000123.456789 /mock/fpath"
+        concat!(
+            "5.9.3 osh-",
+            env!("CARGO_PKG_VERSION"),
+            " zsh /bin/zsh zenbook 1000 1000 100 100 4242 /dev/pts/1 99 1700000123 1700000123.456789 /mock/fpath"
+        )
     );
 
     // Check virtual tables: galiases, saliases, nameddirs, dirstack, path, options, reswords.

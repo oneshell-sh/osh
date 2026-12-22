@@ -425,7 +425,10 @@ fn bash_var_verifies_file_identity_and_preserves_matching_symlinks() {
         .output()
         .expect("zsh --version");
     assert_eq!(zv.status.code(), Some(0));
-    assert_eq!(zv.stdout, b"zsh 5.9.3 (osh 0.1.0)\n");
+    assert_eq!(
+        zv.stdout,
+        concat!("zsh 5.9.3 (osh ", env!("CARGO_PKG_VERSION"), ")\n").as_bytes()
+    );
 
     let sv = Command::new(&sh_link)
         .arg("--version")

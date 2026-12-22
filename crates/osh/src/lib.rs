@@ -9,6 +9,7 @@ mod alias_snapshot;
 mod bash_script_hist;
 pub mod bc_cache;
 pub mod cli;
+mod cli_text;
 pub mod dialect_dispatch;
 mod eval_cache;
 pub mod histfile_trace;

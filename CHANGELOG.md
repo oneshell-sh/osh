@@ -4,25 +4,39 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
 ### Added
+- Zsh 5.9.3 compatibility baseline (`1454/1454` differential cases, `59 pass`, `1 skip`, `1` known gap, and `4` `xpass_only` files across 65 upstream files), including `zsh/example` `-len` condition and xtrace formatting.
+- Interactive UX features: DEC 2026 synchronized frame updates, OSC 133 prompt markers (`OSH_TERM_INTEGRATION=0` to disable), Shift+Enter and Alt+Enter literal multiline input, and `osh doctor` / `osh cache [status|clear]` CLI commands.
+- Bash `bind -x` shell command bindings and macros plus PTY TUI and ecosystem integration tests.
+- `TZ` and `LC_TIME` support and portable GNU `strftime` flag emulation in `zsh/datetime`.
+- `[package.metadata.binstall]` metadata in `crates/osh/Cargo.toml` for prebuilt `cargo-binstall` installs.
+- Linux ARM64 (`aarch64-unknown-linux-gnu`) and macOS Apple Silicon (`aarch64-apple-darwin`) build targets and license files in `.github/workflows/release.yml` (with pinned checkout ref for `workflow_dispatch`).
 - Root `LICENSE-MIT`, `LICENSE-APACHE`, `SECURITY.md`, and `deny.toml` policy files.
-- Crates.io publishing metadata (`repository`, `keywords`, `categories`, descriptions, `readme`, and internal crate versions) across all 11 workspace crates.
-- Linux ARM64 (`aarch64-unknown-linux-gnu`) build target and license files in `.github/workflows/release.yml`.
-- Zsh interactive navigation parity tests in `crates/osh/tests/audit_wave14_zsh_nav.rs`.
+- Crates.io publishing metadata across all 11 workspace crates and Zsh interactive navigation parity tests (`audit_wave14_zsh_nav.rs`).
+
+### Performance
+- `mmap` large bytecode bundles and store them in the bytecode cache directory with `CACHEDIR.TAG`.
+- Stream `.zwc` execution with inline lazy function handles, deferred source reads, deferred `body_blob` symbol decoding, and `zcompile -U` cache hits.
+- Split OSHB wire and body checksums with deferred lazy body validation.
+- Incremental `O(1)` alias snapshot synchronization in `osh-state` / `osh-parse`.
+- Accelerated locale glob sorting, JIT function pruning, bounded pattern backtracking, and compiled pattern caching.
 
 ### Changed
 - Switched Tier-2 JIT backend dependencies from a git revision to published crates.io packages `osh-forge-ir`, `osh-forge-codegen`, `osh-forge-x86_64`, and `osh-forge-aarch64` (`0.2.2`).
-- Upgraded the Zsh compatibility target and `.ztst` CI baseline from `5.9.2` to `5.9.3` (`1454/1454` differential cases, `59 pass`, `1 skip`, `1` known gap, and `4` `xpass_only` files across 65 upstream files).
-- Added `zsh/example` two-operand `-len` prefix condition and xtrace formatting required by Zsh `5.9.3` `C02cond.ztst`.
-- Tightened parser recursion limits in `osh-parse` (`256` for command and arithmetic nesting, `156` for command substitution parsing) to avoid overflowing the 8 MiB main-thread stack in unoptimized LLVM debug builds.
-- Polished `README.md`, `CHANGELOG.md`, `SECURITY.md`, `docs/architecture.md`, `docs/ir-spec.md`, and `docs/roadmap.md` to match the codebase.
+- Tightened parser recursion limits in `osh-parse` (`256` for command and arithmetic nesting, `156` for command substitution parsing) to avoid overflowing the 8 MiB main-thread stack in unoptimized debug builds.
+- Upgraded `actions/checkout` to `v5`, enforced Rust 2024 module style, and derived CLI/patchlevel version strings from `CARGO_PKG_VERSION`.
+- Updated `README.md`, `CHANGELOG.md`, `SECURITY.md`, `docs/architecture.md`, `docs/ir-spec.md`, and `docs/roadmap.md`.
 
 ### Fixed
-- Zsh `AUTO_CD` now supports `$CDPATH` and `CDABLE_VARS` targets in interactive shells while keeping `$PATH` commands higher priority.
-- Zsh `cd` now supports `+N` and `-N` directory stack offsets with `AUTO_PUSHD` and `PUSHD_MINUS`, checks the current directory before `$CDPATH`, honors `CD_SILENT`, and prints `~var` for `CDABLE_VARS` only when interactive.
-- Zsh `pushd` and `popd` now support `-q`, `popd +N` and `popd -N`, interactive stack output, and `PUSHD_SILENT`.
-- Zsh suffix aliases (`alias -s`) now match filenames inside relative and absolute paths while ignoring leading-dot filenames.
-- Zsh tilde expansion now supports `~N`, `~+N`, `~-N`, `~-0`, `hash -d` named directories, and `AUTO_NAME_DIRS`.
+- Auto-detect Homebrew `opt/osh/libexec/osh` and canonical Cellar `libexec/osh` in `osh shims-dir` and `osh doctor`.
+- Hardened `scripts/install.sh` (synced with `oneshell.sh/install.sh`): login-shell uninstall refusal guard, preflight checks, `--uninstall` support, and macOS bash 3.2 `set -u` empty-array safety.
+- Zsh interactive navigation parity: `AUTO_CD` with `$CDPATH` and `CDABLE_VARS`, `cd +N`/`-N` with `AUTO_PUSHD`/`PUSHD_MINUS`/`CD_SILENT`, `pushd`/`popd -q`, path-bearing `alias -s`, `hash -d`, `AUTO_NAME_DIRS`, and dirstack tilde expansion (`~N`, `~+N`, `~-N`, `~-0`).
+- Foreground child `tcsetpgrp` handoff, non-monitor PGID signal guards, `dl` reload order, and `close_range` fallback.
+- Streaming `.zwc` validation, mmap writes, schema hash, lazy `OnceLock` poisoning, subshell symbol leaks, `select` `EINTR` EOF handling, and `CodecError::NeedsInterner` error surfacing.
+- `trap --` end-of-options handling, `zcompile -t` manifest compatibility for `zrecompile`, `bc-v1` warm cache hits in interactive Bash source files, unquoted array scalar/local expansion semantics, and `strcoll_l` fallback on invalid UTF-8.
+- macOS and non-Linux portability: `getpwuid_r`/`getpwnam_r`, `tm_zone` mutability, `sockaddr_in::sin_len`, and portable `strftime %z`.
 
 ## [0.1.0] - 2026-12-21
 
