@@ -34,14 +34,14 @@ mod unix_pty {
     }
 
     const PY_PRELUDE: &str = r#"
-import errno, fcntl, os, pty, select, shutil, struct, subprocess, sys, tempfile, termios, time
+import errno, fcntl, os, pty, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 from pathlib import Path
 
 OSH = sys.argv[1]
 
-def run_pty(dialect, init_cmds, interactions, env_extra=None, timeout=6.0):
+def _open_pty_proc(dialect, env_extra=None, cols=120, rows=24, cwd=None):
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
     env.pop("OSH_TERM_INTEGRATION", None)
@@ -55,53 +55,99 @@ def run_pty(dialect, init_cmds, interactions, env_extra=None, timeout=6.0):
     args = [OSH, dialect, "-fi"] if dialect == "zsh" else [OSH, dialect, "--norc", "--noprofile", "-i"]
     proc = subprocess.Popen(
         args, stdin=slave, stdout=slave, stderr=slave,
-        env=env, preexec_fn=attach_ctty, close_fds=True,
+        cwd=str(cwd) if cwd else None, env=env, preexec_fn=attach_ctty, close_fds=True,
     )
     os.close(slave)
+    return master, proc
+
+def _drain(master, buf, dur):
+    end = time.monotonic() + dur
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.04)
+        if r:
+            try:
+                d = os.read(master, 4096)
+                if not d:
+                    break
+                buf.extend(d)
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    break
+                raise
+
+def _read_until(master, buf, needle, start=0, tmo=6.0, label=""):
+    deadline = time.monotonic() + tmo
+    while True:
+        idx = buf.find(needle, start)
+        if idx != -1:
+            return idx + len(needle)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise AssertionError(f"{label}timeout waiting for {needle!r} from {start}; tail={bytes(buf[-1400:])!r}")
+        r, _, _ = select.select([master], [], [], min(rem, 0.08))
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    raise AssertionError(f"{label}EOF waiting for {needle!r}; tail={bytes(buf[-1400:])!r}")
+                raise
+            if not chunk:
+                raise AssertionError(f"{label}EOF waiting for {needle!r}; tail={bytes(buf[-1400:])!r}")
+            buf.extend(chunk)
+
+def run_pty(dialect, init_cmds, interactions, env_extra=None, timeout=6.0):
+    master, proc = _open_pty_proc(dialect, env_extra=env_extra)
     buf = bytearray()
-
-    def read_until(needle, start=0, tmo=timeout):
-        deadline = time.monotonic() + tmo
-        while True:
-            idx = buf.find(needle, start)
-            if idx != -1:
-                return idx + len(needle)
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise AssertionError(f"timeout waiting for {needle!r} from {start}; tail={bytes(buf[-1200:])!r}")
-            r, _, _ = select.select([master], [], [], min(rem, 0.1))
-            if r:
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError as e:
-                    if e.errno == errno.EIO:
-                        raise AssertionError(f"EOF waiting for {needle!r}; tail={bytes(buf[-1200:])!r}")
-                    raise
-                if not chunk:
-                    raise AssertionError(f"EOF waiting for {needle!r}; tail={bytes(buf[-1200:])!r}")
-                buf.extend(chunk)
-
     try:
-        time.sleep(0.15)
-        while True:
-            r, _, _ = select.select([master], [], [], 0.05)
-            if not r:
-                break
-            buf.extend(os.read(master, 4096))
+        _drain(master, buf, 0.2)
         pos = len(buf)
         for i, cmd in enumerate(init_cmds):
             mark = f"__ECO_INIT_{i}_{pos}__".encode()
             os.write(master, (cmd + "\r").encode())
             os.write(master, f"echo {mark.decode()}\r".encode())
-            pos = read_until(mark, pos)
+            pos = _read_until(master, buf, mark, pos, timeout, f"{dialect}: ")
         for send_bytes, expect_bytes in interactions:
             if send_bytes:
                 os.write(master, send_bytes)
             if expect_bytes:
-                pos = read_until(expect_bytes, pos)
+                pos = _read_until(master, buf, expect_bytes, pos, timeout, f"{dialect}: ")
         os.write(master, b"exit 0\r")
         proc.wait(timeout=4.0)
         assert proc.returncode == 0, f"{dialect} exited {proc.returncode}; tail={bytes(buf[-1200:])!r}"
+        return bytes(buf)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+def run_tui_flow(dialect, init_cmds, steps, env_extra=None, cols=120, rows=24, cwd=None, timeout=6.0):
+    master, proc = _open_pty_proc(dialect, env_extra=env_extra, cols=cols, rows=rows, cwd=cwd)
+    buf = bytearray()
+    try:
+        _drain(master, buf, 0.35)
+        pos = len(buf)
+        for i, cmd in enumerate(init_cmds):
+            mark = f"__TUI_INIT_{i}_{pos}__".encode()
+            os.write(master, (cmd + "\r").encode())
+            os.write(master, f"echo {mark.decode()}\r".encode())
+            pos = _read_until(master, buf, mark, pos, timeout, f"{dialect}: ")
+        _drain(master, buf, 0.15)
+        for item in steps:
+            if callable(item):
+                item(master, proc)
+                continue
+            send_bytes, wait_sec, expect_bytes = item
+            if send_bytes:
+                os.write(master, send_bytes)
+            if wait_sec:
+                _drain(master, buf, wait_sec)
+            if expect_bytes:
+                pos = _read_until(master, buf, expect_bytes, pos, timeout, f"{dialect}: ")
+        os.write(master, b"exit 0\r")
+        proc.wait(timeout=4.0)
+        assert proc.returncode == 0, f"{dialect} exited {proc.returncode}; tail={bytes(buf[-1400:])!r}"
         return bytes(buf)
     finally:
         if proc.poll() is None:
@@ -316,6 +362,156 @@ try:
 finally:
     if sock.exists():
         subprocess.run(["tmux", "-S", str(sock), "kill-server"], capture_output=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+"#
+        );
+        run_py_pty(&script, &[]);
+    }
+
+    #[test]
+    fn ecosystem_fzf_ctrl_r_interactive_zsh_and_bash() {
+        let fzf_zsh = Path::new("/usr/share/fzf/key-bindings.zsh");
+        let fzf_bash = Path::new("/usr/share/fzf/key-bindings.bash");
+        if !has_cmd("fzf") || !fzf_zsh.is_file() || !fzf_bash.is_file() {
+            return;
+        }
+        let script = format!(
+            "{PY_PRELUDE}\n{}",
+            r#"
+try:
+    z_hist = home / ".zsh_history"
+    z_hist.write_text(": 1700000001:0;echo FZF_ZSH_HIT_42\n: 1700000002:0;echo other_zsh_entry\n")
+    z_raw = run_tui_flow(
+        "zsh",
+        [f'HISTFILE="{z_hist}"; HISTSIZE=100; fc -R', 'source "/usr/share/fzf/key-bindings.zsh"'],
+        [
+            (b"\x12", 0.55, None),
+            (b"FZF_ZSH_HIT_42", 0.35, None),
+            (b"\r", 0.35, None),
+            (b"\r", 0.25, b"\x1b]133;C\x07FZF_ZSH_HIT_42\r\n"),
+        ],
+        env_extra=dict(base_env, HISTFILE=str(z_hist)),
+    )
+    assert b"FZF_ZSH_HIT_42" in z_raw, f"zsh fzf Ctrl-R failed: {z_raw[-1200:]!r}"
+
+    b_hist = home / ".bash_history"
+    b_hist.write_text("echo FZF_BASH_HIT_99\necho other_bash_entry\n")
+    b_raw = run_tui_flow(
+        "bash",
+        [f'HISTFILE="{b_hist}"; HISTSIZE=100; history -r', 'source "/usr/share/fzf/key-bindings.bash"'],
+        [
+            (b"\x12", 0.65, None),
+            (b"FZF_BASH_HIT_99", 0.35, None),
+            (b"\r", 0.35, None),
+            (b"\r", 0.25, b"\x1b]133;C\x07FZF_BASH_HIT_99\r\n"),
+        ],
+        env_extra=dict(base_env, HISTFILE=str(b_hist)),
+    )
+    assert b"bck-i-search" not in b_raw, f"bash fzf Ctrl-R fell back to bck-i-search: {b_raw[-1200:]!r}"
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+"#
+        );
+        run_py_pty(&script, &[]);
+    }
+
+    #[test]
+    fn ecosystem_fzf_tab_interactive_completion_zsh() {
+        let fzf_tab = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|h| h.join(".dotfiles/zsh-custom-plugins/fzf-tab/fzf-tab.plugin.zsh"));
+        let Some(fzf_tab_path) = fzf_tab.filter(|p| p.is_file()) else {
+            return;
+        };
+        if !has_cmd("fzf") {
+            return;
+        }
+        let fzf_tab_str = fzf_tab_path.display().to_string();
+        let script = format!(
+            "{PY_PRELUDE}\n{}",
+            r#"
+fzf_tab_path = sys.argv[2]
+try:
+    work = tmp / "ftab_work"
+    work.mkdir()
+    (work / "needle_alpha_file.txt").write_text("alpha")
+    (work / "other_beta_file.txt").write_text("beta")
+    run_tui_flow(
+        "zsh",
+        [f'autoload -Uz compinit; compinit -u -d "{tmp}/zcomp"', f'source "{fzf_tab_path}"'],
+        [
+            (b"echo needle_", 0.2, None),
+            (b"\t", 0.6, None),
+            (b"\r", 0.35, None),
+            (b"\r", 0.2, b"\x1b]133;C\x07needle_alpha_file.txt\r\n"),
+        ],
+        env_extra=base_env,
+        cwd=work,
+    )
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+"#
+        );
+        run_py_pty(&script, &[&fzf_tab_str]);
+    }
+
+    #[test]
+    fn ecosystem_atuin_ctrl_r_interactive_zsh_and_bash() {
+        if !has_cmd("atuin") {
+            return;
+        }
+        let script = format!(
+            "{PY_PRELUDE}\n{}",
+            r#"
+try:
+    ac = cfg / "atuin"
+    ac.mkdir(parents=True, exist_ok=True)
+    (ac / "config.toml").write_text("auto_sync = false\nupdate_check = false\n")
+    env = dict(base_env, ATUIN_CONFIG_DIR=str(ac))
+    for d in ("zsh", "bash"):
+        expected = f"ATUIN_RECOVERED_{d}".encode()
+        raw = run_tui_flow(
+            d,
+            [f'eval "$(atuin init {d} --disable-up-arrow)"'],
+            [
+                (b"\x12", 0.6, None),
+                (b"\x1b", 0.35, None),
+                (b'echo "' + expected + b'"\r', 0.2, b"\x1b]133;C\x07" + expected + b"\r\n"),
+            ],
+            env_extra=env,
+        )
+        assert b"bck-i-search" not in raw, f"atuin ({d}) fell back to bck-i-search: {raw[-1200:]!r}"
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+"#
+        );
+        run_py_pty(&script, &[]);
+    }
+
+    #[test]
+    fn ecosystem_sigwinch_live_resize_zsh() {
+        let script = format!(
+            "{PY_PRELUDE}\n{}",
+            r#"
+try:
+    prefix = "ABCDEFGHIJ_0123456789_KLMNOPQRST_9876543210_"
+    def resize_pty(master, proc):
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        os.kill(proc.pid, signal.SIGWINCH)
+    run_tui_flow(
+        "zsh",
+        [],
+        [
+            (f"echo {prefix}".encode(), 0.25, None),
+            resize_pty,
+            (None, 0.25, None),
+            (b"RESIZE_TAIL_OK\r", 0.2, f"\x1b]133;C\x07{prefix}RESIZE_TAIL_OK\r\n".encode()),
+        ],
+        env_extra=base_env,
+        cols=40,
+        rows=24,
+    )
+finally:
     shutil.rmtree(tmp, ignore_errors=True)
 "#
         );

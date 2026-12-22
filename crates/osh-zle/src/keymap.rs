@@ -39,6 +39,30 @@ pub(crate) fn has_longer_prefix_with_overlay(
         || zle.keymaps.has_longer_prefix(active_keymap, prefix)
 }
 
+/// Returns `true` if `seq` has an exact binding in ZLE keymaps or Bash Readline state.
+#[must_use]
+pub(crate) fn has_binding_or_bash_rl(
+    state: &ShellState,
+    active_keymap: &[u8],
+    overlay_keymap: Option<&[u8]>,
+    seq: &[u8],
+) -> bool {
+    lookup_binding_with_overlay(state, active_keymap, overlay_keymap, seq).is_some()
+        || crate::bash_rl::has_exact_binding(state, active_keymap, seq)
+}
+
+/// Returns `true` if `prefix` has a longer binding in ZLE keymaps or Bash Readline state.
+#[must_use]
+pub(crate) fn has_prefix_or_bash_rl(
+    state: &ShellState,
+    active_keymap: &[u8],
+    overlay_keymap: Option<&[u8]>,
+    prefix: &[u8],
+) -> bool {
+    has_longer_prefix_with_overlay(state, active_keymap, overlay_keymap, prefix)
+        || crate::bash_rl::has_longer_prefix(state, active_keymap, prefix)
+}
+
 /// Resolves the widget name bound to `event` in `overlay_keymap` / `active_keymap`,
 /// checking user `bindkey` definitions in `state.zle.keymaps` first and falling back to defaults.
 #[must_use]

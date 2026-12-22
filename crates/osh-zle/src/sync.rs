@@ -199,7 +199,7 @@ pub(crate) fn read_wordchars(state: &ShellState) -> String {
         .unwrap_or_else(|| crate::buffer::DEFAULT_WORDCHARS.to_owned())
 }
 
-fn set_scalar(state: &mut ShellState, name: &str, bytes: &[u8]) {
+pub(crate) fn set_scalar(state: &mut ShellState, name: &str, bytes: &[u8]) {
     let sym = state.intern_str(name);
     let _ = state.core.scopes.declare_local(
         sym,
@@ -224,7 +224,7 @@ fn set_array(state: &mut ShellState, name: &str, elems: Vec<SmallBytes>) {
         .declare_local(sym, Some(Value::DenseArray(elems)), VarFlags::empty());
 }
 
-fn unset_var(state: &mut ShellState, name: &str) {
+pub(crate) fn unset_var(state: &mut ShellState, name: &str) {
     let Some(sym) = state.core.interner.lookup(name.as_bytes()) else {
         return;
     };

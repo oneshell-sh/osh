@@ -39,6 +39,7 @@
 //! assert!(!world.is_raw_mode(Fd::STDIN));
 //! ```
 
+mod bash_rl;
 pub mod buffer;
 pub mod completion;
 pub mod editor;
@@ -169,6 +170,16 @@ pub trait ZleHost<W: OsWorld> {
     fn is_line_complete(&self, line: &[u8]) -> bool {
         let _ = line;
         true
+    }
+
+    /// Evaluates a Bash `bind -x` shell command string in the current shell environment.
+    fn eval_bash_x_command(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _command: &[u8],
+    ) -> i32 {
+        0
     }
 
     /// Invoked once per [`ZleEditor::read_line`] call immediately after the initial prompt

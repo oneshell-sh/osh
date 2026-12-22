@@ -17,8 +17,9 @@ use crate::input::{
     KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH, ZLE_SIGNAL_MASK,
 };
 use crate::keymap::{
-    has_longer_prefix_with_overlay, keymap_uses_standalone_esc, lookup_binding_with_overlay,
-    read_keytimeout_ms, resolve_widget_kind, resolve_widget_name_with_overlay,
+    has_binding_or_bash_rl, has_prefix_or_bash_rl, keymap_uses_standalone_esc,
+    lookup_binding_with_overlay, read_keytimeout_ms, resolve_widget_kind,
+    resolve_widget_name_with_overlay,
 };
 use crate::raw_mode::RawModeGuard;
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
@@ -254,23 +255,8 @@ impl ZleEditor {
                         Fd::STDIN,
                         esc_standalone,
                         keytimeout_ms,
-                        |seq| {
-                            lookup_binding_with_overlay(
-                                state,
-                                active_km.as_bytes(),
-                                overlay_km,
-                                seq,
-                            )
-                            .is_some()
-                        },
-                        |pfx| {
-                            has_longer_prefix_with_overlay(
-                                state,
-                                active_km.as_bytes(),
-                                overlay_km,
-                                pfx,
-                            )
-                        },
+                        |seq| has_binding_or_bash_rl(state, active_km.as_bytes(), overlay_km, seq),
+                        |pfx| has_prefix_or_bash_rl(state, active_km.as_bytes(), overlay_km, pfx),
                     )
                 };
 
@@ -539,6 +525,9 @@ impl ZleEditor {
             && !state.get_zsh_option("ignore_eof").unwrap_or(false)
         {
             return LoopAction::Eof;
+        }
+        if let Some(action) = self.try_dispatch_bash_rl(event, state, world, host) {
+            return action;
         }
         let overlay_km = self.vi.overlay_keymap(
             self.active_keymap.as_bytes(),

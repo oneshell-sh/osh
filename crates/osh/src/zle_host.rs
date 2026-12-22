@@ -345,6 +345,28 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         is_zsh_line_complete(line)
     }
 
+    fn eval_bash_x_command(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        command: &[u8],
+    ) -> i32 {
+        let saved_status = state.core.last_status;
+        let code = match self.host.eval_bytes(state, world, DialectId::Bash, command) {
+            Ok(status) | Err(VmError::Control(ControlFlow::Return(status))) => status.code(),
+            Err(VmError::Exit(status)) => {
+                state.core.last_status = status;
+                self.exit_requested = Some(status);
+                return status.code();
+            }
+            Err(_) => 1,
+        };
+        if self.exit_requested.is_none() {
+            state.core.last_status = saved_status;
+        }
+        code
+    }
+
     fn on_prompt_rendered(&mut self, state: &mut ShellState, world: &mut W) {
         if state.core.options.dialect != DialectId::Bash {
             state.session.histfile.ensure_started_if_interactive(

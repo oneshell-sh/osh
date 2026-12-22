@@ -80,7 +80,12 @@ fn dec2026_and_osc133_emit_on_modern_term_and_respect_opt_out() {
 
 #[test]
 fn shift_enter_inserts_newline_and_executes_multiline_on_enter() {
-    for seq in [b"\x1b[13;2u".as_slice(), b"\x1b[27;2;13~".as_slice()] {
+    for seq in [
+        b"\x1b[13;2u".as_slice(),
+        b"\x1b[27;2;13~".as_slice(),
+        b"\x1b\r".as_slice(),
+        b"\x1b\n".as_slice(),
+    ] {
         let mut keys = Vec::new();
         keys.extend_from_slice(b"print L1");
         keys.extend_from_slice(seq);

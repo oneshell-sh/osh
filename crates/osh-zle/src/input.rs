@@ -324,6 +324,12 @@ impl KeyDecoder {
             return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::AltBackspace));
         }
 
+        if matches!(second, b'\r' | b'\n') {
+            let raw = [0x1b, second];
+            self.consume(2);
+            return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::ShiftEnter));
+        }
+
         let char_len = utf8_char_width(second);
         if char_len > 1 && self.ensure_bytes(world, fd, 1 + char_len) == FillStatus::Ready {
             let slice = self.slice(1, 1 + char_len);
@@ -581,4 +587,31 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osh_sys::MockWorld;
+
+    #[test]
+    fn alt_enter_decodes_as_shift_enter_unless_esc_is_standalone() {
+        for raw in [b"\x1b\r".as_slice(), b"\x1b\n".as_slice()] {
+            let mut world = MockWorld::new();
+            world.set_stdin(raw);
+            let mut dec = KeyDecoder::new();
+            assert_eq!(
+                dec.next_event(&mut world, Fd::STDIN, false, |_| false),
+                ReadKeyOutcome::Event(KeyEvent::new(raw, KeyKind::ShiftEnter))
+            );
+
+            let mut world_vi = MockWorld::new();
+            world_vi.set_stdin(raw);
+            let mut dec_vi = KeyDecoder::new();
+            assert_eq!(
+                dec_vi.next_event(&mut world_vi, Fd::STDIN, true, |_| false),
+                ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape))
+            );
+        }
+    }
 }
