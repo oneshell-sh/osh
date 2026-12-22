@@ -31,7 +31,7 @@ from typing import Literal
 DEFAULT_ZTST_ROOT = Path("/tmp/zsh-5.9.3-ztst")
 DEFAULT_ZSH = Path("/usr/bin/zsh")
 
-# Standard Zsh 5.9.2 module dependencies (from upstream Src/**/*.mdd `moddeps`).
+# Standard Zsh 5.9.3 module dependencies (from upstream Src/**/*.mdd `moddeps`).
 # Used alongside runtime `zmodload -Ld` probing so V01zmodload.ztst can load and
 # unload every dynamic module in valid dependency order.
 STANDARD_MODDEPS: dict[str, tuple[str, ...]] = {
@@ -45,7 +45,7 @@ STANDARD_MODDEPS: dict[str, tuple[str, ...]] = {
     "zsh/zutil": ("zsh/complete",),
 }
 
-# Standard Zsh 5.9.2 modules probed for static/builtin-module shells where
+# Standard Zsh 5.9.3 modules probed for static/builtin-module shells where
 # `$module_path` has no `.so` files on disk (such as `osh`).
 STANDARD_ZSH_MODULES: tuple[str, ...] = (
     "zsh/attr",

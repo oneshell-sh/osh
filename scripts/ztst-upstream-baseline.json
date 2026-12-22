@@ -109,7 +109,7 @@
       "expected_failures": [
         "output differs | 'wait' exit status for unknown ID (POSIX mode)"
       ],
-      "reason": "Upstream Zsh 5.9.2 TBD bug: wait %% returns 0 in Zsh 5.9.2 while osh returns POSIX-correct 127"
+      "reason": "Upstream Zsh 5.9.3 TBD bug: wait %% returns 0 in Zsh 5.9.3 while osh returns POSIX-correct 127"
     }
   }
 }

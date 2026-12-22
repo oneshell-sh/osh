@@ -54,5 +54,23 @@ fuzz_target!(|data: &[u8]| {
         let sum = fast_hash64(&patched[24..]);
         patched[16..24].copy_from_slice(&sum.to_le_bytes());
         exercise_bundle(&patched);
+
+        // 3. When input has trailing bytes beyond the header, also split payload and trailing
+        //    `body_blob` so mutations directly reach lazy body decoding in `try_get_with_interner`.
+        if data.len() > HEADER_LEN {
+            let max_wire_len = data.len() - HEADER_LEN;
+            let mut raw_len_bytes = [0u8; 8];
+            raw_len_bytes.copy_from_slice(&data[72..80]);
+            let split_wire_len = match usize::try_from(u64::from_le_bytes(raw_len_bytes)) {
+                Ok(raw) if raw >= 1 && raw < max_wire_len => raw,
+                _ => max_wire_len / 2,
+            };
+            if split_wire_len >= 1 {
+                patched[72..80].copy_from_slice(&(split_wire_len as u64).to_le_bytes());
+                let sum = fast_hash64(&patched[24..HEADER_LEN + split_wire_len]);
+                patched[16..24].copy_from_slice(&sum.to_le_bytes());
+                exercise_bundle(&patched);
+            }
+        }
     }
 });
