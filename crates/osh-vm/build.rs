@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Build script computing a deterministic 64-bit FNV-1a compile-time schema fingerprint
-//! (`OSH_BYTECODE_SCHEMA_HASH`) over the archived IR and bytecode compiler/codec sources plus
-//! target ABI attributes. Parser sources and `Cargo.lock` are fingerprinted separately in
-//! `crates/osh/build.rs` so parser or unrelated lockfile edits do not rebuild `osh-vm`.
+//! (`OSH_BYTECODE_SCHEMA_HASH`) over the archived IR, parser sources (when `../osh-parse/src` is
+//! present in the workspace), and bytecode compiler/codec sources plus target ABI attributes.
+//! `Cargo.lock` is fingerprinted separately in `crates/osh/build.rs`.
 
 use std::env;
 use std::error::Error;
@@ -21,7 +21,7 @@ const FIXED_SCHEMA_FILES: &[&str] = &[
     "src/bytecode.rs",
 ];
 
-const SCHEMA_DIRS: &[&str] = &["../osh-hir/src", "src/bytecode"];
+const SCHEMA_DIRS: &[&str] = &["../osh-hir/src", "../osh-parse/src", "src/bytecode"];
 
 const TARGET_ENV_KEYS: &[&str] = &[
     "TARGET",

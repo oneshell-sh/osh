@@ -156,6 +156,16 @@ pub(crate) fn format_file_syntax_error(
 
 const MAX_ZWC_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Opens a trusted `.zwc` sibling and returns either a read-only `MAP_PRIVATE` mapping (for files
+/// at or above [`MMAP_MIN_BYTES`]) or a private 16-byte-aligned heap snapshot.
+///
+/// # External-modification safety contract
+///
+/// `osh` itself always replaces `.zwc` bundles atomically via an `O_EXCL` temporary file followed
+/// by `rename` (never truncating or overwriting an active inode in place). Under POSIX
+/// `MAP_PRIVATE` semantics, concurrent external truncation or in-place overwrite by another
+/// program outside `osh` could trigger `SIGBUS` or violate `rkyv`'s immutable-slice assumptions;
+/// `.zwc` files are restricted to owner-owned, non-group/world-writable regular files.
 fn open_trusted_zwc_backing<W: OsWorld>(
     world: &mut W,
     src_path: &[u8],
@@ -395,20 +405,11 @@ fn write_all_fd<W: OsWorld>(world: &mut W, fd: Fd, mut slice: &[u8]) -> Result<(
     Ok(())
 }
 
-pub(crate) fn write_file_via_world<W: OsWorld>(
-    world: &mut W,
-    path: &[u8],
-    data: &[u8],
-) -> Result<(), VmError> {
-    let nfb = NulFreeBytes::new(path)
-        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
-    let fd = world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o644)?;
-    write_all_fd(world, fd, data)
-}
-
-/// Atomically writes `data` to `path` via an exclusive temp file and `rename` so readers with
-/// active read-only `mmap` views never observe a truncated inode. Falls back to
-/// [`write_file_via_world`] if the world does not support `rename_path`.
+/// Atomically writes `data` to `path` via an exclusive temporary file and `rename` so readers with
+/// active read-only `mmap` views never observe a truncated inode.
+///
+/// Never falls back to in-place `O_TRUNC` overwrites: if temp creation or `rename` fails, the
+/// error is returned directly (and any created temp file is unlinked).
 pub(crate) fn write_file_atomic_via_world<W: OsWorld>(
     world: &mut W,
     path: &[u8],
@@ -434,23 +435,24 @@ pub(crate) fn write_file_atomic_via_world<W: OsWorld>(
         let mut tmp_bytes = Vec::with_capacity(path.len() + 32);
         tmp_bytes.extend_from_slice(path);
         tmp_bytes.extend_from_slice(format!(".tmp.{pid}.{seq}").as_bytes());
-        let Ok(tmp) = NulFreeBytes::new(tmp_bytes) else {
-            break;
-        };
+        let tmp = NulFreeBytes::new(tmp_bytes)
+            .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
         let fd = match world.open_fd(&tmp, excl, 0o644) {
             Ok(fd) => fd,
             Err(e) if e.is_already_exists() => continue,
-            Err(_) => return write_file_via_world(world, path, data),
+            Err(e) => return Err(VmError::Sys(e)),
         };
         if let Err(err) = write_all_fd(world, fd, data) {
             let _ = world.unlink_path(&tmp);
             return Err(err);
         }
-        if world.rename_path(&tmp, &dst).is_ok() {
-            return Ok(());
+        if let Err(err) = world.rename_path(&tmp, &dst) {
+            let _ = world.unlink_path(&tmp);
+            return Err(VmError::Sys(err));
         }
-        let _ = world.unlink_path(&tmp);
-        return write_file_via_world(world, path, data);
+        return Ok(());
     }
-    write_file_via_world(world, path, data)
+    Err(VmError::Runtime(
+        "failed to allocate unique temporary file for atomic write".to_owned(),
+    ))
 }

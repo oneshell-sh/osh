@@ -38,10 +38,23 @@ pub struct VerifiedZwcHeader {
 /// Failure modes returned by [`exec_verified_zwc_bundle`].
 #[derive(Debug)]
 pub enum ZwcStreamError {
-    /// Structural or archive validation failed; callers emit `invalid description` and fall back.
-    Corrupted(BytecodeCodecError),
+    /// Structural or archive validation failed before any chunk executed or function was
+    /// registered; callers emit `invalid description` and may safely fall back to source.
+    CorruptedBeforeExec(BytecodeCodecError),
+    /// Structural or archive validation failed after execution or function registration began;
+    /// callers emit `invalid description` and must NOT replay the source from the start.
+    CorruptedAfterExec(BytecodeCodecError),
     /// Runtime execution or control-flow error propagated from the VM.
     Vm(VmError),
+}
+
+#[inline]
+const fn corrupt_error(executed_any: bool, err: BytecodeCodecError) -> ZwcStreamError {
+    if executed_any {
+        ZwcStreamError::CorruptedAfterExec(err)
+    } else {
+        ZwcStreamError::CorruptedBeforeExec(err)
+    }
 }
 
 /// Verifies `OSHB` header, schema hash, and `wire_checksum` before checking file metadata.
@@ -123,12 +136,20 @@ fn validate_stream_plan(
     if !archived.lazy_funcs.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(16) {
         return Err(BytecodeCodecError::InvalidArchive);
     }
-    let chunk_count = archived.chunks.len();
     for entry_ref in archived.order.iter() {
         match entry_ref {
             ArchivedWireEntryRef::Chunk(idx) => {
-                if (idx.to_native() as usize) >= chunk_count {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                let c = archived
+                    .chunks
+                    .get(idx.to_native() as usize)
+                    .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
+                let _ = unpack_syntax_options(c.syntax_opts)?;
+                if c.has_source {
+                    let start_byte = c.start_byte.to_native();
+                    let end_byte = c.end_byte.to_native();
+                    if start_byte > end_byte || u64::from(end_byte) > src_size {
+                        return Err(osh_hir::CodecError::InvalidSourceRange.into());
+                    }
                 }
             }
             ArchivedWireEntryRef::LazyFunc(idx) => {
@@ -141,12 +162,17 @@ fn validate_stream_plan(
                 let end_byte = g.end_byte.to_native();
                 let body_offset = g.body_offset.to_native() as usize;
                 let body_len = g.body_len.to_native() as usize;
+                let abs_start = body_blob_start
+                    .checked_add(body_offset)
+                    .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
                 if !body_offset.is_multiple_of(16)
                     || body_len == 0
                     || body_offset
                         .checked_add(body_len)
                         .is_none_or(|end| end > body_blob_len)
-                    || body_blob_start.checked_add(body_offset).is_none()
+                    || abs_start
+                        .checked_add(body_len)
+                        .is_none_or(|end| end > bytes.len())
                 {
                     return Err(BytecodeCodecError::InvalidChunkIndex);
                 }
@@ -283,8 +309,10 @@ fn item_meta(
 ///
 /// # Errors
 ///
-/// Returns [`ZwcStreamError::Corrupted`] on structural/archive validation failures, or
-/// [`ZwcStreamError::Vm`] on execution errors.
+/// Returns [`ZwcStreamError::CorruptedBeforeExec`] if structural/archive validation fails before
+/// any chunk runs or function is registered, [`ZwcStreamError::CorruptedAfterExec`] if corruption
+/// is discovered after execution or registration began, or [`ZwcStreamError::Vm`] on execution
+/// errors.
 #[allow(
     clippy::too_many_arguments,
     reason = "streaming zwc execution takes VM runtime handles and verified bundle metadata"
@@ -303,16 +331,18 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ExitStatus, ZwcStreamError> {
     let bytes = buf.as_bytes();
     if header.wire_end < HEADER_LEN || header.wire_end > bytes.len() {
-        return Err(ZwcStreamError::Corrupted(BytecodeCodecError::Truncated));
+        return Err(ZwcStreamError::CorruptedBeforeExec(
+            BytecodeCodecError::Truncated,
+        ));
     }
     let payload = &bytes[HEADER_LEN..header.wire_end];
     let archived = rkyv::access::<ArchivedWireBundle, RkyvError>(payload)
-        .map_err(|_| ZwcStreamError::Corrupted(BytecodeCodecError::InvalidArchive))?;
+        .map_err(|_| ZwcStreamError::CorruptedBeforeExec(BytecodeCodecError::InvalidArchive))?;
     let (body_blob_start, body_blob_len) =
         validate_body_blob_bounds(bytes, header.wire_end, archived)
-            .map_err(ZwcStreamError::Corrupted)?;
+            .map_err(ZwcStreamError::CorruptedBeforeExec)?;
     validate_stream_plan(bytes, archived, body_blob_start, body_blob_len, src_size)
-        .map_err(ZwcStreamError::Corrupted)?;
+        .map_err(ZwcStreamError::CorruptedBeforeExec)?;
 
     let local_syms = intern_bundle_symbols(archived, Arc::make_mut(&mut state.core.interner));
     if !archived.lazy_funcs.is_empty() {
@@ -328,15 +358,20 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut verify_scratch = HirVerifyScratch::default();
     let mut reg = LazyRegCtx::from_state(state);
     let mut last_status = state.core.last_status;
+    let mut executed_any = false;
 
     for entry_ref in archived.order.iter() {
         match entry_ref {
             ArchivedWireEntryRef::Chunk(idx) => {
-                let archived_chunk = archived.chunks.get(idx.to_native() as usize).ok_or(
-                    ZwcStreamError::Corrupted(BytecodeCodecError::InvalidChunkIndex),
-                )?;
+                let archived_chunk =
+                    archived
+                        .chunks
+                        .get(idx.to_native() as usize)
+                        .ok_or_else(|| {
+                            corrupt_error(executed_any, BytecodeCodecError::InvalidChunkIndex)
+                        })?;
                 let wire: WireChunk = rkyv::deserialize::<WireChunk, RkyvError>(archived_chunk)
-                    .map_err(|_| ZwcStreamError::Corrupted(BytecodeCodecError::InvalidArchive))?;
+                    .map_err(|_| corrupt_error(executed_any, BytecodeCodecError::InvalidArchive))?;
                 let chunk_src = resolve_chunk_source(
                     &group_source,
                     &mut reader,
@@ -345,7 +380,7 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
                     wire.start_byte,
                     wire.end_byte,
                 )
-                .map_err(|e| ZwcStreamError::Corrupted(e.into()))?;
+                .map_err(|e| corrupt_error(executed_any, e.into()))?;
                 let cc = materialize_wire_chunk_with_source(
                     wire,
                     &local_syms,
@@ -353,23 +388,27 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
                     chunk_src,
                     &mut verify_scratch,
                 )
-                .map_err(ZwcStreamError::Corrupted)?;
+                .map_err(|e| corrupt_error(executed_any, e))?;
+                executed_any = true;
                 let result = vm.exec_chunk(state, world, builtins, host, cc.chunk);
                 last_status = resume_after_discard(state, result).map_err(ZwcStreamError::Vm)?;
                 state.core.last_status = last_status;
                 reg.refresh(state);
             }
             ArchivedWireEntryRef::LazyFunc(idx) => {
-                let g = archived.lazy_funcs.get(idx.to_native() as usize).ok_or(
-                    ZwcStreamError::Corrupted(BytecodeCodecError::InvalidChunkIndex),
-                )?;
+                let g = archived
+                    .lazy_funcs
+                    .get(idx.to_native() as usize)
+                    .ok_or_else(|| {
+                        corrupt_error(executed_any, BytecodeCodecError::InvalidChunkIndex)
+                    })?;
                 let syntax_opts = unpack_syntax_options(g.syntax_opts)
-                    .map_err(|e| ZwcStreamError::Corrupted(e.into()))?;
+                    .map_err(|e| corrupt_error(executed_any, e.into()))?;
                 let abs_offset = body_blob_start
                     .checked_add(g.body_offset.to_native() as usize)
-                    .ok_or(ZwcStreamError::Corrupted(
-                        BytecodeCodecError::InvalidChunkIndex,
-                    ))?;
+                    .ok_or_else(|| {
+                        corrupt_error(executed_any, BytecodeCodecError::InvalidChunkIndex)
+                    })?;
                 let body_len = g.body_len.to_native() as usize;
                 let ctx_range = g
                     .body_has_source
@@ -394,15 +433,16 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
                         [body_root],
                         ctx_range,
                     )
-                    .map_err(|e| ZwcStreamError::Corrupted(e.into()))?
+                    .map_err(|e| corrupt_error(executed_any, e.into()))?
                     .with_self_contained_symbols()
                     .with_body_checksum(body_checksum);
                     let meta = item_meta(state, &reg, item, source_id)
-                        .map_err(ZwcStreamError::Corrupted)?;
+                        .map_err(|e| corrupt_error(executed_any, e))?;
                     let sym =
                         Arc::make_mut(&mut state.core.interner).intern(item.names[0].as_slice());
                     let (traced, trace_local) = trace_flags_for(state, &reg, sym, item.traced);
                     let sticky = reg.sticky.clone();
+                    executed_any = true;
                     state.functions_mut().define_lazy_inline(
                         sym,
                         meta.dialect,
@@ -430,7 +470,7 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
                             expected_roots,
                             ctx_range,
                         )
-                        .map_err(|e| ZwcStreamError::Corrupted(e.into()))?
+                        .map_err(|e| corrupt_error(executed_any, e.into()))?
                         .with_self_contained_symbols()
                         .with_body_checksum(body_checksum),
                     );
@@ -443,6 +483,7 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
                                 )))
                             })?;
                         let chunk = compile_hir(Arc::clone(unit)).map_err(ZwcStreamError::Vm)?;
+                        executed_any = true;
                         let result = vm.exec_chunk(state, world, builtins, host, chunk);
                         last_status =
                             resume_after_discard(state, result).map_err(ZwcStreamError::Vm)?;
@@ -453,13 +494,14 @@ pub fn exec_verified_zwc_bundle<W: OsWorld, B: BuiltinDispatcher<W>>(
                     for item in g.items.iter() {
                         let body_root = StmtId(item.body_root.0.to_native());
                         let meta = item_meta(state, &reg, item, source_id)
-                            .map_err(ZwcStreamError::Corrupted)?;
+                            .map_err(|e| corrupt_error(executed_any, e))?;
                         for raw_name in item.names.iter() {
                             let sym =
                                 Arc::make_mut(&mut state.core.interner).intern(raw_name.as_slice());
                             let (traced, trace_local) =
                                 trace_flags_for(state, &reg, sym, item.traced);
                             let sticky = reg.sticky.clone();
+                            executed_any = true;
                             state.functions_mut().define_lazy_insert(
                                 sym,
                                 meta.dialect,

@@ -1,8 +1,10 @@
-//! `rkyv`-backed `OSHB` v8 bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
+//! `rkyv`-backed `OSHB` v10 ([`BYTECODE_CACHE_VERSION`]) bytecode bundle encoder and decoder for
+//! file-backed disk caches and `.zwc`.
 //!
 //! Layout:
-//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 9`, `schema_hash = BYTECODE_SCHEMA_HASH`,
-//!   `wire_checksum = fast_hash64(&bytes[24..wire_end])`, `FileStamp(48B)`, `wire_bundle_len: u64`).
+//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = BYTECODE_CACHE_VERSION (10)`,
+//!   `schema_hash = BYTECODE_SCHEMA_HASH`, `wire_checksum = fast_hash64(&bytes[24..wire_end])`,
+//!   `FileStamp(48B)`, `wire_bundle_len: u64`).
 //! - 16-byte aligned `rkyv 0.8` `WireBundle` payload at `bytes[80..wire_end]`.
 //! - Optional 0..15 zero padding bytes followed by a 16-byte aligned trailing `body_blob`
 //!   containing standalone `rkyv 0.8` [`HirUnit`] archives protected by per-group `body_checksum`.
@@ -211,7 +213,8 @@ pub fn verify_bytecode_bundle_header(bytes: &[u8]) -> Result<FileStamp, Bytecode
     parse_and_verify_header(bytes, None).map(|hdr| hdr.stamp)
 }
 
-/// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB` v8.
+/// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB`
+/// v10 ([`BYTECODE_CACHE_VERSION`]).
 #[must_use]
 pub fn encode_bytecode_bundle(
     stamp: FileStamp,
@@ -221,7 +224,8 @@ pub fn encode_bytecode_bundle(
     encode_bytecode_bundle_with_zwc(stamp, chunks, interner, false, &[])
 }
 
-/// Encodes compiled chunks together with `zcompile -t` manifest metadata into `OSHB` v8.
+/// Encodes compiled chunks together with `zcompile -t` manifest metadata into `OSHB` v10
+/// ([`BYTECODE_CACHE_VERSION`]).
 #[must_use]
 pub fn encode_bytecode_bundle_with_zwc(
     stamp: FileStamp,
@@ -383,8 +387,9 @@ fn intern_bundle_symbols(archived: &ArchivedWireBundle, interner: &mut Interner)
     local_syms
 }
 
-/// Decodes and validates an `OSHB` v8 bundle from an `Arc<AlignedVec<16>>`, keeping pure top-level
-/// function bodies deferred inside zero-copy [`osh_hir::LazyHirArchive`] handles.
+/// Decodes and validates an `OSHB` v10 ([`BYTECODE_CACHE_VERSION`]) bundle from an
+/// `Arc<AlignedVec<16>>`, keeping pure top-level function bodies deferred inside zero-copy
+/// [`osh_hir::LazyHirArchive`] handles.
 ///
 /// # Errors
 ///
@@ -484,8 +489,8 @@ fn decode_lazy_inner(
     Ok((hdr.stamp, entries))
 }
 
-/// Decodes and validates an `OSHB` v8 bytecode bundle into eager ready-to-execute [`CachedChunk`]
-/// entries (used by `.zwc` loading and slice-based unit tests).
+/// Decodes and validates an `OSHB` v10 ([`BYTECODE_CACHE_VERSION`]) bytecode bundle into eager
+/// ready-to-execute [`CachedChunk`] entries (used by `.zwc` loading and slice-based unit tests).
 ///
 /// # Errors
 ///

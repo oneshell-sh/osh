@@ -199,6 +199,14 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let mut builtins = BuiltinRegistry::new();
         let res = if let Some((buf, header, zwc_path, src_size, source_id)) = preloaded_zwc {
             nested_vm.set_shared_chunk_cache(&self.shared_chunk_cache);
+            let deferred_src_path = if path.as_bytes().starts_with(b"/") {
+                path.clone()
+            } else {
+                world
+                    .getcwd()
+                    .map(|cwd| normalize_abs_path(cwd.as_bytes(), path.as_bytes()))
+                    .unwrap_or_else(|_| path.clone())
+            };
             match exec_verified_zwc_bundle(
                 &mut nested_vm,
                 state,
@@ -207,13 +215,16 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
                 self,
                 &buf,
                 header,
-                path.as_bytes(),
+                deferred_src_path.as_bytes(),
                 src_size,
                 source_id,
             ) {
                 Ok(status) => Ok(status),
                 Err(ZwcStreamError::Vm(err)) => Err(err),
-                Err(ZwcStreamError::Corrupted(_)) => {
+                Err(
+                    stream_err @ (ZwcStreamError::CorruptedBeforeExec(_)
+                    | ZwcStreamError::CorruptedAfterExec(_)),
+                ) => {
                     // Restore caller context briefly so `invalid description` matches caller prefix.
                     let frame_source = state.core.current_source_file.take();
                     if let Some(prev) = &prev_source {
@@ -240,25 +251,33 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
                         .next()
                         .unwrap_or(path.as_bytes());
                     write_zwc_corrupted_diag(world, &zwc_prefix, zwc_path.as_bytes(), base);
-                    match read_file_with_meta_via_world(world, path.as_bytes()) {
-                        Ok((src_bytes, src_meta)) => {
-                            let fctx = src_meta.map(|m| FileCacheCtx {
-                                path: path.as_bytes(),
-                                meta: m,
-                                diag_prefix: b"",
-                                skip_zwc_probe: true,
-                            });
-                            self.eval_incremental(
-                                state,
-                                world,
-                                &mut nested_vm,
-                                &mut builtins,
-                                &src_bytes,
-                                true,
-                                fctx,
-                            )
+                    match stream_err {
+                        ZwcStreamError::CorruptedBeforeExec(_) => {
+                            match read_file_with_meta_via_world(world, path.as_bytes()) {
+                                Ok((src_bytes, src_meta)) => {
+                                    let fctx = src_meta.map(|m| FileCacheCtx {
+                                        path: path.as_bytes(),
+                                        meta: m,
+                                        diag_prefix: b"",
+                                        skip_zwc_probe: true,
+                                    });
+                                    self.eval_incremental(
+                                        state,
+                                        world,
+                                        &mut nested_vm,
+                                        &mut builtins,
+                                        &src_bytes,
+                                        true,
+                                        fctx,
+                                    )
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
-                        Err(err) => Err(err),
+                        ZwcStreamError::CorruptedAfterExec(codec_err) => Err(VmError::Runtime(
+                            format!("corrupt zwc bundle after execution started: {codec_err}"),
+                        )),
+                        ZwcStreamError::Vm(_) => unreachable!(),
                     }
                 }
             }

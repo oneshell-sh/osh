@@ -81,6 +81,10 @@ pub const DEFAULT_MAX_CACHE_FILES: usize = 128;
 /// Default maximum total size (16 MiB) of `.oshbc` artifacts retained in the cache directory.
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Grace age in seconds before orphaned `.tmp.<pid>.<seq>` files may be removed during eviction,
+/// avoiding races with concurrent shells that are still writing a temp file.
+const STALE_TMP_GRACE_SECS: i64 = 60;
+
 /// Number of 64-bit fingerprints tracked in the 2-hit `eval` admission ring (`eval_seen.bin`).
 const EVAL_SEEN_SLOTS: usize = 64;
 
@@ -299,6 +303,14 @@ impl BytecodeDiskCache {
     /// Missing, stale, corrupt, truncated, schema-mismatched, or version-mismatched files return
     /// `None` silently without unlinking on the read path; the subsequent cache-miss compile
     /// atomically replaces stale artifacts via `O_EXCL` temp file + `renameat`.
+    ///
+    /// # External-modification safety contract
+    ///
+    /// Bundles at or above [`MMAP_MIN_BYTES`] are mapped `PROT_READ | MAP_PRIVATE`. `osh` itself
+    /// never truncates or overwrites an active `.oshbc` inode in place (writes always use
+    /// `O_EXCL` temp files + `renameat`). Concurrent external truncation or in-place mutation by
+    /// another program outside `osh` could trigger `SIGBUS` or violate `rkyv`'s immutable-slice
+    /// assumptions; cache files must reside in an owner-only, non-group/world-writable directory.
     pub(crate) fn load(
         &mut self,
         key_hex: &str,
@@ -513,13 +525,38 @@ pub(crate) fn encode_recorded_bundle_with_zwc(
     encode_bytecode_bundle_with_zwc(stamp, &refs, interner, zwc_mapped, zwc_members)
 }
 
+fn is_cache_temp_file(name: &str) -> bool {
+    let Some((_, rest)) = name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn evict_if_needed(dir: &TrustedDir, keep_name: &str, max_files: usize, max_bytes: u64) {
     let Ok(entries) = dir.list_regular_entries() else {
         return;
     };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
     let mut files: Vec<((i64, i64), u64, String, bool)> = Vec::new();
     let mut total_bytes = 0u64;
     for entry in entries {
+        if is_cache_temp_file(&entry.name) {
+            if let Some(now) = now_secs
+                && now.saturating_sub(entry.mtime_sec) >= STALE_TMP_GRACE_SECS
+            {
+                let _ = dir.unlink_at(&entry.name);
+            }
+            continue;
+        }
         if !entry.name.ends_with(".oshbc") {
             continue;
         }
