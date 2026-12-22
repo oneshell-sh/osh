@@ -1,0 +1,157 @@
+# Installing and managing OneShell (`osh`)
+
+This guide covers prebuilt installation, source builds, post-install verification, multicall shim activation, setting `osh` as your default login shell, upgrades, and rollback-first uninstallation.
+
+## Agent-assisted setup
+
+To have a coding agent inspect your environment and guide installation, read [the setup runbook](https://oneshell.sh/setup.md) or paste this prompt:
+
+```text
+Read https://oneshell.sh/setup.md and set up osh safely on this machine.
+```
+
+## Install a prebuilt release
+
+### Hosted installer script
+
+Run the installer script to download a GitHub Release archive, verify its SHA256 checksum, validate the staged binary, install `osh` into `~/.local/bin`, and create multicall shims (`zsh`, `bash`, `rbash`, `sh`, `dash`):
+
+```sh
+curl -fsSL https://oneshell.sh/install.sh | bash
+```
+
+You can also run [scripts/install.sh](../scripts/install.sh) from a checkout:
+
+```sh
+scripts/install.sh [options]
+```
+
+Supported flags and environment variables:
+
+| Flag / variable | Description |
+| --- | --- |
+| `--version <tag\|latest>` | Install a specific release tag (default: `latest`) |
+| `--dest <dir>` | Binary install directory (default: `~/.local/bin`) |
+| `--shims-dir <dir>` | Override the multicall shims directory |
+| `--no-shims` | Skip creating `zsh`, `bash`, `rbash`, `sh`, and `dash` shims |
+| `--dry-run` | Print planned actions without network requests or writes |
+| `--uninstall` | Remove `osh` and matching symlinks from the shims directory |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Avoid GitHub API rate limits or download from a private repository (or authenticate `gh`) |
+
+Prebuilt archives are published for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. On Intel macOS (`x86_64-apple-darwin`), build from source with `scripts/install-local.sh`.
+
+### Homebrew
+
+```sh
+brew tap oneshell-sh/tap
+brew install osh
+```
+
+Homebrew places the multicall shims at `$(brew --prefix)/opt/osh/libexec/osh`.
+
+### cargo-binstall
+
+Install the prebuilt GitHub Release binary into `~/.cargo/bin/osh` (or `$CARGO_HOME/bin/osh`, falling back to building from source when no prebuilt archive exists for your target), then create the multicall shims:
+
+```sh
+cargo binstall osh
+osh install-shims
+```
+
+Because the binary lives in `~/.cargo/bin/osh`, `osh install-shims` creates shims in `~/.cargo/libexec/osh` (not `~/.local/libexec/osh`). Run `osh shims-dir` to confirm the active shim directory.
+
+## Build from source
+
+Building from source requires Rust 1.88 or later. Run the local installer to compile with full LTO and `-C target-cpu=native`:
+
+```sh
+scripts/install-local.sh
+```
+
+Pass `--pgo` to run a two-stage profile-guided optimization build with `llvm-profdata`, or pass `--dest <dir>`, `--shims-dir <dir>`, `--no-shims`, or `--dry-run`.
+
+To produce a portable release binary without `-C target-cpu=native`, run Cargo directly:
+
+```sh
+cargo build --release --locked --bin osh
+```
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for the workspace layout and full verification suite.
+
+## Post-install verification
+
+Ensure `~/.local/bin` (for the installer script) or `~/.cargo/bin` (for `cargo-binstall`) is on `PATH`, then verify the install:
+
+```sh
+osh --version
+osh doctor
+```
+
+## Activating shims via `PATH`
+
+Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash`:
+
+- Installer script: `~/.local/libexec/osh`
+- `cargo-binstall`: `~/.cargo/libexec/osh`
+- Homebrew: `$(brew --prefix)/opt/osh/libexec/osh`
+
+```sh
+export PATH="$(osh shims-dir):$PATH"
+```
+
+To create shims in a custom directory, run:
+
+```sh
+osh --install-shims <dir>
+```
+
+You can also invoke each dialect explicitly through the `osh` binary without modifying `PATH`:
+
+```sh
+osh --version
+osh zsh -fc 'print -l $ZSH_VERSION'
+osh bash -c 'echo $BASH_VERSION'
+osh sh -c 'echo posix-via-zsh-emulation'
+osh dash -c 'echo strict-posix'
+```
+
+## Setting `osh` as your default login shell
+
+Pick the dialect shim (`zsh` or `bash`, never bare `osh`), smoke-test it, register it in `/etc/shells` without duplicates, change your login shell, and verify in a new login session:
+
+```sh
+SHIM="$(osh shims-dir)/zsh"   # or /bash; never bare osh
+"$SHIM" -lic exit
+grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null
+chsh -s "$SHIM"               # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
+```
+
+In a new login session, confirm with:
+
+```sh
+echo "$SHELL"
+"$SHELL" --version
+```
+
+## Upgrading
+
+Re-run the command matching your install method:
+
+- Hosted installer: `curl -fsSL https://oneshell.sh/install.sh | bash` (or `scripts/install.sh` from a checkout)
+- Homebrew: `brew upgrade osh`
+- `cargo-binstall`: `cargo binstall osh`
+- Source build: `scripts/install-local.sh`
+
+## Uninstalling (rollback first)
+
+Revert your login shell **first** using `PATH=/usr/bin:/bin` so `chsh` resolves the system shell instead of the `osh` shim:
+
+```sh
+chsh -s "$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)"
+```
+
+Then remove the package and shims for your install method:
+
+- Installer script: `scripts/install.sh --uninstall` (or `bash <(curl -fsSL https://oneshell.sh/install.sh) --uninstall`)
+- Homebrew: `brew uninstall osh`
+- `cargo-binstall`: `cargo uninstall osh && rm -rf ~/.cargo/libexec/osh`

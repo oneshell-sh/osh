@@ -1,164 +1,120 @@
-# OneShell (osh)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/lockup-light.svg" />
+    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/lockup-light.svg" alt="OneShell" height="48" />
+  </picture>
+</p>
 
-OneShell (`osh`) is a single-binary, BusyBox-style multicall shell written in Rust. It supports Zsh 5.9.3, Bash 5.3, and POSIX `sh` and `dash`, with an interactive ZLE line editor, programmable completion, and a built-in Tier-2 Forge JIT compiler (`osh-forge-*`) that needs no LLVM runtime library.
+<p align="center">
+  <strong>Keep your dotfiles. Lose the lag.</strong><br />
+  One drop-in Rust binary for Zsh 5.9.3, GNU Bash 5.3, POSIX sh, and dash.
+</p>
 
-## Compatibility and verification
+<p align="center">
+  <a href="https://github.com/oneshell-sh/osh/releases/latest"><img src="https://img.shields.io/github/v/release/oneshell-sh/osh?style=flat&label=release&labelColor=18181B&color=2563EB" alt="release" /></a>
+  <a href="https://crates.io/crates/osh"><img src="https://img.shields.io/crates/v/osh?style=flat&labelColor=18181B&color=52525B" alt="crates.io" /></a>
+  <a href="https://github.com/oneshell-sh/osh/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-52525B?style=flat&labelColor=18181B" alt="license" /></a>
+</p>
 
-- Zsh 5.9.3 differential `.ztst` suite passes `1454/1454` cases (`100.0%`, zero timeouts).
-- Official upstream Zsh 5.9.3 `Test/ztst.zsh` reports `59 pass`, `1 skip` (`P01privileged.ztst`, root only), `1` known gap (`A05execution.ztst`, 1 case), and `4` `xpass_only` files where `osh` passes upstream `XFail` cases (`D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`).
-- Live comparison with `/usr/bin/zsh` shows zero missing `$builtins`, zero `$options` differences, and an identical `zmodload -Ld` dependency table.
-- Standard Zsh modules include `zsh/zprof`, `zsh/watch`, `zsh/attr`, `zsh/clone`, `zsh/net/tcp`, `zsh/net/socket`, `zsh/zftp`, `zsh/curses`, `zsh/db/gdbm`, `zsh/sched`, `zsh/pcre`, `zsh/regex`, `zsh/datetime`, `zsh/stat`, `zsh/system`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`, `zsh/mathfunc`, `zsh/parameter`, `zsh/param/private`, `zsh/termcap`, `zsh/terminfo`, `zsh/nearcolor`, and `zsh/zleparameter`.
-- Interactive Zsh navigation supports `AUTO_CD` (with `$CDPATH` and `CDABLE_VARS`), `AUTO_PUSHD`, `PUSHD_MINUS`, `PUSHD_SILENT`, `CD_SILENT`, `cd +N` and `cd -N`, path-bearing suffix aliases (`alias -s`), `hash -d` named directories, `AUTO_NAME_DIRS`, and dirstack tilde expansion (`~N`, `~+N`, `~-N`, and `~-0`).
-- GNU Bash 5.3 official test suite passes `86/86` tests with `0` differing lines.
-- Interactive Bash support includes `PROMPT_COMMAND` (string and array forms), `checkjobs`, `huponexit`, `checkwinsize`, `progcomp`, `progcomp_alias`, `no_empty_cmd_completion`, `globasciiranges`, `BASH_MONOSECONDS`, `BASH_LOADABLES_PATH`, and `gnu_errfmt`.
-- Nine of the eleven crates enforce `#![forbid(unsafe_code)]`. Only `osh-sys` and `osh-jit` contain `unsafe` code.
-- Seven TLA+ state-machine models and 20 negative-control mutants pass with `everystate`. Live Rust trace conformance (`everystate conform`) and Miri Tree Borrows checks (`osh-core`, `osh-hir`, `osh-zle`, and `osh-jit`) pass with zero undefined behavior.
+<p align="center">
+  <a href="https://oneshell.sh">Website</a> &middot;
+  <a href="https://oneshell.sh/docs">Docs</a> &middot;
+  <a href="https://oneshell.sh/benchmarks">Benchmarks</a> &middot;
+  <a href="https://oneshell.sh/setup.md">Agent Setup</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" />
+    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison" width="720" />
+  </picture>
+  <br />
+  <sub>v0.1.1, warm JIT, AMD Ryzen 7 8845HS, Linux x86-64. Lower is better. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
+</p>
 
 ## Install
 
-### Agent-assisted setup
-
-To have a coding agent inspect your environment and guide installation, read [the setup runbook](https://oneshell.sh/setup.md) or paste this prompt:
-
-```text
-Read https://oneshell.sh/setup.md and set up osh safely on this machine.
-```
-
-### Install a prebuilt release
-
-Run the installer script to download a GitHub Release archive, verify its SHA256 checksum, and install `osh` with multicall shims.
+**Script** (Linux x86-64/arm64, macOS arm64):
 
 ```sh
 curl -fsSL https://oneshell.sh/install.sh | bash
 ```
 
-You can also run [scripts/install.sh](scripts/install.sh) from a checkout. It accepts `--version`, `--dest` (default `~/.local/bin`), `--shims-dir`, `--no-shims`, `--dry-run`, and `--uninstall`. Export `GITHUB_TOKEN` or `GH_TOKEN` if you hit GitHub API rate limits or download from a private repository.
-
-### Install with cargo-binstall
-
-Install the prebuilt GitHub Release binary into `~/.cargo/bin/osh` (or `$CARGO_HOME/bin/osh`, falling back to building from source when no prebuilt archive exists for your target), then create the multicall shims.
+**Homebrew**:
 
 ```sh
-cargo binstall osh
-osh install-shims
+brew tap oneshell-sh/tap && brew install osh
 ```
 
-Because the binary lives in `~/.cargo/bin/osh`, `osh install-shims` creates shims in `~/.cargo/libexec/osh` (not `~/.local/libexec/osh`; run `osh shims-dir` to confirm).
-
-### Build from source
-
-Building from source requires Rust 1.88 or later. Run the local installer to compile with fat LTO and `-C target-cpu=native`.
+**cargo-binstall** (shims are created in `~/.cargo/libexec/osh`):
 
 ```sh
-scripts/install-local.sh
+cargo binstall osh && osh install-shims
 ```
 
-Pass `--pgo` to run a two-stage profile-guided build with `llvm-profdata`, or pass `--dest`, `--shims-dir`, `--no-shims`, or `--dry-run`. To produce a portable release binary without `target-cpu=native`, run Cargo directly.
+**Agent-assisted setup**:
 
-```sh
-cargo build --release --locked --bin osh
+```text
+Read https://oneshell.sh/setup.md and set up osh safely on this machine.
 ```
 
-## Usage
+> **Note:** If you switch your login shell with `chsh`, revert it first using `PATH=/usr/bin:/bin` before uninstalling. See the full [installation, `chsh`, upgrade, and uninstall guide](https://github.com/oneshell-sh/osh/blob/main/docs/install.md).
 
-### Setup, default shell, and uninstall
+## Compatibility
 
-Ensure `~/.local/bin` (for the installer script) or `~/.cargo/bin` (for `cargo-binstall`) is on `PATH`, then verify the install:
+OneShell is a single BusyBox-style multicall binary with a built-in Tier-2 Forge JIT compiler (`osh-forge-*`) that requires no LLVM runtime library.
 
-```sh
-osh --version
-osh doctor
-```
+| Suite | Result | Notes |
+| --- | --- | --- |
+| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454 (100.0%)` | `0` timeouts |
+| Upstream `Test/ztst.zsh` (65 files) | `59 pass, 1 skip, 1 gap, 4 xpass` | Skip: `P01privileged`; gap: `A05execution` (1 case) |
+| Live `/usr/bin/zsh` parity | `0 diffs` | Builtins, options, `zmodload -Ld` |
+| GNU Bash 5.3 official suite | `86 / 86` | `0` differing lines |
 
-Prepend the shim directory to `PATH` to invoke `osh` as `zsh`, `bash`, `rbash`, `sh`, or `dash` (`~/.local/libexec/osh` for the installer script, `~/.cargo/libexec/osh` for `cargo-binstall`, or `$(brew --prefix)/opt/osh/libexec/osh` for Homebrew):
+The 4 `xpass_only` files where `osh` passes upstream `XFail` cases are `D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`.
 
-```sh
-export PATH="$(osh shims-dir):$PATH"
-```
+<details>
+<summary>26 built-in Zsh modules</summary>
 
-To create shims in a custom directory, run `osh --install-shims <dir>`.
+`zsh/attr`, `zsh/clone`, `zsh/curses`, `zsh/datetime`, `zsh/db/gdbm`, `zsh/mathfunc`, `zsh/nearcolor`, `zsh/net/socket`, `zsh/net/tcp`, `zsh/param/private`, `zsh/parameter`, `zsh/pcre`, `zsh/regex`, `zsh/sched`, `zsh/stat`, `zsh/system`, `zsh/termcap`, `zsh/terminfo`, `zsh/watch`, `zsh/zftp`, `zsh/zle`, `zsh/zleparameter`, `zsh/zprof`, `zsh/zpty`, `zsh/zselect`, `zsh/zutil`.
 
-To make `osh` your default login shell, pick the dialect shim (`zsh` or `bash`, never bare `osh`), smoke-test it, register it in `/etc/shells` without duplicates, change your shell, and verify in a new login session:
+</details>
 
-```sh
-SHIM="$(osh shims-dir)/zsh"   # or /bash; never bare osh
-"$SHIM" -lic exit
-grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null
-chsh -s "$SHIM"               # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
-```
+<details>
+<summary>Interactive Zsh and Bash features</summary>
 
-In a new login session, confirm with:
+- **Zsh navigation**: `AUTO_CD` (with `$CDPATH` and `CDABLE_VARS`), `AUTO_PUSHD`, `PUSHD_MINUS`, `PUSHD_SILENT`, `CD_SILENT`, `cd +N` and `cd -N`, path-bearing suffix aliases (`alias -s`), `hash -d` named directories, `AUTO_NAME_DIRS`, and dirstack tilde expansion (`~N`, `~+N`, `~-N`, `~-0`).
+- **Bash interactive**: `PROMPT_COMMAND` (string and array forms), `checkjobs`, `huponexit`, `checkwinsize`, `progcomp`, `progcomp_alias`, `no_empty_cmd_completion`, `globasciiranges`, `BASH_MONOSECONDS`, `BASH_LOADABLES_PATH`, and `gnu_errfmt`.
 
-```sh
-echo "$SHELL"
-"$SHELL" --version
-```
+</details>
 
-To upgrade, re-run `scripts/install.sh` (or the `curl` installer), `brew upgrade osh`, or `cargo binstall osh`.
+<details>
+<summary>Memory safety and formal verification</summary>
 
-To uninstall, revert your login shell **first** so `chsh` resolves the system shell instead of the `osh` shim, then remove the package:
+- Nine of the eleven crates enforce `#![forbid(unsafe_code)]`. Only `osh-sys` and `osh-jit` contain `unsafe` code.
+- Seven TLA+ state-machine models and 20 negative-control mutants pass with `everystate`.
+- Live Rust trace conformance (`everystate conform`) and Miri Tree Borrows checks (`osh-core`, `osh-hir`, `osh-zle`, and `osh-jit`) pass with zero undefined behavior.
 
-```sh
-chsh -s "$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)"
-```
-
-- Installer script: `scripts/install.sh --uninstall` (or `bash <(curl -fsSL https://oneshell.sh/install.sh) --uninstall`)
-- Homebrew: `brew uninstall osh`
-- `cargo-binstall`: `cargo uninstall osh && rm -rf ~/.cargo/libexec/osh`
-
-You can also invoke each dialect through the `osh` binary.
-
-```sh
-osh --version
-osh zsh -fc 'print -l $ZSH_VERSION'
-osh bash -c 'echo $BASH_VERSION'
-osh sh -c 'echo posix-via-zsh-emulation'
-osh dash -c 'echo strict-posix'
-```
+</details>
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |
-| [docs/ir-spec.md](docs/ir-spec.md) | Reference for core types, options, state, HIR, bytecode cache, and JIT |
-| [docs/roadmap.md](docs/roadmap.md) | Shipped `0.1.1` scope, upcoming milestones, and non-goals |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes for `0.1.1` and `0.1.0` |
-| [SECURITY.md](SECURITY.md) | Supported versions and private vulnerability reporting |
+| [docs/install.md](https://github.com/oneshell-sh/osh/blob/main/docs/install.md) | Installer flags, Homebrew, `cargo-binstall`, `PATH`, `chsh`, upgrades, and uninstall |
+| [CONTRIBUTING.md](https://github.com/oneshell-sh/osh/blob/main/CONTRIBUTING.md) | 11-crate workspace layout and full verification suite |
+| [docs/architecture.md](https://github.com/oneshell-sh/osh/blob/main/docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |
+| [docs/ir-spec.md](https://github.com/oneshell-sh/osh/blob/main/docs/ir-spec.md) | Core types, options, state, HIR, bytecode cache, and JIT reference |
+| [docs/roadmap.md](https://github.com/oneshell-sh/osh/blob/main/docs/roadmap.md) | Shipped `0.1.1` scope, upcoming milestones, and non-goals |
+| [CHANGELOG.md](https://github.com/oneshell-sh/osh/blob/main/CHANGELOG.md) | Release notes for `0.1.1` and `0.1.0` |
+| [SECURITY.md](https://github.com/oneshell-sh/osh/blob/main/SECURITY.md) | Supported versions and private vulnerability reporting |
 
-## Workspace layout
+## Building from source
 
-| Crate | Responsibility |
-| --- | --- |
-| `osh-core` | Branded IDs, `SmallBytes`, `NulFreeBytes`, interner, `ShellOptions`, and `BashQuoter` |
-| `osh-sys` | Isolated OS syscall boundary (`UnixWorld` and `MockWorld`) |
-| `osh-hir` | Arena-based typed HIR and lazy `rkyv` binary archive |
-| `osh-pattern` | Glob, extglob, bracket, locale collation, ERE, and PCRE matching |
-| `osh-parse` | Multi-dialect lexer and parser for Zsh, Bash, and POSIX |
-| `osh-state` | Runtime state, scopes, jobs, history sync, modules, `zprof`, `zcurses`, `zgdbm`, and `zftp` |
-| `osh-jit` | Compact SSA MIR, six optimization passes, and Tier-2 Forge JIT backend |
-| `osh-vm` | Bytecode compiler, stackless frame VM, expansion, assignments, and OSR bridge |
-| `osh-builtins` | Builtins and standard Zsh and Bash loadable module implementations |
-| `osh-zle` | Interactive line editor, syntax highlighting, keymaps, FD watch, and completion UI |
-| `osh` | Multicall CLI entry point, session wiring, and disk bytecode cache |
-
-## Verification
-
-Run the local verification suite from the repository root.
-
-```sh
-bash scripts/check-structure.sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-cargo test --workspace --locked
-bash scripts/check-formal.sh --all
-bash scripts/check-ztst.sh --osh target/release/osh
-python3 scripts/run-bash-tests.py --shell target/release/osh
-cargo audit
-cargo deny --offline check licenses bans sources advisories
-```
+Requires Rust 1.88 or later. Run `scripts/install-local.sh` for a native LTO build (supports `--pgo`), or `cargo build --release --locked --bin osh` for a portable binary. See [CONTRIBUTING.md](https://github.com/oneshell-sh/osh/blob/main/CONTRIBUTING.md) for the crate layout and test suite.
 
 ## License
 
-OneShell is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Dual-licensed under [MIT](https://github.com/oneshell-sh/osh/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/oneshell-sh/osh/blob/main/LICENSE-APACHE).
