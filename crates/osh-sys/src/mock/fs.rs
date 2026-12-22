@@ -378,6 +378,78 @@ impl MockFs {
         Ok(names)
     }
 
+    pub(super) fn rename_path(
+        &mut self,
+        from_norm: &[u8],
+        to_norm: &[u8],
+        to_is_unlinked: bool,
+    ) -> Result<(), SysError> {
+        let Some(src) = self.nodes.get(from_norm) else {
+            return Err(SysError::new(libc::ENOENT, "rename"));
+        };
+        let src_is_dir = matches!(src.node, MockNode::Dir { .. });
+        let dst_parent = parent_dir(to_norm);
+        if !matches!(
+            self.nodes.get(&dst_parent).map(|e| &e.node),
+            Some(MockNode::Dir { .. })
+        ) {
+            return Err(SysError::new(libc::ENOENT, "rename"));
+        }
+        if from_norm == to_norm {
+            return Ok(());
+        }
+        if !to_is_unlinked && let Some(dst) = self.nodes.get(to_norm) {
+            let dst_is_dir = matches!(dst.node, MockNode::Dir { .. });
+            if src_is_dir && !dst_is_dir {
+                return Err(SysError::new(libc::ENOTDIR, "rename"));
+            }
+            if !src_is_dir && dst_is_dir {
+                return Err(SysError::new(libc::EISDIR, "rename"));
+            }
+        }
+        let Some(entry) = self.nodes.remove(from_norm) else {
+            return Err(SysError::new(libc::ENOENT, "rename"));
+        };
+        self.nodes.insert(to_norm.to_vec(), entry);
+        if src_is_dir {
+            let mut from_prefix = from_norm.to_vec();
+            if !from_prefix.ends_with(b"/") {
+                from_prefix.push(b'/');
+            }
+            let descendants: Vec<Vec<u8>> = self
+                .nodes
+                .keys()
+                .filter(|k| k.starts_with(&from_prefix))
+                .cloned()
+                .collect();
+            for old_key in descendants {
+                if let Some(child) = self.nodes.remove(&old_key) {
+                    let rest = &old_key[from_prefix.len()..];
+                    let mut new_key = Vec::with_capacity(to_norm.len() + 1 + rest.len());
+                    new_key.extend_from_slice(to_norm);
+                    if !new_key.ends_with(b"/") {
+                        new_key.push(b'/');
+                    }
+                    new_key.extend_from_slice(rest);
+                    self.nodes.insert(new_key, child);
+                }
+            }
+        }
+        self.xattrs.retain(|(p, _), _| p.as_slice() != to_norm);
+        let moved_xattrs: Vec<(Vec<u8>, Vec<u8>)> = self
+            .xattrs
+            .keys()
+            .filter(|(p, _)| p.as_slice() == from_norm)
+            .cloned()
+            .collect();
+        for key in moved_xattrs {
+            if let Some(val) = self.xattrs.remove(&key) {
+                self.xattrs.insert((to_norm.to_vec(), key.1), val);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn truncate_resolved(&mut self, resolved: &[u8], len: u64) -> Result<(), SysError> {
         let target = usize::try_from(len).map_err(|_| SysError::new(libc::EINVAL, "ftruncate"))?;
         let Some(data) = self.file_bytes_mut(resolved) else {

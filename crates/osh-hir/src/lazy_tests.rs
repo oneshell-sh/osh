@@ -240,6 +240,10 @@ fn lazy_archive_try_get_and_header_validation_reject_corrupt_oob_and_dialect_mis
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires host filesystem and clock I/O disallowed under Miri isolation"
+)]
 fn lazy_source_file_slice_reads_exact_range_and_handles_drift() {
     let dir = std::env::temp_dir().join(format!(
         "osh-lazy-src-{}-{}",

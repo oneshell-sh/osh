@@ -19,6 +19,35 @@ impl FsOps for MockWorld {
         self.fs.chdir(path)
     }
 
+    fn rename_path(&mut self, from: &NulFreeBytes, to: &NulFreeBytes) -> Result<(), SysError> {
+        let from_norm = super::dirfd::normalize_mock_path(self.fs.cwd(), from.as_bytes());
+        let to_norm = super::dirfd::normalize_mock_path(self.fs.cwd(), to.as_bytes());
+        if self.unlinked_paths.contains(&from_norm) {
+            return Err(SysError::new(libc::ENOENT, "rename"));
+        }
+        let to_parent = super::dirfd::parent_mock_dir(&to_norm);
+        if self.unlinked_paths.contains(&to_parent) {
+            return Err(SysError::new(libc::ENOENT, "rename"));
+        }
+        let to_is_unlinked = self.unlinked_paths.contains(&to_norm);
+        self.fs.rename_path(&from_norm, &to_norm, to_is_unlinked)?;
+        self.unlinked_paths.remove(&to_norm);
+        Ok(())
+    }
+
+    fn unlink_path(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+        let norm = super::dirfd::normalize_mock_path(self.fs.cwd(), path.as_bytes());
+        if self.unlinked_paths.contains(&norm) {
+            return Err(SysError::new(libc::ENOENT, "unlink"));
+        }
+        let meta = self.fs.stat(path, false)?;
+        if meta.is_dir {
+            return Err(SysError::new(libc::EISDIR, "unlink"));
+        }
+        self.unlinked_paths.insert(norm);
+        Ok(())
+    }
+
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         self.stat_checked(path, true)
     }

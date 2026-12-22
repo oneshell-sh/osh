@@ -642,3 +642,47 @@ fn unix_clone_spawn_handles_dead_pgid_leader_race() {
         crate::WaitStatus::Exited(ExitStatus::SUCCESS)
     );
 }
+
+#[test]
+fn mock_world_rename_and_unlink_enforce_posix_errors() {
+    let mut world = MockWorld::new();
+    world.add_dir("/box");
+    world.add_dir("/box/sub");
+    world.add_file("/box/src.tmp", b"new-body".to_vec());
+    world.add_file("/box/dst.zwc", b"old-body".to_vec());
+
+    let src = NulFreeBytes::new("/box/src.tmp").expect("src");
+    let dst = NulFreeBytes::new("/box/dst.zwc").expect("dst");
+    let sub = NulFreeBytes::new("/box/sub").expect("sub");
+    let missing = NulFreeBytes::new("/box/nope").expect("missing");
+    let missing_parent = NulFreeBytes::new("/no-such-dir/out").expect("missing parent");
+
+    assert_eq!(
+        world.rename_path(&missing, &dst).unwrap_err().errno(),
+        libc::ENOENT
+    );
+    assert_eq!(
+        world
+            .rename_path(&src, &missing_parent)
+            .unwrap_err()
+            .errno(),
+        libc::ENOENT
+    );
+    assert_eq!(
+        world.rename_path(&src, &sub).unwrap_err().errno(),
+        libc::EISDIR
+    );
+
+    world.rename_path(&src, &dst).expect("atomic rename");
+    assert_eq!(world.virtual_file("/box/dst.zwc"), Some(&b"new-body"[..]));
+    assert_eq!(world.stat(&src).unwrap_err().errno(), libc::ENOENT);
+
+    assert_eq!(world.unlink_path(&sub).unwrap_err().errno(), libc::EISDIR);
+    world.unlink_path(&dst).expect("unlink file");
+    assert_eq!(world.stat(&dst).unwrap_err().errno(), libc::ENOENT);
+    let entries = world
+        .read_dir(&NulFreeBytes::new("/box").expect("box"))
+        .expect("read_dir");
+    assert!(entries.iter().all(|e| e.name.as_bytes() != b"dst.zwc"));
+    assert_eq!(world.unlink_path(&dst).unwrap_err().errno(), libc::ENOENT);
+}

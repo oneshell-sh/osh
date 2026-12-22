@@ -247,7 +247,7 @@ pub(super) fn normalize_mock_path(base: &[u8], raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parent_mock_dir(norm: &[u8]) -> Vec<u8> {
+pub(super) fn parent_mock_dir(norm: &[u8]) -> Vec<u8> {
     match norm.iter().rposition(|&b| b == b'/') {
         Some(0) | None => b"/".to_vec(),
         Some(idx) => norm[..idx].to_vec(),
