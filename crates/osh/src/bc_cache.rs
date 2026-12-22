@@ -87,7 +87,7 @@ const EVAL_SEEN_SLOTS: usize = 64;
 const EVAL_SEEN_BYTES: usize = EVAL_SEEN_SLOTS * 8;
 
 /// Filename of the fixed-size 2-hit `eval` admission filter inside the `bytecode` cache directory.
-const EVAL_SEEN_FILE: &str = "eval_seen.bin";
+pub(crate) const EVAL_SEEN_FILE: &str = "eval_seen.bin";
 
 /// Standard cache-directory marker file (https://bford.info/cachedir/).
 const CACHEDIR_TAG_FILE: &str = "CACHEDIR.TAG";
@@ -532,6 +532,11 @@ fn evict_if_needed(dir: &TrustedDir, keep_name: &str, max_files: usize, max_byte
             total_bytes = total_bytes.saturating_sub(len);
         }
     }
+}
+
+/// Resolves the active bytecode cache directory for diagnostic commands (`osh doctor`, `osh cache`).
+pub(crate) fn resolve_cache_dir_for_diagnostics() -> Option<PathBuf> {
+    resolve_env_cache_dir()
 }
 
 fn resolve_env_cache_dir() -> Option<PathBuf> {

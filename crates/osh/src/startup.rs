@@ -449,9 +449,12 @@ fn dispatch_mode(
             session.state.core.command_source = CommandSource::Stdin;
             session.run_stdin()
         }
-        RunMode::Version | RunMode::Help | RunMode::ShimsDir | RunMode::InstallShims(_) => {
-            ExitStatus::SUCCESS
-        }
+        RunMode::Version
+        | RunMode::Help
+        | RunMode::ShimsDir
+        | RunMode::InstallShims(_)
+        | RunMode::Doctor
+        | RunMode::Cache(_) => ExitStatus::SUCCESS,
     }
 }
 

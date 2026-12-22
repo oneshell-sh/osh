@@ -142,6 +142,7 @@ fn default_emacs_widget(kind: &KeyKind) -> Option<&'static str> {
         KeyKind::Ctrl(b'V') => "quoted-insert",
         KeyKind::Ctrl(b'I') => "expand-or-complete",
         KeyKind::Backtab => "reverse-menu-complete",
+        KeyKind::ShiftEnter => "self-insert-unmeta",
         KeyKind::Ctrl(b'M' | b'J') => "accept-line",
         KeyKind::Alt('0'..='9') => "digit-argument",
         KeyKind::Escape | KeyKind::Alt(_) | KeyKind::Ctrl(_) | KeyKind::Sequence => {
@@ -168,6 +169,7 @@ fn default_viins_widget(kind: &KeyKind) -> Option<&'static str> {
         KeyKind::Ctrl(b'V') => "quoted-insert",
         KeyKind::Ctrl(b'I') => "expand-or-complete",
         KeyKind::Backtab => "reverse-menu-complete",
+        KeyKind::ShiftEnter => "self-insert-unmeta",
         KeyKind::Up => "up-line-or-history",
         KeyKind::Down => "down-line-or-history",
         KeyKind::Left => "backward-char",

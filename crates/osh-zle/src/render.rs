@@ -203,6 +203,57 @@ pub(crate) struct RenderFrame<'a> {
     pub term_cols: usize,
     pub clear_screen: bool,
     pub suppress_termcap: bool,
+    pub modern_tty: bool,
+}
+
+/// Returns `true` when `TERM` represents a terminal supporting DEC 2026 and OSC 133.
+#[must_use]
+pub fn term_supports_modern_ux(term: &[u8]) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    !term.eq_ignore_ascii_case(b"dumb")
+        && !term.eq_ignore_ascii_case(b"vt100")
+        && !term.eq_ignore_ascii_case(b"vt220")
+        && !term.eq_ignore_ascii_case(b"linux")
+}
+
+/// Returns `true` when modern terminal UX (`DEC 2026` / `OSC 133`) is enabled for `state`.
+#[must_use]
+pub fn modern_tty_enabled(state: &osh_state::ShellState) -> bool {
+    if crate::sync::read_scalar_bytes(state, "OSH_TERM_INTEGRATION")
+        .is_some_and(|v| v.as_bytes() == b"0")
+    {
+        return false;
+    }
+    let term = crate::sync::read_scalar_bytes(state, "TERM");
+    term_supports_modern_ux(term.as_ref().map_or(&[], SmallBytes::as_bytes))
+}
+
+/// Emits `OSC 133;C` (command execution start) when modern TTY UX is active on `out_fd`.
+pub fn emit_osc133_cmd_start<W: OsWorld>(state: &osh_state::ShellState, world: &mut W, out_fd: Fd) {
+    if world.isatty(out_fd)
+        && modern_tty_enabled(state)
+        && !state.zle_ref().is_some_and(|z| z.tc_transform.is_some())
+    {
+        write_all_fd(world, out_fd, b"\x1b]133;C\x07");
+    }
+}
+
+/// Emits `OSC 133;D;<exit_code>` (command execution end) when modern TTY UX is active on `out_fd`.
+pub fn emit_osc133_cmd_end<W: OsWorld>(
+    state: &osh_state::ShellState,
+    world: &mut W,
+    out_fd: Fd,
+    exit_code: i32,
+) {
+    if world.isatty(out_fd)
+        && modern_tty_enabled(state)
+        && !state.zle_ref().is_some_and(|z| z.tc_transform.is_some())
+    {
+        let seq = format!("\x1b]133;D;{exit_code}\x07");
+        write_all_fd(world, out_fd, seq.as_bytes());
+    }
 }
 
 /// Stateful single-frame ANSI renderer tracking previous cursor and bottom row offsets.
@@ -287,8 +338,11 @@ impl ScreenRenderer {
         let (prompt_rows, prompt_tail_cols) = measure_ansi_text(frame.prompt, cols);
 
         let mut out = Vec::with_capacity(
-            prompt_clean.len() + frame.buffer.len() * 2 + frame.postdisplay.len() + 128,
+            prompt_clean.len() + frame.buffer.len() * 2 + frame.postdisplay.len() + 160,
         );
+        if frame.modern_tty {
+            out.extend_from_slice(b"\x1b[?2026h");
+        }
 
         let reuse_prompt = !frame.clear_screen
             && prompt_rows == 0
@@ -325,7 +379,14 @@ impl ScreenRenderer {
         }
 
         if !reuse_prompt {
+            let emit_osc = frame.modern_tty && !prompt_clean.windows(6).any(|w| w == b"\x1b]133;");
+            if emit_osc {
+                out.extend_from_slice(b"\x1b]133;A\x07");
+            }
             emit_with_crlf(&prompt_clean, &mut out);
+            if emit_osc {
+                out.extend_from_slice(b"\x1b]133;B\x07");
+            }
             self.last_prompt = Some(prompt_clean);
         }
         if has_custom {
@@ -401,6 +462,9 @@ impl ScreenRenderer {
         self.prev_had_overlay = !frame.postdisplay.is_empty()
             || frame.status_line.is_some()
             || !frame.menu_rows.is_empty();
+        if frame.modern_tty {
+            out.extend_from_slice(b"\x1b[?2026l");
+        }
         write_all_fd(world, out_fd, &out);
     }
 }

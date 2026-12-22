@@ -184,7 +184,14 @@ impl<W: OsWorld> ShellSession<W> {
                                 break;
                             }
                         }
+                        osh_zle::emit_osc133_cmd_start(&self.state, &mut self.world, Fd::STDERR);
                         let _ = self.eval_source(line.as_bytes());
+                        osh_zle::emit_osc133_cmd_end(
+                            &self.state,
+                            &mut self.world,
+                            Fd::STDERR,
+                            self.state.core.last_status.code(),
+                        );
                         self.state.session.jobs.finish_command_turn();
                         restore_interactive_tty(
                             &mut self.state,

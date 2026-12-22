@@ -143,7 +143,12 @@ impl ZleEditor {
         let wordchars = read_wordchars(state);
         match name {
             b"self-insert" | b"self-insert-unmeta" => {
-                if let KeyKind::Char(ch) = event.kind {
+                let insert_ch = match event.kind {
+                    KeyKind::Char(ch) => Some(ch),
+                    KeyKind::ShiftEnter if name == b"self-insert-unmeta" => Some('\n'),
+                    _ => None,
+                };
+                if let Some(ch) = insert_ch {
                     if self.active_keymap.as_bytes() == b"viins" {
                         self.vi_insert_char_raw(ch, self.vi.replace_mode);
                     } else {

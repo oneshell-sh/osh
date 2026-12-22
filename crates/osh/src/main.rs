@@ -7,7 +7,7 @@ use std::process;
 
 use osh::{
     RunMode, argv0_basename, help_text_for, install_shims, parse_args, resolve_shims_dir,
-    run_cli_and_exit, version_banner_for,
+    run_cache, run_cli_and_exit, run_doctor, version_banner_for,
 };
 
 fn prog_name() -> String {
@@ -71,6 +71,8 @@ fn main() {
                 }
             }
         }
+        RunMode::Doctor => process::exit(run_doctor(config.host_argv0.as_bytes())),
+        RunMode::Cache(action) => process::exit(run_cache(action)),
         _ => run_cli_and_exit(config),
     }
 }

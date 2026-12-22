@@ -268,6 +268,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 env = os.environ.copy()
 env["ZDOTDIR"] = zdotdir
 env["TERM"] = "xterm-256color"
+env["OSH_TERM_INTEGRATION"] = "0"
 
 proc = subprocess.Popen(
     [osh_bin, "zsh"],
@@ -448,6 +449,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 
 env = os.environ.copy()
 env["TERM"] = "xterm-256color"
+env["OSH_TERM_INTEGRATION"] = "0"
 env["PROMPT"] = "OSH> "
 
 def attach_ctty():
@@ -575,6 +577,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 env = os.environ.copy()
 env["ZDOTDIR"] = zdotdir
 env["TERM"] = "xterm-256color"
+env["OSH_TERM_INTEGRATION"] = "0"
 
 proc = subprocess.Popen(
     [osh_bin, "zsh"],

@@ -32,6 +32,10 @@ pub enum RunMode {
     ShimsDir,
     /// Install compatibility shell symlinks into the explicit or default directory.
     InstallShims(Option<PathBuf>),
+    /// Check installation, shims, cache, and terminal UX status.
+    Doctor,
+    /// Inspect or clear bytecode cache artifacts.
+    Cache(crate::manage::CacheAction),
 }
 
 /// Shell option parsed from CLI flags, preserving encounter order.
@@ -173,7 +177,12 @@ impl ParserState {
     fn finish(self, mode: RunMode, arg0: SmallBytes, positional: Vec<SmallBytes>) -> CliConfig {
         let is_info = matches!(
             mode,
-            RunMode::Version | RunMode::Help | RunMode::ShimsDir | RunMode::InstallShims(_)
+            RunMode::Version
+                | RunMode::Help
+                | RunMode::ShimsDir
+                | RunMode::InstallShims(_)
+                | RunMode::Doctor
+                | RunMode::Cache(_)
         );
         CliConfig {
             mode,
@@ -373,6 +382,14 @@ fn parse_host_dispatch(
         }
         b"shims-dir" | b"--shims-dir" => {
             return flag_cmd(RunMode::ShimsDir, "shims-dir takes no arguments");
+        }
+        b"doctor" | b"--doctor" => {
+            return flag_cmd(RunMode::Doctor, "doctor takes no arguments");
+        }
+        b"cache" => {
+            return Ok(HostDispatch::Command(RunMode::Cache(
+                crate::manage::parse_cache_args(raw_args)?,
+            )));
         }
         b"install-shims" | b"--install-shims" => {
             if raw_args.len() > 3 {
@@ -716,6 +733,8 @@ pub const fn help_text() -> &'static str {
      Commands:\n\
        shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n\
        install-shims [dir]    Install shell symlinks into [dir]\n\
+       doctor                 Check install, shims, cache, and terminal setup\n\
+       cache [status|clear]   Inspect or clear bytecode cache\n\
        version                Show version\n\
        help                   Show this help\n"
 }

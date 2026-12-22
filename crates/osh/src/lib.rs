@@ -14,6 +14,7 @@ mod eval_cache;
 pub mod histfile_trace;
 pub mod interactive;
 pub mod invocation;
+mod manage;
 pub mod session;
 mod session_host;
 mod session_host_batch;
@@ -34,6 +35,7 @@ pub use invocation::{
     resolve_applet, resolve_invocation, resolve_shell_program_path,
     resolve_shell_program_path_with_host, resolve_shims_dir,
 };
+pub use manage::{CacheAction, format_doctor_report, run_cache, run_doctor};
 pub use session::{AliasAdapter, ShellSession};
 pub use shims::{SHIM_NAMES, canonicalize_prospective_dir, install_shims};
 pub use startup::{

@@ -73,7 +73,10 @@ pub use history_expand::{
 };
 pub use history_search::SearchDirection;
 pub use input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome};
-pub use render::{Color, HighlightSpan, HighlightStyle, parse_region_highlight, visible_width};
+pub use render::{
+    Color, HighlightSpan, HighlightStyle, emit_osc133_cmd_end, emit_osc133_cmd_start,
+    modern_tty_enabled, parse_region_highlight, term_supports_modern_ux, visible_width,
+};
 pub use trace::{ZleObserver, ZleTraceEvent};
 
 /// Host seam implemented by the shell driver (`osh::ShellSession`) to connect

@@ -739,6 +739,9 @@ impl ZleEditor {
             term_cols,
             clear_screen,
             suppress_termcap: state.zle_ref().is_some_and(|z| z.tc_transform.is_some()),
+            modern_tty: world.isatty(out_fd)
+                && !state.zle_ref().is_some_and(|z| z.tc_transform.is_some())
+                && crate::render::modern_tty_enabled(state),
         };
         self.renderer.render(world, out_fd, &frame);
     }

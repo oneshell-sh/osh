@@ -42,6 +42,7 @@ pub enum KeyKind {
     End,
     Delete,
     Backtab,
+    ShiftEnter,
     Paste(String),
     #[default]
     Sequence,
@@ -568,6 +569,7 @@ fn classify_csi(raw: &[u8]) -> KeyKind {
         b"\x1b[F" | b"\x1b[4~" | b"\x1b[8~" => KeyKind::End,
         b"\x1b[3~" => KeyKind::Delete,
         b"\x1b[Z" => KeyKind::Backtab,
+        b"\x1b[13;2u" | b"\x1b[27;2;13~" => KeyKind::ShiftEnter,
         b"\x1b[1;5C" | b"\x1b[5C" => KeyKind::CtrlRight,
         b"\x1b[1;5D" | b"\x1b[5D" => KeyKind::CtrlLeft,
         _ => KeyKind::Sequence,

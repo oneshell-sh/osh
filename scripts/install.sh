@@ -140,12 +140,18 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 if [[ "$TAG" == "latest" ]]; then
     if command -v gh >/dev/null 2>&1; then
         TAG="$(gh release view --repo "$REPO" --json tagName --jq '.tagName')"
+    elif [[ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]]; then
+        TAG="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN:-}}" \
+            "https://api.github.com/repos/${REPO}/releases/latest" \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            | head -n1)"
     else
-        AUTH_ARGS=()
-        if [[ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]]; then
-            AUTH_ARGS=(-H "Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN:-}}")
-        fi
-        TAG="$(curl -fsSL "${AUTH_ARGS[@]}" "https://api.github.com/repos/${REPO}/releases/latest" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
+        LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+        TAG="${LATEST_URL##*/}"
+    fi
+    if [[ -z "$TAG" || "$TAG" == "latest" ]]; then
+        echo "install.sh: failed to resolve latest release tag for ${REPO}" >&2
+        exit 1
     fi
 fi
 
@@ -183,3 +189,5 @@ if [[ "$WITH_SHIMS" -eq 1 ]]; then
     echo "Installed shims in ${TARGET_SHIMS}"
     echo "Add to PATH: export PATH=\"${TARGET_SHIMS}:\$PATH\""
 fi
+echo "Try with your current config: ${DEST}/osh zsh"
+echo "Check setup: ${DEST}/osh doctor"
