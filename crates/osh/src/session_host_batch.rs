@@ -173,7 +173,7 @@ impl SessionHost {
     /// before executing them (matching Zsh `execstring` for `-c` and `eval`).
     ///
     /// Large batches (`>= 2048` bytes) use 2-hit admission via `eval_seen.bin` so static init
-    /// payloads promote to `bc-v1` on the second observation while dynamic hooks never write
+    /// payloads promote to `bytecode` on the second observation while dynamic hooks never write
     /// `.oshbc` files.
     #[allow(
         clippy::too_many_arguments,
@@ -303,7 +303,7 @@ impl SessionHost {
         self.exec_chunks(state, world, vm, builtins, recorded, track_eval_lineno)
     }
 
-    /// Batch-evaluates a file-backed `$fpath` autoload file with `bc-v1` / `.zwc` caching.
+    /// Batch-evaluates a file-backed `$fpath` autoload file with `bytecode` / `.zwc` caching.
     #[allow(
         clippy::too_many_arguments,
         reason = "autoload cache path carries file identity and wrapper mode"

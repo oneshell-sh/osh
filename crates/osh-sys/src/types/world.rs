@@ -55,6 +55,10 @@ pub trait FdIo {
     }
     /// Reads up to `buf.len()` bytes from `fd`. Returns `0` on EOF.
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
+    /// Maps `len` bytes of open read-only descriptor `fd` via `MAP_PRIVATE | PROT_READ`.
+    fn mmap_fd_readonly(&self, _fd: Fd, _len: usize) -> Option<crate::ReadOnlyMmap> {
+        None
+    }
     /// Adjusts `fd`'s offset by `offset` (`SEEK_CUR`), or `Err(ESPIPE)` if non-seekable.
     fn seek_fd_rel(&mut self, _fd: Fd, _offset: i64) -> Result<u64, SysError> {
         Err(SysError::new(libc::ESPIPE, "lseek"))
@@ -184,6 +188,16 @@ pub trait FsOps {
     fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
     /// Changes the current working directory to `path`.
     fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
+    /// Atomically renames `from` to `to` within the same filesystem.
+    fn rename_path(&mut self, from: &NulFreeBytes, to: &NulFreeBytes) -> Result<(), SysError> {
+        let _ = (from, to);
+        Err(SysError::new(libc::ENOSYS, "rename"))
+    }
+    /// Removes a directory entry `path` without following symlinks.
+    fn unlink_path(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+        let _ = path;
+        Err(SysError::new(libc::ENOSYS, "unlink"))
+    }
     /// Retrieves metadata for `path`, following symbolic links.
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
     /// Retrieves metadata for `path` without following the final symbolic link.

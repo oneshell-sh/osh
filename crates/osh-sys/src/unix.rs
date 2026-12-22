@@ -230,6 +230,10 @@ impl FdIo for UnixWorld {
         }
     }
 
+    fn mmap_fd_readonly(&self, fd: Fd, len: usize) -> Option<crate::ReadOnlyMmap> {
+        crate::ReadOnlyMmap::map_raw_fd(fd.as_raw(), len).ok()
+    }
+
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.

@@ -25,13 +25,26 @@ const fn archived_dialect_matches(archived: ArchivedDialectId, expected: Dialect
     )
 }
 
+/// 16-byte-aligned read-only byte backing for zero-copy `rkyv` bundle archives.
+pub trait AlignedBytes: Send + Sync + std::fmt::Debug {
+    /// Returns the contiguous 16-byte-aligned byte slice.
+    fn as_bytes(&self) -> &[u8];
+}
+
+impl AlignedBytes for AlignedVec<16> {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// Lazily deserialized [`HirUnit`] backed by a 16-byte-aligned slice inside a shared bundle buffer.
 ///
 /// Uncalled functions keep only this lightweight handle and pay zero heap [`HirUnit`] arena
 /// allocation until first accessed via [`Self::try_get`].
 #[derive(Debug)]
 pub struct LazyHirArchive {
-    buf: Arc<AlignedVec<16>>,
+    buf: Arc<dyn AlignedBytes>,
     offset: usize,
     len: usize,
     source_id: SourceId,
@@ -48,14 +61,14 @@ impl LazyHirArchive {
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::InvalidSourceRange`] if `offset` is not 16-byte aligned,
-    /// `len == 0`, or `offset + len` exceeds `buf.len()`.
+    /// Returns [`CodecError::InvalidSourceRange`] if the backing pointer or `offset` is not
+    /// 16-byte aligned, `len == 0`, or `offset + len` exceeds `buf.as_bytes().len()`.
     #[allow(
         clippy::too_many_arguments,
         reason = "lazy archive handle carries buffer slice, expected dialect/roots, and symbol map"
     )]
     pub fn new(
-        buf: Arc<AlignedVec<16>>,
+        buf: Arc<dyn AlignedBytes>,
         offset: usize,
         len: usize,
         source_id: SourceId,
@@ -64,9 +77,11 @@ impl LazyHirArchive {
         sym_map: Arc<[Symbol]>,
         source: Option<SmallBytes>,
     ) -> Result<Self, CodecError> {
-        if !offset.is_multiple_of(16)
+        let bytes = buf.as_bytes();
+        if !(bytes.as_ptr() as usize).is_multiple_of(16)
+            || !offset.is_multiple_of(16)
             || len == 0
-            || offset.checked_add(len).is_none_or(|end| end > buf.len())
+            || offset.checked_add(len).is_none_or(|end| end > bytes.len())
         {
             return Err(CodecError::InvalidSourceRange);
         }
@@ -102,7 +117,7 @@ impl LazyHirArchive {
     /// Returns [`CodecError::InvalidArchive`] if archive validation, dialect check, or root bounds
     /// check fails.
     pub fn validate_archived_header(&self) -> Result<(), CodecError> {
-        let slice = &self.buf[self.offset..self.offset + self.len];
+        let slice = &self.buf.as_bytes()[self.offset..self.offset + self.len];
         if let Some(expected) = self.body_checksum
             && osh_core::fast_hash64(slice) != expected
         {
@@ -164,7 +179,7 @@ impl LazyHirArchive {
     /// Returns [`CodecError`] if `rkyv` validation/deserialization, dialect/root checks,
     /// symbol/FD finalization, or HIR verification fails.
     pub fn decode_now(&self) -> Result<Arc<HirUnit>, CodecError> {
-        let slice = &self.buf[self.offset..self.offset + self.len];
+        let slice = &self.buf.as_bytes()[self.offset..self.offset + self.len];
         if let Some(expected) = self.body_checksum
             && osh_core::fast_hash64(slice) != expected
         {
@@ -293,7 +308,7 @@ mod tests {
     fn lazy_archive_rejects_misaligned_empty_or_oob_slices() {
         let mut buf = AlignedVec::<16>::new();
         buf.extend_from_slice(&[0u8; 32]);
-        let buf = Arc::new(buf);
+        let buf: Arc<dyn super::AlignedBytes> = Arc::new(buf);
         let syms: Arc<[Symbol]> = Vec::new().into();
 
         assert_eq!(
@@ -373,13 +388,15 @@ mod tests {
         let mut remapper = SymbolRemapper::new();
         let (encoded, _) = encode_hir_unit_aligned(&unit, &mut remapper);
         let _ = remapper.into_table(&interner);
-        let buf = Arc::new(encoded);
+        let buf_len = encoded.len();
+        let expected_csum = osh_core::fast_hash64(&encoded);
+        let buf: Arc<dyn super::AlignedBytes> = Arc::new(encoded);
         let syms: Arc<[Symbol]> = Vec::new().into();
 
         let oob = LazyHirArchive::new(
             Arc::clone(&buf),
             0,
-            buf.len(),
+            buf_len,
             SourceId(0),
             DialectId::Zsh,
             [StmtId(99)],
@@ -396,7 +413,7 @@ mod tests {
         let wrong_dialect = LazyHirArchive::new(
             Arc::clone(&buf),
             0,
-            buf.len(),
+            buf_len,
             SourceId(0),
             DialectId::Bash,
             [root],
@@ -414,16 +431,15 @@ mod tests {
         );
 
         // 3. Per-body checksum passes on intact bytes and rejects a 1-bit flip on first decode.
-        let mut flipped = buf.as_slice().to_vec();
+        let mut flipped = buf.as_bytes().to_vec();
         let mid = flipped.len() / 2;
         flipped[mid] ^= 0x01;
         let mut flipped_aligned = AlignedVec::<16>::with_capacity(flipped.len());
         flipped_aligned.extend_from_slice(&flipped);
-        let expected_csum = osh_core::fast_hash64(&buf);
         let ok_csum = LazyHirArchive::new(
             Arc::clone(&buf),
             0,
-            buf.len(),
+            buf_len,
             SourceId(0),
             DialectId::Zsh,
             [root],

@@ -44,6 +44,24 @@ impl FsOps for UnixWorld {
         Ok(())
     }
 
+    fn rename_path(&mut self, from: &NulFreeBytes, to: &NulFreeBytes) -> Result<(), SysError> {
+        // SAFETY: Both `from` and `to` are valid NUL-terminated C strings.
+        let rc = unsafe { libc::rename(from.as_c_str().as_ptr(), to.as_c_str().as_ptr()) };
+        if rc != 0 {
+            return Err(SysError::last_os_error("rename"));
+        }
+        Ok(())
+    }
+
+    fn unlink_path(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string.
+        let rc = unsafe { libc::unlink(path.as_c_str().as_ptr()) };
+        if rc != 0 {
+            return Err(SysError::last_os_error("unlink"));
+        }
+        Ok(())
+    }
+
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         dirfd::stat_impl(path, true)
     }

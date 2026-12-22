@@ -416,3 +416,142 @@ fn zcompile_zwc_loads_uncalled_functions_lazily() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_zwc_uses_mmap_survives_unlink_and_atomic_recompile() {
+    let dir = std::env::temp_dir().join(format!(
+        "osh-zwc-mmap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let lib = dir.join("big.zsh");
+    let zwc = dir.join("big.zsh.zwc");
+    let mut body = String::from("big_used() { BIG_OUT=v1; }\nbig_lazy() { LAZY_OUT=ok; }\n");
+    for i in 0..400 {
+        body.push_str(&format!(
+            "unused_pad_{i}() {{ local x={i}; print -r -- \"$x\"; }}\n"
+        ));
+    }
+    assert!(body.len() > 20_000);
+    std::fs::write(&lib, &body).expect("write big.zsh");
+
+    let mut sess = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, false);
+    sess.set_disk_cache_enabled(true);
+    let compile_cmd = format!("zcompile -U '{}'", lib.display());
+    assert_eq!(
+        sess.eval_source(compile_cmd.as_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert!(std::fs::metadata(&zwc).expect("stat zwc").len() >= 16 * 1024);
+
+    let mut sess2 = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, false);
+    sess2.set_disk_cache_enabled(true);
+    let src_cmd = format!("source '{}'", lib.display());
+    assert_eq!(sess2.eval_source(src_cmd.as_bytes()), ExitStatus::SUCCESS);
+    // Unlink .zwc immediately after source: the lazy mmap must stay valid in memory.
+    std::fs::remove_file(&zwc).expect("unlink zwc");
+    let lazy_sym = sess2.state.intern_str("big_lazy");
+    assert!(
+        sess2
+            .state
+            .core
+            .functions
+            .get(lazy_sym)
+            .expect("big_lazy registered")
+            .is_lazy_unloaded()
+    );
+    assert_eq!(sess2.eval_source(b"big_lazy"), ExitStatus::SUCCESS);
+    let sym = sess2
+        .state
+        .core
+        .interner
+        .lookup(b"LAZY_OUT")
+        .expect("LAZY_OUT sym");
+    let val = sess2
+        .state
+        .core
+        .scopes
+        .get(sym)
+        .and_then(|e| e.value.as_ref())
+        .map(|v| String::from_utf8_lossy(v.to_scalar_bytes(b' ').as_bytes()).into_owned());
+    assert_eq!(val.as_deref(), Some("ok"));
+
+    // Atomic recompile replaces the .zwc cleanly without leaving .tmp.* leftovers.
+    assert_eq!(
+        sess.eval_source(compile_cmd.as_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert!(zwc.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "unexpected tmp files: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn xdg_cache_home_uses_bytecode_dir_and_writes_cachedir_tag() {
+    let dir = std::env::temp_dir().join(format!(
+        "osh-xdg-bytecode-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let xdg = dir.join("xdg");
+    let script = dir.join("init.zsh");
+    std::fs::create_dir_all(&xdg).expect("create xdg dir");
+    let mut src = String::from("echo ok\n");
+    for i in 0..80 {
+        src.push_str(&format!("# padding line {i:03} for bytecode disk cache\n"));
+    }
+    assert!(src.len() > 2048);
+    std::fs::write(&script, &src).expect("write init.zsh");
+
+    let bin = env!("CARGO_BIN_EXE_osh");
+    let out = std::process::Command::new(bin)
+        .args(["zsh", "-fc", &format!("source '{}'", script.display())])
+        .env("XDG_CACHE_HOME", &xdg)
+        .env_remove("OSH_CACHE_DIR")
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("run osh");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cache_dir = xdg.join("osh").join("bytecode");
+    assert!(cache_dir.is_dir(), "expected {}", cache_dir.display());
+    assert!(
+        !xdg.join("osh").join("bc-v1").exists(),
+        "must not create legacy bc-v1 directory"
+    );
+    let tag = std::fs::read_to_string(cache_dir.join("CACHEDIR.TAG")).expect("read CACHEDIR.TAG");
+    assert!(
+        tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n"),
+        "unexpected CACHEDIR.TAG: {tag:?}"
+    );
+    // Pre-existing directory missing CACHEDIR.TAG also receives it on first write.
+    std::fs::remove_file(cache_dir.join("CACHEDIR.TAG")).expect("remove tag");
+    let script2 = dir.join("init2.zsh");
+    std::fs::write(&script2, &src).expect("write init2.zsh");
+    let out2 = std::process::Command::new(bin)
+        .args(["zsh", "-fc", &format!("source '{}'", script2.display())])
+        .env("XDG_CACHE_HOME", &xdg)
+        .env_remove("OSH_CACHE_DIR")
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("run osh on pre-existing dir");
+    assert!(out2.status.success());
+    assert!(
+        cache_dir.join("CACHEDIR.TAG").is_file(),
+        "expected CACHEDIR.TAG to be restored on write to pre-existing dir"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

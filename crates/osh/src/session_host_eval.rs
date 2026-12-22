@@ -9,7 +9,7 @@ use osh_vm::{ArithVal, ControlFlow, EvalHost, FileStamp, VmError};
 
 use crate::bc_cache::{
     FileCacheCtx, disabled_reswords_fp, encode_recorded_bundle_with_zwc,
-    read_file_with_meta_via_world, write_file_via_world,
+    read_file_with_meta_via_world, write_file_atomic_via_world,
 };
 use crate::session_host::{ParseOrigin, SessionHost};
 
@@ -377,7 +377,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             mapped,
             members,
         );
-        write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
+        write_file_atomic_via_world(world, zwc_path.as_bytes(), &encoded)?;
         Ok(ExitStatus::SUCCESS)
     }
 }

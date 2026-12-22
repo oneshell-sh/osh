@@ -520,13 +520,13 @@ fn intern_bundle_symbols(archived: &ArchivedWireBundle, interner: &mut Interner)
 /// Returns [`BytecodeCodecError`] on header, schema, stamp, checksum, alignment, or structural
 /// validation failure.
 pub fn decode_bytecode_bundle_lazy(
-    buf: Arc<AlignedVec<16>>,
+    buf: Arc<dyn osh_hir::AlignedBytes>,
     expected_stamp: Option<FileStamp>,
     source: &[u8],
     source_id: SourceId,
     interner: &mut Interner,
 ) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
-    let bytes = buf.as_slice();
+    let bytes = buf.as_bytes();
     let hdr = parse_and_verify_header(bytes, expected_stamp)?;
     let payload = &bytes[HEADER_LEN..hdr.wire_end];
     let archived = rkyv::access::<ArchivedWireBundle, RkyvError>(payload)

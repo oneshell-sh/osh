@@ -28,7 +28,7 @@ osh/
     ├── osh-vm/            # Tier-1 bytecode compiler and VM, VmScratch, expander, arith, cond, redir, EvalHost, BuiltinDispatcher, OSR glue
     ├── osh-builtins/      # Zsh, POSIX, and Bash builtins plus standard zmodload modules over EvalHost and osh-state
     ├── osh-zle/           # Interactive ZLE line editor, widgets, keymaps, vi mode, FD watch, and RAII-guarded engine loan
-    └── osh/               # Thin CLI (main.rs 76L, cli.rs 730L), startup.rs, ShellSession, bc-v1 and .zwc disk cache, ZleHost
+    └── osh/               # Thin CLI (main.rs 76L, cli.rs 730L), startup.rs, ShellSession, bytecode and .zwc disk cache, ZleHost
 ```
 
 ```mermaid
@@ -131,7 +131,7 @@ The non-test process-global statics are:
 | FR7 | OSR analysis, compact SSA optimization, Forge JIT, page-sealed arena | `osh-jit` |
 | FR8 | Tier-1 bytecode VM, word expansion, builtins, `zmodload` | `osh-vm`, `osh-builtins` |
 | FR9 | Lazy interactive line editor and RAII widget callbacks | `osh-zle` |
-| FR10 | Session composition, `bc-v1` and `.zwc` cache, thin CLI | `osh` |
+| FR10 | Session composition, `bytecode` and `.zwc` cache, thin CLI | `osh` |
 
 | FR \ DP | core | sys | hir | pattern | parse | state | jit | vm and builtins | zle | osh |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

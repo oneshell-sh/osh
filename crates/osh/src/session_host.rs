@@ -1,4 +1,4 @@
-//! `SessionHost` evaluation driver implementing [`EvalHost`] with file-backed `bc-v1` / `.zwc` caching.
+//! `SessionHost` evaluation driver implementing [`EvalHost`] with file-backed `bytecode` / `.zwc` caching.
 
 use std::sync::Arc;
 

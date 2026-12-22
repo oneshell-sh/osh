@@ -186,7 +186,7 @@ impl<W: OsWorld> ShellSession<W> {
         self.host.shared_jit.set_code_budget_bytes(bytes);
     }
 
-    /// Enables or disables the file-backed on-disk bytecode cache (`bc-v1`).
+    /// Enables or disables the file-backed on-disk bytecode cache (`bytecode`).
     #[inline]
     pub fn set_disk_cache_enabled(&mut self, enabled: bool) {
         self.host.bc_cache.set_enabled(enabled);

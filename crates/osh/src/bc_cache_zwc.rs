@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::{MMAP_MIN_BYTES, MappedBundle};
 use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_parse::diag::zsh_unclosed_message;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
@@ -16,7 +17,7 @@ pub(crate) enum ZwcLoadResult {
     Absent,
     /// Existing `.zwc` is older than source or fails source content freshness check.
     Stale,
-    /// Valid foreign Zsh C `.zwc` dump (silently fall back to source / `bc-v1`).
+    /// Valid foreign Zsh C `.zwc` dump (silently fall back to source / `bytecode` cache).
     ForeignValid,
     /// Valid fresh `OSHB` `.zwc` bytecode bundle (lazy function bodies deferred).
     Valid(Vec<CachedEntry>),
@@ -186,30 +187,39 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         let _ = world.close_fd(fd);
         return ZwcLoadResult::Absent;
     }
-    let mut raw = aligned_bundle_with_capacity(fd_meta.size.min(4 * 1024 * 1024) as usize);
-    let mut buf = [0u8; 32768];
-    let mut ok = true;
-    loop {
-        match world.read_fd(fd, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if (raw.len() as u64).saturating_add(n as u64) > MAX_ZWC_BYTES {
+    let backing: Arc<dyn osh_hir::AlignedBytes> = if fd_meta.size >= MMAP_MIN_BYTES
+        && let Ok(map_len) = usize::try_from(fd_meta.size)
+        && let Some(mmap) = world.mmap_fd_readonly(fd, map_len)
+    {
+        let _ = world.close_fd(fd);
+        Arc::new(MappedBundle(mmap))
+    } else {
+        let mut raw = aligned_bundle_with_capacity(fd_meta.size.min(4 * 1024 * 1024) as usize);
+        let mut buf = [0u8; 32768];
+        let mut ok = true;
+        loop {
+            match world.read_fd(fd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if (raw.len() as u64).saturating_add(n as u64) > MAX_ZWC_BYTES {
+                        ok = false;
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.is_interrupted() => continue,
+                Err(_) => {
                     ok = false;
                     break;
                 }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            Err(err) if err.is_interrupted() => continue,
-            Err(_) => {
-                ok = false;
-                break;
             }
         }
-    }
-    let _ = world.close_fd(fd);
-    if !ok {
-        return ZwcLoadResult::Absent;
-    }
+        let _ = world.close_fd(fd);
+        if !ok {
+            return ZwcLoadResult::Absent;
+        }
+        Arc::new(raw)
+    };
     let make_corrupted = || {
         let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
         ZwcLoadResult::Corrupted {
@@ -217,9 +227,9 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
             name: SmallBytes::from_slice(base),
         }
     };
-    if raw.starts_with(b"OSHB") {
+    if backing.as_bytes().starts_with(b"OSHB") {
         let Ok((stamp, entries)) =
-            decode_bytecode_bundle_lazy(Arc::new(raw), None, source, source_id, interner)
+            decode_bytecode_bundle_lazy(backing, None, source, source_id, interner)
         else {
             return make_corrupted();
         };
@@ -228,7 +238,7 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         }
         return ZwcLoadResult::Valid(entries);
     }
-    if let Some(valid) = validate_zsh_zwc_header(&raw) {
+    if let Some(valid) = validate_zsh_zwc_header(backing.as_bytes()) {
         return if valid {
             ZwcLoadResult::ForeignValid
         } else {
@@ -286,15 +296,7 @@ pub(crate) fn read_file_with_meta_via_world<W: OsWorld>(
     Ok((out, meta))
 }
 
-pub(crate) fn write_file_via_world<W: OsWorld>(
-    world: &mut W,
-    path: &[u8],
-    data: &[u8],
-) -> Result<(), VmError> {
-    let nfb = NulFreeBytes::new(path)
-        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
-    let fd = world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o644)?;
-    let mut slice = data;
+fn write_all_fd<W: OsWorld>(world: &mut W, fd: Fd, mut slice: &[u8]) -> Result<(), VmError> {
     while !slice.is_empty() {
         match world.write_fd(fd, slice) {
             Ok(0) => {
@@ -311,4 +313,64 @@ pub(crate) fn write_file_via_world<W: OsWorld>(
     }
     let _ = world.close_fd(fd);
     Ok(())
+}
+
+pub(crate) fn write_file_via_world<W: OsWorld>(
+    world: &mut W,
+    path: &[u8],
+    data: &[u8],
+) -> Result<(), VmError> {
+    let nfb = NulFreeBytes::new(path)
+        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
+    let fd = world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o644)?;
+    write_all_fd(world, fd, data)
+}
+
+/// Atomically writes `data` to `path` via an exclusive temp file and `rename` so readers with
+/// active read-only `mmap` views never observe a truncated inode. Falls back to
+/// [`write_file_via_world`] if the world does not support `rename_path`.
+pub(crate) fn write_file_atomic_via_world<W: OsWorld>(
+    world: &mut W,
+    path: &[u8],
+    data: &[u8],
+) -> Result<(), VmError> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
+    let dst = NulFreeBytes::new(path)
+        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
+    let pid = std::process::id();
+    let excl = OpenFlags {
+        read: false,
+        write: true,
+        create: true,
+        trunc: false,
+        append: false,
+        excl: true,
+        cloexec: true,
+        nonblock: false,
+    };
+    for _ in 0..4 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_bytes = Vec::with_capacity(path.len() + 32);
+        tmp_bytes.extend_from_slice(path);
+        tmp_bytes.extend_from_slice(format!(".tmp.{pid}.{seq}").as_bytes());
+        let Ok(tmp) = NulFreeBytes::new(tmp_bytes) else {
+            break;
+        };
+        let fd = match world.open_fd(&tmp, excl, 0o644) {
+            Ok(fd) => fd,
+            Err(e) if e.is_already_exists() => continue,
+            Err(_) => return write_file_via_world(world, path, data),
+        };
+        if let Err(err) = write_all_fd(world, fd, data) {
+            let _ = world.unlink_path(&tmp);
+            return Err(err);
+        }
+        if world.rename_path(&tmp, &dst).is_ok() {
+            return Ok(());
+        }
+        let _ = world.unlink_path(&tmp);
+        return write_file_via_world(world, path, data);
+    }
+    write_file_via_world(world, path, data)
 }

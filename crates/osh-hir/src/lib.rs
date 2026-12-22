@@ -54,7 +54,7 @@ pub use codec::{
     pack_syntax_options, remap_hir_unit_for_archive, unpack_syntax_options,
 };
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
-pub use lazy::{LazyHirArchive, encode_hir_unit_aligned};
+pub use lazy::{AlignedBytes, LazyHirArchive, encode_hir_unit_aligned};
 pub use param_flags::{
     CaseFlag, CommentWords, EscapeFlag, FlagText, FlagTextSource, LengthUnit, MatchReport, PadFlag,
     PromptFlag, QuoteFlag, SortFlag, WordSplitFlag, ZshFlags,

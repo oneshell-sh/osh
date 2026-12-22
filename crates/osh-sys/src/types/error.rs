@@ -173,6 +173,13 @@ impl SysError {
         self.errno == libc::ENOENT
     }
 
+    /// Returns `true` if `errno` is `EEXIST`.
+    #[inline]
+    #[must_use]
+    pub const fn is_already_exists(self) -> bool {
+        self.errno == libc::EEXIST
+    }
+
     /// Returns `true` if `errno` is `EACCES`.
     #[inline]
     #[must_use]

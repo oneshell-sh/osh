@@ -220,7 +220,7 @@ pub(super) fn try_encode_lazy_func_group(
 )]
 pub(super) fn decode_lazy_func_group(
     archived: &ArchivedWireLazyFuncGroup,
-    buf: &Arc<AlignedVec<16>>,
+    buf: &Arc<dyn osh_hir::AlignedBytes>,
     body_blob_start: usize,
     body_blob_len: usize,
     local_syms: &Arc<[Symbol]>,

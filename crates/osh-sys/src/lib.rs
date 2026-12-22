@@ -6,6 +6,7 @@
 mod collate;
 pub mod dir_trust;
 pub mod locale;
+pub mod mmap;
 pub mod mock;
 #[cfg(unix)]
 mod read_buf;
@@ -25,6 +26,7 @@ pub use locale::{
     CollateLocale, LocalCivilTime, encode_unicode_for_locale, format_strftime_with_tz,
     local_civil_time, locale_decimal_point, u32_to_utf8_bytes,
 };
+pub use mmap::ReadOnlyMmap;
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 /// Origin for [`FdIo::seek_fd`] (`SEEK_SET`, `SEEK_CUR`, `SEEK_END`).
