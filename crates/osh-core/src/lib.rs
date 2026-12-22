@@ -30,6 +30,36 @@ pub use shell_options::{
 };
 pub use var_name::{is_ident_cont, is_ident_start, is_valid_ident, split_subscript};
 
+/// Fast deterministic 64-bit word-wise hash for file-stamp fingerprinting and payload integrity.
+#[inline]
+#[must_use]
+pub fn fast_hash64(bytes: &[u8]) -> u64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+
+    let mut acc = K1 ^ (bytes.len() as u64).wrapping_mul(K2);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        acc ^= word.wrapping_mul(K2);
+        acc = acc.rotate_left(27).wrapping_mul(K1);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        acc ^= tail.wrapping_mul(K3);
+        acc = acc.rotate_left(31).wrapping_mul(K1);
+    }
+    acc ^= acc >> 30;
+    acc = acc.wrapping_mul(K2);
+    acc ^= acc >> 27;
+    acc = acc.wrapping_mul(K3);
+    acc ^ (acc >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;

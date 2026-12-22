@@ -265,10 +265,11 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
         Err(BytecodeCodecError::ChecksumMismatch)
     );
 
-    // Trailing byte with recomputed checksum fails validation cleanly.
+    // Trailing byte with valid wire checksum fails validation cleanly.
     let mut trailing = encoded.clone();
     trailing.push(0x00);
-    let csum = fast_hash64(&trailing[24..]);
+    let wire_end = 80 + u64::from_le_bytes(trailing[72..80].try_into().unwrap()) as usize;
+    let csum = fast_hash64(&trailing[24..wire_end]);
     trailing[16..24].copy_from_slice(&csum.to_le_bytes());
     let trailing_one_err =
         decode_bytecode_bundle(&trailing, None, source, SourceId(0), &mut Interner::new())
@@ -278,10 +279,10 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
         BytecodeCodecError::InvalidArchive | BytecodeCodecError::TrailingBytes
     ));
 
-    // Aligned trailing zero block with recomputed checksum is rejected cleanly.
+    // Aligned trailing zero block with valid wire checksum is rejected cleanly.
     let mut trailing_zeros = encoded.clone();
     trailing_zeros.extend_from_slice(&[0u8; 32]);
-    let csum_z = fast_hash64(&trailing_zeros[24..]);
+    let csum_z = fast_hash64(&trailing_zeros[24..wire_end]);
     trailing_zeros[16..24].copy_from_slice(&csum_z.to_le_bytes());
     let trailing_err = decode_bytecode_bundle(
         &trailing_zeros,
@@ -312,7 +313,7 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
 
     // Magic, version, schema hash, and wire_bundle_len header field sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
-    assert_eq!(BYTECODE_CACHE_VERSION, 8);
+    assert_eq!(BYTECODE_CACHE_VERSION, 9);
     assert_ne!(BYTECODE_SCHEMA_HASH, 0);
     assert_eq!(&encoded[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     let wire_len = u64::from_le_bytes(encoded[72..80].try_into().unwrap()) as usize;

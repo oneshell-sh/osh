@@ -45,6 +45,7 @@ pub(super) struct WireLazyFuncGroup {
     pub(super) disabled_reswords_fp: u64,
     pub(super) body_offset: u32,
     pub(super) body_len: u32,
+    pub(super) body_checksum: u64,
     pub(super) body_has_source: bool,
     pub(super) items: Vec<WireLazyFuncItem>,
 }
@@ -192,6 +193,7 @@ pub(super) fn try_encode_lazy_func_group(
 
     let body_offset = u32::try_from(body_blob.len()).ok()?;
     let (encoded_unit, body_has_source) = encode_hir_unit_aligned(&chunk.unit, remapper);
+    let body_checksum = crate::bytecode::codec::fast_hash64(&encoded_unit);
     let body_len = u32::try_from(encoded_unit.len()).ok()?;
     let padded_end = align16(body_blob.len().checked_add(encoded_unit.len())?)?;
     body_blob.extend_from_slice(&encoded_unit);
@@ -205,6 +207,7 @@ pub(super) fn try_encode_lazy_func_group(
         disabled_reswords_fp: entry.disabled_reswords_fp,
         body_offset,
         body_len,
+        body_checksum,
         body_has_source,
         items,
     })
@@ -284,19 +287,19 @@ pub(super) fn decode_lazy_func_group(
         });
     }
 
-    let archive = Arc::new(LazyHirArchive::new(
-        Arc::clone(buf),
-        abs_offset,
-        body_len,
-        source_id,
-        syntax_opts.dialect,
-        expected_roots,
-        Arc::clone(local_syms),
-        unit_source,
-    )?);
-    archive
-        .validate_archived_header()
-        .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+    let archive = Arc::new(
+        LazyHirArchive::new(
+            Arc::clone(buf),
+            abs_offset,
+            body_len,
+            source_id,
+            syntax_opts.dialect,
+            expected_roots,
+            Arc::clone(local_syms),
+            unit_source,
+        )?
+        .with_body_checksum(archived.body_checksum.to_native()),
+    );
 
     Ok(CachedLazyFuncGroup {
         start_byte,
@@ -341,6 +344,9 @@ pub(super) fn materialize_lazy_func_group(
         aligned_storage = aligned;
         &aligned_storage
     };
+    if crate::bytecode::codec::fast_hash64(slice) != archived.body_checksum.to_native() {
+        return Err(BytecodeCodecError::ChecksumMismatch);
+    }
     let archived_unit = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
         .map_err(|_| BytecodeCodecError::InvalidArchive)?;
     let mut unit: HirUnit = rkyv::deserialize::<HirUnit, RkyvError>(archived_unit)
@@ -639,110 +645,5 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bytecode::codec::{
-        BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, FileStamp, WireBundle,
-        WireEntryRef, decode_bytecode_bundle, decode_bytecode_bundle_lazy, fast_hash64,
-        read_aligned_bundle,
-    };
-
-    fn pack_custom_lazy_bundle(
-        syntax_opts: SyntaxOptions,
-        body_root: StmtId,
-        body_bytes: &[u8],
-    ) -> Vec<u8> {
-        let padded_len = align16(body_bytes.len()).unwrap();
-        let mut body_blob = body_bytes.to_vec();
-        body_blob.resize(padded_len, 0);
-        let bundle = WireBundle {
-            symbols: Vec::new(),
-            order: vec![WireEntryRef::LazyFunc(0)],
-            chunks: Vec::new(),
-            lazy_funcs: vec![WireLazyFuncGroup {
-                start_byte: 0,
-                end_byte: 0,
-                syntax_opts: osh_hir::pack_syntax_options(syntax_opts),
-                alias_fingerprint: 0,
-                disabled_reswords_fp: 0,
-                body_offset: 0,
-                body_len: body_bytes.len() as u32,
-                body_has_source: false,
-                items: vec![WireLazyFuncItem {
-                    names: vec![b"bad_fn".to_vec()],
-                    body_root,
-                    func_line_base: None,
-                    source_line: 1,
-                    defined_at: Span::new(SourceId(0), 0, 0),
-                    sticky_emulation: None,
-                    traced: false,
-                }],
-            }],
-            body_blob_len: body_blob.len() as u64,
-            zwc_mapped: false,
-            zwc_members: Vec::new(),
-            sentinel: u32::from_le_bytes(BYTECODE_CACHE_MAGIC),
-        };
-        let wire = rkyv::to_bytes::<RkyvError>(&bundle).unwrap();
-        let wire_end = 80 + wire.len();
-        let body_start = align16(wire_end).unwrap();
-        let mut out = Vec::with_capacity(body_start + body_blob.len());
-        out.extend_from_slice(&BYTECODE_CACHE_MAGIC);
-        out.extend_from_slice(&BYTECODE_CACHE_VERSION.to_le_bytes());
-        out.extend_from_slice(&BYTECODE_SCHEMA_HASH.to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&[0u8; 48]); // zero FileStamp
-        out.extend_from_slice(&(wire.len() as u64).to_le_bytes());
-        out.extend_from_slice(&wire);
-        out.resize(body_start, 0);
-        out.extend_from_slice(&body_blob);
-        let csum = fast_hash64(&out[24..]);
-        out[16..24].copy_from_slice(&csum.to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn lazy_bundle_rejects_corrupt_body_oob_root_and_dialect_mismatch_even_with_valid_checksum() {
-        let mut unit = HirUnit::new(DialectId::Zsh);
-        let sp = Span::new(SourceId(0), 0, 1);
-        let body = unit.alloc_stmt(Stmt::Empty, sp);
-        unit.set_root(body);
-        let mut remapper = SymbolRemapper::new();
-        let (valid_body, _) = encode_hir_unit_aligned(&unit, &mut remapper);
-        let zsh_opts = SyntaxOptions::for_dialect(DialectId::Zsh, false);
-        let bash_opts = SyntaxOptions::for_dialect(DialectId::Bash, false);
-
-        for bytes in [
-            pack_custom_lazy_bundle(zsh_opts, body, &[0xFFu8; 64]), // corrupt body
-            pack_custom_lazy_bundle(zsh_opts, StmtId(77), &valid_body), // OOB body_root
-            pack_custom_lazy_bundle(bash_opts, body, &valid_body),  // dialect mismatch
-        ] {
-            let aligned = read_aligned_bundle(
-                &mut std::io::Cursor::new(&bytes),
-                bytes.len(),
-                bytes.len() + 64,
-            )
-            .unwrap()
-            .unwrap();
-            let err = decode_bytecode_bundle_lazy(
-                Arc::new(aligned),
-                Some(FileStamp::default()),
-                b"",
-                SourceId(1),
-                &mut Interner::new(),
-            )
-            .unwrap_err();
-            assert_eq!(err, BytecodeCodecError::InvalidArchive);
-
-            let eager_err = decode_bytecode_bundle(
-                &bytes,
-                Some(FileStamp::default()),
-                b"",
-                SourceId(1),
-                &mut Interner::new(),
-            )
-            .unwrap_err();
-            assert_eq!(eager_err, BytecodeCodecError::InvalidArchive);
-        }
-    }
-}
+#[path = "codec_lazy_tests.rs"]
+mod tests;

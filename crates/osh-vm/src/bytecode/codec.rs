@@ -1,13 +1,11 @@
 //! `rkyv`-backed `OSHB` v8 bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
 //!
 //! Layout:
-//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 4`, `schema_hash = BYTECODE_SCHEMA_HASH`,
-//!   `checksum = fast_hash64(&bytes[24..])`, `FileStamp(48B)`, `wire_bundle_len: u64`).
-//! - 16-byte aligned `rkyv 0.8` `WireBundle` payload at `bytes[80..80 + wire_bundle_len]` holding
-//!   the deduplicated file-local symbol table, execution order, eager [`BytecodeChunk`] records,
-//!   and lightweight lazy function-definition descriptors.
+//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 9`, `schema_hash = BYTECODE_SCHEMA_HASH`,
+//!   `wire_checksum = fast_hash64(&bytes[24..wire_end])`, `FileStamp(48B)`, `wire_bundle_len: u64`).
+//! - 16-byte aligned `rkyv 0.8` `WireBundle` payload at `bytes[80..wire_end]`.
 //! - Optional 0..15 zero padding bytes followed by a 16-byte aligned trailing `body_blob`
-//!   containing standalone `rkyv 0.8` [`HirUnit`] archives for deferred function bodies.
+//!   containing standalone `rkyv 0.8` [`HirUnit`] archives protected by per-group `body_checksum`.
 //!
 //! Because `HEADER_LEN = 80` and `body_blob_start` are both multiples of 16, reading `.oshbc`
 //! bundles into an `Arc<AlignedVec<16>>` ([`read_aligned_bundle`]) lets both `WireBundle` and
@@ -58,7 +56,9 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 /// what older parsers made of words that start with `(`, and adds operators of Zsh arithmetic.
 /// Version `7` compacts HIR arena node layouts (`WordExpr`, `Stmt`, `GlobPart`, `AssignRhs`).
 /// Version `8` removes unused `Op::PushLexicalScope`, `Op::PopLexicalScope`, and `BlockScopeKind::Lexical`.
-pub const BYTECODE_CACHE_VERSION: u32 = 8;
+/// Version `9` splits checksum verification into `wire_checksum` (`&bytes[24..wire_end]`) and
+/// per-group `body_checksum` so uncalled lazy function bodies are neither hashed nor bytechecked at startup.
+pub const BYTECODE_CACHE_VERSION: u32 = 9;
 
 /// Compile-time 64-bit FNV-1a fingerprint over the archived IR and bytecode schema source files.
 ///
@@ -280,35 +280,7 @@ struct WireChunk {
     loop_count: u32,
 }
 
-/// Fast deterministic 64-bit word-wise hash for file-stamp fingerprinting and payload integrity.
-#[inline]
-#[must_use]
-pub fn fast_hash64(bytes: &[u8]) -> u64 {
-    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
-    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
-    const K3: u64 = 0x94d0_49bb_1331_11eb;
-
-    let mut acc = K1 ^ (bytes.len() as u64).wrapping_mul(K2);
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        acc ^= word.wrapping_mul(K2);
-        acc = acc.rotate_left(27).wrapping_mul(K1);
-    }
-    if !rem.is_empty() {
-        let mut tail = 0u64;
-        for (i, &b) in rem.iter().enumerate() {
-            tail |= u64::from(b) << (i * 8);
-        }
-        acc ^= tail.wrapping_mul(K3);
-        acc = acc.rotate_left(31).wrapping_mul(K1);
-    }
-    acc ^= acc >> 30;
-    acc = acc.wrapping_mul(K2);
-    acc ^= acc >> 27;
-    acc = acc.wrapping_mul(K3);
-    acc ^ (acc >> 31)
-}
+pub use osh_core::fast_hash64;
 
 pub(super) struct DecodedHeader {
     pub(super) stamp: FileStamp,
@@ -345,16 +317,16 @@ pub(super) fn parse_and_verify_header(
     {
         return Err(BytecodeCodecError::StampMismatch);
     }
-    let expected_csum = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
-    if fast_hash64(&bytes[24..]) != expected_csum {
-        return Err(BytecodeCodecError::ChecksumMismatch);
-    }
     let wire_len_u64 = u64::from_le_bytes(bytes[72..80].try_into().unwrap_or([0; 8]));
     let wire_len = usize::try_from(wire_len_u64).map_err(|_| BytecodeCodecError::Truncated)?;
     let wire_end = HEADER_LEN
         .checked_add(wire_len)
         .filter(|&end| end <= bytes.len())
         .ok_or(BytecodeCodecError::Truncated)?;
+    let expected_csum = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
+    if fast_hash64(&bytes[24..wire_end]) != expected_csum {
+        return Err(BytecodeCodecError::ChecksumMismatch);
+    }
     Ok(DecodedHeader { stamp, wire_end })
 }
 
@@ -463,7 +435,7 @@ pub fn encode_bytecode_bundle_with_zwc(
         out.extend_from_slice(&body_blob);
     }
 
-    let checksum = fast_hash64(&out[24..]);
+    let checksum = fast_hash64(&out[24..wire_end]);
     out[16..24].copy_from_slice(&checksum.to_le_bytes());
     out
 }

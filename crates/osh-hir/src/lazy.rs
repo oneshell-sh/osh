@@ -39,6 +39,7 @@ pub struct LazyHirArchive {
     expected_roots: SmallVec<[StmtId; 1]>,
     sym_map: Arc<[Symbol]>,
     source: Option<SmallBytes>,
+    body_checksum: Option<u64>,
     decoded: OnceLock<Result<Arc<HirUnit>, CodecError>>,
 }
 
@@ -78,8 +79,17 @@ impl LazyHirArchive {
             expected_roots: expected_roots.into_iter().collect(),
             sym_map,
             source,
+            body_checksum: None,
             decoded: OnceLock::new(),
         })
+    }
+
+    /// Attaches an expected 64-bit `fast_hash64` checksum verified before decoding the body.
+    #[inline]
+    #[must_use]
+    pub const fn with_body_checksum(mut self, checksum: u64) -> Self {
+        self.body_checksum = Some(checksum);
+        self
     }
 
     /// Validates the archived [`HirUnit`] header in-place without deserializing or heap-allocating.
@@ -93,6 +103,11 @@ impl LazyHirArchive {
     /// check fails.
     pub fn validate_archived_header(&self) -> Result<(), CodecError> {
         let slice = &self.buf[self.offset..self.offset + self.len];
+        if let Some(expected) = self.body_checksum
+            && osh_core::fast_hash64(slice) != expected
+        {
+            return Err(CodecError::InvalidArchive);
+        }
         let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
             .map_err(|_| CodecError::InvalidArchive)?;
         if !archived_dialect_matches(archived.dialect, self.expected_dialect) {
@@ -150,6 +165,11 @@ impl LazyHirArchive {
     /// symbol/FD finalization, or HIR verification fails.
     pub fn decode_now(&self) -> Result<Arc<HirUnit>, CodecError> {
         let slice = &self.buf[self.offset..self.offset + self.len];
+        if let Some(expected) = self.body_checksum
+            && osh_core::fast_hash64(slice) != expected
+        {
+            return Err(CodecError::InvalidArchive);
+        }
         let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
             .map_err(|_| CodecError::InvalidArchive)?;
         if !archived_dialect_matches(archived.dialect, self.expected_dialect) {
@@ -392,5 +412,44 @@ mod tests {
             wrong_dialect.try_get().unwrap_err(),
             CodecError::InvalidArchive
         );
+
+        // 3. Per-body checksum passes on intact bytes and rejects a 1-bit flip on first decode.
+        let mut flipped = buf.as_slice().to_vec();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x01;
+        let mut flipped_aligned = AlignedVec::<16>::with_capacity(flipped.len());
+        flipped_aligned.extend_from_slice(&flipped);
+        let expected_csum = osh_core::fast_hash64(&buf);
+        let ok_csum = LazyHirArchive::new(
+            Arc::clone(&buf),
+            0,
+            buf.len(),
+            SourceId(0),
+            DialectId::Zsh,
+            [root],
+            Vec::new().into(),
+            None,
+        )
+        .unwrap()
+        .with_body_checksum(expected_csum);
+        assert!(ok_csum.try_get().is_ok());
+
+        let bad_csum = LazyHirArchive::new(
+            Arc::new(flipped_aligned),
+            0,
+            flipped.len(),
+            SourceId(0),
+            DialectId::Zsh,
+            [root],
+            Vec::new().into(),
+            None,
+        )
+        .unwrap()
+        .with_body_checksum(expected_csum);
+        assert_eq!(
+            bad_csum.validate_archived_header(),
+            Err(CodecError::InvalidArchive)
+        );
+        assert_eq!(bad_csum.try_get().unwrap_err(), CodecError::InvalidArchive);
     }
 }
