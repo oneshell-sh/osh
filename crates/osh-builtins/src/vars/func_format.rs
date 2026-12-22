@@ -91,12 +91,13 @@ pub(crate) fn format_function_entry(
     name: &[u8],
     entry: &FunctionEntry,
     tab_spaces: Option<usize>,
-    state: &ShellState,
+    state: &mut ShellState,
     out: &mut Vec<u8>,
 ) {
+    let interner = std::sync::Arc::make_mut(&mut state.core.interner);
     if state.core.options.dialect != DialectId::Zsh {
-        if let Ok(hir) = entry.try_hir() {
-            let text = format_bash_function(name, hir, entry.root, &state.core.interner);
+        if let Ok(hir) = entry.try_hir_with_interner(interner) {
+            let text = format_bash_function(name, hir, entry.root, interner);
             if is_bash_assignment_func_name(name) && !text.starts_with(b"function ") {
                 out.extend_from_slice(b"function ");
             }
@@ -113,7 +114,8 @@ pub(crate) fn format_function_entry(
         out.extend_from_slice(b"# traced\n");
     }
 
-    let Ok(hir) = entry.try_hir() else {
+    let interner = std::sync::Arc::make_mut(&mut state.core.interner);
+    let Ok(hir) = entry.try_hir_with_interner(interner) else {
         out.extend_from_slice(b"}\n");
         return;
     };

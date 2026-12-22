@@ -100,18 +100,35 @@ impl fmt::Display for HirVerifyError {
 
 impl Error for HirVerifyError {}
 
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum State {
     Unvisited,
     Visiting,
     Visited,
 }
 
-struct ArenaCheck(Vec<State>);
+/// Reusable arena state buffers for [`verify_hir_with_scratch`].
+#[derive(Default, Debug)]
+pub struct HirVerifyScratch {
+    stmts: Vec<State>,
+    words: Vec<State>,
+    redirs: Vec<State>,
+    ariths: Vec<State>,
+    conds: Vec<State>,
+}
 
-impl ArenaCheck {
-    fn new(len: usize) -> Self {
-        Self(vec![State::Unvisited; len])
+struct ArenaCheck<'s>(&'s mut Vec<State>);
+
+impl<'s> ArenaCheck<'s> {
+    fn reset(buf: &'s mut Vec<State>, len: usize) -> Self {
+        buf.clear();
+        buf.resize(len, State::Unvisited);
+        Self(buf)
+    }
+
+    #[inline]
+    fn is_unvisited(&self, idx: usize) -> bool {
+        self.0.get(idx).copied() == Some(State::Unvisited)
     }
 
     fn enter<E>(
@@ -152,18 +169,18 @@ enum Work<'a> {
     Modifier(&'a ZshModifier),
 }
 
-struct Verifier<'a> {
+struct Verifier<'a, 's> {
     unit: &'a HirUnit,
-    stmts: ArenaCheck,
-    words: ArenaCheck,
-    redirs: ArenaCheck,
-    ariths: ArenaCheck,
-    conds: ArenaCheck,
-    stack: Vec<Work<'a>>,
+    stmts: ArenaCheck<'s>,
+    words: ArenaCheck<'s>,
+    redirs: ArenaCheck<'s>,
+    ariths: ArenaCheck<'s>,
+    conds: ArenaCheck<'s>,
+    stack: smallvec::SmallVec<[Work<'a>; 32]>,
 }
 
 /// Verifies all arena handles, root validity, and acyclicity across `unit` using an explicit
-/// heap-allocated 3-color DFS work stack (zero native Rust recursion, safe on deeply nested
+/// heap-backed 3-color DFS work stack (zero native Rust recursion, safe on deeply nested
 /// untrusted/decoded HIR archives).
 ///
 /// # Errors
@@ -172,6 +189,18 @@ struct Verifier<'a> {
 /// references a missing node, a pipeline has inconsistent stderr flags, or any
 /// direct or cross-arena cycle exists.
 pub fn verify_hir(unit: &HirUnit) -> Result<(), HirVerifyError> {
+    verify_hir_with_scratch(unit, &mut HirVerifyScratch::default())
+}
+
+/// Same as [`verify_hir`], reusing pre-allocated visit buffers across multiple units.
+///
+/// # Errors
+///
+/// Returns [`HirVerifyError`] on any invalid handle, pipeline mismatch, or cycle.
+pub fn verify_hir_with_scratch(
+    unit: &HirUnit,
+    scratch: &mut HirVerifyScratch,
+) -> Result<(), HirVerifyError> {
     if unit.root.index() >= unit.stmts.len() {
         return Err(HirVerifyError::InvalidRoot {
             root: unit.root,
@@ -180,33 +209,43 @@ pub fn verify_hir(unit: &HirUnit) -> Result<(), HirVerifyError> {
     }
     let mut v = Verifier {
         unit,
-        stmts: ArenaCheck::new(unit.stmts.len()),
-        words: ArenaCheck::new(unit.words.len()),
-        redirs: ArenaCheck::new(unit.redirs.len()),
-        ariths: ArenaCheck::new(unit.ariths.len()),
-        conds: ArenaCheck::new(unit.conds.len()),
-        stack: Vec::with_capacity(64),
+        stmts: ArenaCheck::reset(&mut scratch.stmts, unit.stmts.len()),
+        words: ArenaCheck::reset(&mut scratch.words, unit.words.len()),
+        redirs: ArenaCheck::reset(&mut scratch.redirs, unit.redirs.len()),
+        ariths: ArenaCheck::reset(&mut scratch.ariths, unit.ariths.len()),
+        conds: ArenaCheck::reset(&mut scratch.conds, unit.conds.len()),
+        stack: smallvec::SmallVec::new(),
     };
     v.run(Work::EnterStmt(unit.root))?;
     for i in 0..unit.stmts.len() {
-        v.run(Work::EnterStmt(StmtId(i as u32)))?;
+        if v.stmts.is_unvisited(i) {
+            v.run(Work::EnterStmt(StmtId(i as u32)))?;
+        }
     }
     for i in 0..unit.words.len() {
-        v.run(Work::EnterWord(WordId(i as u32)))?;
+        if v.words.is_unvisited(i) {
+            v.run(Work::EnterWord(WordId(i as u32)))?;
+        }
     }
     for i in 0..unit.redirs.len() {
-        v.run(Work::EnterRedir(RedirId(i as u32)))?;
+        if v.redirs.is_unvisited(i) {
+            v.run(Work::EnterRedir(RedirId(i as u32)))?;
+        }
     }
     for i in 0..unit.ariths.len() {
-        v.run(Work::EnterArith(ArithId(i as u32)))?;
+        if v.ariths.is_unvisited(i) {
+            v.run(Work::EnterArith(ArithId(i as u32)))?;
+        }
     }
     for i in 0..unit.conds.len() {
-        v.run(Work::EnterCond(CondId(i as u32)))?;
+        if v.conds.is_unvisited(i) {
+            v.run(Work::EnterCond(CondId(i as u32)))?;
+        }
     }
     Ok(())
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> Verifier<'a, '_> {
     fn push_words(&mut self, ids: &[WordId]) {
         for &w in ids.iter().rev() {
             self.stack.push(Work::EnterWord(w));

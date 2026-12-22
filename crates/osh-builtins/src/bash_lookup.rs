@@ -130,16 +130,19 @@ impl Search<'_> {
 }
 
 impl Meaning<'_> {
-    fn print(&self, name: &[u8], style: Style, state: &ShellState, out: &mut Vec<u8>) {
+    fn print(
+        &self,
+        name: &[u8],
+        style: Style,
+        state: &ShellState,
+        out: &mut Vec<u8>,
+    ) -> Option<osh_state::FunctionEntry> {
         let path = match self {
             Self::Hashed(path) | Self::File(path) => Some(path.as_bytes()),
             _ => None,
         };
         let parts: &[&[u8]] = match style {
-            Style::Path => match path {
-                Some(path) => &[path],
-                None => return,
-            },
+            Style::Path => &[path?],
             Style::Kind => match self {
                 Self::Alias(_) => &[b"alias"],
                 Self::Keyword => &[b"keyword"],
@@ -148,7 +151,10 @@ impl Meaning<'_> {
                 Self::Hashed(_) | Self::File(_) => &[b"file"],
             },
             Style::Reusable => match self {
-                Self::Alias(value) => return print_alias(name, value, out),
+                Self::Alias(value) => {
+                    print_alias(name, value, out);
+                    return None;
+                }
                 _ => &[path.unwrap_or(name)],
             },
             Style::Sentence => match self {
@@ -166,7 +172,9 @@ impl Meaning<'_> {
         out.extend(parts.iter().copied().flatten());
         out.push(b'\n');
         if let (Style::Sentence, Self::Function(entry)) = (style, self) {
-            format_function_entry(name, entry, None, state, out);
+            Some((**entry).clone())
+        } else {
+            None
         }
     }
 }
@@ -248,14 +256,23 @@ fn describe<W: OsWorld>(
     for name in names {
         let name = name.as_bytes();
         let mut out = Vec::new();
-        let (is_empty, hit_hashed) = {
+        let (is_empty, hit_hashed, segments) = {
             let found = search.run(name, state, world);
             let hit_hashed = found.iter().any(|m| matches!(m, Meaning::Hashed(_)));
+            let mut segments = Vec::with_capacity(found.len());
             for meaning in &found {
-                meaning.print(name, style, state, &mut out);
+                let mut line = Vec::new();
+                let deferred_fn = meaning.print(name, style, state, &mut line);
+                segments.push((line, deferred_fn));
             }
-            (found.is_empty(), hit_hashed)
+            (found.is_empty(), hit_hashed, segments)
         };
+        for (line, deferred_fn) in segments {
+            out.extend_from_slice(&line);
+            if let Some(entry) = deferred_fn {
+                format_function_entry(name, &entry, None, state, &mut out);
+            }
+        }
         if hit_hashed
             && let Some(sym) = state.core.interner.lookup(name)
             && let Some(entry) = state.core.path_table.get_mut(&sym)

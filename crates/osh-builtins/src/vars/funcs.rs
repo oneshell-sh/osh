@@ -15,23 +15,23 @@ pub(super) fn list_functions<W: OsWorld>(
     names_only: bool,
     pattern_mode: bool,
     tab_spaces: Option<usize>,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let mut list: Vec<&[u8]> = Vec::new();
+    let mut list: Vec<SmallBytes> = Vec::new();
     let mut any_missing = false;
     if names.is_empty() || pattern_mode {
-        let mut all_names: Vec<&[u8]> = Vec::new();
+        let mut all_names: Vec<SmallBytes> = Vec::new();
         for (&sym, _) in state.core.functions.iter() {
             if let Some(n) = state.core.interner.try_resolve(sym) {
-                all_names.push(n);
+                all_names.push(SmallBytes::from_slice(n));
             }
         }
         for (&sym, _) in state.session.autoloads.iter() {
             if !state.core.functions.contains(sym)
                 && let Some(n) = state.core.interner.try_resolve(sym)
             {
-                all_names.push(n);
+                all_names.push(SmallBytes::from_slice(n));
             }
         }
         all_names.sort_unstable();
@@ -42,9 +42,9 @@ pub(super) fn list_functions<W: OsWorld>(
             );
             for pat_arg in names {
                 let pat = osh_pattern::compile_pattern_bytes(pat_arg.as_bytes(), pat_opts);
-                for &n in &all_names {
-                    if pat.is_match(n) {
-                        list.push(n);
+                for n in &all_names {
+                    if pat.is_match(n.as_bytes()) {
+                        list.push(n.clone());
                     }
                 }
             }
@@ -56,28 +56,29 @@ pub(super) fn list_functions<W: OsWorld>(
             if let Some(sym) = state.core.interner.lookup(n.as_bytes())
                 && (state.core.functions.contains(sym) || state.session.autoloads.contains(sym))
             {
-                list.push(n.as_bytes());
+                list.push(n.clone());
             } else {
                 any_missing = true;
             }
         }
     }
     let mut out = Vec::new();
-    for n in list {
+    for n in &list {
+        let nb = n.as_bytes();
         if names_only {
-            out.extend_from_slice(n);
+            out.extend_from_slice(nb);
             out.push(b'\n');
-        } else if let Some(sym) = state.core.interner.lookup(n)
-            && let Some(entry) = state.core.functions.get(sym)
+        } else if let Some(sym) = state.core.interner.lookup(nb)
+            && let Some(entry) = state.core.functions.get(sym).cloned()
         {
-            format_function_entry(n, entry, tab_spaces, state, &mut out);
-        } else if let Some(sym) = state.core.interner.lookup(n)
+            format_function_entry(nb, &entry, tab_spaces, state, &mut out);
+        } else if let Some(sym) = state.core.interner.lookup(nb)
             && let Some(spec) = state.session.autoloads.get(sym)
         {
-            format_autoload_entry(n, spec, tab_spaces, state, &mut out);
+            format_autoload_entry(nb, spec, tab_spaces, state, &mut out);
         } else {
             format_autoload_entry(
-                n,
+                nb,
                 &osh_state::AutoloadSpec::default(),
                 tab_spaces,
                 state,
@@ -141,7 +142,7 @@ pub(super) fn export_bash_functions<W: OsWorld>(
             state.core.scopes.remove_exported_bash_func(sym);
             continue;
         }
-        let Some(entry) = state.core.functions.get(sym) else {
+        let Some(entry) = state.core.functions.get(sym).cloned() else {
             write_builtin_stderr(
                 state,
                 world,
@@ -151,13 +152,10 @@ pub(super) fn export_bash_functions<W: OsWorld>(
             status = ExitStatus::FAILURE;
             continue;
         };
-        if let Ok(hir) = entry.try_hir() {
-            let formatted = osh_hir::bash_text::format_bash_function(
-                b"",
-                hir,
-                entry.root,
-                &state.core.interner,
-            );
+        let interner = std::sync::Arc::make_mut(&mut state.core.interner);
+        if let Ok(hir) = entry.try_hir_with_interner(interner) {
+            let formatted =
+                osh_hir::bash_text::format_bash_function(b"", hir, entry.root, interner);
             let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
             state
                 .core
@@ -197,11 +195,16 @@ pub(super) fn list_bash_functions<W: OsWorld>(
             .functions
             .iter()
             .filter_map(|(&symbol, entry)| {
-                Some((symbol, state.core.interner.try_resolve(symbol)?, entry))
+                Some((
+                    symbol,
+                    SmallBytes::from_slice(state.core.interner.try_resolve(symbol)?),
+                    entry.clone(),
+                ))
             })
             .collect();
-        functions.sort_unstable_by_key(|(_, name, _)| *name);
+        functions.sort_unstable_by(|(_, a, _), (_, b, _)| a.as_bytes().cmp(b.as_bytes()));
         for (sym, name, entry) in functions {
+            let name = name.as_bytes();
             let is_ro = state.core.scopes.is_readonly_bash_func(sym);
             let is_ex = state.core.scopes.is_exported_bash_func(sym);
             let is_tr = entry.traced;
@@ -215,7 +218,7 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 continue;
             }
             if !names_only {
-                format_function_entry(name, entry, None, state, &mut out);
+                format_function_entry(name, &entry, None, state, &mut out);
             }
             if names_only || is_ro || is_tr || is_ex {
                 out.extend_from_slice(b"declare -f");
@@ -241,7 +244,7 @@ pub(super) fn list_bash_functions<W: OsWorld>(
         for name in names {
             let nb = name.as_bytes();
             let sym = state.core.interner.lookup(nb);
-            let entry = sym.and_then(|s| state.core.functions.get(s));
+            let entry = sym.and_then(|s| state.core.functions.get(s).cloned());
             let Some((sym, entry)) = sym.zip(entry) else {
                 let text = String::from_utf8_lossy(nb);
                 let msg = if matches!(cmd_name, "readonly" | "export") {
@@ -269,18 +272,17 @@ pub(super) fn list_bash_functions<W: OsWorld>(
             }
             if unexport {
                 state.core.scopes.remove_exported_bash_func(sym);
-            } else if want_ex && let Ok(hir) = entry.try_hir() {
-                let formatted = osh_hir::bash_text::format_bash_function(
-                    b"",
-                    hir,
-                    entry.root,
-                    &state.core.interner,
-                );
-                let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
-                state
-                    .core
-                    .scopes
-                    .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+            } else if want_ex {
+                let interner = std::sync::Arc::make_mut(&mut state.core.interner);
+                if let Ok(hir) = entry.try_hir_with_interner(interner) {
+                    let formatted =
+                        osh_hir::bash_text::format_bash_function(b"", hir, entry.root, interner);
+                    let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
+                    state
+                        .core
+                        .scopes
+                        .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+                }
             }
         }
         return Ok(status);
@@ -288,12 +290,12 @@ pub(super) fn list_bash_functions<W: OsWorld>(
 
     for name in names {
         let symbol = state.core.interner.lookup(name.as_bytes());
-        match symbol.and_then(|symbol| state.core.functions.get(symbol)) {
+        match symbol.and_then(|symbol| state.core.functions.get(symbol).cloned()) {
             Some(_) if names_only => {
                 out.extend_from_slice(name.as_bytes());
                 out.push(b'\n');
             }
-            Some(entry) => format_function_entry(name.as_bytes(), entry, None, state, &mut out),
+            Some(entry) => format_function_entry(name.as_bytes(), &entry, None, state, &mut out),
             None => {
                 if print_mode {
                     let msg = format!("{}: not found", String::from_utf8_lossy(name.as_bytes()));
@@ -392,7 +394,7 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
     }
     if let Some(entry) = state.core.functions.get(src_sym).cloned() {
         let hir = entry
-            .try_hir()
+            .try_hir_with_interner(std::sync::Arc::make_mut(&mut state.core.interner))
             .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?
             .clone();
         let dst_sym = state.intern(rest[1].as_bytes());

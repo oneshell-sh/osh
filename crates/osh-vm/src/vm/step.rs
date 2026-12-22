@@ -151,7 +151,10 @@ impl ShellVm {
                                 }
                                 return Ok(ControlFlow::Normal);
                             }
-                            let compiled = match self.get_or_compile_function(&entry) {
+                            let compiled = match self.get_or_compile_function(
+                                &entry,
+                                Arc::make_mut(&mut state.core.interner),
+                            ) {
                                 Ok(c) => c,
                                 Err(err) => {
                                     if has_temp_env {

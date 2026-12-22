@@ -543,6 +543,7 @@ impl ShellVm {
     pub(super) fn get_or_compile_function(
         &mut self,
         entry: &osh_state::FunctionEntry,
+        interner: &mut osh_core::Interner,
     ) -> Result<Arc<BytecodeChunk>, VmError> {
         let func_id = entry.id;
         if let Some((cached_id, ref chunk)) = self.last_func_chunk
@@ -558,7 +559,7 @@ impl ShellVm {
             return Ok(hit);
         }
         let hir = entry
-            .try_hir()
+            .try_hir_with_interner(interner)
             .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?;
         let compiled = crate::bytecode::compile_hir_subroot(
             Arc::clone(hir),

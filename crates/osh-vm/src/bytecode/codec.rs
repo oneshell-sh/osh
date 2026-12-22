@@ -19,7 +19,6 @@ mod types;
 #[path = "zwc_manifest.rs"]
 mod zwc_manifest;
 
-pub(crate) use lazy::validate_decoded_chunk;
 pub use lazy::{CachedEntry, CachedLazyFuncGroup, CachedLazyFuncItem, exec_cached_entry};
 pub use types::{BundleSource, BytecodeCodecError, CachedChunk, CachedChunkRef, FileStamp};
 pub use zwc_manifest::{ZwcManifest, read_zwc_manifest};
@@ -30,7 +29,7 @@ use std::sync::atomic::Ordering;
 
 use osh_core::{Interner, SmallBytes, SourceId, Symbol};
 use osh_hir::{
-    CodecError, HirUnit, LazyArchiveContext, RedirId, SymbolRemapper,
+    CodecError, HirUnit, HirVerifyScratch, LazyArchiveContext, RedirId, SymbolRemapper,
     finalize_decoded_hir_unit_with_source, pack_syntax_options, remap_hir_unit_for_archive,
     unpack_syntax_options,
 };
@@ -61,7 +60,9 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 /// Version `8` removes unused `Op::PushLexicalScope`, `Op::PopLexicalScope`, and `BlockScopeKind::Lexical`.
 /// Version `9` splits checksum verification into `wire_checksum` (`&bytes[24..wire_end]`) and
 /// per-group `body_checksum` so uncalled lazy function bodies are neither hashed nor bytechecked at startup.
-pub const BYTECODE_CACHE_VERSION: u32 = 9;
+/// Version `10` stores per-group local symbol tables inside `body_blob` (`LazyHirBody`) so
+/// uncalled lazy-function symbols are never hashed, bytechecked, or interned at startup.
+pub const BYTECODE_CACHE_VERSION: u32 = 10;
 
 /// Compile-time 64-bit FNV-1a fingerprint over the archived IR and bytecode schema source files.
 ///
@@ -234,7 +235,7 @@ pub fn encode_bytecode_bundle_with_zwc(
     for entry in chunks {
         let syntax_opts = pack_syntax_options(entry.syntax_opts);
         if let Some(group) =
-            try_encode_lazy_func_group(entry, syntax_opts, &mut remapper, &mut body_blob)
+            try_encode_lazy_func_group(entry, syntax_opts, interner, &mut body_blob)
         {
             let idx = u32::try_from(lazy_funcs.len())
                 .expect("bundle exceeded u32::MAX lazy function groups");
@@ -462,6 +463,7 @@ fn decode_lazy_inner(
             }
         };
         let mut shared_lazy_ctx: Option<Arc<LazyArchiveContext>> = None;
+        let mut verify_scratch = HirVerifyScratch::default();
         for entry_ref in archived.order.iter() {
             match entry_ref {
                 ArchivedWireEntryRef::Chunk(idx) => {
@@ -484,6 +486,7 @@ fn decode_lazy_inner(
                         &local_syms,
                         source_id,
                         chunk_src,
+                        &mut verify_scratch,
                     )?));
                 }
                 ArchivedWireEntryRef::LazyFunc(idx) => {
@@ -496,7 +499,6 @@ fn decode_lazy_inner(
                         &buf,
                         body_blob_start,
                         body_blob_len,
-                        &local_syms,
                         source_id,
                         &group_source,
                         &mut shared_lazy_ctx,
@@ -546,6 +548,7 @@ pub fn decode_bytecode_bundle(
     let mut chunks = Vec::with_capacity(entry_count);
     if entry_count > 0 {
         let shared_source = SmallBytes::from_slice(source);
+        let mut verify_scratch = HirVerifyScratch::default();
         for entry_ref in archived.order.iter() {
             match entry_ref {
                 ArchivedWireEntryRef::Chunk(idx) => {
@@ -560,6 +563,7 @@ pub fn decode_bytecode_bundle(
                         &local_syms,
                         source_id,
                         &shared_source,
+                        &mut verify_scratch,
                     )?);
                 }
                 ArchivedWireEntryRef::LazyFunc(idx) => {
@@ -570,9 +574,10 @@ pub fn decode_bytecode_bundle(
                     chunks.push(materialize_lazy_func_group(
                         archived_group,
                         body_blob,
-                        &local_syms,
                         source_id,
                         &shared_source,
+                        interner,
+                        &mut verify_scratch,
                     )?);
                 }
             }
@@ -586,6 +591,7 @@ fn materialize_wire_chunk(
     local_syms: &[Symbol],
     source_id: SourceId,
     shared_source: &SmallBytes,
+    verify_scratch: &mut HirVerifyScratch,
 ) -> Result<CachedChunk, BytecodeCodecError> {
     let src = if wire.has_source {
         Some(
@@ -596,7 +602,7 @@ fn materialize_wire_chunk(
     } else {
         None
     };
-    materialize_wire_chunk_with_source(wire, local_syms, source_id, src)
+    materialize_wire_chunk_with_source(wire, local_syms, source_id, src, verify_scratch)
 }
 
 fn materialize_wire_chunk_with_source(
@@ -604,6 +610,7 @@ fn materialize_wire_chunk_with_source(
     local_syms: &[Symbol],
     source_id: SourceId,
     source: Option<SmallBytes>,
+    verify_scratch: &mut HirVerifyScratch,
 ) -> Result<CachedChunk, BytecodeCodecError> {
     let syntax_opts = unpack_syntax_options(wire.syntax_opts)?;
     finalize_decoded_hir_unit_with_source(&mut wire.unit, local_syms, source_id, source)?;
@@ -626,7 +633,7 @@ fn materialize_wire_chunk_with_source(
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
         func_line_base,
     };
-    validate_decoded_chunk(&chunk)?;
+    lazy::validate_decoded_chunk_with_scratch(&chunk, verify_scratch)?;
 
     Ok(CachedChunk {
         start_byte: wire.start_byte,

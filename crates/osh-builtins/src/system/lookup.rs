@@ -385,7 +385,7 @@ fn run_whence<W: OsWorld>(
     default_verbose: bool,
     default_csh: bool,
     default_all: bool,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut verbose = default_verbose;
@@ -514,30 +514,30 @@ fn run_whence<W: OsWorld>(
             }
 
             if let Some(sym) = state.core.interner.lookup(raw) {
-                let func_entry = state.core.functions.get(sym);
+                let func_entry = state.core.functions.get(sym).cloned();
                 let auto_entry = func_entry
                     .is_none()
-                    .then(|| state.session.autoloads.get(sym))
+                    .then(|| state.session.autoloads.get(sym).cloned())
                     .flatten();
                 if func_entry.is_some() || auto_entry.is_some() {
                     found = true;
                     if (csh || show_func) && !kind_only {
-                        if let Some(entry) = func_entry {
+                        if let Some(ref entry) = func_entry {
                             crate::vars::format::format_function_entry(
                                 raw, entry, tab_spaces, state, &mut out,
                             );
-                        } else if let Some(aspec) = auto_entry {
+                        } else if let Some(ref aspec) = auto_entry {
                             crate::vars::format::format_autoload_entry(
                                 raw, aspec, tab_spaces, state, &mut out,
                             );
                         }
                     } else {
-                        let (base_desc, src) = if let Some(entry) = func_entry {
+                        let (base_desc, src) = if let Some(ref entry) = func_entry {
                             ("is a shell function", entry.source_file.as_ref())
                         } else {
                             (
                                 "is an autoload shell function",
-                                auto_entry.and_then(|a| a.explicit_path.as_ref()),
+                                auto_entry.as_ref().and_then(|a| a.explicit_path.as_ref()),
                             )
                         };
                         let verb = match src {

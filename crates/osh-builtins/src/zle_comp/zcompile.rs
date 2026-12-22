@@ -186,7 +186,7 @@ fn find_autoload_on_fpath<W: OsWorld>(
 }
 
 fn collect_zcompile_funcs<W: OsWorld>(
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
     names: &[SmallBytes],
     compile_funcs: bool,
@@ -218,8 +218,9 @@ fn collect_zcompile_funcs<W: OsWorld>(
     for name in &targets {
         let raw = name.as_bytes();
         let sym = state.core.interner.lookup(raw);
-        if compile_funcs && let Some(entry) = sym.and_then(|s| state.core.functions.get(s)) {
-            crate::vars::format::format_function_entry(raw, entry, None, state, &mut out);
+        if compile_funcs && let Some(entry) = sym.and_then(|s| state.core.functions.get(s).cloned())
+        {
+            crate::vars::format::format_function_entry(raw, &entry, None, state, &mut out);
         } else if compile_autoloads && let Some(body) = find_autoload_on_fpath(state, world, raw) {
             out.extend_from_slice(raw);
             out.extend_from_slice(b" () {\n");
@@ -233,9 +234,9 @@ fn collect_zcompile_funcs<W: OsWorld>(
         {
             crate::vars::format::format_autoload_entry(raw, spec, None, state, &mut out);
         } else if compile_autoloads
-            && let Some(entry) = sym.and_then(|s| state.core.functions.get(s))
+            && let Some(entry) = sym.and_then(|s| state.core.functions.get(s).cloned())
         {
-            crate::vars::format::format_function_entry(raw, entry, None, state, &mut out);
+            crate::vars::format::format_function_entry(raw, &entry, None, state, &mut out);
         } else {
             let msg = format!("can't find function: {}", String::from_utf8_lossy(raw));
             write_builtin_stderr(state, world, "zcompile", &msg);

@@ -222,33 +222,32 @@ pub(super) fn format_widget_kind(kind: &WidgetKind) -> SmallBytes {
 }
 
 pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
+    ctx: &mut ExecCtx<'_, W, B>,
     source_only: bool,
 ) -> Result<ParamVal, crate::error::VmError> {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> =
-        Vec::with_capacity(ctx.state.core.functions.len());
-    for (&k, entry) in ctx.state.core.functions.iter() {
-        let Some(kname) = ctx.state.core.interner.try_resolve(k) else {
+    let core = &mut ctx.state.core;
+    let interner = std::sync::Arc::make_mut(&mut core.interner);
+    let mut pairs: Vec<(SmallBytes, SmallBytes)> = Vec::with_capacity(core.functions.len());
+    for (&k, entry) in core.functions.iter() {
+        let Some(kname) = interner.try_resolve(k) else {
             continue;
         };
+        let kname_sb = SmallBytes::from_slice(kname);
         let val = if source_only {
             entry.source_file.clone().unwrap_or_default()
         } else {
-            let hir = entry.try_hir().map_err(|e| {
+            let hir = entry.try_hir_with_interner(interner).map_err(|e| {
                 crate::error::VmError::Runtime(format!("corrupt lazy function bytecode: {e}"))
             })?;
             SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-                hir,
-                entry.root,
-                &ctx.state.core.interner,
-                b"\t",
+                hir, entry.root, interner, b"\t",
             ))
         };
-        pairs.push((SmallBytes::from_slice(kname), val));
+        pairs.push((kname_sb, val));
     }
     for (&k, spec) in ctx.state.session.autoloads.iter() {
-        if !ctx.state.core.functions.contains(k)
-            && let Some(kname) = ctx.state.core.interner.try_resolve(k)
+        if !core.functions.contains(k)
+            && let Some(kname) = interner.try_resolve(k)
         {
             let val = if source_only {
                 spec.explicit_path.clone().unwrap_or_default()

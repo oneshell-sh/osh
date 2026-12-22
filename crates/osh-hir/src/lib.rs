@@ -55,7 +55,8 @@ pub use codec::{
 };
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use lazy::{
-    AlignedBytes, LazyArchiveContext, LazyHirArchive, LazySource, encode_hir_unit_aligned,
+    AlignedBytes, ArchivedLazyHirBody, LazyArchiveContext, LazyHirArchive, LazyHirBody, LazySource,
+    encode_hir_unit_aligned, encode_lazy_hir_body_aligned,
 };
 pub use param_flags::{
     CaseFlag, CommentWords, EscapeFlag, FlagText, FlagTextSource, LengthUnit, MatchReport, PadFlag,
@@ -71,7 +72,7 @@ pub use stmt::{
     Reworded, SimpleCmd, Stmt, TimeFormat,
 };
 pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
-pub use verify::{HirVerifyError, verify_hir};
+pub use verify::{HirVerifyError, HirVerifyScratch, verify_hir, verify_hir_with_scratch};
 pub use word::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithUnaryOp, ArrayOp, BashTransform, BraceExpr,
     CaseMode, CmdSubstMode, CondExpr, ExtGlobKind, GlobPart, ParamExpand, ParamOp, ParamTarget,

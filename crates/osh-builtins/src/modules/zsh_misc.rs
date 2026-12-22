@@ -120,22 +120,24 @@ pub(crate) fn builtin_functions<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let mut all_names: Vec<(&[u8], bool)> = Vec::new();
+    let mut all_names: Vec<(SmallBytes, bool)> = Vec::new();
     for (&sym, _) in state.core.functions.iter() {
         if let Some(n) = state.core.interner.try_resolve(sym) {
-            all_names.push((n, false));
+            all_names.push((SmallBytes::from_slice(n), false));
         }
     }
     for (&sym, _) in state.session.autoloads.iter() {
         if let Some(n) = state.core.interner.try_resolve(sym)
-            && !all_names.iter().any(|&(existing, _)| existing == n)
+            && !all_names
+                .iter()
+                .any(|(existing, _)| existing.as_bytes() == n)
         {
-            all_names.push((n, true));
+            all_names.push((SmallBytes::from_slice(n), true));
         }
     }
-    all_names.sort_unstable_by_key(|(n, _)| *n);
+    all_names.sort_unstable_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
 
-    let mut selected: Vec<(&[u8], bool)> = Vec::new();
+    let mut selected: Vec<(SmallBytes, bool)> = Vec::new();
     let mut status = ExitStatus::SUCCESS;
     if rest.is_empty() {
         selected = all_names;
@@ -143,16 +145,23 @@ pub(crate) fn builtin_functions<W: OsWorld>(
         let popts = PatternOpts::of(&state.syntax_view(), state.core.options.glob_nocase());
         for pat_arg in rest {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
-            for &(name, is_auto) in &all_names {
-                if pat.is_match(name) && !selected.iter().any(|&(s, _)| s == name) {
-                    selected.push((name, is_auto));
+            for (name, is_auto) in &all_names {
+                if pat.is_match(name.as_bytes())
+                    && !selected
+                        .iter()
+                        .any(|(s, _)| s.as_bytes() == name.as_bytes())
+                {
+                    selected.push((name.clone(), *is_auto));
                 }
             }
         }
     } else {
         for want in rest {
-            if let Some(&pair) = all_names.iter().find(|&&(n, _)| n == want.as_bytes()) {
-                selected.push(pair);
+            if let Some(pair) = all_names
+                .iter()
+                .find(|(n, _)| n.as_bytes() == want.as_bytes())
+            {
+                selected.push(pair.clone());
             } else {
                 status = ExitStatus::FAILURE;
             }
@@ -160,7 +169,8 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     }
 
     let mut out = Vec::new();
-    for (name, is_auto) in selected {
+    for (name_sb, is_auto) in selected {
+        let name = name_sb.as_bytes();
         if names_only {
             out.extend_from_slice(name);
             out.push(b'\n');
@@ -176,9 +186,9 @@ pub(crate) fn builtin_functions<W: OsWorld>(
                 .unwrap_or_default();
             crate::vars::format::format_autoload_entry(name, &aspec, tab_spaces, state, &mut out);
         } else if let Some(sym) = state.core.interner.lookup(name)
-            && let Some(entry) = state.core.functions.get(sym)
+            && let Some(entry) = state.core.functions.get(sym).cloned()
         {
-            crate::vars::format::format_function_entry(name, entry, tab_spaces, state, &mut out);
+            crate::vars::format::format_function_entry(name, &entry, tab_spaces, state, &mut out);
         } else {
             out.extend_from_slice(name);
             out.extend_from_slice(b" () {\n\t# function\n}\n");

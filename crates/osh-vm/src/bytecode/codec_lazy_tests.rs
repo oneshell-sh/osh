@@ -66,7 +66,7 @@ fn lazy_bundle_defers_body_validation_and_rejects_bad_or_flipped_bodies() {
     let sp = Span::new(SourceId(0), 0, 1);
     let body = unit.alloc_stmt(Stmt::Empty, sp);
     unit.set_root(body);
-    let (valid_body, _) = encode_hir_unit_aligned(&unit, &mut SymbolRemapper::new());
+    let (valid_body, _) = encode_lazy_hir_body_aligned(&unit, &Interner::new());
     let zsh_opts = SyntaxOptions::for_dialect(DialectId::Zsh, false);
     let bash_opts = SyntaxOptions::for_dialect(DialectId::Bash, false);
 
@@ -91,7 +91,10 @@ fn lazy_bundle_defers_body_validation_and_rejects_bad_or_flipped_bodies() {
             panic!("expected LazyFunc");
         };
         assert_eq!(
-            group.archive.try_get().unwrap_err(),
+            group
+                .archive
+                .try_get_with_interner(&mut Interner::new())
+                .unwrap_err(),
             CodecError::InvalidArchive
         );
         let eager_err = decode_bytecode_bundle(
@@ -125,7 +128,10 @@ fn lazy_bundle_defers_body_validation_and_rejects_bad_or_flipped_bodies() {
         panic!("expected LazyFunc");
     };
     assert_eq!(
-        group.archive.try_get().unwrap_err(),
+        group
+            .archive
+            .try_get_with_interner(&mut Interner::new())
+            .unwrap_err(),
         CodecError::InvalidArchive
     );
     assert_eq!(

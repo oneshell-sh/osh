@@ -6,10 +6,10 @@ use std::sync::Arc;
 use osh_core::{
     DialectId, ExitStatus, Interner, SmallBytes, SourceId, Span, Symbol, SyntaxOptions,
 };
-use osh_hir::stmt::ArchivedHirUnit;
 use osh_hir::{
-    CodecError, HirUnit, LazyArchiveContext, LazyHirArchive, LazySource, Stmt, StmtId,
-    SymbolRemapper, encode_hir_unit_aligned, finalize_decoded_hir_unit, unpack_syntax_options,
+    ArchivedLazyHirBody, CodecError, HirUnit, HirVerifyScratch, LazyArchiveContext, LazyHirArchive,
+    LazySource, Stmt, StmtId, encode_lazy_hir_body_aligned, finalize_decoded_hir_unit,
+    unpack_syntax_options,
 };
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -138,7 +138,7 @@ impl CachedEntry {
 pub(super) fn try_encode_lazy_func_group(
     entry: &CachedChunkRef<'_>,
     syntax_opts_packed: [u8; 4],
-    remapper: &mut SymbolRemapper,
+    interner: &Interner,
     body_blob: &mut Vec<u8>,
 ) -> Option<WireLazyFuncGroup> {
     let chunk = entry.chunk;
@@ -193,7 +193,7 @@ pub(super) fn try_encode_lazy_func_group(
     }
 
     let body_offset = u32::try_from(body_blob.len()).ok()?;
-    let (encoded_unit, body_has_source) = encode_hir_unit_aligned(&chunk.unit, remapper);
+    let (encoded_unit, body_has_source) = encode_lazy_hir_body_aligned(&chunk.unit, interner);
     let body_checksum = crate::bytecode::codec::fast_hash64(&encoded_unit);
     let body_len = u32::try_from(encoded_unit.len()).ok()?;
     let padded_end = align16(body_blob.len().checked_add(encoded_unit.len())?)?;
@@ -224,7 +224,6 @@ pub(super) fn decode_lazy_func_group(
     buf: &Arc<dyn osh_hir::AlignedBytes>,
     body_blob_start: usize,
     body_blob_len: usize,
-    local_syms: &Arc<[Symbol]>,
     source_id: SourceId,
     source: &LazyGroupSource<'_>,
     shared_ctx: &mut Option<Arc<LazyArchiveContext>>,
@@ -308,7 +307,7 @@ pub(super) fn decode_lazy_func_group(
             };
             let created = Arc::new(LazyArchiveContext {
                 buf: Arc::clone(buf),
-                sym_map: Arc::clone(local_syms),
+                sym_map: Arc::from([]),
                 source_id,
                 expected_dialect: syntax_opts.dialect,
                 deferred_source,
@@ -321,6 +320,7 @@ pub(super) fn decode_lazy_func_group(
     };
     let mut lazy =
         LazyHirArchive::new_shared(ctx, abs_offset, body_len, expected_roots, ctx_range)?
+            .with_self_contained_symbols()
             .with_body_checksum(archived.body_checksum.to_native());
     if let Some(src) = inline_src {
         lazy = lazy.with_lazy_source(src);
@@ -343,9 +343,10 @@ pub(super) fn decode_lazy_func_group(
 pub(super) fn materialize_lazy_func_group(
     archived: &ArchivedWireLazyFuncGroup,
     body_blob: &[u8],
-    local_syms: &[Symbol],
     source_id: SourceId,
     shared_source: &SmallBytes,
+    interner: &mut Interner,
+    verify_scratch: &mut HirVerifyScratch,
 ) -> Result<CachedChunk, BytecodeCodecError> {
     let syntax_opts = unpack_syntax_options(archived.syntax_opts)?;
     let start_byte = archived.start_byte.to_native();
@@ -373,9 +374,18 @@ pub(super) fn materialize_lazy_func_group(
     if crate::bytecode::codec::fast_hash64(slice) != archived.body_checksum.to_native() {
         return Err(BytecodeCodecError::ChecksumMismatch);
     }
-    let archived_unit = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
+    let archived_body = rkyv::access::<ArchivedLazyHirBody, RkyvError>(slice)
         .map_err(|_| BytecodeCodecError::InvalidArchive)?;
-    let mut unit: HirUnit = rkyv::deserialize::<HirUnit, RkyvError>(archived_unit)
+    let sym_count = archived_body.symbols.len();
+    let additional = sym_count.saturating_sub(interner.len());
+    if additional > 0 {
+        interner.reserve(additional);
+    }
+    let mut local_syms = Vec::with_capacity(sym_count);
+    for sym_bytes in archived_body.symbols.iter() {
+        local_syms.push(interner.intern(sym_bytes.as_slice()));
+    }
+    let mut unit: HirUnit = rkyv::deserialize::<HirUnit, RkyvError>(&archived_body.unit)
         .map_err(|_| BytecodeCodecError::InvalidArchive)?;
     if unit.dialect != syntax_opts.dialect
         || archived.items.is_empty()
@@ -387,7 +397,7 @@ pub(super) fn materialize_lazy_func_group(
     }
     finalize_decoded_hir_unit(
         &mut unit,
-        local_syms,
+        &local_syms,
         source_id,
         shared_source,
         archived.body_has_source,
@@ -395,7 +405,7 @@ pub(super) fn materialize_lazy_func_group(
         end_byte,
     )?;
     let chunk = compile_hir(Arc::new(unit)).map_err(|_| BytecodeCodecError::InvalidArchive)?;
-    validate_decoded_chunk(&chunk)?;
+    validate_decoded_chunk_with_scratch(&chunk, verify_scratch)?;
 
     Ok(CachedChunk {
         start_byte,
@@ -440,7 +450,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
     if state.core.options.no_exec() || has_debug_trap(state) {
         let unit = group
             .archive
-            .try_get()
+            .try_get_with_interner(Arc::make_mut(&mut state.core.interner))
             .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?;
         let chunk = compile_hir(Arc::clone(unit))?;
         return vm.exec_chunk(state, world, builtins, host, chunk);
@@ -508,7 +518,10 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ExitStatus::SUCCESS)
 }
 
-pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecError> {
+pub(crate) fn validate_decoded_chunk_with_scratch(
+    chunk: &BytecodeChunk,
+    scratch: &mut HirVerifyScratch,
+) -> Result<(), BytecodeCodecError> {
     let op_len = chunk.ops.len();
     if op_len == 0 {
         return Err(BytecodeCodecError::InvalidChunkIndex);
@@ -667,7 +680,8 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
         check_pc(lm.cond_pc)?;
         check_pc(lm.exit_pc)?;
     }
-    osh_hir::verify_hir(&chunk.unit).map_err(|_| BytecodeCodecError::InvalidArchive)
+    osh_hir::verify_hir_with_scratch(&chunk.unit, scratch)
+        .map_err(|_| BytecodeCodecError::InvalidArchive)
 }
 
 #[cfg(test)]

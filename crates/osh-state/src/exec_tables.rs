@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use osh_core::{DialectId, SmallBytes, Span, Symbol};
+use osh_core::{DialectId, Interner, SmallBytes, Span, Symbol};
 use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
 use rustc_hash::FxHashMap;
 
@@ -24,6 +24,14 @@ impl FuncBody {
         match self {
             Self::Loaded(hir) => Ok(hir),
             Self::Lazy(archive) => archive.try_get(),
+        }
+    }
+
+    #[inline]
+    fn try_hir_with_interner(&self, interner: &mut Interner) -> Result<&Arc<HirUnit>, CodecError> {
+        match self {
+            Self::Loaded(hir) => Ok(hir),
+            Self::Lazy(archive) => archive.try_get_with_interner(interner),
         }
     }
 
@@ -120,6 +128,19 @@ impl FunctionEntry {
     #[inline]
     pub fn try_hir(&self) -> Result<&Arc<HirUnit>, CodecError> {
         self.body.try_hir()
+    }
+
+    /// Returns the materialized [`HirUnit`], interning self-contained lazy symbols if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if a lazy archive fails validation or deserialization.
+    #[inline]
+    pub fn try_hir_with_interner(
+        &self,
+        interner: &mut Interner,
+    ) -> Result<&Arc<HirUnit>, CodecError> {
+        self.body.try_hir_with_interner(interner)
     }
 
     /// Returns `true` if this entry is backed by a not-yet-deserialized lazy `.oshbc` archive.

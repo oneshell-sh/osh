@@ -314,6 +314,26 @@ impl Interner {
 
     /// Interns `bytes`, returning its existing [`Symbol`] or assigning a new dense ID.
     pub fn intern(&mut self, bytes: &[u8]) -> Symbol {
+        if bytes.len() <= crate::SMALL_BYTES_INLINE_CAP {
+            let owned = SmallBytes::from_slice(bytes);
+            return match self.map.entry(owned) {
+                std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let idx = u32::try_from(self.entries.len())
+                        .expect("interner exceeded u32::MAX symbols");
+                    let sym = Symbol(idx);
+                    self.entries.push(vac.key().clone());
+                    vac.insert(sym);
+                    match bytes {
+                        b"LC_ALL" => self.lc_all = Some(sym),
+                        b"LC_CTYPE" => self.lc_ctype = Some(sym),
+                        b"LANG" => self.lang = Some(sym),
+                        _ => {}
+                    }
+                    sym
+                }
+            };
+        }
         if let Some(&sym) = self.map.get(bytes) {
             return sym;
         }
@@ -322,12 +342,6 @@ impl Interner {
         let owned = SmallBytes::from_slice(bytes);
         self.entries.push(owned.clone());
         self.map.insert(owned, sym);
-        match bytes {
-            b"LC_ALL" => self.lc_all = Some(sym),
-            b"LC_CTYPE" => self.lc_ctype = Some(sym),
-            b"LANG" => self.lang = Some(sym),
-            _ => {}
-        }
         sym
     }
 

@@ -598,19 +598,18 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"functions" | b"functions_source" => {
             let src_only = table == b"functions_source";
-            let resolved = if let Some(s) = ctx.state.core.interner.lookup(k) {
-                if let Some(e) = ctx.state.core.functions.get(s) {
+            let core = &mut ctx.state.core;
+            let interner = std::sync::Arc::make_mut(&mut core.interner);
+            let resolved = if let Some(s) = interner.lookup(k) {
+                if let Some(e) = core.functions.get(s) {
                     Some(if src_only {
                         e.source_file.clone().unwrap_or_default()
                     } else {
-                        let hir = e.try_hir().map_err(|err| {
+                        let hir = e.try_hir_with_interner(interner).map_err(|err| {
                             VmError::Runtime(format!("corrupt lazy function bytecode: {err}"))
                         })?;
                         SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-                            hir,
-                            e.root,
-                            &ctx.state.core.interner,
-                            b"\t",
+                            hir, e.root, interner, b"\t",
                         ))
                     })
                 } else {

@@ -54,44 +54,46 @@ pub(in crate::expand) fn mapfile_entry_exists<W: OsWorld>(world: &W, path: &[u8]
 
 /// Builds the full sorted `$dis_functions` association mapping disabled function names to bodies.
 pub(super) fn build_dis_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
+    ctx: &mut ExecCtx<'_, W, B>,
 ) -> Result<ParamVal, VmError> {
+    let core = &mut ctx.state.core;
+    let interner = std::sync::Arc::make_mut(&mut core.interner);
     let mut pairs: Vec<(SmallBytes, SmallBytes)> =
-        Vec::with_capacity(ctx.state.core.disabled_functions.len());
-    for (&k, entry) in &ctx.state.core.disabled_functions {
-        let Some(kname) = ctx.state.core.interner.try_resolve(k) else {
+        Vec::with_capacity(core.disabled_functions.len());
+    for (&k, entry) in &core.disabled_functions {
+        let Some(kname) = interner.try_resolve(k) else {
             continue;
         };
+        let kname_sb = SmallBytes::from_slice(kname);
         let hir = entry
-            .try_hir()
+            .try_hir_with_interner(interner)
             .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?;
         let body = SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-            hir,
-            entry.root,
-            &ctx.state.core.interner,
-            b"\t",
+            hir, entry.root, interner, b"\t",
         ));
-        pairs.push((SmallBytes::from_slice(kname), body));
+        pairs.push((kname_sb, body));
     }
     Ok(sorted_assoc(pairs))
 }
 
 /// Looks up one disabled function body (`${dis_functions[name]}`).
 pub(super) fn lookup_dis_function_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
+    ctx: &mut ExecCtx<'_, W, B>,
     k: &[u8],
 ) -> Result<ParamVal, VmError> {
-    let Some(sym) = ctx.state.core.interner.lookup(k) else {
+    let core = &mut ctx.state.core;
+    let interner = std::sync::Arc::make_mut(&mut core.interner);
+    let Some(sym) = interner.lookup(k) else {
         return Ok(ParamVal::Unset);
     };
-    let Some(entry) = ctx.state.core.disabled_functions.get(&sym) else {
+    let Some(entry) = core.disabled_functions.get(&sym) else {
         return Ok(ParamVal::Unset);
     };
     let hir = entry
-        .try_hir()
+        .try_hir_with_interner(interner)
         .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?;
     Ok(ParamVal::Scalar(SmallBytes::from(
-        osh_hir::zsh_text::format_zsh_func_body(hir, entry.root, &ctx.state.core.interner, b"\t"),
+        osh_hir::zsh_text::format_zsh_func_body(hir, entry.root, interner, b"\t"),
     )))
 }
 
