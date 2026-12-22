@@ -1,17 +1,16 @@
 //! [`EvalHost`] trait implementation for [`SessionHost`].
 
-use std::sync::Arc;
-
 use osh_builtins::BuiltinRegistry;
 use osh_core::{AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::HirUnit;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld, stack_bounds};
+use osh_vm::bytecode::codec::{ZwcStreamError, exec_verified_zwc_bundle};
 use osh_vm::{ArithVal, ControlFlow, EvalHost, FileStamp, VmError};
 
 use crate::bc_cache::{
-    FileCacheCtx, ZwcLoadResult, disabled_reswords_fp, encode_recorded_bundle_with_zwc,
-    read_file_with_meta_via_world, try_load_zwc_deferred, write_file_atomic_via_world,
+    FileCacheCtx, ZwcStreamProbe, disabled_reswords_fp, encode_recorded_bundle_with_zwc,
+    probe_zwc_for_stream, read_file_with_meta_via_world, write_file_atomic_via_world,
     write_zwc_corrupted_diag,
 };
 use crate::session_host::{ParseOrigin, SessionHost};
@@ -113,14 +112,12 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         dialect: Option<DialectId>,
         args: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
-        let zwc_prefix = state.diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.core.options.dialect);
         let mut preloaded_zwc = None;
         let mut skip_zwc_probe = false;
         let can_try_deferred_zwc = target_dialect == DialectId::Zsh
             && !state.core.options.no_exec()
-            && self.bc_cache.is_eligible(usize::MAX)
-            && !std::env::var_os("OSH_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0")
+            && self.bc_cache.is_zwc_allowed()
             && state
                 .core
                 .traps
@@ -132,16 +129,17 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             && src_meta.is_file
             && (src_meta.dev != 0 || src_meta.ino != 0)
         {
-            let source_id = self.alloc_source_id();
-            match try_load_zwc_deferred(
-                world,
-                path.as_bytes(),
-                src_meta,
-                source_id,
-                Arc::make_mut(&mut state.core.interner),
-            ) {
-                ZwcLoadResult::Valid(entries) => preloaded_zwc = Some(entries),
-                ZwcLoadResult::Corrupted { zwc_path, name } => {
+            match probe_zwc_for_stream(world, path.as_bytes(), src_meta) {
+                ZwcStreamProbe::Ready {
+                    buf,
+                    header,
+                    zwc_path,
+                } => {
+                    let source_id = self.alloc_source_id();
+                    preloaded_zwc = Some((buf, header, zwc_path, src_meta.size, source_id));
+                }
+                ZwcStreamProbe::Corrupted { zwc_path, name } => {
+                    let zwc_prefix = state.diag_prefix(None);
                     write_zwc_corrupted_diag(
                         world,
                         &zwc_prefix,
@@ -150,8 +148,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
                     );
                     skip_zwc_probe = true;
                 }
-                ZwcLoadResult::Absent | ZwcLoadResult::ForeignValid => skip_zwc_probe = true,
-                ZwcLoadResult::Stale => {}
+                ZwcStreamProbe::Absent | ZwcStreamProbe::ForeignValid => skip_zwc_probe = true,
+                ZwcStreamProbe::Stale => {}
             }
         }
         let (bytes, meta) = if preloaded_zwc.is_some() {
@@ -199,13 +197,77 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         .then(|| state.take_uninherited_traps(false));
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
-        let res = if let Some(entries) = preloaded_zwc {
-            self.exec_zwc_entries(state, world, &mut nested_vm, &mut builtins, entries)
+        let res = if let Some((buf, header, zwc_path, src_size, source_id)) = preloaded_zwc {
+            nested_vm.set_shared_chunk_cache(&self.shared_chunk_cache);
+            match exec_verified_zwc_bundle(
+                &mut nested_vm,
+                state,
+                world,
+                &mut builtins,
+                self,
+                &buf,
+                header,
+                path.as_bytes(),
+                src_size,
+                source_id,
+            ) {
+                Ok(status) => Ok(status),
+                Err(ZwcStreamError::Vm(err)) => Err(err),
+                Err(ZwcStreamError::Corrupted(_)) => {
+                    // Restore caller context briefly so `invalid description` matches caller prefix.
+                    let frame_source = state.core.current_source_file.take();
+                    if let Some(prev) = &prev_source {
+                        state.core.current_source_file = Some(prev.clone());
+                    }
+                    let frame_script = state.core.script_name.take();
+                    if let Some(prev) = &prev_script_name {
+                        state.core.script_name = Some(prev.clone());
+                    }
+                    let frame_lineno =
+                        std::mem::replace(&mut state.core.current_lineno, prev_lineno);
+                    let frame_eval = state.core.eval_context.pop();
+                    let zwc_prefix = state.diag_prefix(None);
+                    if let Some(ev) = frame_eval {
+                        state.core.eval_context.push(ev);
+                    }
+                    state.core.current_lineno = frame_lineno;
+                    state.core.current_source_file = frame_source;
+                    state.core.script_name = frame_script;
+
+                    let base = path
+                        .as_bytes()
+                        .rsplit(|&b| b == b'/')
+                        .next()
+                        .unwrap_or(path.as_bytes());
+                    write_zwc_corrupted_diag(world, &zwc_prefix, zwc_path.as_bytes(), base);
+                    match read_file_with_meta_via_world(world, path.as_bytes()) {
+                        Ok((src_bytes, src_meta)) => {
+                            let fctx = src_meta.map(|m| FileCacheCtx {
+                                path: path.as_bytes(),
+                                meta: m,
+                                diag_prefix: b"",
+                                skip_zwc_probe: true,
+                            });
+                            self.eval_incremental(
+                                state,
+                                world,
+                                &mut nested_vm,
+                                &mut builtins,
+                                &src_bytes,
+                                true,
+                                fctx,
+                            )
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            }
         } else {
+            let prefix = (meta.is_some() && !skip_zwc_probe).then(|| state.diag_prefix(None));
             let fctx = meta.map(|m| FileCacheCtx {
                 path: path.as_bytes(),
                 meta: m,
-                diag_prefix: &zwc_prefix,
+                diag_prefix: prefix.as_deref().unwrap_or(b""),
                 skip_zwc_probe,
             });
             self.eval_incremental(

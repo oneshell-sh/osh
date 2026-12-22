@@ -9,8 +9,9 @@
 mod zwc;
 
 pub(crate) use zwc::{
-    ZwcLoadResult, format_file_syntax_error, load_zwc_or_warn, read_file_with_meta_via_world,
-    try_load_zwc_deferred, write_file_atomic_via_world, write_stderr_all, write_zwc_corrupted_diag,
+    ZwcStreamProbe, format_file_syntax_error, load_zwc_or_warn, probe_zwc_for_stream,
+    read_file_with_meta_via_world, write_file_atomic_via_world, write_stderr_all,
+    write_zwc_corrupted_diag,
 };
 
 use std::collections::HashSet;
@@ -212,6 +213,7 @@ impl CacheDirState {
 #[derive(Debug)]
 pub(crate) struct BytecodeDiskCache {
     enabled: bool,
+    zwc_env_disabled: Option<bool>,
     dir_state: CacheDirState,
     tmp_seq: u32,
     tag_checked: bool,
@@ -233,6 +235,7 @@ impl BytecodeDiskCache {
     pub(crate) const fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            zwc_env_disabled: None,
             dir_state: CacheDirState::Uninitialized,
             tmp_seq: 0,
             tag_checked: false,
@@ -246,6 +249,19 @@ impl BytecodeDiskCache {
     #[inline]
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.zwc_env_disabled = None;
+    }
+
+    /// Returns `true` when `.zwc` probing is enabled and `OSH_NO_CACHE` is unset/`0`.
+    #[inline]
+    pub(crate) fn is_zwc_allowed(&mut self) -> bool {
+        if !self.enabled || matches!(self.dir_state, CacheDirState::Disabled) {
+            return false;
+        }
+        let disabled = *self.zwc_env_disabled.get_or_insert_with(|| {
+            std::env::var_os("OSH_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0")
+        });
+        !disabled
     }
 
     /// Overrides the cache directory explicitly (enabling caching without reading env vars).

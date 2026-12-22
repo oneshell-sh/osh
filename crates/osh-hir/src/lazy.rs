@@ -164,6 +164,25 @@ pub struct LazyHirArchive {
     decoded: OnceLock<Result<Arc<HirUnit>, CodecError>>,
 }
 
+impl Clone for LazyHirArchive {
+    fn clone(&self) -> Self {
+        let decoded = match self.decoded.get() {
+            Some(res) => OnceLock::from(res.clone()),
+            None => OnceLock::new(),
+        };
+        Self {
+            ctx: Arc::clone(&self.ctx),
+            offset: self.offset,
+            len: self.len,
+            expected_roots: self.expected_roots.clone(),
+            source: self.source.clone(),
+            body_checksum: self.body_checksum,
+            self_contained_symbols: self.self_contained_symbols,
+            decoded,
+        }
+    }
+}
+
 impl LazyHirArchive {
     /// Constructs a bounds- and alignment-checked lazy archive handle.
     ///

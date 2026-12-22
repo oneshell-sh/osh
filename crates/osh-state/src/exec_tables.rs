@@ -16,6 +16,7 @@ use crate::module_features::{
 enum FuncBody {
     Loaded(Arc<HirUnit>),
     Lazy(Arc<LazyHirArchive>),
+    LazyInline(LazyHirArchive),
 }
 
 impl FuncBody {
@@ -24,6 +25,7 @@ impl FuncBody {
         match self {
             Self::Loaded(hir) => Ok(hir),
             Self::Lazy(archive) => archive.try_get(),
+            Self::LazyInline(archive) => archive.try_get(),
         }
     }
 
@@ -32,12 +34,17 @@ impl FuncBody {
         match self {
             Self::Loaded(hir) => Ok(hir),
             Self::Lazy(archive) => archive.try_get_with_interner(interner),
+            Self::LazyInline(archive) => archive.try_get_with_interner(interner),
         }
     }
 
     #[inline]
     fn is_lazy_unloaded(&self) -> bool {
-        matches!(self, Self::Lazy(archive) if !archive.is_loaded())
+        match self {
+            Self::Loaded(_) => false,
+            Self::Lazy(archive) => !archive.is_loaded(),
+            Self::LazyInline(archive) => !archive.is_loaded(),
+        }
     }
 }
 
@@ -311,6 +318,45 @@ impl FuncTable {
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);
+    }
+
+    /// Registers a single-owner lazy `.oshbc`/`.zwc`-backed function inline without an outer `Arc`.
+    #[allow(clippy::too_many_arguments, reason = "fused inline lazy define")]
+    pub fn define_lazy_inline(
+        &mut self,
+        name: Symbol,
+        dialect: DialectId,
+        archive: LazyHirArchive,
+        root: StmtId,
+        func_line_base: Option<u32>,
+        defined_at: Span,
+        source_file: Option<SmallBytes>,
+        source_line: u32,
+        traced: bool,
+        trace_local: bool,
+        sticky_emulation: Option<Box<StickyEmulation>>,
+    ) {
+        let arc = Arc::new(FunctionEntry {
+            id: self.alloc_id(),
+            name,
+            dialect,
+            body: FuncBody::LazyInline(archive),
+            root,
+            func_line_base,
+            call_count: AtomicU32::new(0),
+            defined_at,
+            source_text: None,
+            source_file,
+            source_line,
+            traced,
+            trace_local,
+            warn_nested_var: false,
+            sticky_emulation,
+        });
+        if self.entries.insert(name, arc).is_some() {
+            self.bump_invalidation_epoch();
+        }
+        self.bump_epoch();
     }
 
     /// Registers a lazy `.oshbc`-backed function without returning a cloned `Arc`.

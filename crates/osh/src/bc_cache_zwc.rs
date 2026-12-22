@@ -7,10 +7,31 @@ use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_parse::diag::zsh_unclosed_message;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
 use osh_vm::bytecode::codec::{
-    BytecodeCodecError, CachedEntry, aligned_bundle_with_capacity, decode_bytecode_bundle_lazy,
-    decode_bytecode_bundle_lazy_for_meta,
+    BytecodeCodecError, CachedEntry, VerifiedZwcHeader, aligned_bundle_with_capacity,
+    decode_bytecode_bundle_lazy, verify_zwc_header_for_meta,
 };
 use osh_vm::{VmError, fast_hash64};
+
+/// Outcome of metadata-only `.zwc` probing for streaming execution.
+pub(crate) enum ZwcStreamProbe {
+    /// Valid fresh `OSHB` `.zwc` ready for streaming execution.
+    Ready {
+        buf: Arc<dyn osh_hir::AlignedBytes>,
+        header: VerifiedZwcHeader,
+        zwc_path: SmallBytes,
+    },
+    /// No `.zwc` sibling exists, unreadable, or unrecognized non-zwc file.
+    Absent,
+    /// Existing `.zwc` is older than source or fails metadata freshness check.
+    Stale,
+    /// Valid foreign Zsh C `.zwc` dump (silently fall back to source / `bytecode` cache).
+    ForeignValid,
+    /// Existing non-stale `.zwc` failed structural header or checksum validation.
+    Corrupted {
+        zwc_path: SmallBytes,
+        name: SmallBytes,
+    },
+}
 
 /// Outcome of probing a `<src_path>.zwc` sibling compiled by `zcompile`.
 pub(crate) enum ZwcLoadResult {
@@ -262,38 +283,49 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
     ZwcLoadResult::Absent
 }
 
-/// Metadata-only `.zwc` probe that avoids reading or hashing `src_path` on fresh hits.
-pub(crate) fn try_load_zwc_deferred<W: OsWorld>(
+/// Metadata-only `.zwc` probe that verifies header + `wire_checksum` for streaming execution.
+pub(crate) fn probe_zwc_for_stream<W: OsWorld>(
     world: &mut W,
     src_path: &[u8],
     src_meta: FileMeta,
-    source_id: SourceId,
-    interner: &mut Interner,
-) -> ZwcLoadResult {
+) -> ZwcStreamProbe {
     if !src_meta.is_file || (src_meta.dev == 0 && src_meta.ino == 0) {
-        return ZwcLoadResult::Stale;
+        return ZwcStreamProbe::Stale;
     }
     let (backing, zwc_path) = match open_trusted_zwc_backing(world, src_path, src_meta) {
         Ok(pair) => pair,
-        Err(res) => return res,
+        Err(ZwcLoadResult::Stale) => return ZwcStreamProbe::Stale,
+        Err(_) => return ZwcStreamProbe::Absent,
     };
     if backing.as_bytes().starts_with(b"OSHB") {
-        return match decode_bytecode_bundle_lazy_for_meta(
-            backing, src_meta, src_path, source_id, interner,
-        ) {
-            Ok((_, entries)) => ZwcLoadResult::Valid(entries),
-            Err(BytecodeCodecError::StampMismatch) => ZwcLoadResult::Stale,
-            Err(_) => make_corrupted_zwc(zwc_path, src_path),
+        return match verify_zwc_header_for_meta(&backing, src_meta) {
+            Ok(header) => ZwcStreamProbe::Ready {
+                buf: backing,
+                header,
+                zwc_path,
+            },
+            Err(BytecodeCodecError::StampMismatch) => ZwcStreamProbe::Stale,
+            Err(_) => {
+                let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
+                ZwcStreamProbe::Corrupted {
+                    zwc_path,
+                    name: SmallBytes::from_slice(base),
+                }
+            }
         };
     }
     if let Some(valid) = validate_zsh_zwc_header(backing.as_bytes()) {
         return if valid {
-            ZwcLoadResult::ForeignValid
+            ZwcStreamProbe::ForeignValid
         } else {
-            make_corrupted_zwc(zwc_path, src_path)
+            let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
+            ZwcStreamProbe::Corrupted {
+                zwc_path,
+                name: SmallBytes::from_slice(base),
+            }
         };
     }
-    ZwcLoadResult::Absent
+    ZwcStreamProbe::Absent
 }
 
 /// Probes `<src_path>.zwc`, emitting Zsh's `invalid description` warning if corrupted.

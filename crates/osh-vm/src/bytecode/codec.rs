@@ -14,12 +14,17 @@
 
 #[path = "codec_lazy.rs"]
 mod lazy;
+#[path = "codec_stream.rs"]
+mod stream;
 #[path = "codec_types.rs"]
 mod types;
 #[path = "zwc_manifest.rs"]
 mod zwc_manifest;
 
 pub use lazy::{CachedEntry, CachedLazyFuncGroup, CachedLazyFuncItem, exec_cached_entry};
+pub use stream::{
+    VerifiedZwcHeader, ZwcStreamError, exec_verified_zwc_bundle, verify_zwc_header_for_meta,
+};
 pub use types::{BundleSource, BytecodeCodecError, CachedChunk, CachedChunkRef, FileStamp};
 pub use zwc_manifest::{ZwcManifest, read_zwc_manifest};
 
@@ -33,7 +38,6 @@ use osh_hir::{
     finalize_decoded_hir_unit_with_source, pack_syntax_options, remap_hir_unit_for_archive,
     unpack_syntax_options,
 };
-use osh_sys::FileMeta;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use smallvec::SmallVec;
@@ -395,37 +399,6 @@ pub fn decode_bytecode_bundle_lazy(
 ) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
     let hdr = parse_and_verify_header(buf.as_bytes(), expected_stamp)?;
     decode_lazy_inner(buf, hdr, BundleSource::Bytes(source), source_id, interner)
-}
-
-/// Decodes a bundle after verifying header + `wire_checksum` against `expected_meta`, deferring
-/// source-file reads until a lazy function body (or eager `FuncDef` chunk) actually needs them.
-///
-/// # Errors
-///
-/// Returns [`BytecodeCodecError::StampMismatch`] only after header/checksum validation succeeds
-/// and metadata differs, or other [`BytecodeCodecError`] variants on corruption.
-pub fn decode_bytecode_bundle_lazy_for_meta(
-    buf: Arc<dyn osh_hir::AlignedBytes>,
-    expected_meta: FileMeta,
-    src_path: &[u8],
-    source_id: SourceId,
-    interner: &mut Interner,
-) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
-    let hdr = parse_and_verify_header(buf.as_bytes(), None)?;
-    let s = hdr.stamp;
-    if s.dev != expected_meta.dev
-        || s.ino != expected_meta.ino
-        || s.size != expected_meta.size
-        || s.mtime_sec != expected_meta.mtime_sec
-        || s.mtime_nsec != expected_meta.mtime_nsec
-    {
-        return Err(BytecodeCodecError::StampMismatch);
-    }
-    let src = BundleSource::DeferredFile {
-        path: src_path,
-        size: expected_meta.size,
-    };
-    decode_lazy_inner(buf, hdr, src, source_id, interner)
 }
 
 fn decode_lazy_inner(

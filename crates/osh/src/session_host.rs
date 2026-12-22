@@ -168,31 +168,6 @@ impl SessionHost {
         )
     }
 
-    pub(crate) fn exec_zwc_entries<W: OsWorld>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        vm: &mut ShellVm,
-        builtins: &mut BuiltinRegistry,
-        entries: Vec<osh_vm::bytecode::codec::CachedEntry>,
-    ) -> Result<ExitStatus, VmError> {
-        vm.set_shared_chunk_cache(&self.shared_chunk_cache);
-        let lazy_count = entries
-            .iter()
-            .filter(|e| matches!(e, osh_vm::bytecode::codec::CachedEntry::LazyFunc(_)))
-            .count();
-        if lazy_count > 0 {
-            state.functions_mut().reserve(lazy_count);
-        }
-        let mut last_status = state.core.last_status;
-        for entry in entries {
-            let result = exec_cached_entry(vm, state, world, builtins, self, entry);
-            last_status = resume_after_discard(state, result)?;
-            state.core.last_status = last_status;
-        }
-        Ok(last_status)
-    }
-
     #[allow(
         clippy::too_many_arguments,
         reason = "incremental evaluator accepts optional file cache identity and parse origin"
@@ -232,8 +207,7 @@ impl SessionHost {
         {
             let zwc_allowed = !fctx.skip_zwc_probe
                 && state.core.options.dialect == DialectId::Zsh
-                && self.bc_cache.is_eligible(usize::MAX)
-                && !std::env::var_os("OSH_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0");
+                && self.bc_cache.is_zwc_allowed();
             let zwc_hit = zwc_allowed
                 .then(|| {
                     load_zwc_or_warn(

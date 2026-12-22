@@ -335,8 +335,7 @@ impl SessionHost {
         if meta.is_file {
             let zwc_allowed = !wrapped
                 && state.core.options.dialect == DialectId::Zsh
-                && self.bc_cache.is_eligible(usize::MAX)
-                && !std::env::var_os("OSH_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0");
+                && self.bc_cache.is_zwc_allowed();
             let zwc_hit = zwc_allowed
                 .then(|| {
                     let prefix = state.diag_prefix(None);
