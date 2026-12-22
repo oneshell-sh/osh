@@ -1,5 +1,7 @@
 //! Lazy 16-byte-aligned `rkyv` archive handle for deferred [`HirUnit`] deserialization.
 
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use osh_core::policy::ArchivedDialectId;
@@ -38,20 +40,117 @@ impl AlignedBytes for AlignedVec<16> {
     }
 }
 
+/// Source backing for a [`LazyHirArchive`], materialized only if the function body is decoded.
+#[derive(Clone, Debug, Default)]
+pub enum LazySource {
+    /// No source slice is attached.
+    #[default]
+    None,
+    /// In-memory source slice retained from the parent script buffer.
+    Inline(SmallBytes),
+    /// Byte slice read lazily from `path` on first decode (only when file size matches).
+    FileSlice {
+        path: SmallBytes,
+        start: u32,
+        end: u32,
+        expected_size: u64,
+    },
+}
+
+impl LazySource {
+    /// Materializes the source slice on demand, returning `None` if absent or unreadable.
+    #[must_use]
+    pub fn materialize(&self) -> Option<SmallBytes> {
+        match self {
+            Self::None => None,
+            Self::Inline(bytes) => Some(bytes.clone()),
+            Self::FileSlice {
+                path,
+                start,
+                end,
+                expected_size,
+            } => read_file_slice(path.as_bytes(), *start, *end, *expected_size),
+        }
+    }
+}
+
+fn read_file_slice(path: &[u8], start: u32, end: u32, expected_size: u64) -> Option<SmallBytes> {
+    let len = end.checked_sub(start)? as usize;
+    #[cfg(unix)]
+    let os_path = Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path));
+    #[cfg(not(unix))]
+    let os_path = Path::new(std::str::from_utf8(path).ok()?);
+    let mut file = std::fs::File::open(os_path).ok()?;
+    if file.metadata().ok()?.len() != expected_size {
+        return None;
+    }
+    if len == 0 {
+        return Some(SmallBytes::empty());
+    }
+    file.seek(SeekFrom::Start(u64::from(start))).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(SmallBytes::from(buf))
+}
+
+/// Per-bundle shared backing and metadata referenced by every [`LazyHirArchive`] in one bundle.
+#[derive(Debug)]
+pub struct LazyArchiveContext {
+    pub buf: Arc<dyn AlignedBytes>,
+    pub sym_map: Arc<[Symbol]>,
+    pub source_id: SourceId,
+    pub expected_dialect: DialectId,
+    pub deferred_source: Option<(SmallBytes, u64)>,
+}
+
+/// Compact source reference stored inside each [`LazyHirArchive`].
+#[derive(Clone, Debug, Default)]
+enum LazySourceRef {
+    #[default]
+    None,
+    Inline(SmallBytes),
+    ContextFileSlice {
+        start: u32,
+        end: u32,
+    },
+    FileSlice {
+        path: SmallBytes,
+        start: u32,
+        end: u32,
+        expected_size: u64,
+    },
+}
+
+impl LazySourceRef {
+    fn materialize(&self, ctx: &LazyArchiveContext) -> Option<SmallBytes> {
+        match self {
+            Self::None => None,
+            Self::Inline(bytes) => Some(bytes.clone()),
+            Self::ContextFileSlice { start, end } => {
+                let (path, expected_size) = ctx.deferred_source.as_ref()?;
+                read_file_slice(path.as_bytes(), *start, *end, *expected_size)
+            }
+            Self::FileSlice {
+                path,
+                start,
+                end,
+                expected_size,
+            } => read_file_slice(path.as_bytes(), *start, *end, *expected_size),
+        }
+    }
+}
+
 /// Lazily deserialized [`HirUnit`] backed by a 16-byte-aligned slice inside a shared bundle buffer.
 ///
 /// Uncalled functions keep only this lightweight handle and pay zero heap [`HirUnit`] arena
 /// allocation until first accessed via [`Self::try_get`].
 #[derive(Debug)]
 pub struct LazyHirArchive {
-    buf: Arc<dyn AlignedBytes>,
+    ctx: Arc<LazyArchiveContext>,
     offset: usize,
     len: usize,
-    source_id: SourceId,
-    expected_dialect: DialectId,
     expected_roots: SmallVec<[StmtId; 1]>,
-    sym_map: Arc<[Symbol]>,
-    source: Option<SmallBytes>,
+    source: LazySourceRef,
     body_checksum: Option<u64>,
     decoded: OnceLock<Result<Arc<HirUnit>, CodecError>>,
 }
@@ -77,7 +176,34 @@ impl LazyHirArchive {
         sym_map: Arc<[Symbol]>,
         source: Option<SmallBytes>,
     ) -> Result<Self, CodecError> {
-        let bytes = buf.as_bytes();
+        let ctx = Arc::new(LazyArchiveContext {
+            buf,
+            sym_map,
+            source_id,
+            expected_dialect,
+            deferred_source: None,
+        });
+        let mut archive = Self::new_shared(ctx, offset, len, expected_roots, None)?;
+        if let Some(bytes) = source {
+            archive.source = LazySourceRef::Inline(bytes);
+        }
+        Ok(archive)
+    }
+
+    /// Constructs a lazy archive handle sharing a bundle-wide [`LazyArchiveContext`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::InvalidSourceRange`] if the backing pointer or `offset` is not
+    /// 16-byte aligned, `len == 0`, or `offset + len` exceeds `ctx.buf.as_bytes().len()`.
+    pub fn new_shared(
+        ctx: Arc<LazyArchiveContext>,
+        offset: usize,
+        len: usize,
+        expected_roots: impl IntoIterator<Item = StmtId>,
+        context_file_range: Option<(u32, u32)>,
+    ) -> Result<Self, CodecError> {
+        let bytes = ctx.buf.as_bytes();
         if !(bytes.as_ptr() as usize).is_multiple_of(16)
             || !offset.is_multiple_of(16)
             || len == 0
@@ -85,18 +211,41 @@ impl LazyHirArchive {
         {
             return Err(CodecError::InvalidSourceRange);
         }
+        let source = match context_file_range {
+            Some((start, end)) => LazySourceRef::ContextFileSlice { start, end },
+            None => LazySourceRef::None,
+        };
         Ok(Self {
-            buf,
+            ctx,
             offset,
             len,
-            source_id,
-            expected_dialect,
             expected_roots: expected_roots.into_iter().collect(),
-            sym_map,
             source,
             body_checksum: None,
             decoded: OnceLock::new(),
         })
+    }
+
+    /// Replaces the archive's deferred source backing (e.g. with [`LazySource::FileSlice`]).
+    #[inline]
+    #[must_use]
+    pub fn with_lazy_source(mut self, source: LazySource) -> Self {
+        self.source = match source {
+            LazySource::None => LazySourceRef::None,
+            LazySource::Inline(bytes) => LazySourceRef::Inline(bytes),
+            LazySource::FileSlice {
+                path,
+                start,
+                end,
+                expected_size,
+            } => LazySourceRef::FileSlice {
+                path,
+                start,
+                end,
+                expected_size,
+            },
+        };
+        self
     }
 
     /// Attaches an expected 64-bit `fast_hash64` checksum verified before decoding the body.
@@ -117,7 +266,7 @@ impl LazyHirArchive {
     /// Returns [`CodecError::InvalidArchive`] if archive validation, dialect check, or root bounds
     /// check fails.
     pub fn validate_archived_header(&self) -> Result<(), CodecError> {
-        let slice = &self.buf.as_bytes()[self.offset..self.offset + self.len];
+        let slice = &self.ctx.buf.as_bytes()[self.offset..self.offset + self.len];
         if let Some(expected) = self.body_checksum
             && osh_core::fast_hash64(slice) != expected
         {
@@ -125,7 +274,7 @@ impl LazyHirArchive {
         }
         let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
             .map_err(|_| CodecError::InvalidArchive)?;
-        if !archived_dialect_matches(archived.dialect, self.expected_dialect) {
+        if !archived_dialect_matches(archived.dialect, self.ctx.expected_dialect) {
             return Err(CodecError::InvalidArchive);
         }
         let stmt_count = archived.stmts.len();
@@ -179,7 +328,7 @@ impl LazyHirArchive {
     /// Returns [`CodecError`] if `rkyv` validation/deserialization, dialect/root checks,
     /// symbol/FD finalization, or HIR verification fails.
     pub fn decode_now(&self) -> Result<Arc<HirUnit>, CodecError> {
-        let slice = &self.buf.as_bytes()[self.offset..self.offset + self.len];
+        let slice = &self.ctx.buf.as_bytes()[self.offset..self.offset + self.len];
         if let Some(expected) = self.body_checksum
             && osh_core::fast_hash64(slice) != expected
         {
@@ -187,12 +336,12 @@ impl LazyHirArchive {
         }
         let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
             .map_err(|_| CodecError::InvalidArchive)?;
-        if !archived_dialect_matches(archived.dialect, self.expected_dialect) {
+        if !archived_dialect_matches(archived.dialect, self.ctx.expected_dialect) {
             return Err(CodecError::InvalidArchive);
         }
         let mut unit: HirUnit = rkyv::deserialize::<HirUnit, RkyvError>(archived)
             .map_err(|_| CodecError::InvalidArchive)?;
-        if unit.dialect != self.expected_dialect {
+        if unit.dialect != self.ctx.expected_dialect {
             return Err(CodecError::InvalidArchive);
         }
         for &root in &self.expected_roots {
@@ -202,9 +351,9 @@ impl LazyHirArchive {
         }
         finalize_decoded_hir_unit_with_source(
             &mut unit,
-            &self.sym_map,
-            self.source_id,
-            self.source.clone(),
+            &self.ctx.sym_map,
+            self.ctx.source_id,
+            self.source.materialize(&self.ctx),
         )?;
         verify_hir(&unit).map_err(|_| CodecError::InvalidArchive)?;
         Ok(Arc::new(unit))
@@ -467,5 +616,99 @@ mod tests {
             Err(CodecError::InvalidArchive)
         );
         assert_eq!(bad_csum.try_get().unwrap_err(), CodecError::InvalidArchive);
+    }
+
+    #[test]
+    fn lazy_source_file_slice_reads_exact_range_and_handles_drift() {
+        let dir = std::env::temp_dir().join(format!(
+            "osh-lazy-src-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("script.zsh");
+        let full = b"line1\nline2\necho $lazy_var\nline4\n";
+        std::fs::write(&path, full).unwrap();
+        let start = 12u32;
+        let end = 26u32;
+        let path_sb = SmallBytes::from_slice(path.to_string_lossy().as_bytes());
+
+        let mut unit = HirUnit::new(DialectId::Zsh);
+        let sp = Span::new(SourceId(0), start, end);
+        unit.source_byte_base = start;
+        unit.source_line_base = 3;
+        unit.source = Some(SmallBytes::from_slice(&full[start as usize..end as usize]));
+        let root = unit.alloc_stmt(Stmt::Empty, sp);
+        unit.set_root(root);
+
+        let mut remapper = SymbolRemapper::new();
+        let (encoded, has_source) = encode_hir_unit_aligned(&unit, &mut remapper);
+        assert!(has_source);
+        let buf: Arc<dyn super::AlignedBytes> = Arc::new(encoded);
+
+        let ok = LazyHirArchive::new(
+            Arc::clone(&buf),
+            0,
+            buf.as_bytes().len(),
+            SourceId(7),
+            DialectId::Zsh,
+            [root],
+            Vec::new().into(),
+            None,
+        )
+        .unwrap()
+        .with_lazy_source(LazySource::FileSlice {
+            path: path_sb.clone(),
+            start,
+            end,
+            expected_size: full.len() as u64,
+        });
+        let decoded = ok.try_get().unwrap();
+        assert_eq!(decoded.source_slice(sp), Some(&b"echo $lazy_var"[..]));
+        assert_eq!(decoded.file_line_at_offset(start), Some(3));
+
+        // Size mismatch returns None gracefully without failing decode.
+        let bad_size = LazyHirArchive::new(
+            Arc::clone(&buf),
+            0,
+            buf.as_bytes().len(),
+            SourceId(7),
+            DialectId::Zsh,
+            [root],
+            Vec::new().into(),
+            None,
+        )
+        .unwrap()
+        .with_lazy_source(LazySource::FileSlice {
+            path: path_sb,
+            start,
+            end,
+            expected_size: full.len() as u64 + 1,
+        });
+        assert_eq!(bad_size.try_get().unwrap().source, None);
+
+        // Missing file returns None gracefully without failing decode.
+        let missing = LazyHirArchive::new(
+            buf,
+            0,
+            bad_size.len,
+            SourceId(7),
+            DialectId::Zsh,
+            [root],
+            Vec::new().into(),
+            None,
+        )
+        .unwrap()
+        .with_lazy_source(LazySource::FileSlice {
+            path: SmallBytes::from_slice(dir.join("missing.zsh").to_string_lossy().as_bytes()),
+            start,
+            end,
+            expected_size: full.len() as u64,
+        });
+        assert_eq!(missing.try_get().unwrap().source, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

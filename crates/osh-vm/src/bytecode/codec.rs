@@ -14,23 +14,25 @@
 
 #[path = "codec_lazy.rs"]
 mod lazy;
+#[path = "codec_types.rs"]
+mod types;
 #[path = "zwc_manifest.rs"]
 mod zwc_manifest;
 
 pub(crate) use lazy::validate_decoded_chunk;
 pub use lazy::{CachedEntry, CachedLazyFuncGroup, CachedLazyFuncItem, exec_cached_entry};
+pub use types::{BundleSource, BytecodeCodecError, CachedChunk, CachedChunkRef, FileStamp};
 pub use zwc_manifest::{ZwcManifest, read_zwc_manifest};
 
-use std::error::Error;
-use std::fmt;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use osh_core::{Interner, SmallBytes, SourceId, Symbol, SyntaxOptions};
+use osh_core::{Interner, SmallBytes, SourceId, Symbol};
 use osh_hir::{
-    CodecError, HirUnit, RedirId, SymbolRemapper, finalize_decoded_hir_unit, pack_syntax_options,
-    remap_hir_unit_for_archive, unpack_syntax_options,
+    CodecError, HirUnit, LazyArchiveContext, RedirId, SymbolRemapper,
+    finalize_decoded_hir_unit_with_source, pack_syntax_options, remap_hir_unit_for_archive,
+    unpack_syntax_options,
 };
 use osh_sys::FileMeta;
 use rkyv::rancor::Error as RkyvError;
@@ -41,6 +43,7 @@ use crate::bytecode::codec::lazy::{
     WireLazyFuncGroup, decode_lazy_func_group, materialize_lazy_func_group,
     try_encode_lazy_func_group,
 };
+use crate::bytecode::codec::types::{DeferredSourceReader, LazyGroupSource, resolve_chunk_source};
 use crate::bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, DebugHook, LoopMeta, NEXT_CHUNK_ID, Op, UnwindEntry,
 };
@@ -102,144 +105,6 @@ pub(super) const fn align16(len: usize) -> Option<usize> {
 /// Non-zero root sentinel embedded in [`WireBundle`] so trailing zero bytes cannot masquerade as
 /// a valid empty archive root.
 const WIRE_SENTINEL: u32 = u32::from_le_bytes(BYTECODE_CACHE_MAGIC);
-
-/// File identity and content fingerprint embedded in every `OSHB` bundle header.
-#[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
-pub struct FileStamp {
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_sec: i64,
-    pub mtime_nsec: i64,
-    pub content_hash: u64,
-}
-
-impl FileStamp {
-    /// Builds a [`FileStamp`] from OS file metadata and source bytes.
-    #[inline]
-    #[must_use]
-    pub fn from_meta_and_bytes(meta: FileMeta, bytes: &[u8]) -> Self {
-        Self {
-            dev: meta.dev,
-            ino: meta.ino,
-            size: meta.size,
-            mtime_sec: meta.mtime_sec,
-            mtime_nsec: meta.mtime_nsec,
-            content_hash: fast_hash64(bytes),
-        }
-    }
-
-    fn write_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.dev.to_le_bytes());
-        out.extend_from_slice(&self.ino.to_le_bytes());
-        out.extend_from_slice(&self.size.to_le_bytes());
-        out.extend_from_slice(&self.mtime_sec.to_le_bytes());
-        out.extend_from_slice(&self.mtime_nsec.to_le_bytes());
-        out.extend_from_slice(&self.content_hash.to_le_bytes());
-    }
-
-    fn read_le(slice: &[u8]) -> Self {
-        Self {
-            dev: u64::from_le_bytes(slice[0..8].try_into().unwrap_or([0; 8])),
-            ino: u64::from_le_bytes(slice[8..16].try_into().unwrap_or([0; 8])),
-            size: u64::from_le_bytes(slice[16..24].try_into().unwrap_or([0; 8])),
-            mtime_sec: i64::from_le_bytes(slice[24..32].try_into().unwrap_or([0; 8])),
-            mtime_nsec: i64::from_le_bytes(slice[32..40].try_into().unwrap_or([0; 8])),
-            content_hash: u64::from_le_bytes(slice[40..48].try_into().unwrap_or([0; 8])),
-        }
-    }
-}
-
-/// Owned compiled bytecode chunk paired with its parse-time guard metadata.
-#[derive(Clone, Debug)]
-pub struct CachedChunk {
-    pub start_byte: u32,
-    pub end_byte: u32,
-    pub syntax_opts: SyntaxOptions,
-    pub alias_fingerprint: u64,
-    pub disabled_reswords_fp: u64,
-    pub chunk: Arc<BytecodeChunk>,
-}
-
-/// Borrowed view of a [`CachedChunk`] used to encode compiled bundles without cloning.
-#[derive(Copy, Clone, Debug)]
-pub struct CachedChunkRef<'a> {
-    pub start_byte: u32,
-    pub end_byte: u32,
-    pub syntax_opts: SyntaxOptions,
-    pub alias_fingerprint: u64,
-    pub disabled_reswords_fp: u64,
-    pub chunk: &'a BytecodeChunk,
-}
-
-impl CachedChunk {
-    /// Borrows this cached chunk for zero-clone serialization.
-    #[inline]
-    #[must_use]
-    pub fn as_ref(&self) -> CachedChunkRef<'_> {
-        CachedChunkRef {
-            start_byte: self.start_byte,
-            end_byte: self.end_byte,
-            syntax_opts: self.syntax_opts,
-            alias_fingerprint: self.alias_fingerprint,
-            disabled_reswords_fp: self.disabled_reswords_fp,
-            chunk: &self.chunk,
-        }
-    }
-}
-
-/// Failure modes returned when decoding or validating an `OSHB` bytecode bundle.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum BytecodeCodecError {
-    Truncated,
-    InvalidMagic,
-    VersionMismatch { found: u32, expected: u32 },
-    SchemaMismatch { found: u64, expected: u64 },
-    StampMismatch,
-    ChecksumMismatch,
-    TrailingBytes,
-    InvalidArchive,
-    InvalidChunkIndex,
-    Hir(CodecError),
-}
-
-impl From<CodecError> for BytecodeCodecError {
-    #[inline]
-    fn from(err: CodecError) -> Self {
-        Self::Hir(err)
-    }
-}
-
-impl fmt::Display for BytecodeCodecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => f.write_str("truncated OSHB bytecode bundle"),
-            Self::InvalidMagic => f.write_str("invalid OSHB bytecode bundle magic"),
-            Self::VersionMismatch { found, expected } => {
-                write!(
-                    f,
-                    "OSHB version mismatch: found {found}, expected {expected}"
-                )
-            }
-            Self::SchemaMismatch { found, expected } => {
-                write!(
-                    f,
-                    "OSHB schema hash mismatch: found {found:#018x}, expected {expected:#018x}"
-                )
-            }
-            Self::StampMismatch => f.write_str("OSHB file stamp does not match current file"),
-            Self::ChecksumMismatch => f.write_str("OSHB payload checksum mismatch"),
-            Self::TrailingBytes => f.write_str("unexpected trailing bytes in OSHB bundle"),
-            Self::InvalidArchive => f.write_str("corrupt or invalid rkyv archive in OSHB bundle"),
-            Self::InvalidChunkIndex => {
-                f.write_str("out-of-bounds index inside OSHB bytecode chunk")
-            }
-            Self::Hir(err) => write!(f, "HIR payload error: {err}"),
-        }
-    }
-}
-
-impl Error for BytecodeCodecError {}
 
 #[derive(Copy, Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Copy, Clone, Debug))]
@@ -501,7 +366,8 @@ pub(super) fn validate_body_blob_bounds(
 
 fn intern_bundle_symbols(archived: &ArchivedWireBundle, interner: &mut Interner) -> Vec<Symbol> {
     let sym_count = archived.symbols.len();
-    let additional = sym_count.saturating_sub(interner.len());
+    let needed = sym_count.saturating_add(archived.lazy_funcs.len());
+    let additional = needed.saturating_sub(interner.len());
     if additional > 0 {
         interner.reserve(additional);
     }
@@ -526,19 +392,76 @@ pub fn decode_bytecode_bundle_lazy(
     source_id: SourceId,
     interner: &mut Interner,
 ) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
+    let hdr = parse_and_verify_header(buf.as_bytes(), expected_stamp)?;
+    decode_lazy_inner(buf, hdr, BundleSource::Bytes(source), source_id, interner)
+}
+
+/// Decodes a bundle after verifying header + `wire_checksum` against `expected_meta`, deferring
+/// source-file reads until a lazy function body (or eager `FuncDef` chunk) actually needs them.
+///
+/// # Errors
+///
+/// Returns [`BytecodeCodecError::StampMismatch`] only after header/checksum validation succeeds
+/// and metadata differs, or other [`BytecodeCodecError`] variants on corruption.
+pub fn decode_bytecode_bundle_lazy_for_meta(
+    buf: Arc<dyn osh_hir::AlignedBytes>,
+    expected_meta: FileMeta,
+    src_path: &[u8],
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
+    let hdr = parse_and_verify_header(buf.as_bytes(), None)?;
+    let s = hdr.stamp;
+    if s.dev != expected_meta.dev
+        || s.ino != expected_meta.ino
+        || s.size != expected_meta.size
+        || s.mtime_sec != expected_meta.mtime_sec
+        || s.mtime_nsec != expected_meta.mtime_nsec
+    {
+        return Err(BytecodeCodecError::StampMismatch);
+    }
+    let src = BundleSource::DeferredFile {
+        path: src_path,
+        size: expected_meta.size,
+    };
+    decode_lazy_inner(buf, hdr, src, source_id, interner)
+}
+
+fn decode_lazy_inner(
+    buf: Arc<dyn osh_hir::AlignedBytes>,
+    hdr: DecodedHeader,
+    source: BundleSource<'_>,
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
     let bytes = buf.as_bytes();
-    let hdr = parse_and_verify_header(bytes, expected_stamp)?;
     let payload = &bytes[HEADER_LEN..hdr.wire_end];
     let archived = rkyv::access::<ArchivedWireBundle, RkyvError>(payload)
         .map_err(|_| BytecodeCodecError::InvalidArchive)?;
     let (body_blob_start, body_blob_len) =
         validate_body_blob_bounds(bytes, hdr.wire_end, archived)?;
-
     let local_syms: Arc<[Symbol]> = intern_bundle_symbols(archived, interner).into();
     let entry_count = archived.order.len();
     let mut entries = Vec::with_capacity(entry_count);
     if entry_count > 0 {
-        let shared_source = SmallBytes::from_slice(source);
+        let (inline_sb, path_sb) = match source {
+            BundleSource::Bytes(b) => (Some(SmallBytes::from_slice(b)), None),
+            BundleSource::DeferredFile { path, .. } => (None, Some(SmallBytes::from_slice(path))),
+        };
+        let group_source = match (&inline_sb, &path_sb, source) {
+            (Some(sb), _, _) => LazyGroupSource::Inline(sb),
+            (_, Some(p), BundleSource::DeferredFile { size, .. }) => {
+                LazyGroupSource::DeferredFile { path: p, size }
+            }
+            _ => unreachable!(),
+        };
+        let mut reader = match source {
+            BundleSource::Bytes(_) => None,
+            BundleSource::DeferredFile { path, size } => {
+                Some(DeferredSourceReader::new(path, size))
+            }
+        };
+        let mut shared_lazy_ctx: Option<Arc<LazyArchiveContext>> = None;
         for entry_ref in archived.order.iter() {
             match entry_ref {
                 ArchivedWireEntryRef::Chunk(idx) => {
@@ -548,11 +471,19 @@ pub fn decode_bytecode_bundle_lazy(
                         .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
                     let wire: WireChunk = rkyv::deserialize::<WireChunk, RkyvError>(archived_chunk)
                         .map_err(|_| BytecodeCodecError::InvalidArchive)?;
-                    entries.push(CachedEntry::Chunk(materialize_wire_chunk(
+                    let chunk_src = resolve_chunk_source(
+                        &group_source,
+                        &mut reader,
+                        &wire.unit,
+                        wire.has_source,
+                        wire.start_byte,
+                        wire.end_byte,
+                    )?;
+                    entries.push(CachedEntry::Chunk(materialize_wire_chunk_with_source(
                         wire,
                         &local_syms,
                         source_id,
-                        &shared_source,
+                        chunk_src,
                     )?));
                 }
                 ArchivedWireEntryRef::LazyFunc(idx) => {
@@ -560,17 +491,17 @@ pub fn decode_bytecode_bundle_lazy(
                         .lazy_funcs
                         .get(idx.to_native() as usize)
                         .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
-                    let group = decode_lazy_func_group(
+                    entries.push(CachedEntry::LazyFunc(decode_lazy_func_group(
                         archived_group,
                         &buf,
                         body_blob_start,
                         body_blob_len,
                         &local_syms,
                         source_id,
-                        &shared_source,
+                        &group_source,
+                        &mut shared_lazy_ctx,
                         interner,
-                    )?;
-                    entries.push(CachedEntry::LazyFunc(group));
+                    )?));
                 }
             }
         }
@@ -651,21 +582,31 @@ pub fn decode_bytecode_bundle(
 }
 
 fn materialize_wire_chunk(
-    mut wire: WireChunk,
+    wire: WireChunk,
     local_syms: &[Symbol],
     source_id: SourceId,
     shared_source: &SmallBytes,
 ) -> Result<CachedChunk, BytecodeCodecError> {
+    let src = if wire.has_source {
+        Some(
+            shared_source
+                .try_slice(wire.start_byte as usize..wire.end_byte as usize)
+                .ok_or(CodecError::InvalidSourceRange)?,
+        )
+    } else {
+        None
+    };
+    materialize_wire_chunk_with_source(wire, local_syms, source_id, src)
+}
+
+fn materialize_wire_chunk_with_source(
+    mut wire: WireChunk,
+    local_syms: &[Symbol],
+    source_id: SourceId,
+    source: Option<SmallBytes>,
+) -> Result<CachedChunk, BytecodeCodecError> {
     let syntax_opts = unpack_syntax_options(wire.syntax_opts)?;
-    finalize_decoded_hir_unit(
-        &mut wire.unit,
-        local_syms,
-        source_id,
-        shared_source,
-        wire.has_source,
-        wire.start_byte,
-        wire.end_byte,
-    )?;
+    finalize_decoded_hir_unit_with_source(&mut wire.unit, local_syms, source_id, source)?;
     remap_op_symbols_decode(&mut wire.ops, local_syms)?;
 
     let func_line_base = wire.unit.func_line_base;

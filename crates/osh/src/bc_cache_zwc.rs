@@ -7,7 +7,8 @@ use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_parse::diag::zsh_unclosed_message;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
 use osh_vm::bytecode::codec::{
-    CachedEntry, aligned_bundle_with_capacity, decode_bytecode_bundle_lazy,
+    BytecodeCodecError, CachedEntry, aligned_bundle_with_capacity, decode_bytecode_bundle_lazy,
+    decode_bytecode_bundle_lazy_for_meta,
 };
 use osh_vm::{VmError, fast_hash64};
 
@@ -134,24 +135,20 @@ pub(crate) fn format_file_syntax_error(
 
 const MAX_ZWC_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Checks for a fresh `<src_path>.zwc` sibling compiled by `zcompile` and validates/decodes it.
-pub(crate) fn try_load_zwc<W: OsWorld>(
+fn open_trusted_zwc_backing<W: OsWorld>(
     world: &mut W,
     src_path: &[u8],
     src_meta: FileMeta,
-    source: &[u8],
-    source_id: SourceId,
-    interner: &mut Interner,
-) -> ZwcLoadResult {
+) -> Result<(Arc<dyn osh_hir::AlignedBytes>, SmallBytes), ZwcLoadResult> {
     if src_path.is_empty() || src_path.ends_with(b".zwc") || src_path.contains(&0) {
-        return ZwcLoadResult::Absent;
+        return Err(ZwcLoadResult::Absent);
     }
     let mut stack_buf = [0u8; 256];
     let nfb = if src_path.len() + 4 <= stack_buf.len() {
         stack_buf[..src_path.len()].copy_from_slice(src_path);
         stack_buf[src_path.len()..src_path.len() + 4].copy_from_slice(b".zwc");
         let Ok(n) = NulFreeBytes::new(&stack_buf[..src_path.len() + 4]) else {
-            return ZwcLoadResult::Absent;
+            return Err(ZwcLoadResult::Absent);
         };
         n
     } else {
@@ -159,7 +156,7 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         zwc.extend_from_slice(src_path);
         zwc.extend_from_slice(b".zwc");
         let Ok(n) = NulFreeBytes::new(zwc) else {
-            return ZwcLoadResult::Absent;
+            return Err(ZwcLoadResult::Absent);
         };
         n
     };
@@ -168,24 +165,24 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         m.is_file && m.uid == euid && (m.mode & 0o022) == 0 && m.size <= MAX_ZWC_BYTES
     };
     let Ok(zwc_meta) = world.lstat(&nfb) else {
-        return ZwcLoadResult::Absent;
+        return Err(ZwcLoadResult::Absent);
     };
     if zwc_meta.is_symlink || !is_trusted(zwc_meta) {
-        return ZwcLoadResult::Absent;
+        return Err(ZwcLoadResult::Absent);
     }
     if (zwc_meta.mtime_sec, zwc_meta.mtime_nsec) < (src_meta.mtime_sec, src_meta.mtime_nsec) {
-        return ZwcLoadResult::Stale;
+        return Err(ZwcLoadResult::Stale);
     }
     let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY_NONBLOCK, 0) else {
-        return ZwcLoadResult::Absent;
+        return Err(ZwcLoadResult::Absent);
     };
     let Ok(fd_meta) = world.fstat_fd(fd) else {
         let _ = world.close_fd(fd);
-        return ZwcLoadResult::Absent;
+        return Err(ZwcLoadResult::Absent);
     };
     if fd_meta.dev != zwc_meta.dev || fd_meta.ino != zwc_meta.ino || !is_trusted(fd_meta) {
         let _ = world.close_fd(fd);
-        return ZwcLoadResult::Absent;
+        return Err(ZwcLoadResult::Absent);
     }
     let backing: Arc<dyn osh_hir::AlignedBytes> = if fd_meta.size >= MMAP_MIN_BYTES
         && let Ok(map_len) = usize::try_from(fd_meta.size)
@@ -216,22 +213,39 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         }
         let _ = world.close_fd(fd);
         if !ok {
-            return ZwcLoadResult::Absent;
+            return Err(ZwcLoadResult::Absent);
         }
         Arc::new(raw)
     };
-    let make_corrupted = || {
-        let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
-        ZwcLoadResult::Corrupted {
-            zwc_path: SmallBytes::from_slice(nfb.as_bytes()),
-            name: SmallBytes::from_slice(base),
-        }
+    Ok((backing, SmallBytes::from_slice(nfb.as_bytes())))
+}
+
+fn make_corrupted_zwc(zwc_path: SmallBytes, src_path: &[u8]) -> ZwcLoadResult {
+    let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
+    ZwcLoadResult::Corrupted {
+        zwc_path,
+        name: SmallBytes::from_slice(base),
+    }
+}
+
+/// Checks for a fresh `<src_path>.zwc` sibling compiled by `zcompile` and validates/decodes it.
+pub(crate) fn try_load_zwc<W: OsWorld>(
+    world: &mut W,
+    src_path: &[u8],
+    src_meta: FileMeta,
+    source: &[u8],
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> ZwcLoadResult {
+    let (backing, zwc_path) = match open_trusted_zwc_backing(world, src_path, src_meta) {
+        Ok(pair) => pair,
+        Err(res) => return res,
     };
     if backing.as_bytes().starts_with(b"OSHB") {
         let Ok((stamp, entries)) =
             decode_bytecode_bundle_lazy(backing, None, source, source_id, interner)
         else {
-            return make_corrupted();
+            return make_corrupted_zwc(zwc_path, src_path);
         };
         if stamp.size != source.len() as u64 || stamp.content_hash != fast_hash64(source) {
             return ZwcLoadResult::Stale;
@@ -242,7 +256,41 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         return if valid {
             ZwcLoadResult::ForeignValid
         } else {
-            make_corrupted()
+            make_corrupted_zwc(zwc_path, src_path)
+        };
+    }
+    ZwcLoadResult::Absent
+}
+
+/// Metadata-only `.zwc` probe that avoids reading or hashing `src_path` on fresh hits.
+pub(crate) fn try_load_zwc_deferred<W: OsWorld>(
+    world: &mut W,
+    src_path: &[u8],
+    src_meta: FileMeta,
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> ZwcLoadResult {
+    if !src_meta.is_file || (src_meta.dev == 0 && src_meta.ino == 0) {
+        return ZwcLoadResult::Stale;
+    }
+    let (backing, zwc_path) = match open_trusted_zwc_backing(world, src_path, src_meta) {
+        Ok(pair) => pair,
+        Err(res) => return res,
+    };
+    if backing.as_bytes().starts_with(b"OSHB") {
+        return match decode_bytecode_bundle_lazy_for_meta(
+            backing, src_meta, src_path, source_id, interner,
+        ) {
+            Ok((_, entries)) => ZwcLoadResult::Valid(entries),
+            Err(BytecodeCodecError::StampMismatch) => ZwcLoadResult::Stale,
+            Err(_) => make_corrupted_zwc(zwc_path, src_path),
+        };
+    }
+    if let Some(valid) = validate_zsh_zwc_header(backing.as_bytes()) {
+        return if valid {
+            ZwcLoadResult::ForeignValid
+        } else {
+            make_corrupted_zwc(zwc_path, src_path)
         };
     }
     ZwcLoadResult::Absent

@@ -9,8 +9,8 @@
 mod zwc;
 
 pub(crate) use zwc::{
-    format_file_syntax_error, load_zwc_or_warn, read_file_with_meta_via_world,
-    write_file_atomic_via_world, write_stderr_all,
+    ZwcLoadResult, format_file_syntax_error, load_zwc_or_warn, read_file_with_meta_via_world,
+    try_load_zwc_deferred, write_file_atomic_via_world, write_stderr_all, write_zwc_corrupted_diag,
 };
 
 use std::collections::HashSet;
@@ -112,6 +112,7 @@ pub(crate) struct FileCacheCtx<'a> {
     pub(crate) path: &'a [u8],
     pub(crate) meta: FileMeta,
     pub(crate) diag_prefix: &'a [u8],
+    pub(crate) skip_zwc_probe: bool,
 }
 
 /// Recorded compiled chunk captured during a live cache-miss parse+compile pass.

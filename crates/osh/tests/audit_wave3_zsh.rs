@@ -555,3 +555,127 @@ fn xdg_cache_home_uses_bytecode_dir_and_writes_cachedir_tag() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zcompile_zwc_deferred_source_preserves_lineno_functions_and_inline_if_func() {
+    let dir = std::env::temp_dir().join(format!(
+        "osh-zwc-deferred-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let lib = dir.join("script.zsh");
+    let zwc = dir.join("script.zsh.zwc");
+    let src = "\
+TOP_MARK=loaded
+if true; then
+  inline_fn() {
+    print -r -- \"inline:$LINENO\"
+  }
+fi
+lazy_fn() {
+  print -r -- \"lazy:$LINENO\"
+}
+";
+    std::fs::write(&lib, src).expect("write script.zsh");
+
+    let mut compiler = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, false);
+    compiler.set_disk_cache_enabled(true);
+    assert_eq!(
+        compiler.eval_source(format!("zcompile -U '{}'", lib.display()).as_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert!(zwc.exists());
+
+    // Source via deferred .zwc fast path: lazy_fn stays lazy until called.
+    let mut sess = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, false);
+    sess.set_disk_cache_enabled(true);
+    assert_eq!(
+        sess.eval_source(format!("source '{}'", lib.display()).as_bytes()),
+        ExitStatus::SUCCESS
+    );
+    let lazy_sym = sess.state.intern_str("lazy_fn");
+    assert!(
+        sess.state
+            .core
+            .functions
+            .get(lazy_sym)
+            .expect("lazy_fn registered")
+            .is_lazy_unloaded()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Re-create to verify $LINENO, functions output, and copied-inode fallback end-to-end.
+    let dir2 = std::env::temp_dir().join(format!(
+        "osh-zwc-deferred-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir2).expect("create temp dir2");
+    let lib2 = dir2.join("script.zsh");
+    let zwc2 = dir2.join("script.zsh.zwc");
+    let lib_copy = dir2.join("copy.zsh");
+    let zwc_copy = dir2.join("copy.zsh.zwc");
+    std::fs::write(&lib2, src).expect("write script.zsh");
+    let bin = env!("CARGO_BIN_EXE_osh");
+    let compile = std::process::Command::new(bin)
+        .args(["zsh", "-fc", &format!("zcompile -U '{}'", lib2.display())])
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("compile zwc");
+    assert!(compile.status.success());
+    std::fs::copy(&lib2, &lib_copy).expect("copy script");
+    std::fs::copy(&zwc2, &zwc_copy).expect("copy zwc");
+
+    let run = std::process::Command::new(bin)
+        .args([
+            "zsh",
+            "-fc",
+            &format!(
+                "source '{}'; print -r -- $TOP_MARK; inline_fn; lazy_fn; functions lazy_fn",
+                lib2.display()
+            ),
+        ])
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("run deferred zwc");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.starts_with("loaded\ninline:1\nlazy:1\nlazy_fn () {"),
+        "unexpected stdout: {stdout:?}"
+    );
+    assert!(stdout.contains("lazy:$LINENO"), "missing body: {stdout:?}");
+
+    // Copied files have a different inode: deferred probe returns Stale and content_hash hits cleanly.
+    let run_copy = std::process::Command::new(bin)
+        .args([
+            "zsh",
+            "-fc",
+            &format!(
+                "source '{}'; print -r -- $TOP_MARK; inline_fn; lazy_fn",
+                lib_copy.display()
+            ),
+        ])
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("run copied zwc");
+    assert!(
+        run_copy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_copy.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_copy.stdout),
+        "loaded\ninline:1\nlazy:1\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}

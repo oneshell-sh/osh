@@ -1,15 +1,18 @@
 //! [`EvalHost`] trait implementation for [`SessionHost`].
 
+use std::sync::Arc;
+
 use osh_builtins::BuiltinRegistry;
-use osh_core::{AliasMode, DialectId, ExitStatus, SmallBytes};
+use osh_core::{AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::HirUnit;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld, stack_bounds};
 use osh_vm::{ArithVal, ControlFlow, EvalHost, FileStamp, VmError};
 
 use crate::bc_cache::{
-    FileCacheCtx, disabled_reswords_fp, encode_recorded_bundle_with_zwc,
-    read_file_with_meta_via_world, write_file_atomic_via_world,
+    FileCacheCtx, ZwcLoadResult, disabled_reswords_fp, encode_recorded_bundle_with_zwc,
+    read_file_with_meta_via_world, try_load_zwc_deferred, write_file_atomic_via_world,
+    write_zwc_corrupted_diag,
 };
 use crate::session_host::{ParseOrigin, SessionHost};
 
@@ -110,10 +113,53 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         dialect: Option<DialectId>,
         args: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
-        let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
-        self.enter_eval()?;
         let zwc_prefix = state.diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.core.options.dialect);
+        let mut preloaded_zwc = None;
+        let mut skip_zwc_probe = false;
+        let can_try_deferred_zwc = target_dialect == DialectId::Zsh
+            && !state.core.options.no_exec()
+            && self.bc_cache.is_eligible(usize::MAX)
+            && !std::env::var_os("OSH_NO_CACHE").is_some_and(|v| !v.is_empty() && v != "0")
+            && state
+                .core
+                .traps
+                .get(osh_state::TrapTrigger::Debug)
+                .is_none();
+        if can_try_deferred_zwc
+            && let Ok(nfb) = NulFreeBytes::new(path.as_bytes())
+            && let Ok(src_meta) = world.stat(&nfb)
+            && src_meta.is_file
+            && (src_meta.dev != 0 || src_meta.ino != 0)
+        {
+            let source_id = self.alloc_source_id();
+            match try_load_zwc_deferred(
+                world,
+                path.as_bytes(),
+                src_meta,
+                source_id,
+                Arc::make_mut(&mut state.core.interner),
+            ) {
+                ZwcLoadResult::Valid(entries) => preloaded_zwc = Some(entries),
+                ZwcLoadResult::Corrupted { zwc_path, name } => {
+                    write_zwc_corrupted_diag(
+                        world,
+                        &zwc_prefix,
+                        zwc_path.as_bytes(),
+                        name.as_bytes(),
+                    );
+                    skip_zwc_probe = true;
+                }
+                ZwcLoadResult::Absent | ZwcLoadResult::ForeignValid => skip_zwc_probe = true,
+                ZwcLoadResult::Stale => {}
+            }
+        }
+        let (bytes, meta) = if preloaded_zwc.is_some() {
+            (Vec::new(), None)
+        } else {
+            read_file_with_meta_via_world(world, path.as_bytes())?
+        };
+        self.enter_eval()?;
         let source_path = if state.core.options.dialect == DialectId::Bash
             && state.get_bash_shopt("bash_source_fullpath") == Some(true)
             && !path.as_bytes().starts_with(b"/")
@@ -153,20 +199,25 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         .then(|| state.take_uninherited_traps(false));
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
-        let fctx = meta.map(|m| FileCacheCtx {
-            path: path.as_bytes(),
-            meta: m,
-            diag_prefix: &zwc_prefix,
-        });
-        let res = self.eval_incremental(
-            state,
-            world,
-            &mut nested_vm,
-            &mut builtins,
-            &bytes,
-            true,
-            fctx,
-        );
+        let res = if let Some(entries) = preloaded_zwc {
+            self.exec_zwc_entries(state, world, &mut nested_vm, &mut builtins, entries)
+        } else {
+            let fctx = meta.map(|m| FileCacheCtx {
+                path: path.as_bytes(),
+                meta: m,
+                diag_prefix: &zwc_prefix,
+                skip_zwc_probe,
+            });
+            self.eval_incremental(
+                state,
+                world,
+                &mut nested_vm,
+                &mut builtins,
+                &bytes,
+                true,
+                fctx,
+            )
+        };
         self.return_vm(nested_vm);
         if let Some(saved) = saved_options {
             state.restore_options(saved);

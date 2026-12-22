@@ -286,6 +286,51 @@ impl FuncTable {
         arc
     }
 
+    /// Reserves capacity for at least `additional` more function entries.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    /// Registers a lazy `.oshbc`-backed function without returning a cloned `Arc`.
+    #[allow(clippy::too_many_arguments, reason = "fused lazy define")]
+    pub fn define_lazy_insert(
+        &mut self,
+        name: Symbol,
+        dialect: DialectId,
+        archive: Arc<LazyHirArchive>,
+        root: StmtId,
+        func_line_base: Option<u32>,
+        defined_at: Span,
+        source_file: Option<SmallBytes>,
+        source_line: u32,
+        traced: bool,
+        trace_local: bool,
+        sticky_emulation: Option<Box<StickyEmulation>>,
+    ) {
+        let arc = Arc::new(FunctionEntry {
+            id: self.alloc_id(),
+            name,
+            dialect,
+            body: FuncBody::Lazy(archive),
+            root,
+            func_line_base,
+            call_count: AtomicU32::new(0),
+            defined_at,
+            source_text: None,
+            source_file,
+            source_line,
+            traced,
+            trace_local,
+            warn_nested_var: false,
+            sticky_emulation,
+        });
+        if self.entries.insert(name, arc).is_some() {
+            self.bump_invalidation_epoch();
+        }
+        self.bump_epoch();
+    }
+
     /// Registers a lazy `.oshbc`-backed function with zero [`HirUnit`] allocation or decoding.
     #[allow(clippy::too_many_arguments, reason = "fused lazy define")]
     pub fn define_lazy(

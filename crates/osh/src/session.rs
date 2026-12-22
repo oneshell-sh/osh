@@ -408,6 +408,7 @@ impl<W: OsWorld> ShellSession<W> {
                     path: &resolved_path,
                     meta: m,
                     diag_prefix: &diag_prefix,
+                    skip_zwc_probe: false,
                 });
                 let status = self.eval_source_with_comments(&bytes, true, fctx);
                 self.state.core.current_source_file = prev_source;
@@ -488,6 +489,7 @@ impl<W: OsWorld> ShellSession<W> {
                 path,
                 meta: m,
                 diag_prefix: &diag_prefix,
+                skip_zwc_probe: false,
             });
             let _ = self.eval_source_with_comments(&bytes, true, fctx);
             self.state.core.current_source_file = prev_source;

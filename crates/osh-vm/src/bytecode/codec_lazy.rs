@@ -8,8 +8,8 @@ use osh_core::{
 };
 use osh_hir::stmt::ArchivedHirUnit;
 use osh_hir::{
-    CodecError, HirUnit, LazyHirArchive, Stmt, StmtId, SymbolRemapper, encode_hir_unit_aligned,
-    finalize_decoded_hir_unit, unpack_syntax_options,
+    CodecError, HirUnit, LazyArchiveContext, LazyHirArchive, LazySource, Stmt, StmtId,
+    SymbolRemapper, encode_hir_unit_aligned, finalize_decoded_hir_unit, unpack_syntax_options,
 };
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -17,6 +17,7 @@ use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use smallvec::SmallVec;
 
+use crate::bytecode::codec::types::LazyGroupSource;
 use crate::bytecode::codec::{BytecodeCodecError, CachedChunk, CachedChunkRef, align16};
 use crate::bytecode::{BytecodeChunk, Op, UnwindKind, compile_hir};
 use crate::error::VmError;
@@ -225,7 +226,8 @@ pub(super) fn decode_lazy_func_group(
     body_blob_len: usize,
     local_syms: &Arc<[Symbol]>,
     source_id: SourceId,
-    shared_source: &SmallBytes,
+    source: &LazyGroupSource<'_>,
+    shared_ctx: &mut Option<Arc<LazyArchiveContext>>,
     interner: &mut Interner,
 ) -> Result<CachedLazyFuncGroup, BytecodeCodecError> {
     let syntax_opts = unpack_syntax_options(archived.syntax_opts)?;
@@ -244,13 +246,23 @@ pub(super) fn decode_lazy_func_group(
     let abs_offset = body_blob_start
         .checked_add(body_offset)
         .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
-    let unit_source = if archived.body_has_source {
-        let slice = shared_source
-            .try_slice(start_byte as usize..end_byte as usize)
-            .ok_or(CodecError::InvalidSourceRange)?;
-        Some(slice)
+    let (ctx_range, inline_src) = if archived.body_has_source {
+        match *source {
+            LazyGroupSource::Inline(shared) => {
+                let slice = shared
+                    .try_slice(start_byte as usize..end_byte as usize)
+                    .ok_or(CodecError::InvalidSourceRange)?;
+                (None, Some(LazySource::Inline(slice)))
+            }
+            LazyGroupSource::DeferredFile { size, .. } => {
+                if start_byte > end_byte || u64::from(end_byte) > size {
+                    return Err(CodecError::InvalidSourceRange.into());
+                }
+                (Some((start_byte, end_byte)), None)
+            }
+        }
     } else {
-        None
+        (None, None)
     };
 
     if archived.items.is_empty() {
@@ -287,19 +299,33 @@ pub(super) fn decode_lazy_func_group(
         });
     }
 
-    let archive = Arc::new(
-        LazyHirArchive::new(
-            Arc::clone(buf),
-            abs_offset,
-            body_len,
-            source_id,
-            syntax_opts.dialect,
-            expected_roots,
-            Arc::clone(local_syms),
-            unit_source,
-        )?
-        .with_body_checksum(archived.body_checksum.to_native()),
-    );
+    let ctx = match shared_ctx {
+        Some(existing) if existing.expected_dialect == syntax_opts.dialect => Arc::clone(existing),
+        _ => {
+            let deferred_source = match *source {
+                LazyGroupSource::Inline(_) => None,
+                LazyGroupSource::DeferredFile { path, size } => Some((path.clone(), size)),
+            };
+            let created = Arc::new(LazyArchiveContext {
+                buf: Arc::clone(buf),
+                sym_map: Arc::clone(local_syms),
+                source_id,
+                expected_dialect: syntax_opts.dialect,
+                deferred_source,
+            });
+            if shared_ctx.is_none() {
+                *shared_ctx = Some(Arc::clone(&created));
+            }
+            created
+        }
+    };
+    let mut lazy =
+        LazyHirArchive::new_shared(ctx, abs_offset, body_len, expected_roots, ctx_range)?
+            .with_body_checksum(archived.body_checksum.to_native());
+    if let Some(src) = inline_src {
+        lazy = lazy.with_lazy_source(src);
+    }
+    let archive = Arc::new(lazy);
 
     Ok(CachedLazyFuncGroup {
         start_byte,
@@ -462,7 +488,7 @@ fn exec_lazy_func_group<W: OsWorld, B: BuiltinDispatcher<W>>(
                 (false, false)
             };
             let sticky = state.core.active_sticky.clone();
-            let _ = state.functions_mut().define_lazy(
+            state.functions_mut().define_lazy_insert(
                 sym,
                 dialect,
                 Arc::clone(&group.archive),
