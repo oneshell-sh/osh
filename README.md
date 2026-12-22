@@ -28,10 +28,10 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" />
-    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison: Zsh 50k calls 129x faster, Bash 200k loop 95x faster, zsh-syntax-highlighting 2.09x faster, Oh My Zsh startup 1.23x faster" width="720" />
+    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison: Zsh 50k calls 122x faster, Bash 200k loop 95x faster, zsh-syntax-highlighting 2.05x faster, Oh My Zsh startup 1.21x faster" width="720" />
   </picture>
   <br />
-  <sub>Pre-release measurement at commit 0ee24b2 (0.1.0), warm JIT, AMD Ryzen 7 8845HS, Linux x86-64. Lower is better. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
+  <sub>Official v0.1.1 release binary (cc5dc3f), warm JIT, AMD Ryzen 7 8845HS, Linux x86-64. Lower is better. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
 </p>
 
 ## Install
