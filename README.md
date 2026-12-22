@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Keep your dotfiles. Lose the lag.</strong><br />
-  One drop-in Rust binary for Zsh 5.9.3, GNU Bash 5.3, POSIX sh, and dash.
+  One drop-in binary for Zsh, Bash, POSIX sh, and dash.
 </p>
 
 <p align="center">
