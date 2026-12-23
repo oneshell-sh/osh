@@ -168,6 +168,18 @@ impl ZleEditor {
         });
         self.widget_event = prev_event;
         if state
+            .completion_ref()
+            .is_some_and(|c| c.overlay_action != osh_state::comp_state::CompOverlayAction::None)
+        {
+            match state.ensure_completion_mut().take_overlay_action() {
+                osh_state::comp_state::CompOverlayAction::None => {}
+                osh_state::comp_state::CompOverlayAction::Show(overlay) => {
+                    self.completion.install_overlay(overlay);
+                }
+                osh_state::comp_state::CompOverlayAction::Clear => self.completion.clear(),
+            }
+        }
+        if state
             .zle_ref()
             .is_some_and(|z| z.unread_keys.len() > prev_unread_len)
         {

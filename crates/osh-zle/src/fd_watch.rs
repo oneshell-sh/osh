@@ -269,6 +269,9 @@ impl ZleEditor {
         } = std::mem::take(&mut state.ensure_zle_mut().display);
         if clear_list {
             self.completion.clear();
+            if state.completion_ref().is_some_and(|c| c.menu.active) {
+                state.ensure_completion_mut().reset_menu();
+            }
         }
         if invalidate {
             self.renderer.invalidate(world, out_fd);

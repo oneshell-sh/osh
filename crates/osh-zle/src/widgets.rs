@@ -268,8 +268,11 @@ impl ZleEditor {
             b"redo" => {
                 self.buffer.redo();
             }
-            b"clear-screen" | b"redisplay" => {
+            b"clear-screen" => {
                 self.clear_next_frame = true;
+            }
+            b"redisplay" => {
+                self.renderer.invalidate_prompt();
             }
             b"up-line-or-history"
             | b"up-history"
@@ -311,7 +314,18 @@ impl ZleEditor {
         &mut self,
         event: &KeyEvent,
         term_cols: usize,
+        state: &mut ShellState,
     ) -> Option<LoopAction> {
+        let reset_comp_menu = |state: &mut ShellState| {
+            if state.completion_ref().is_some_and(|c| c.menu.active) {
+                state.ensure_completion_mut().reset_menu();
+            }
+        };
+        if !self.completion.has_items() {
+            self.completion.clear();
+            reset_comp_menu(state);
+            return None;
+        }
         match &event.kind {
             KeyKind::Ctrl(b'I') | KeyKind::Right => {
                 self.completion.cycle(&mut self.buffer, 1);
@@ -332,6 +346,7 @@ impl ZleEditor {
                 Some(LoopAction::Continue)
             }
             KeyKind::Ctrl(b'M' | b'J') => {
+                reset_comp_menu(state);
                 if self.completion.is_selecting() {
                     self.completion.accept();
                     Some(LoopAction::Continue)
@@ -341,14 +356,17 @@ impl ZleEditor {
                 }
             }
             KeyKind::Escape | KeyKind::Ctrl(b'G') => {
+                reset_comp_menu(state);
                 self.completion.cancel(&mut self.buffer);
                 Some(LoopAction::Continue)
             }
             KeyKind::Ctrl(b'C') => {
+                reset_comp_menu(state);
                 self.completion.clear();
                 Some(LoopAction::Interrupt)
             }
             _ => {
+                reset_comp_menu(state);
                 self.completion.clear();
                 None
             }

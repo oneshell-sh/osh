@@ -136,6 +136,9 @@ impl ZleEditor {
         self.history_nav.reset();
         self.isearch = None;
         self.completion.clear();
+        if state.completion_ref().is_some_and(|c| c.menu.active) {
+            state.ensure_completion_mut().reset_menu();
+        }
         self.renderer.reset();
         self.quote_next = false;
         self.clear_next_frame = false;
@@ -303,7 +306,9 @@ impl ZleEditor {
                     self.handle_isearch_key(&event, state)
                 } else if self.completion.is_active() {
                     let term_cols = self.current_term_cols(raw_guard.world(), out_fd);
-                    if let Some(menu_action) = self.handle_completion_menu_key(&event, term_cols) {
+                    if let Some(menu_action) =
+                        self.handle_completion_menu_key(&event, term_cols, state)
+                    {
                         menu_action
                     } else {
                         self.dispatch_key(&event, state, raw_guard.world_mut(), host)
@@ -719,7 +724,11 @@ impl ZleEditor {
             predisplay: self.buffer.predisplay(),
             buffer: self.buffer.text(),
             cursor_byte: self.buffer.cursor_byte(),
-            postdisplay: self.buffer.postdisplay(),
+            postdisplay: if self.completion.is_selecting() {
+                ""
+            } else {
+                self.buffer.postdisplay()
+            },
             region_highlight: self.buffer.region_highlight(),
             zle_highlight: &zle_highlight,
             nearcolor,

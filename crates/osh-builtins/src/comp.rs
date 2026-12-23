@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::comp_state::{CompMatch, CompMenuState, CompletionSession};
+use osh_state::comp_state::{CompMatch, CompMenuState, CompOverlayAction, CompletionSession};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
@@ -32,7 +32,8 @@ pub(crate) use computil::{
 
 use crate::comp::lexer::analyze_completion_line;
 use crate::comp::render::{
-    apply_menu_match, compute_unambiguous, emit_completion_list, format_match_insertion,
+    OverlayBuildCtx, apply_menu_match, compute_unambiguous, format_match_insertion,
+    kept_overlay_snapshot, present_list, step_menu_next,
 };
 use crate::comp::sort::finalize_comp_groups;
 
@@ -50,6 +51,7 @@ pub fn invoke_completion_widget<W: OsWorld>(
     let is_list_only = matches!(norm_builtin, b"list-choices" | b"delete-char-or-list");
     let bashautolist = state.get_zsh_option("bashautolist").unwrap_or(false);
     let automenu = state.get_zsh_option("automenu").unwrap_or(true);
+    let always_last_prompt = state.get_zsh_option("alwayslastprompt").unwrap_or(true);
     state.ensure_completion_mut().clear_auto_suffix();
 
     let lbuf = read_comp_scalar(state, b"LBUFFER");
@@ -71,49 +73,23 @@ pub fn invoke_completion_widget<W: OsWorld>(
     // Fast path: if menu completion is ALREADY cycling (`current_index.is_some()`) on the
     // unchanged line, advance to the next menu match directly. Otherwise inspect whether a
     // prior Tab deferred listing (`bashautolist`) or already showed the list (`automenu`).
-    let mut entering_menu = false;
-    let mut was_bash_pending = false;
-    let mut suppress_bash_relist = false;
-    if !is_list_only {
-        let next_menu_step = {
-            let rt = state.ensure_completion_mut();
-            if rt.menu.active
-                && !rt.menu.matches.is_empty()
-                && rt.menu.last_lbuffer == lbuf
-                && rt.menu.last_rbuffer == rbuf
-            {
-                if let Some(cur) = rt.menu.current_index {
-                    let next_idx = (cur + 1) % rt.menu.matches.len();
-                    rt.menu.current_index = Some(next_idx);
-                    if let Some((nl, nr)) = apply_menu_match(&rt.menu, next_idx, true) {
-                        rt.menu.last_lbuffer = nl.clone();
-                        rt.menu.last_rbuffer = nr.clone();
-                        Some((nl, nr))
-                    } else {
-                        None
-                    }
-                } else if rt.menu.bash_pending {
-                    was_bash_pending = true;
-                    None
-                } else if rt.menu.list_shown {
-                    if automenu {
-                        entering_menu = true;
-                    } else if bashautolist {
-                        suppress_bash_relist = true;
-                    }
-                    None
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((new_lbuf, new_rbuf)) = next_menu_step {
+    let (entering_menu, was_bash_pending, suppress_bash_relist) = if !is_list_only {
+        let outcome = step_menu_next(state, &lbuf, &rbuf, automenu, bashautolist);
+        if let Some((new_lbuf, new_rbuf, ctx, prev_groups)) = outcome.step {
             write_zle_lr(state, new_lbuf.as_bytes(), new_rbuf.as_bytes());
+            if always_last_prompt {
+                present_list(true, &prev_groups, ctx, state, world, host)?;
+            }
             return Ok(ExitStatus::SUCCESS);
         }
-    }
+        (
+            outcome.entering_menu,
+            outcome.was_bash_pending,
+            outcome.suppress_bash_relist,
+        )
+    } else {
+        (false, false, false)
+    };
 
     let analysis = analyze_completion_line(lbuf.as_bytes(), rbuf.as_bytes());
 
@@ -216,7 +192,19 @@ pub fn invoke_completion_widget<W: OsWorld>(
             rt.auto_suffix_char = m.suf.as_bytes().last().copied();
         }
         if cs_list.as_bytes().windows(5).any(|w| w == b"force") {
-            emit_completion_list(&groups, state, world, host)?;
+            let new_full = [new_lbuf.as_slice(), new_rbuf.as_slice()].concat();
+            let ctx = OverlayBuildCtx::from_buf(
+                &new_full,
+                new_lbuf.len(),
+                ws,
+                ws + inserted.len(),
+                quote_char,
+                to_end,
+                None,
+            );
+            present_list(always_last_prompt, &groups, ctx, state, world, host)?;
+        } else if always_last_prompt {
+            state.ensure_completion_mut().overlay_action = CompOverlayAction::Clear;
         }
     } else if !all_matches.is_empty() {
         let ws = word_start.min(full_buf.len());
@@ -270,6 +258,23 @@ pub fn invoke_completion_widget<W: OsWorld>(
             write_zle_lr(state, &new_lbuf, &new_rbuf);
             // Reset menu so the next `\t` re-completes from the extended buffer and lists choices!
             state.ensure_completion_mut().reset_menu();
+            if always_last_prompt {
+                if want_list && !bashautolist && !is_list_only {
+                    let new_full = [new_lbuf.as_slice(), new_rbuf.as_slice()].concat();
+                    let ctx = OverlayBuildCtx::from_buf(
+                        &new_full,
+                        new_lbuf.len(),
+                        ws,
+                        ws + unambig.len(),
+                        quote_char,
+                        to_end,
+                        None,
+                    );
+                    present_list(true, &groups, ctx, state, world, host)?;
+                } else {
+                    state.ensure_completion_mut().overlay_action = CompOverlayAction::Clear;
+                }
+            }
         } else if entering_menu || want_menu {
             // Menu insertion (either immediate `compstate[insert]=menu` or 2nd/3rd Tab after listing):
             // insert match 0; suppress duplicate list when entering from an already-shown list.
@@ -288,14 +293,28 @@ pub fn invoke_completion_widget<W: OsWorld>(
                 last_lbuffer: lbuf.clone(),
                 last_rbuffer: rbuf.clone(),
             };
+            let mut inserted_len = we.saturating_sub(ws);
             if let Some((new_lbuf, new_rbuf)) = apply_menu_match(&menu, 0, to_end) {
+                inserted_len = (new_lbuf.len() + new_rbuf.len())
+                    .saturating_sub(full_buf.len().saturating_sub(we.saturating_sub(ws)));
                 menu.last_lbuffer = new_lbuf.clone();
                 menu.last_rbuffer = new_rbuf.clone();
                 write_zle_lr(state, new_lbuf.as_bytes(), new_rbuf.as_bytes());
             }
             state.ensure_completion_mut().menu = menu;
-            if want_list && !entering_menu {
-                emit_completion_list(&groups, state, world, host)?;
+            if always_last_prompt {
+                let ctx = OverlayBuildCtx::from_buf(
+                    &full_buf,
+                    lbuf.len(),
+                    ws,
+                    ws + inserted_len,
+                    quote_char,
+                    to_end,
+                    Some(0),
+                );
+                present_list(true, &groups, ctx, state, world, host)?;
+            } else if want_list && !entering_menu {
+                crate::comp::render::emit_completion_list(&groups, state, world, host)?;
             }
         } else {
             // Word text did not grow: if cline moved the cursor inside the unchanged word
@@ -320,10 +339,11 @@ pub fn invoke_completion_widget<W: OsWorld>(
             let defer_for_bash =
                 !is_list_only && bashautolist && (!was_bash_pending || suppress_bash_relist);
             let show_now = want_list && !defer_for_bash;
+            let cur_cursor_byte = cur_lbuf.len();
             let menu = CompMenuState {
                 active: !is_list_only,
-                orig_buffer: SmallBytes::from(full_buf),
-                orig_cursor_byte: cur_lbuf.len(),
+                orig_buffer: SmallBytes::from(full_buf.clone()),
+                orig_cursor_byte: cur_cursor_byte,
                 word_start,
                 word_end,
                 quote_char,
@@ -337,7 +357,18 @@ pub fn invoke_completion_widget<W: OsWorld>(
             };
             state.ensure_completion_mut().menu = menu;
             if show_now {
-                emit_completion_list(&groups, state, world, host)?;
+                let ctx = OverlayBuildCtx::from_buf(
+                    &full_buf,
+                    cur_cursor_byte,
+                    ws,
+                    we,
+                    quote_char,
+                    to_end,
+                    None,
+                );
+                present_list(always_last_prompt, &groups, ctx, state, world, host)?;
+            } else if always_last_prompt {
+                state.ensure_completion_mut().overlay_action = CompOverlayAction::Clear;
             }
         }
     } else if cs_old_list.as_bytes() == b"keep" {
@@ -360,22 +391,59 @@ pub fn invoke_completion_widget<W: OsWorld>(
         } else {
             None
         };
+        let keep_sel = (entering_menu || want_menu).then_some(0);
         if let Some((nl, nr)) = kept_step {
             write_zle_lr(state, nl.as_bytes(), nr.as_bytes());
+            if always_last_prompt {
+                let (prev_groups, ctx) = kept_overlay_snapshot(
+                    state,
+                    &full_buf,
+                    lbuf.len(),
+                    word_start,
+                    word_end,
+                    quote_char,
+                    to_end,
+                    keep_sel,
+                );
+                if !prev_groups.is_empty() {
+                    present_list(true, &prev_groups, ctx, state, world, host)?;
+                }
+            }
         } else if want_list && !suppress_bash_relist {
-            let prev_groups = state
-                .completion_ref()
-                .map(|c| c.menu.last_groups.clone())
-                .unwrap_or_default();
+            let (prev_groups, ctx) = kept_overlay_snapshot(
+                state,
+                &full_buf,
+                lbuf.len(),
+                word_start,
+                word_end,
+                quote_char,
+                to_end,
+                keep_sel,
+            );
             if !prev_groups.is_empty() {
-                emit_completion_list(&prev_groups, state, world, host)?;
+                present_list(always_last_prompt, &prev_groups, ctx, state, world, host)?;
             }
         }
     } else if has_messages {
-        emit_completion_list(&groups, state, world, host)?;
-        state.ensure_completion_mut().reset_menu();
+        let ctx = OverlayBuildCtx::from_buf(
+            &full_buf,
+            lbuf.len(),
+            word_start,
+            word_end,
+            quote_char,
+            to_end,
+            None,
+        );
+        present_list(always_last_prompt, &groups, ctx, state, world, host)?;
+        state.ensure_completion_mut().menu = CompMenuState::default();
+        if !always_last_prompt {
+            state.ensure_completion_mut().reset_menu();
+        }
     } else {
         state.ensure_completion_mut().reset_menu();
+        if always_last_prompt {
+            state.ensure_completion_mut().overlay_action = CompOverlayAction::Clear;
+        }
     }
 
     restore_completion_params(state, saved_vars);

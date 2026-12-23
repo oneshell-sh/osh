@@ -298,6 +298,61 @@ impl CompletionSession {
     }
 }
 
+/// Single candidate inside a [`CompOverlayGroup`] handed from `osh-builtins` to `osh-zle`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct CompOverlayItem {
+    /// Text inserted into the line buffer to replace `word_start..word_end`.
+    pub insertion: SmallBytes,
+    /// Cursor byte offset relative to the start of `insertion`.
+    pub cursor_offset: usize,
+    /// Plain display label rendered when selected or without `ZLS_COLORS`.
+    pub display: SmallBytes,
+    /// Optional `ZLS_COLORS`-styled display label rendered when unselected.
+    pub styled_display: Option<SmallBytes>,
+}
+
+/// Group of completion items with optional expanded description headers and messages.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub struct CompOverlayGroup {
+    /// Expanded `-X` description header lines rendered when `items` is non-empty.
+    pub headers: Vec<SmallBytes>,
+    /// Expanded `-x` unconditional message lines.
+    pub messages: Vec<SmallBytes>,
+    /// True when any item in the group requested `-l` (one entry per line).
+    pub one_per_line: bool,
+    /// Visible completion candidates belonging to this group.
+    pub items: Vec<CompOverlayItem>,
+}
+
+/// Structured completion menu snapshot rendered in-place below the prompt by `osh-zle`.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub struct CompOverlay {
+    /// Full line buffer captured before menu selection mutates the line.
+    pub orig_buffer: SmallBytes,
+    /// Cursor byte offset inside `orig_buffer`.
+    pub orig_cursor_byte: usize,
+    /// Start byte offset of the replaced word inside `orig_buffer`.
+    pub word_start: usize,
+    /// End byte offset of the replaced word inside the current buffer.
+    pub word_end: usize,
+    /// Ordered non-empty completion groups to render.
+    pub groups: Vec<CompOverlayGroup>,
+    /// Index into the flattened visible item list when menu selection is active.
+    pub selected: Option<usize>,
+}
+
+/// Pending overlay command written by `osh-builtins` and consumed by `osh-zle`.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub enum CompOverlayAction {
+    /// Leave the existing editor overlay unchanged.
+    #[default]
+    None,
+    /// Replace the editor overlay with a newly rendered completion snapshot.
+    Show(CompOverlay),
+    /// Clear any active editor completion overlay.
+    Clear,
+}
+
 /// Programmable completion of both dialects.
 ///
 /// [`crate::ShellState`] shares it with logical subshells until one of them writes to it.
@@ -311,6 +366,8 @@ pub struct CompletionState {
     pub menu: CompMenuState,
     /// When set, `zle -R` or the completion driver flushes this formatted list once.
     pub pending_list_output: Option<Vec<u8>>,
+    /// Pending structured overlay update consumed by `osh-zle` after widget execution.
+    pub overlay_action: CompOverlayAction,
     /// Byte length of an auto-removable suffix just inserted by completion (e.g. `' '` or `'='`).
     pub auto_suffix_len: usize,
     /// Trailing suffix byte for `auto_suffix_len` (used by ZLE `iremovesuffix`).
@@ -322,6 +379,12 @@ impl CompletionState {
     pub fn reset_menu(&mut self) {
         self.menu = CompMenuState::default();
         self.pending_list_output = None;
+        self.overlay_action = CompOverlayAction::None;
+    }
+
+    /// Takes the pending [`CompOverlayAction`], leaving [`CompOverlayAction::None`].
+    pub fn take_overlay_action(&mut self) -> CompOverlayAction {
+        std::mem::take(&mut self.overlay_action)
     }
 
     /// Clears any pending auto-removable completion suffix.

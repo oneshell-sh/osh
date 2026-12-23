@@ -5,8 +5,11 @@ use std::path::Path;
 
 use osh_core::{Fd, SmallBytes};
 use osh_state::ShellState;
-use osh_state::comp_state::{CompGroup, CompMatch, CompMenuState};
-use osh_sys::OsWorld;
+use osh_state::comp_state::{
+    CompGroup, CompMatch, CompMenuState, CompOverlay, CompOverlayAction, CompOverlayGroup,
+    CompOverlayItem,
+};
+use osh_sys::{FileMeta, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
 use crate::util::{shell_quote_zsh, write_all_fd};
@@ -76,33 +79,7 @@ impl ListColors {
         if !m.is_file {
             return &self.no;
         }
-        let cwd_str = world.getcwd().map_or_else(
-            |_| "/".to_owned(),
-            |c| String::from_utf8_lossy(c.as_bytes()).into_owned(),
-        );
-        let raw_name = if m.no_quote {
-            crate::comp::compadd::unescape_backslashes(m.text.as_bytes())
-        } else {
-            m.text.as_bytes().to_vec()
-        };
-        let pre_str = String::from_utf8_lossy(m.file_prefix.as_bytes());
-        let name_str = String::from_utf8_lossy(&raw_name);
-        let name_trimmed = name_str.trim_end_matches('/');
-        let rel = if pre_str.is_empty() {
-            name_trimmed.to_owned()
-        } else if pre_str.ends_with('/') {
-            format!("{pre_str}{name_trimmed}")
-        } else {
-            format!("{pre_str}/{name_trimmed}")
-        };
-        let full = if Path::new(&rel).is_absolute() {
-            rel
-        } else {
-            format!("{cwd_str}/{rel}")
-        };
-        if let Ok(nfb) = osh_core::NulFreeBytes::new(full.as_bytes())
-            && let Ok(st) = world.lstat(&nfb)
-        {
+        if let Some(st) = lstat_match_file(m, world) {
             return if st.is_dir {
                 &self.di
             } else if st.is_symlink {
@@ -119,6 +96,54 @@ impl ListColors {
             &self.fi
         }
     }
+}
+
+fn lstat_match_file<W: OsWorld>(m: &CompMatch, world: &W) -> Option<FileMeta> {
+    if !m.is_file {
+        return None;
+    }
+    let cwd_str = world.getcwd().map_or_else(
+        |_| "/".to_owned(),
+        |c| String::from_utf8_lossy(c.as_bytes()).into_owned(),
+    );
+    let raw_name = if m.no_quote {
+        crate::comp::compadd::unescape_backslashes(m.text.as_bytes())
+    } else {
+        m.text.as_bytes().to_vec()
+    };
+    let pre_str = String::from_utf8_lossy(m.file_prefix.as_bytes());
+    let name_str = String::from_utf8_lossy(&raw_name);
+    let name_trimmed = name_str.trim_end_matches('/');
+    let rel = if pre_str.is_empty() {
+        name_trimmed.to_owned()
+    } else if pre_str.ends_with('/') {
+        format!("{pre_str}{name_trimmed}")
+    } else {
+        format!("{pre_str}/{name_trimmed}")
+    };
+    let full = if Path::new(&rel).is_absolute() {
+        rel
+    } else {
+        format!("{cwd_str}/{rel}")
+    };
+    let nfb = osh_core::NulFreeBytes::new(full.as_bytes()).ok()?;
+    world.lstat(&nfb).ok()
+}
+
+fn file_type_indicator<W: OsWorld>(m: &CompMatch, world: &W) -> Option<u8> {
+    if let Some(st) = lstat_match_file(m, world) {
+        if st.is_dir {
+            return Some(b'/');
+        }
+        if st.is_symlink {
+            return Some(b'@');
+        }
+        if st.is_file && st.mode & 0o111 != 0 {
+            return Some(b'*');
+        }
+        return None;
+    }
+    (m.suf.as_bytes() == b"/" || m.text.as_bytes().ends_with(b"/")).then_some(b'/')
 }
 
 fn unescape_zls_val(bytes: &[u8]) -> Vec<u8> {
@@ -311,4 +336,312 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
         write_all_fd(world, Fd::STDOUT, &out)?;
     }
     Ok(())
+}
+
+/// Context needed to snapshot a [`CompOverlay`] for in-place ZLE rendering.
+#[derive(Clone, Debug)]
+pub(crate) struct OverlayBuildCtx {
+    pub orig_buffer: SmallBytes,
+    pub orig_cursor_byte: usize,
+    pub word_start: usize,
+    pub word_end: usize,
+    pub quote_char: Option<u8>,
+    pub to_end: bool,
+    pub selected: Option<usize>,
+}
+
+impl OverlayBuildCtx {
+    pub(crate) fn from_buf(
+        buf: &[u8],
+        orig_cursor_byte: usize,
+        word_start: usize,
+        word_end: usize,
+        quote_char: Option<u8>,
+        to_end: bool,
+        selected: Option<usize>,
+    ) -> Self {
+        Self {
+            orig_buffer: SmallBytes::from_slice(buf),
+            orig_cursor_byte,
+            word_start,
+            word_end,
+            quote_char,
+            to_end,
+            selected,
+        }
+    }
+}
+
+fn push_expanded_lines<W: OsWorld>(
+    raw_items: &[SmallBytes],
+    out: &mut Vec<SmallBytes>,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) {
+    for raw in raw_items {
+        let rendered = host.expand_prompt(raw.as_bytes(), state, world);
+        for line in rendered.as_bytes().split(|&b| b == b'\n') {
+            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+            if !trimmed.is_empty() {
+                out.push(SmallBytes::from_slice(trimmed));
+            }
+        }
+    }
+}
+
+/// Builds a structured [`CompOverlay`] with expanded headers/messages, `LIST_TYPES`
+/// indicators, and optional `ZLS_COLORS` styling for `osh-zle` to render in place.
+pub(crate) fn build_completion_overlay<W: OsWorld>(
+    groups: &[CompGroup],
+    ctx: OverlayBuildCtx,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> CompOverlay {
+    let zls_raw = super::read_comp_scalar(state, b"ZLS_COLORS");
+    let colors = ListColors::parse(zls_raw.as_bytes());
+    let list_types = state.get_zsh_option("listtypes").unwrap_or(true);
+    let ec_clean = colors.ec.trim_ascii_end();
+    let ec_no_nl = if ec_clean.ends_with(b"\n") || ec_clean.ends_with(b"\r") {
+        colors
+            .ec
+            .split(|&b| b == b'\r' || b == b'\n')
+            .next()
+            .unwrap_or(&[])
+    } else {
+        colors.ec.as_slice()
+    };
+
+    let mut overlay_groups = Vec::with_capacity(groups.len());
+    for g in groups {
+        let visible_matches: Vec<&CompMatch> = g.matches.iter().filter(|m| !m.hidden).collect();
+        let mut headers = Vec::new();
+        if !visible_matches.is_empty() {
+            push_expanded_lines(&g.explanations, &mut headers, state, world, host);
+        }
+        let mut messages = Vec::new();
+        push_expanded_lines(&g.messages, &mut messages, state, world, host);
+        let one_per_line = visible_matches.iter().any(|m| m.list_one_per_line);
+
+        let mut items = Vec::with_capacity(visible_matches.len());
+        for m in visible_matches {
+            let (inserted, cursor_rel) =
+                format_match_insertion(m, ctx.quote_char, ctx.to_end, false);
+            let base = m.display_text();
+            let indicator = if list_types && m.disp.is_none() && m.is_file {
+                file_type_indicator(m, world)
+                    .filter(|&ind| !(ind == b'/' && base.as_bytes().ends_with(b"/")))
+            } else {
+                None
+            };
+            let display = match indicator {
+                Some(ind) => {
+                    let mut buf = Vec::with_capacity(base.len() + 1);
+                    buf.extend_from_slice(base.as_bytes());
+                    buf.push(ind);
+                    SmallBytes::from(buf)
+                }
+                None => base.clone(),
+            };
+            let styled_display = if colors.active {
+                let code = colors.code_for_match(m, world);
+                let mut buf = Vec::with_capacity(
+                    colors.lc.len()
+                        + code.len()
+                        + colors.rc.len()
+                        + base.len()
+                        + ec_no_nl.len()
+                        + 1,
+                );
+                buf.extend_from_slice(&colors.lc);
+                buf.extend_from_slice(code);
+                buf.extend_from_slice(&colors.rc);
+                buf.extend_from_slice(base.as_bytes());
+                buf.extend_from_slice(ec_no_nl);
+                if let Some(ind) = indicator {
+                    buf.push(ind);
+                }
+                Some(SmallBytes::from(buf))
+            } else {
+                None
+            };
+            items.push(CompOverlayItem {
+                insertion: SmallBytes::from(inserted),
+                cursor_offset: cursor_rel,
+                display,
+                styled_display,
+            });
+        }
+
+        if !headers.is_empty() || !messages.is_empty() || !items.is_empty() {
+            overlay_groups.push(CompOverlayGroup {
+                headers,
+                messages,
+                one_per_line,
+                items,
+            });
+        }
+    }
+
+    CompOverlay {
+        orig_buffer: ctx.orig_buffer,
+        orig_cursor_byte: ctx.orig_cursor_byte,
+        word_start: ctx.word_start,
+        word_end: ctx.word_end,
+        groups: overlay_groups,
+        selected: ctx.selected,
+    }
+}
+
+pub(crate) fn present_list<W: OsWorld>(
+    always_last_prompt: bool,
+    groups: &[CompGroup],
+    ctx: OverlayBuildCtx,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    if always_last_prompt {
+        let overlay = build_completion_overlay(groups, ctx, state, world, host);
+        state.ensure_completion_mut().overlay_action = CompOverlayAction::Show(overlay);
+        Ok(())
+    } else {
+        emit_completion_list(groups, state, world, host)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors OverlayBuildCtx fields from invoke_completion_widget"
+)]
+pub(crate) fn kept_overlay_snapshot(
+    state: &ShellState,
+    full_buf: &[u8],
+    orig_cursor_byte: usize,
+    word_start: usize,
+    word_end: usize,
+    quote_char: Option<u8>,
+    to_end: bool,
+    selected: Option<usize>,
+) -> (Vec<CompGroup>, OverlayBuildCtx) {
+    let Some(rt) = state.completion_ref() else {
+        return (
+            Vec::new(),
+            OverlayBuildCtx {
+                orig_buffer: SmallBytes::from_slice(full_buf),
+                orig_cursor_byte,
+                word_start,
+                word_end,
+                quote_char,
+                to_end,
+                selected,
+            },
+        );
+    };
+    let groups = rt.menu.last_groups.clone();
+    let ctx = OverlayBuildCtx {
+        orig_buffer: if rt.menu.active {
+            rt.menu.orig_buffer.clone()
+        } else {
+            SmallBytes::from_slice(full_buf)
+        },
+        orig_cursor_byte: if rt.menu.active {
+            rt.menu.orig_cursor_byte
+        } else {
+            orig_cursor_byte
+        },
+        word_start: if rt.menu.active {
+            rt.menu.word_start
+        } else {
+            word_start
+        },
+        word_end: if rt.menu.active {
+            rt.menu.word_end
+        } else {
+            word_end
+        },
+        quote_char: if rt.menu.active {
+            rt.menu.quote_char
+        } else {
+            quote_char
+        },
+        to_end,
+        selected,
+    };
+    (groups, ctx)
+}
+
+/// Result of attempting to advance an active menu completion cycle.
+pub(crate) struct MenuStepOutcome {
+    pub step: Option<(SmallBytes, SmallBytes, OverlayBuildCtx, Vec<CompGroup>)>,
+    pub entering_menu: bool,
+    pub was_bash_pending: bool,
+    pub suppress_bash_relist: bool,
+}
+
+/// Advances an active menu completion cycle when the buffer matches `rt.menu.last_*`.
+pub(crate) fn step_menu_next(
+    state: &mut ShellState,
+    lbuf: &SmallBytes,
+    rbuf: &SmallBytes,
+    automenu: bool,
+    bashautolist: bool,
+) -> MenuStepOutcome {
+    let mut entering_menu = false;
+    let mut was_bash_pending = false;
+    let mut suppress_bash_relist = false;
+    let rt = state.ensure_completion_mut();
+    let step = if rt.menu.active
+        && !rt.menu.matches.is_empty()
+        && rt.menu.last_lbuffer == *lbuf
+        && rt.menu.last_rbuffer == *rbuf
+    {
+        if let Some(cur) = rt.menu.current_index {
+            let next_idx = (cur + 1) % rt.menu.matches.len();
+            rt.menu.current_index = Some(next_idx);
+            apply_menu_match(&rt.menu, next_idx, true).map(|(nl, nr)| {
+                let orig_len = rt.menu.orig_buffer.len();
+                let removed = rt
+                    .menu
+                    .word_end
+                    .min(orig_len)
+                    .saturating_sub(rt.menu.word_start.min(orig_len));
+                let inserted_len =
+                    (nl.len() + nr.len()).saturating_sub(orig_len.saturating_sub(removed));
+                rt.menu.last_lbuffer = nl.clone();
+                rt.menu.last_rbuffer = nr.clone();
+                let ctx = OverlayBuildCtx::from_buf(
+                    rt.menu.orig_buffer.as_bytes(),
+                    rt.menu.orig_cursor_byte,
+                    rt.menu.word_start,
+                    rt.menu.word_start + inserted_len,
+                    rt.menu.quote_char,
+                    true,
+                    Some(next_idx),
+                );
+                (nl, nr, ctx, rt.menu.last_groups.clone())
+            })
+        } else if rt.menu.bash_pending {
+            was_bash_pending = true;
+            None
+        } else if rt.menu.list_shown {
+            if automenu {
+                entering_menu = true;
+            } else if bashautolist {
+                suppress_bash_relist = true;
+            }
+            None
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    MenuStepOutcome {
+        step,
+        entering_menu,
+        was_bash_pending,
+        suppress_bash_relist,
+    }
 }
