@@ -6,8 +6,9 @@ use std::io::Write;
 use std::process;
 
 use osh::{
-    RunMode, argv0_basename, help_text_for, install_shims, parse_args, resolve_shims_dir,
-    run_cache, run_cli_and_exit, run_doctor, version_banner_for,
+    EntryKind, RunMode, argv0_basename, help_text_for, install_shims, parse_args, quick_start_hint,
+    resolve_shims_dir, run_cache, run_cli_and_exit, run_doctor, run_login_shell,
+    version_banner_for,
 };
 
 fn prog_name() -> String {
@@ -43,6 +44,10 @@ fn main() {
         }
         RunMode::Help => {
             let _ = std::io::stdout().write_all(help_text_for(&config).as_bytes());
+            if config.invocation.entry == EntryKind::MulticallHost {
+                let hint = quick_start_hint(std::env::var_os("SHELL").as_deref());
+                let _ = std::io::stdout().write_all(hint.as_bytes());
+            }
             process::exit(0);
         }
         RunMode::ShimsDir => match resolve_shims_dir(config.host_argv0.as_bytes()) {
@@ -72,6 +77,9 @@ fn main() {
             }
         }
         RunMode::Doctor => process::exit(run_doctor(config.host_argv0.as_bytes())),
+        RunMode::LoginShell(action) => {
+            process::exit(run_login_shell(config.host_argv0.as_bytes(), action))
+        }
         RunMode::Cache(action) => process::exit(run_cache(action)),
         _ => run_cli_and_exit(config),
     }

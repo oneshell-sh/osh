@@ -454,6 +454,7 @@ fn dispatch_mode(
         | RunMode::ShimsDir
         | RunMode::InstallShims(_)
         | RunMode::Doctor
+        | RunMode::LoginShell(_)
         | RunMode::Cache(_) => ExitStatus::SUCCESS,
     }
 }

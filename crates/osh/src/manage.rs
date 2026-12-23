@@ -8,7 +8,7 @@ use osh_sys::TrustedDir;
 
 use crate::bc_cache::{EVAL_SEEN_FILE, resolve_cache_dir_for_diagnostics};
 use crate::cli::{CliError, version_banner};
-use crate::invocation::{env_disables_jit, resolve_shims_dir};
+use crate::invocation::{argv0_basename, env_disables_jit, resolve_shims_dir};
 use crate::shims::SHIM_NAMES;
 
 const CACHEDIR_TAG_FILE: &str = "CACHEDIR.TAG";
@@ -217,8 +217,24 @@ pub fn format_doctor_report(host_argv0: &[u8]) -> String {
     );
     let _ = writeln!(out, "next:");
     let _ = writeln!(out, "  Try safely: osh zsh   (type 'exit' to return)");
+    let _ = writeln!(out, "  Login shell: osh login-shell status");
     let _ = writeln!(out, "  Clear cache: osh cache clear");
     out
+}
+
+/// Returns a shell-aware quick-start line appended to bare `osh` help output.
+#[must_use]
+pub fn quick_start_hint(shell_env: Option<&std::ffi::OsStr>) -> &'static str {
+    let dialect = shell_env
+        .map(|s| argv0_basename(s.as_encoded_bytes()).0)
+        .unwrap_or_default();
+    if dialect.eq_ignore_ascii_case(b"bash") {
+        "\nQuick start: osh bash   (type 'exit' to return)\n"
+    } else if dialect.eq_ignore_ascii_case(b"dash") {
+        "\nQuick start: osh dash   (type 'exit' to return)\n"
+    } else {
+        "\nQuick start: osh zsh    (type 'exit' to return)\n"
+    }
 }
 
 /// Prints the `osh doctor` diagnostic report and returns exit code `0`.

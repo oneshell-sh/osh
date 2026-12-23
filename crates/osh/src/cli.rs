@@ -37,6 +37,8 @@ pub enum RunMode {
     Doctor,
     /// Inspect or clear bytecode cache artifacts.
     Cache(crate::manage::CacheAction),
+    /// Inspect, safely set, or revert the user's login shell.
+    LoginShell(crate::login_shell::LoginShellAction),
 }
 
 /// Shell option parsed from CLI flags, preserving encounter order.
@@ -341,6 +343,11 @@ fn parse_host_dispatch(
         b"cache" => {
             return Ok(HostDispatch::Command(RunMode::Cache(
                 crate::manage::parse_cache_args(raw_args)?,
+            )));
+        }
+        b"login-shell" => {
+            return Ok(HostDispatch::Command(RunMode::LoginShell(
+                crate::login_shell::parse_login_shell_args(raw_args)?,
             )));
         }
         b"install-shims" | b"--install-shims" => {
@@ -692,6 +699,7 @@ pub const fn help_text() -> &'static str {
        shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n\
        install-shims [dir]    Install shell symlinks into [dir]\n\
        doctor                 Check install, shims, cache, and terminal setup\n\
+       login-shell [cmd]      Safely inspect, set, or revert login shell\n\
        cache [status|clear]   Inspect or clear bytecode cache\n\
        version                Show version\n\
        help                   Show this help\n"
