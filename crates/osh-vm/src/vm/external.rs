@@ -11,7 +11,7 @@ use crate::vm::exec::build_external_spawn_spec;
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 use crate::vm::traps::poll_signal_traps_after_fg_child;
 
-fn is_exec_file<W: OsWorld>(world: &W, path: &NulFreeBytes) -> bool {
+pub(crate) fn is_exec_file<W: OsWorld>(world: &W, path: &NulFreeBytes) -> bool {
     if world.spawn_validates_program() {
         return osh_sys::eaccess_exec(path);
     }
@@ -329,13 +329,58 @@ fn finish_spawned_child<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ctx.state.core.last_status)
 }
 
-fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
+pub(crate) fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
     SmallBytes::from(
         argv.iter()
             .map(SmallBytes::as_bytes)
             .collect::<Vec<_>>()
             .join(&b' '),
     )
+}
+
+/// Spawns an external program directly (used by `command` and `exec` builtins)
+/// with interactive foreground process-group handoff, signal resets, and TTY reclaim.
+pub(crate) fn spawn_direct_fg<W: OsWorld>(
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    program: NulFreeBytes,
+    argv: Vec<NulFreeBytes>,
+    envp: Vec<NulFreeBytes>,
+    display_argv: &[SmallBytes],
+    builtin_name: Option<&str>,
+) -> Result<ExitStatus, VmError> {
+    let mut fg = FgJobControl::enter_observed(state, world, None);
+    let spec = build_external_spawn_spec(
+        state,
+        program,
+        argv,
+        envp,
+        Vec::new(),
+        fg.as_ref().map(FgJobControl::next_spawn_pgid),
+    );
+    match world.spawn_external(&spec) {
+        Ok(pid) => {
+            let status = match fg.as_mut() {
+                Some(job) => {
+                    job.attach_child(world, pid, true);
+                    job.wait_single(state, world, pid, |_| format_argv_cmd(display_argv))
+                }
+                None => wait_for_exit_status(world, pid),
+            };
+            Ok(status)
+        }
+        Err(error) => {
+            let cmd = display_argv.first().map_or(&[][..], SmallBytes::as_bytes);
+            Ok(
+                LaunchError::new(state.core.options.dialect, world, &spec.program, error).report(
+                    state,
+                    world,
+                    cmd,
+                    builtin_name,
+                ),
+            )
+        }
+    }
 }
 
 fn is_ascii_ident(bytes: &[u8]) -> bool {

@@ -601,44 +601,6 @@ pub(super) fn is_shell_text(program: &CStr) -> bool {
         .any(|&byte| byte == 0)
 }
 
-/// Replaces the current process image with `spec` using `envp` (returns only on error).
-pub(super) fn exec_replace_with_envp(
-    spec: &SpawnSpec,
-    envp: &[NulFreeBytes],
-    scratch: &mut SpawnScratch,
-) -> Result<(), SysError> {
-    let program_ptr = spec.program.as_c_str().as_ptr();
-    fill_cstr_ptrs_mut(&mut scratch.argv_ptrs, &spec.argv, Some(&spec.program));
-    fill_cstr_ptrs_mut(&mut scratch.envp_ptrs, envp, None);
-    let (shell_prog, shell_argv) =
-        script_shell_argv(spec, spec.program.as_c_str(), &scratch.argv_ptrs);
-    let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
-    let reset_mask = spec.reset_signals.as_raw();
-    scratch.fill_fd_actions(&spec.fd_actions);
-
-    // SAFETY: All pointer arrays remain valid until `execve` replaces the process image.
-    unsafe {
-        if !apply_exec_prep(reset_mask, cwd_ptr, &scratch.fd_actions) {
-            return Err(SysError::last_os_error("exec_prep"));
-        }
-        libc::execve(
-            program_ptr,
-            scratch.argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
-            scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
-        );
-        let mut err = SysError::last_os_error("execve");
-        if err.errno() == libc::ENOEXEC && is_shell_text(spec.program.as_c_str()) {
-            libc::execve(
-                shell_prog.as_ptr(),
-                shell_argv.as_ptr().cast::<*const libc::c_char>(),
-                scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
-            );
-            err = SysError::last_os_error("execve");
-        }
-        Err(err)
-    }
-}
-
 /// Applies signal resets, `chdir`, and FD actions prior to `execve`. Returns `false` with `errno`
 /// set by the first step that failed.
 pub(super) unsafe fn apply_exec_prep(

@@ -306,6 +306,22 @@ impl crate::vm::ShellVm {
         )
     }
 
+    pub(crate) fn take_top_proc_sub_scope(
+        &mut self,
+    ) -> (Vec<ProcSubEntry>, Vec<crate::vm::tempfile::OwnedTempFile>) {
+        let psubs = self
+            .proc_sub_scopes
+            .last_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let temps = self
+            .temp_file_scopes
+            .last_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        (psubs, temps)
+    }
+
     pub(crate) fn cleanup_proc_subs<W: OsWorld>(
         &mut self,
         state: &mut ShellState,

@@ -1,7 +1,9 @@
 //! `fork` + `execve`, for what `posix_spawn` cannot do.
 
 use std::io::Read;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
 
 use osh_core::{NulFreeBytes, Pid};
 
@@ -95,6 +97,79 @@ pub(super) fn spawn_via_fork_exec(
     ))
 }
 
+/// Replaces the current process image with `spec` using `envp` (returns only on error).
+///
+/// Signals listed in `spec.reset_signals` are saved before being reset to `SIG_DFL` and restored
+/// if `apply_exec_prep` or `execve` fails, so callers that stay alive (e.g. Bash `execfail`) keep
+/// their interactive signal dispositions intact.
+pub(super) fn exec_replace_with_envp(
+    spec: &SpawnSpec,
+    envp: &[NulFreeBytes],
+    scratch: &mut SpawnScratch,
+) -> Result<(), SysError> {
+    let program_ptr = spec.program.as_c_str().as_ptr();
+    fill_cstr_ptrs_mut(&mut scratch.argv_ptrs, &spec.argv, Some(&spec.program));
+    fill_cstr_ptrs_mut(&mut scratch.envp_ptrs, envp, None);
+    let (shell_prog, shell_argv) =
+        script_shell_argv(spec, spec.program.as_c_str(), &scratch.argv_ptrs);
+    let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
+    let mut reset_mask = spec.reset_signals.as_raw();
+    scratch.fill_fd_actions(&spec.fd_actions);
+
+    // SAFETY: All pointer arrays remain valid until `execve` replaces the process image or returns
+    // an error. Every saved `sigaction` is initialized by `libc::sigaction` before being restored.
+    unsafe {
+        let mut saved_sigs: [MaybeUninit<(libc::c_int, libc::sigaction)>; 64] =
+            [const { MaybeUninit::uninit() }; 64];
+        let mut saved_len = 0usize;
+        while reset_mask != 0 && saved_len < saved_sigs.len() {
+            let sig = reset_mask.trailing_zeros() as libc::c_int;
+            reset_mask &= reset_mask - 1;
+            let mut dfl = MaybeUninit::<libc::sigaction>::zeroed();
+            let dfl_ptr = dfl.as_mut_ptr();
+            if libc::sigemptyset(&raw mut (*dfl_ptr).sa_mask) == 0 {
+                let mut dfl = dfl.assume_init();
+                dfl.sa_flags = 0;
+                dfl.sa_sigaction = libc::SIG_DFL;
+                let mut prev = MaybeUninit::<libc::sigaction>::zeroed();
+                if libc::sigaction(sig, &raw const dfl, prev.as_mut_ptr()) == 0 {
+                    saved_sigs[saved_len].write((sig, prev.assume_init()));
+                    saved_len += 1;
+                }
+            }
+        }
+
+        let restore_saved = |saved: &[MaybeUninit<(libc::c_int, libc::sigaction)>]| {
+            for entry in saved {
+                let (sig, prev) = entry.assume_init_read();
+                let _ = libc::sigaction(sig, &raw const prev, ptr::null_mut());
+            }
+        };
+
+        if !apply_exec_prep(0, cwd_ptr, &scratch.fd_actions) {
+            let err = SysError::last_os_error("exec_prep");
+            restore_saved(&saved_sigs[..saved_len]);
+            return Err(err);
+        }
+        libc::execve(
+            program_ptr,
+            scratch.argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+        );
+        let mut err = SysError::last_os_error("execve");
+        if err.errno() == libc::ENOEXEC && is_shell_text(spec.program.as_c_str()) {
+            libc::execve(
+                shell_prog.as_ptr(),
+                shell_argv.as_ptr().cast::<*const libc::c_char>(),
+                scratch.envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            );
+            err = SysError::last_os_error("execve");
+        }
+        restore_saved(&saved_sigs[..saved_len]);
+        Err(err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use osh_core::{Fd, NulFreeBytes, Pgid, Pid};
@@ -159,5 +234,51 @@ mod tests {
         member.pgid = Some(Pgid(pid.0));
         let pid = spawn_via_fork_exec(&member, &[], &mut SpawnScratch::new()).expect("member");
         assert_eq!(wait(pid), 0);
+    }
+
+    #[test]
+    fn exec_replace_failure_restores_ignored_signals() {
+        use std::mem::MaybeUninit;
+
+        use osh_core::Signal;
+
+        use super::exec_replace_with_envp;
+
+        // SAFETY: Installs and queries process disposition for `SIGUSR2` within this test and
+        // restores `SIG_DFL` before returning.
+        unsafe {
+            let mut ign = MaybeUninit::<libc::sigaction>::zeroed();
+            let ign_ptr = ign.as_mut_ptr();
+            assert_eq!(libc::sigemptyset(&raw mut (*ign_ptr).sa_mask), 0);
+            let mut ign = ign.assume_init();
+            ign.sa_flags = 0;
+            ign.sa_sigaction = libc::SIG_IGN;
+            let mut old_before = MaybeUninit::<libc::sigaction>::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &raw const ign, old_before.as_mut_ptr()),
+                0
+            );
+
+            let mut fail_spec = spec("/nonexistent");
+            fail_spec.reset_signals.insert(Signal(libc::SIGUSR2));
+            let err = exec_replace_with_envp(&fail_spec, &[], &mut SpawnScratch::new())
+                .expect_err("execve /nonexistent must fail");
+            assert_eq!(err.errno(), libc::ENOENT);
+
+            let mut after = MaybeUninit::<libc::sigaction>::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, std::ptr::null(), after.as_mut_ptr()),
+                0
+            );
+            let after_handler = after.assume_init().sa_sigaction;
+
+            let old_before = old_before.assume_init();
+            let _ = libc::sigaction(libc::SIGUSR2, &raw const old_before, std::ptr::null_mut());
+            assert_eq!(
+                after_handler,
+                libc::SIG_IGN,
+                "SIGUSR2 disposition must be restored after failed exec_replace"
+            );
+        }
     }
 }

@@ -95,6 +95,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            ctx.vm.allow_exec_replace = true;
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
             ctx.vm

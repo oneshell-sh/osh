@@ -39,6 +39,9 @@ pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
         Signal::TTIN,
         Signal::TTOU,
     ] {
+        if state.core.async_ignore_int_quit && matches!(sig, Signal::INT | Signal::QUIT) {
+            continue;
+        }
         if !matches!(
             state.core.traps.get(TrapTrigger::Signal(sig)),
             Some(TrapAction::Ignore)
@@ -322,6 +325,15 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.core.last_status = ExitStatus::SUCCESS;
         }
         return Ok(SimpleOutcome::Done(ctx.state.core.last_status));
+    }
+
+    if !login_dash
+        && kw_words.is_empty()
+        && let Some(st) =
+            crate::vm::step::exec_builtin::try_exec_expanded_cmd(ctx, unit, cmd, &argv)?
+    {
+        recycle_argv(ctx.vm, argv);
+        return Ok(SimpleOutcome::Done(st));
     }
 
     // Track `$_` last argument in global scope so local `UnsetShadow` of `_` is never revived.

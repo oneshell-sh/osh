@@ -502,6 +502,9 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Runs registered `EXIT` trap and `zshexit` hooks once before process exit.
     pub fn run_exit_traps(&mut self) -> ExitStatus {
+        if self.state.core.suppress_exit_trap {
+            return self.state.core.last_status;
+        }
         let exit_status = self.state.core.last_status;
         if let Some(TrapAction::Run { source, dialect }) =
             self.state.core.traps.remove(TrapTrigger::Exit)

@@ -1,6 +1,6 @@
 //! Host evaluation and builtin dispatch seams decoupling `osh-vm` from frontends and builtins.
 
-use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol};
+use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::HirUnit;
 use osh_state::{ShellState, TrapTrigger, Value, VarFlags};
 use osh_sys::{FileMeta, OsWorld};
@@ -293,6 +293,37 @@ pub trait EvalHost<W: OsWorld> {
         crate::read_zwc_manifest(bytes)
             .ok()
             .map(|m| (m.mapped, m.members))
+    }
+
+    /// Spawns an external program with interactive foreground PGID/`tcsetpgrp` handoff,
+    /// interactive signal resets, `WUNTRACED` waiting, and guaranteed TTY reclaim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on fatal OS or runtime failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors SpawnSpec plus display argv and optional builtin label"
+    )]
+    fn spawn_external_fg(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        program: NulFreeBytes,
+        argv: Vec<NulFreeBytes>,
+        envp: Vec<NulFreeBytes>,
+        display_argv: &[SmallBytes],
+        builtin_name: Option<&str>,
+    ) -> Result<ExitStatus, VmError> {
+        crate::vm::external::spawn_direct_fg(
+            state,
+            world,
+            program,
+            argv,
+            envp,
+            display_argv,
+            builtin_name,
+        )
     }
 }
 

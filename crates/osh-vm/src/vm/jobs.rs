@@ -277,8 +277,11 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            ctx.vm.allow_exec_replace = true;
             if monitor {
                 FgJobControl::init_forked_child(ctx.state, ctx.world, Pgid(0));
+            } else {
+                init_nonmonitor_async_child(ctx.state, ctx.world);
             }
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
@@ -353,8 +356,11 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         let child_pgid = job_pgid.unwrap_or(Pgid(0));
         match ctx.world.fork_subshell() {
             Ok(ForkOutcome::Child) => {
+                ctx.vm.allow_exec_replace = true;
                 if monitor {
                     FgJobControl::init_forked_child(ctx.state, ctx.world, child_pgid);
+                } else {
+                    init_nonmonitor_async_child(ctx.state, ctx.world);
                 }
                 ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
                 ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
@@ -426,6 +432,12 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state.core.last_status = ExitStatus::SUCCESS;
     Ok(ExitStatus::SUCCESS)
+}
+
+fn init_nonmonitor_async_child<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    state.core.async_ignore_int_quit = true;
+    let _ = world.set_signal_disposition(Signal::INT, SigDisp::Ignore);
+    let _ = world.set_signal_disposition(Signal::QUIT, SigDisp::Ignore);
 }
 
 fn redirect_stdin_to_devnull<W: OsWorld>(world: &mut W) {

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{LaunchError, ShellState};
-use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
+use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::bash_lookup::{builtin_bash_type, describe_commands};
@@ -91,7 +91,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
             other => other,
         };
     }
-    spawn_external_direct(rest, path_override, state, world)
+    spawn_external_direct(rest, path_override, state, world, host)
 }
 
 fn describe_command_v<W: OsWorld>(
@@ -243,7 +243,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
         state.core.last_status = status;
         return Err(VmError::Exit(status));
     }
-    let status = spawn_external_direct(rest, None, state, world)?;
+    let status = spawn_external_direct(rest, None, state, world, host)?;
     state.core.last_status = status;
     Err(VmError::Exit(status))
 }
@@ -251,8 +251,9 @@ pub(crate) fn builtin_exec<W: OsWorld>(
 fn spawn_external_direct<W: OsWorld>(
     argv: &[SmallBytes],
     path_override: Option<&[u8]>,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     if cmd.contains(&b'/') && state.core.options.get(osh_core::OptId::Restricted) {
@@ -281,33 +282,7 @@ fn spawn_external_direct<W: OsWorld>(
         c_argv.push(nfb);
     }
     let envp = state.core.scopes.export_env_pairs(&state.core.interner);
-    let spec = SpawnSpec {
-        program,
-        argv: c_argv,
-        envp,
-        cwd: None,
-        fd_actions: Vec::new(),
-        pgid: None,
-        reset_signals: SignalSet::EMPTY,
-        script_shell: None,
-    };
-    let pid = match world.spawn_external(&spec) {
-        Ok(pid) => pid,
-        Err(error) => {
-            let error = LaunchError::new(state.core.options.dialect, world, &spec.program, error);
-            return Ok(error.report(state, world, cmd, None));
-        }
-    };
-    loop {
-        match world.wait_pid(pid, WaitOpts::default()) {
-            Ok(WaitStatus::Exited(st)) => return Ok(st),
-            Ok(WaitStatus::Signaled(sig)) => return Ok(ExitStatus::from_signal(sig)),
-            Ok(WaitStatus::Stopped(sig)) => return Ok(ExitStatus::from_signal(sig)),
-            Ok(WaitStatus::Running) => continue,
-            Err(err) if err.is_interrupted() => continue,
-            Err(err) => return Err(VmError::Sys(err)),
-        }
-    }
+    host.spawn_external_fg(state, world, program, c_argv, envp, argv, None)
 }
 
 /// `whence [-vwpafmc] name...`

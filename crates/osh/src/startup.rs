@@ -67,6 +67,7 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
             Some(EmulationMode::Sh | EmulationMode::Ksh)
         );
     let mut session = ShellSession::new_fast(world, session_dialect, interactive);
+    session.vm.allow_exec_replace = fast_exit;
     if interactive {
         session.state.core.has_tty = Some(true);
     }

@@ -347,6 +347,9 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     status: ExitStatus,
 ) -> ExitStatus {
+    if state.core.suppress_exit_trap {
+        return status;
+    }
     state.core.last_status = status;
     if let Some(func_trap) = state.core.func_exit_trap.take()
         && let Ok(Some(ControlFlow::Exit(e))) = run_func_exit_trap(func_trap, state, world, host)

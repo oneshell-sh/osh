@@ -16,7 +16,97 @@ use crate::vm::assign::special::{
 };
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
-use crate::vm::pipeline::wait_for_exit_status;
+use crate::vm::external::format_argv_cmd;
+use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
+
+fn allow_command_exec(state: &osh_state::ShellState) -> bool {
+    state.core.options.dialect != DialectId::Zsh
+        || state.core.options.get(osh_core::OptId::PosixBuiltins)
+}
+
+fn is_cmd_shadowed(state: &osh_state::ShellState, name: &[u8]) -> bool {
+    state.core.interner.lookup(name).is_some_and(|sym| {
+        state.core.functions.contains(sym) || state.session.autoloads.contains(sym)
+    })
+}
+
+fn parse_command_exec_target(argv: &[SmallBytes]) -> Option<(usize, bool)> {
+    let mut p = 1usize;
+    let mut query = false;
+    let mut use_std_path = false;
+    while let Some(arg) = argv.get(p).map(SmallBytes::as_bytes) {
+        if arg == b"--" {
+            p += 1;
+            break;
+        }
+        if !arg.starts_with(b"-") || arg.len() == 1 {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'p' => use_std_path = true,
+                b'v' | b'V' => query = true,
+                _ => {}
+            }
+        }
+        p += 1;
+    }
+    (!query && argv.get(p).map(SmallBytes::as_bytes) == Some(b"exec")).then_some((p, use_std_path))
+}
+
+/// Handles dynamically expanded `exec` (including `builtin exec` and `command exec`) so it
+/// shares the exact same in-place `execve`, `-a`/`-c`/`-l`, `execfail`, and `EXIT`-trap logic as
+/// statically recognized `exec`.
+pub(crate) fn try_exec_expanded_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    cmd: &osh_hir::SimpleCmd,
+    argv: &[SmallBytes],
+) -> Result<Option<ExitStatus>, VmError> {
+    if ctx
+        .state
+        .core
+        .disabled_builtins
+        .contains(b"exec".as_slice())
+    {
+        return Ok(None);
+    }
+    let first = argv.first().map(SmallBytes::as_bytes);
+    let posix_special = ctx.state.core.options.posix_builtins();
+    let (exec_pos, use_std_path, under_command) = if first == Some(b"builtin")
+        && argv.get(1).map(SmallBytes::as_bytes) == Some(b"exec")
+        && is_unshadowed_builtin_cmd(ctx.state)
+    {
+        (1usize, false, false)
+    } else if first == Some(b"command")
+        && !ctx
+            .state
+            .core
+            .disabled_builtins
+            .contains(b"command".as_slice())
+        && allow_command_exec(ctx.state)
+        && (posix_special || !is_cmd_shadowed(ctx.state, b"command"))
+    {
+        let Some((p, std_path)) = parse_command_exec_target(argv) else {
+            return Ok(None);
+        };
+        (p, std_path, true)
+    } else if first == Some(b"exec") && (posix_special || !is_cmd_shadowed(ctx.state, b"exec")) {
+        (0usize, false, false)
+    } else {
+        return Ok(None);
+    };
+    exec_expanded_exec_body(
+        ctx,
+        unit,
+        cmd,
+        argv,
+        exec_pos,
+        use_std_path,
+        under_command,
+        false,
+    )
+}
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
 /// redirection-only commands before falling back to normal simple-command dispatch.
@@ -49,6 +139,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         && is_unshadowed_builtin_cmd(ctx.state);
     let is_command_exec = !is_exec
         && !is_builtin_exec
+        && allow_command_exec(ctx.state)
         && cmd
             .args
             .first()
@@ -92,39 +183,21 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Err(err);
     }
-    let mut use_std_path = false;
-    let exec_pos = if is_builtin_exec
+    let (exec_pos, use_std_path, under_command) = if is_builtin_exec
         && argv.first().map(SmallBytes::as_bytes) == Some(b"builtin")
         && argv.get(1).map(SmallBytes::as_bytes) == Some(b"exec")
     {
-        Some(1usize)
+        (1usize, false, false)
     } else if is_command_exec && argv.first().map(SmallBytes::as_bytes) == Some(b"command") {
-        let mut p = 1usize;
-        let mut query = false;
-        while let Some(arg) = argv.get(p).map(SmallBytes::as_bytes) {
-            if arg == b"--" {
-                p += 1;
-                break;
-            }
-            if !arg.starts_with(b"-") || arg.len() == 1 {
-                break;
-            }
-            for &c in &arg[1..] {
-                match c {
-                    b'p' => use_std_path = true,
-                    b'v' | b'V' => query = true,
-                    _ => {}
-                }
-            }
-            p += 1;
-        }
-        (!query && argv.get(p).map(SmallBytes::as_bytes) == Some(b"exec")).then_some(p)
+        let Some((p, std_path)) = parse_command_exec_target(&argv) else {
+            let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
+            ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
+            return Ok(None);
+        };
+        (p, std_path, true)
     } else if argv.first().map(SmallBytes::as_bytes) == Some(b"exec") {
-        Some(0usize)
+        (0usize, false, false)
     } else {
-        None
-    };
-    let Some(exec_pos) = exec_pos else {
         let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Ok(None);
@@ -134,6 +207,32 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
     }
 
+    exec_expanded_exec_body(
+        ctx,
+        unit,
+        cmd,
+        &argv,
+        exec_pos,
+        use_std_path,
+        under_command,
+        true,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared static and expanded exec dispatch without extra wrapper struct"
+)]
+fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    cmd: &osh_hir::SimpleCmd,
+    argv: &[SmallBytes],
+    exec_pos: usize,
+    use_std_path: bool,
+    under_command: bool,
+    pop_scope: bool,
+) -> Result<Option<ExitStatus>, VmError> {
     let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
     let (mut clear_env, mut login_dash, mut argv0_override) = (false, false, None);
     let mut idx = exec_pos + 1;
@@ -169,7 +268,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         if is_bash && (bad_opt.is_some() || missing_a) {
-            let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
+            let ps = if pop_scope {
+                ctx.vm.pop_proc_sub_scope(ctx.state)
+            } else {
+                ctx.vm.take_top_proc_sub_scope()
+            };
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
             if let Some(c) = bad_opt {
                 let msg = format!("-{}: invalid option", c as char);
@@ -197,7 +300,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let redir_res = apply_redirs_unrestored(ctx, unit, &cmd.redirs);
-    let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
+    let ps = if pop_scope {
+        ctx.vm.pop_proc_sub_scope(ctx.state)
+    } else {
+        ctx.vm.take_top_proc_sub_scope()
+    };
     let mut saved = match redir_res {
         Ok(s) => s,
         Err(boxed) => {
@@ -213,7 +320,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             )?;
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
             ctx.state.core.last_status = ExitStatus::FAILURE;
-            if ctx.state.core.options.posix_builtins()
+            if !under_command
+                && ctx.state.core.options.posix_builtins()
                 && !ctx.state.core.interactive
                 && !ctx.state.core.options.get(osh_core::OptId::ContinueOnError)
             {
@@ -226,7 +334,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
-            let assign_res = if ctx.state.core.options.get(osh_core::OptId::PosixBuiltins) {
+            let persist_assigns = ctx.state.core.options.dialect == DialectId::Zsh
+                || ctx.state.core.options.posix_builtins();
+            let assign_res = if persist_assigns {
                 apply_assignments(ctx, unit, &cmd.assigns, false)
             } else {
                 ctx.state
@@ -251,6 +361,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.core.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
+    let can_exec_replace = ctx.vm.allow_exec_replace && temps.is_empty() && psubs.is_empty();
     saved.extend_proc_subs(psubs);
 
     if ctx.state.core.options.get(osh_core::OptId::Restricted) {
@@ -343,6 +454,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return if execfail {
             Ok(Some(status))
         } else {
+            if ctx.state.core.options.dialect != DialectId::Posix {
+                ctx.state.core.suppress_exit_trap = true;
+            }
             Err(VmError::Exit(status))
         };
     };
@@ -381,24 +495,91 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         c_argv.push(nfb);
     }
 
-    let spec = build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), None);
     let mut exec_spawn_failed = false;
-    let status = match ctx.world.spawn_external(&spec) {
-        Ok(pid) => wait_for_exit_status(ctx.world, pid),
-        Err(error) => {
-            exec_spawn_failed = true;
-            let le = LaunchError::new(
-                ctx.state.core.options.dialect,
-                ctx.world,
-                &spec.program,
-                error,
+    let status = 'exec_status: {
+        if can_exec_replace {
+            if ctx.state.core.interactive
+                && ctx.state.core.subshell_depth == 0
+                && ctx.state.core.options.dialect != DialectId::Bash
+            {
+                ctx.state.session.histfile.on_exit(
+                    &ctx.state.core,
+                    &mut ctx.state.session.history,
+                    ctx.world,
+                );
+            }
+            let replace_spec = build_external_spawn_spec(
+                ctx.state,
+                program.clone(),
+                c_argv.clone(),
+                Vec::new(),
+                Vec::new(),
+                None,
             );
-            let builtin = if is_bash && command.contains(&b'/') {
-                None
-            } else {
-                Some("exec")
-            };
-            le.report(ctx.state, ctx.world, command, builtin)
+            match ctx.world.exec_replace_with_envp(&replace_spec, &envp) {
+                Ok(()) => unreachable!("execve only returns on error"),
+                Err(err) if crate::redir::is_enosys(err) => {}
+                Err(mut err) => {
+                    if err.is_not_found()
+                        && ctx.state.core.options.dialect == DialectId::Zsh
+                        && crate::vm::external::is_exec_file(ctx.world, &replace_spec.program)
+                        && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
+                            ctx,
+                            &replace_spec,
+                            None,
+                        )
+                        && let Err(e2) = ctx.world.exec_replace_with_envp(&new_spec, &envp)
+                    {
+                        err = e2;
+                    }
+                    exec_spawn_failed = true;
+                    let le = LaunchError::new(
+                        ctx.state.core.options.dialect,
+                        ctx.world,
+                        &replace_spec.program,
+                        err,
+                    );
+                    let builtin = if is_bash && command.contains(&b'/') {
+                        None
+                    } else {
+                        Some("exec")
+                    };
+                    break 'exec_status le.report(ctx.state, ctx.world, command, builtin);
+                }
+            }
+        }
+        let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
+        let spec = build_external_spawn_spec(
+            ctx.state,
+            program,
+            c_argv,
+            envp,
+            Vec::new(),
+            fg.as_ref().map(FgJobControl::next_spawn_pgid),
+        );
+        match ctx.world.spawn_external(&spec) {
+            Ok(pid) => match fg.as_mut() {
+                Some(job) => {
+                    job.attach_child(ctx.world, pid, true);
+                    job.wait_single(ctx.state, ctx.world, pid, |_| format_argv_cmd(rest))
+                }
+                None => wait_for_exit_status(ctx.world, pid),
+            },
+            Err(error) => {
+                exec_spawn_failed = true;
+                let le = LaunchError::new(
+                    ctx.state.core.options.dialect,
+                    ctx.world,
+                    &spec.program,
+                    error,
+                );
+                let builtin = if is_bash && command.contains(&b'/') {
+                    None
+                } else {
+                    Some("exec")
+                };
+                le.report(ctx.state, ctx.world, command, builtin)
+            }
         }
     };
     let _ = saved.restore(ctx.state, ctx.world);
@@ -407,6 +588,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if exec_spawn_failed && execfail {
         Ok(Some(status))
     } else {
+        if ctx.state.core.options.dialect != DialectId::Posix {
+            ctx.state.core.suppress_exit_trap = true;
+        }
         Err(VmError::Exit(status))
     }
 }

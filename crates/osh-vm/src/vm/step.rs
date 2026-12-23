@@ -2,7 +2,7 @@
 
 mod anon;
 mod decl;
-mod exec_builtin;
+pub(crate) mod exec_builtin;
 pub(crate) mod keyword;
 mod nullcmd;
 pub(crate) mod special;

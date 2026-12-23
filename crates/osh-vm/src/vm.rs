@@ -13,7 +13,7 @@ mod coproc;
 mod debug_trap;
 pub(crate) use debug_trap::has_debug_trap;
 pub(crate) mod exec;
-mod external;
+pub(crate) mod external;
 pub mod fd_ops;
 mod host_calls;
 pub(crate) mod inproc;
@@ -278,6 +278,7 @@ pub struct ShellVm {
     pub tail_exit_eligible: bool,
     pub(crate) in_tail_exec: bool,
     pub(crate) direct_exec_in_child: bool,
+    pub allow_exec_replace: bool,
     pub(crate) argv_scratch: Vec<SmallBytes>,
     pub(crate) sym_underscore: Option<Symbol>,
     sym_cache: [SymCacheSlot; 4],
@@ -347,6 +348,7 @@ impl ShellVm {
             tail_exit_eligible: false,
             in_tail_exec: false,
             direct_exec_in_child: false,
+            allow_exec_replace: false,
             argv_scratch: Vec::new(),
             sym_underscore: None,
             sym_cache: [None; 4],

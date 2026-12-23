@@ -215,6 +215,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     for i in 0..fork_count {
         match ctx.world.fork_subshell() {
             Ok(ForkOutcome::Child) => {
+                ctx.vm.allow_exec_replace = true;
                 if let Some(job) = fg.as_ref() {
                     job.init_forked_fg_child(ctx.state, ctx.world, !run_last_in_parent);
                 }
@@ -382,6 +383,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let st = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            ctx.vm.allow_exec_replace = true;
             if let Some(job) = fg.as_ref() {
                 job.init_forked_fg_child(ctx.state, ctx.world, true);
             }
@@ -538,6 +540,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
     let (raw, st) = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            ctx.vm.allow_exec_replace = true;
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
             clear_bash_cmd_subst_errexit(ctx.state);
@@ -622,6 +625,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            ctx.vm.allow_exec_replace = true;
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.vm.prepare_forked_child(
                 ctx.state,

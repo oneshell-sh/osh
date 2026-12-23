@@ -100,11 +100,13 @@ pub(crate) fn with_subshell_guard<W: OsWorld, B: BuiltinDispatcher<W>, T>(
         v.pipe_multio_out,
         v.cmd_subst_ran,
         c.rng,
+        v.allow_exec_replace,
     );
     if bump_depth {
         c.subshell_depth = saved.0.saturating_add(1);
     }
     (v.pipe_multio_in, v.pipe_multio_out) = (false, false);
+    v.allow_exec_replace = false;
     let out = f(ctx);
     let (c, v) = (&mut ctx.state.core, &mut *ctx.vm);
     (
@@ -113,6 +115,7 @@ pub(crate) fn with_subshell_guard<W: OsWorld, B: BuiltinDispatcher<W>, T>(
         v.pipe_multio_out,
         v.cmd_subst_ran,
         c.rng,
+        v.allow_exec_replace,
     ) = saved;
     out
 }

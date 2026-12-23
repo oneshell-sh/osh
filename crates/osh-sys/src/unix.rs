@@ -399,7 +399,7 @@ impl ProcessOps for UnixWorld {
         envp: &[NulFreeBytes],
     ) -> Result<(), SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::exec_replace_with_envp(spec, envp, &mut self.spawn_scratch)
+        fork_exec::exec_replace_with_envp(spec, envp, &mut self.spawn_scratch)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
