@@ -53,7 +53,7 @@ fn shell_vm_next_random(state: &mut u64) -> u16 {
 }
 
 #[test]
-fn wave20_high1_proc_subst_tempfile_nested_eval_and_collision_retry() {
+fn proc_subst_tempfile_nested_eval_and_collision_retry() {
     let dir = fresh_temp_dir("proc-subst-excl");
     let d = dir.to_str().expect("utf8 temp dir");
 
@@ -154,7 +154,7 @@ print -r -- "p1=$(cat "$p1")"
 }
 
 #[test]
-fn wave20_high2_relative_tmpprefix_cleanup_anchored_across_cd() {
+fn relative_tmpprefix_cleanup_anchored_across_cd() {
     for rel_prefix in ["a/p", "./a/p"] {
         let dir = fresh_temp_dir("rel-tmpprefix");
         let d = dir.to_str().expect("utf8 temp dir");
@@ -214,7 +214,7 @@ f =(print -n "REAL_TEMP")
 }
 
 #[test]
-fn wave20_high5_argv0_gated_strictly_on_zsh_dialect() {
+fn argv0_gated_strictly_on_zsh_dialect() {
     let bash_cases = [
         r#"export ARGV0=foo_exp; env | grep '^ARGV0='; /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
         r#"ARGV0=foo_inline /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
@@ -293,7 +293,7 @@ fn wave20_high5_argv0_gated_strictly_on_zsh_dialect() {
 }
 
 #[test]
-fn wave20_medium7_nested_getopts_cluster_and_eow_cursor_isolation() {
+fn nested_getopts_cluster_and_eow_cursor_isolation() {
     let cases = [
         // 2-level nested clustered getopts
         r#"f() { while getopts xy o -xy; do print "f:$o:$OPTIND"; done; }; while getopts ab o -ab; do print "m:$o:$OPTIND"; f; done; print "end:$OPTIND""#,
@@ -335,7 +335,7 @@ fn wave20_medium7_nested_getopts_cluster_and_eow_cursor_isolation() {
 }
 
 #[test]
-fn wave21_high2_proc_subst_dirfd_survives_parent_dir_rename_and_cd() {
+fn proc_subst_dirfd_survives_parent_dir_rename_and_cd() {
     // 1. Relative `TMPPREFIX=a/p`: callee renames `a` -> `a_renamed`, creates a new `a` with a
     //    same-named decoy, and `cd`s away. Retained `dirfd` unlinks the real tempfile inside
     //    `a_renamed` and leaves the decoy in the new `a` untouched.
@@ -445,7 +445,7 @@ f =(echo dot_ok)
 
 #[cfg(target_os = "linux")]
 #[test]
-fn wave22_medium3_fork_discard_closes_frame_owned_temp_dirfds() {
+fn fork_discard_closes_frame_owned_temp_dirfds() {
     let dir = fresh_temp_dir("fork-discard-dirfd");
     let d = dir.to_str().expect("utf8 temp dir");
 
@@ -566,7 +566,7 @@ TMPPREFIX={d}/rd_
 
 #[cfg(target_os = "linux")]
 #[test]
-fn wave22_medium4_open_dir_fd_o_path_on_write_search_only_0300_dir() {
+fn open_dir_fd_o_path_on_write_search_only_0300_dir() {
     use std::os::unix::fs::PermissionsExt;
 
     let id_out = Command::new("id").arg("-u").output().expect("run id -u");
@@ -620,7 +620,7 @@ f =(echo write-only-ok)
 
 #[cfg(target_os = "linux")]
 #[test]
-fn wave23_zpty_and_large_heredoc_forks_discard_inherited_temp_dirfds() {
+fn zpty_and_large_heredoc_forks_discard_inherited_temp_dirfds() {
     let dir = fresh_temp_dir("zpty-heredoc-dirfd");
     let d = dir.to_str().expect("utf8 temp dir");
     let big_line = "X".repeat(256);

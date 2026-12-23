@@ -29,7 +29,7 @@ pub mod word;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_w5a;
+mod tests_aliases;
 
 use crate::grammar::Grammar;
 use crate::runtime::{self, finish_unit};

@@ -555,7 +555,7 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
 }
 
 #[test]
-fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
+fn zsh_modifiers_codepoint_subscript_brace_and_always() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
     let mut builtins = TestBuiltins;

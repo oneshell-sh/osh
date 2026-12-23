@@ -423,7 +423,7 @@ fn finding_mapfile_readonly_destination_preserves_entire_stdin_stream() {
 }
 
 #[test]
-fn wave15_bash_declare_readonly_array_single_eval_scope_and_redirs() {
+fn bash_declare_readonly_array_single_eval_scope_and_redirs() {
     let cases = [
         "i=0; declare -ra a=(foo) b=$((++i)); echo \"$i:${a[0]}:$b\"",
         "declare -ra c=(bar) d=\"${c[0]}\"; echo \"${c[0]}:$d\"",
@@ -448,7 +448,7 @@ fn wave15_bash_declare_readonly_array_single_eval_scope_and_redirs() {
 }
 
 #[test]
-fn wave15_histfile_hardlink_fc_read_clears_original_path_and_no_append_exit() {
+fn histfile_hardlink_fc_read_clears_original_path_and_no_append_exit() {
     let dir = std::env::temp_dir().join(format!("osh-w15-hardlink-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -528,7 +528,7 @@ fn wave15_histfile_hardlink_fc_read_clears_original_path_and_no_append_exit() {
 }
 
 #[test]
-fn wave15_mapfile_assoc_array_target_preserves_entire_stdin_stream() {
+fn mapfile_assoc_array_target_preserves_entire_stdin_stream() {
     let cases = [
         "declare -A a=([k]=old); mapfile a 2>/dev/null; rc=$?; read -r x; echo \"assoc:$rc:${a[k]}:$x\"",
         "declare -A a=([k]=old); declare -n ref=a; mapfile ref 2>/dev/null; rc=$?; read -r x; echo \"assocref:$rc:${a[k]}:$x\"",
@@ -564,7 +564,7 @@ fn wave15_mapfile_assoc_array_target_preserves_entire_stdin_stream() {
 }
 
 #[test]
-fn wave16_push_redirs_failure_honors_errexit_err_trap_and_suppression() {
+fn push_redirs_failure_honors_errexit_err_trap_and_suppression() {
     let cases = [
         "set -e; declare -ra a=(x) </nonexistent_osh_w16 2>/dev/null; echo continued",
         "set -e; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; echo continued",
@@ -605,7 +605,7 @@ fn wave16_push_redirs_failure_honors_errexit_err_trap_and_suppression() {
 }
 
 #[test]
-fn wave16_bash_prefix_only_and_interleaved_array_declarations() {
+fn bash_prefix_only_and_interleaved_array_declarations() {
     let dir = std::env::temp_dir().join(format!("osh-w16-decl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");

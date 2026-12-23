@@ -15,7 +15,7 @@ fn run_zsh(script: &str) -> (ExitStatus, String, String) {
 }
 
 #[test]
-fn zsh_wave7_core_builtins_behave_like_zsh() {
+fn zsh_core_builtins_behave_like_zsh() {
     let (st, out, _) = run_zsh("bye 7");
     assert_eq!(st, ExitStatus(7));
     assert!(out.is_empty());

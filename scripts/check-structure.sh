@@ -289,7 +289,17 @@ then
     status=1
 fi
 
+# 6. Verify no `.rs` file uses process/tool/wave naming (`waveN`, `codex`, `challenger`,
+#    `audit_wave`, `wNN`, `pNb`, `phaseN`).
+while IFS= read -r rs_file; do
+    stem="$(basename "$rs_file" .rs)"
+    if grep -qiE '(^|_)(wave[0-9]+|codex|challenger|audit_wave[0-9]*|w[0-9]+[a-z]?|p[0-9]+[a-z]|phase[0-9]+)($|_)' <<< "$stem"; then
+        echo "FAIL: process/tool-named file (rename by subsystem/domain): $rs_file" >&2
+        status=1
+    fi
+done < <(find "$ROOT/crates" -name '*.rs' | sort)
+
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam)"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file naming)"
 fi
 exit "$status"

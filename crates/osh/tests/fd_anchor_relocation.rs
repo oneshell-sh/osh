@@ -24,7 +24,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn wave24_explicit_fd10_redir_relocates_temp_dirfd_for_zpty_and_heredoc() {
+fn explicit_fd10_redir_relocates_temp_dirfd_for_zpty_and_heredoc() {
     let dir = fresh_dir("fd10-reloc");
     let out_dir = fresh_dir("fd10-out");
     let d = dir.to_str().expect("utf8");
@@ -154,7 +154,7 @@ g =(print -n ARG_H) 10>{oh} <<'BIGEOF'
 }
 
 #[test]
-fn wave25_consecutive_close_var_alloc_and_multios_pipe_reuse() {
+fn consecutive_close_var_alloc_and_multios_pipe_reuse() {
     let dir = fresh_dir("w25-all");
     let work = fresh_dir("w25-work");
     let d = dir.to_str().expect("utf8");
@@ -373,7 +373,7 @@ write_mo =(print -n MO_OK) 10>{w}/out1 10>{w}/out2
 }
 
 #[test]
-fn wave26_saved_backup_private_fd_protection_and_direct_open_cloexec() {
+fn saved_backup_private_fd_protection_and_direct_open_cloexec() {
     let dir = fresh_dir("w26-priv");
     let work = fresh_dir("w26-work");
     let d = dir.to_str().expect("utf8");

@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn wave15_fstat_failure_fails_closed_for_histfile_and_fc_write() {
+    fn fstat_failure_fails_closed_for_histfile_and_fc_write() {
         let mut world = MockWorld::new();
         let seed = b"echo keep_protected\n";
         world.add_file("/hist_protected", seed.to_vec());
@@ -191,7 +191,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wave16_histfile_fifo_does_not_block_startup_sync_or_exit() {
+    fn histfile_fifo_does_not_block_startup_sync_or_exit() {
         use std::sync::mpsc;
         use std::time::Duration;
 

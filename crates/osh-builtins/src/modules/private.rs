@@ -2,7 +2,7 @@
 //! with Zsh's strict scope/type/tied/special validation rules.
 //!
 //! Note: full dynamic hiding from nested function calls requires `VarFlags::PRIVATE`
-//! and frame-depth lookup filtering in `osh-state/src/scope.rs` (scheduled for Wave 5).
+//! and frame-depth lookup filtering in `osh-state/src/scope.rs`.
 
 use osh_core::{ExitStatus, SmallBytes};
 use osh_state::{ScopeCell, ScopeKind, ShellState};

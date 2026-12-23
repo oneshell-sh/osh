@@ -28,7 +28,7 @@ fn run_shell_full(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> (Vec<
 }
 
 #[test]
-fn wave20_bash_decl_negative_subscript_validation() {
+fn bash_decl_negative_subscript_validation() {
     // Out-of-range negative subscript on empty array: must reject cleanly without clobbering index 0.
     let (o_out, o_err, o_rc) = run_shell_full(
         OSH_BIN,
@@ -130,7 +130,7 @@ fn wave20_bash_decl_negative_subscript_validation() {
 }
 
 #[test]
-fn wave20_bash_decl_huge_sparse_index_bounded() {
+fn bash_decl_huge_sparse_index_bounded() {
     // True Bash sparse arrays (`Value::SparseArray`) store keyed elements in O(1) memory
     // without allocating holes, matching GNU bash on arbitrarily large sparse indices.
     let huge_cases = [
@@ -170,7 +170,7 @@ fn wave20_bash_decl_huge_sparse_index_bounded() {
 }
 
 #[test]
-fn wave20_zsh_multiline_c_shlvl_decrement() {
+fn zsh_multiline_c_shlvl_decrement() {
     let cases = [
         "echo $SHLVL\nprintenv SHLVL",
         "printenv SHLVL # line1\n",

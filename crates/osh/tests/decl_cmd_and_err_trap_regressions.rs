@@ -31,7 +31,7 @@ fn run_shell(bin: &str, args: &[&str]) -> (Vec<u8>, i32) {
 }
 
 #[test]
-fn wave17_bash_decl_cmd_empty_expansions_recoverable_errors_and_cmdsubst() {
+fn bash_decl_cmd_empty_expansions_recoverable_errors_and_cmdsubst() {
     let dir = std::env::temp_dir().join(format!("osh-w17-decl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -71,7 +71,7 @@ fn wave17_bash_decl_cmd_empty_expansions_recoverable_errors_and_cmdsubst() {
 }
 
 #[test]
-fn wave17_consecutive_redirs_and_commands_fire_err_trap_while_nested_dedups() {
+fn consecutive_redirs_and_commands_fire_err_trap_while_nested_dedups() {
     let bash_cases = [
         "trap 'echo hit' ERR; { :; } </nonexistent_osh_w17_a 2>/dev/null; { :; } </nonexistent_osh_w17_b 2>/dev/null",
         "trap 'echo hit' ERR; false; { :; } </nonexistent_osh_w17_c 2>/dev/null",
@@ -120,7 +120,7 @@ fn run_shell_both(bin: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
 }
 
 #[test]
-fn wave18_bash_array_only_decl_cmd_and_two_phase_expansion() {
+fn bash_array_only_decl_cmd_and_two_phase_expansion() {
     let cases = [
         // High #6: array-only declarations route through DeclCmd (preserving builtin status 0).
         "set -e; declare -a a=($(false)); echo ok:$?",
@@ -160,7 +160,7 @@ fn wave18_bash_array_only_decl_cmd_and_two_phase_expansion() {
 }
 
 #[test]
-fn wave18_bash_and_zsh_explicit_return_err_trap_scope_and_redirs() {
+fn bash_and_zsh_explicit_return_err_trap_scope_and_redirs() {
     let bash_cases = [
         "x=outer; f(){ local x=inner; return 7; }; trap 'echo \"ERR:$x:$?\"' ERR; f; echo \"after:$?\"",
         "x=outer; f(){ local x=inner; return 7; }; trap 'echo \"ERR:$x:$?\"' ERR; f >/dev/null; echo \"after:$?\"",
@@ -211,7 +211,7 @@ fn wave18_bash_and_zsh_explicit_return_err_trap_scope_and_redirs() {
 }
 
 #[test]
-fn wave18_zsh_csh_null_glob_respects_explicit_nullglob_qualifier() {
+fn zsh_csh_null_glob_respects_explicit_nullglob_qualifier() {
     let dir = std::env::temp_dir().join(format!("osh-w18-cshng-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");

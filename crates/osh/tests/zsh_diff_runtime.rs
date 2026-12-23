@@ -685,7 +685,7 @@ fn grammar_lexmode_reswords_and_modifiers_parity() {
 }
 
 #[test]
-fn diff_runtime_w10a_cli_zwc_bg_and_readonly_diags() {
+fn diff_runtime_cli_zwc_bg_and_readonly_diags() {
     let run = |args: &[&str]| {
         Command::new(OSH_BIN)
             .arg("zsh")

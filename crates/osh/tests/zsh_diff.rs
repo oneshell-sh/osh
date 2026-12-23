@@ -544,7 +544,7 @@ fn diff_builtins_eval_traps_system() {
 }
 
 #[test]
-fn diff_phase2_runtime_parity_regressions() {
+fn diff_runtime_parity_regressions() {
     assert_zsh_parity(
         "p2_regressions",
         &[
@@ -629,7 +629,7 @@ fn diff_phase2_runtime_parity_regressions() {
 }
 
 #[test]
-fn diff_phase3_hl_zshrc_parity() {
+fn diff_hl_zshrc_parity() {
     assert_zsh_parity(
         "p3_hl_zshrc_parity",
         &[
