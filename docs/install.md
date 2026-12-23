@@ -44,10 +44,11 @@ Prebuilt archives are published for `x86_64-unknown-linux-gnu` (`glibc 2.35+`), 
 
 ```sh
 brew tap oneshell-sh/tap
+brew trust oneshell-sh/tap
 brew install osh
 ```
 
-Homebrew places the multicall shims at `$(brew --prefix)/opt/osh/libexec/osh`.
+Homebrew 6.0+ requires trusting third-party taps first (omit `brew trust` on Homebrew < 6.0, or run `brew trust --formula oneshell-sh/tap/osh` to trust only this formula). Homebrew places the multicall shims at `$(brew --prefix)/opt/osh/libexec/osh`.
 
 ### cargo-binstall
 

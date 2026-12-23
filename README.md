@@ -42,10 +42,10 @@
 curl -fsSL https://oneshell.sh/install.sh | bash
 ```
 
-**Homebrew**:
+**Homebrew** (Homebrew 6.0+ requires `brew trust`; omit on older Homebrew):
 
 ```sh
-brew tap oneshell-sh/tap && brew install osh
+brew tap oneshell-sh/tap && brew trust oneshell-sh/tap && brew install osh
 ```
 
 **cargo-binstall** (shims are created in `~/.cargo/libexec/osh`):
