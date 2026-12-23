@@ -38,7 +38,7 @@ fn run_osh_bash(script: &str) -> (Vec<u8>, i32) {
 }
 
 #[test]
-fn finding1_write_only_histfile_not_truncated_by_first_precmd_fc_write() {
+fn write_only_histfile_not_truncated_by_first_precmd_fc_write() {
     let dir = std::env::temp_dir().join(format!("osh-w13-hist-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -88,7 +88,7 @@ fn finding1_write_only_histfile_not_truncated_by_first_precmd_fc_write() {
 }
 
 #[test]
-fn finding2_in_loop_funcnest_mutation_blocks_bypass_of_inlined_calls() {
+fn in_loop_funcnest_mutation_blocks_bypass_of_inlined_calls() {
     let script = concat!(
         "f() { (( acc += 1 )); }\n",
         "integer i=0 acc=0\n",
@@ -118,7 +118,7 @@ fn finding2_in_loop_funcnest_mutation_blocks_bypass_of_inlined_calls() {
 }
 
 #[test]
-fn finding3_loop_backedge_does_not_leak_previous_body_status_into_inlined_bare_return() {
+fn loop_backedge_does_not_leak_previous_body_status_into_inlined_bare_return() {
     let while_script = concat!(
         "f() { return; }\n",
         "g() { return 7; }\n",
@@ -176,7 +176,7 @@ fn finding3_loop_backedge_does_not_leak_previous_body_status_into_inlined_bare_r
 }
 
 #[test]
-fn finding4_functions_assoc_expansion_propagates_deferred_lazy_hir_verify_error() {
+fn functions_assoc_expansion_propagates_deferred_lazy_hir_verify_error() {
     let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
 
     // Build a HirUnit that passes rkyv::access + root/dialect header validation, but fails
@@ -261,7 +261,7 @@ fn finding4_functions_assoc_expansion_propagates_deferred_lazy_hir_verify_error(
 }
 
 #[test]
-fn finding5_mapfile_and_readarray_preserve_target_on_invalid_fd() {
+fn mapfile_and_readarray_preserve_target_on_invalid_fd() {
     let cases = [
         "a=(old1 old2); mapfile -u 99 a 2>/dev/null; echo \"rc=$? a=${a[*]}\"",
         "a=(old1 old2); readarray -u 99 a 2>/dev/null; echo \"rc=$? a=${a[*]}\"",
@@ -283,7 +283,7 @@ fn finding5_mapfile_and_readarray_preserve_target_on_invalid_fd() {
 }
 
 #[test]
-fn finding_hist_identity_blocks_aliases_links_and_histfile_switch_until_read_succeeds() {
+fn hist_identity_blocks_aliases_links_and_histfile_switch_until_read_succeeds() {
     let dir = std::env::temp_dir().join(format!("osh-w14-hist-id-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -344,7 +344,7 @@ fn finding_hist_identity_blocks_aliases_links_and_histfile_switch_until_read_suc
 }
 
 #[test]
-fn finding_cfor_first_entry_and_subsequent_status_parity_across_bash_and_zsh() {
+fn cfor_first_entry_and_subsequent_status_parity_across_bash_and_zsh() {
     let script = concat!(
         "false; for ((;;)); do echo \"c1:$?\"; break; done\n",
         "false; for (( i=0; i<1; i++ )); do echo \"c2:$?\"; done\n",
@@ -378,7 +378,7 @@ fn finding_cfor_first_entry_and_subsequent_status_parity_across_bash_and_zsh() {
 }
 
 #[test]
-fn finding_mapfile_readonly_destination_preserves_entire_stdin_stream() {
+fn mapfile_readonly_destination_preserves_entire_stdin_stream() {
     let cases = [
         "readonly -a a=(old); mapfile a 2>/dev/null; rc=$?; read -r x; echo \"ro:$rc:${a[*]}:$x\"",
         "readonly -a tgt=(old); declare -n ref=tgt; mapfile ref 2>/dev/null; rc=$?; read -r x; echo \"roref:$rc:${tgt[*]}:$x\"",

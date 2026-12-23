@@ -289,17 +289,51 @@ then
     status=1
 fi
 
-# 6. Verify no `.rs` file uses process/tool/wave naming (`waveN`, `codex`, `challenger`,
-#    `audit_wave`, `wNN`, `pNb`, `phaseN`).
-while IFS= read -r rs_file; do
-    stem="$(basename "$rs_file" .rs)"
-    if grep -qiE '(^|_)(wave[0-9]+|codex|challenger|audit_wave[0-9]*|w[0-9]+[a-z]?|p[0-9]+[a-z]|phase[0-9]+)($|_)' <<< "$stem"; then
-        echo "FAIL: process/tool-named file (rename by subsystem/domain): $rs_file" >&2
-        status=1
-    fi
-done < <(find "$ROOT/crates" -name '*.rs' | sort)
+# 6. Verify no `.rs` file or Rust symbol (`fn`/`mod`/`struct`/`enum`) uses process/tool/wave naming.
+if ! python3 - "$ROOT" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1]) / "crates"
+file_bad_re = re.compile(
+    r"(?:^|_)(?:wave[0-9]+|codex|claude|gemini|challenger|audit_wave[0-9]*|w[0-9]+[a-z]?|p[0-9]+[a-z]|phase[0-9]+)(?:$|_)",
+    re.I,
+)
+sym_def_re = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:const\s+)?(?:unsafe\s+)?(?:fn|mod|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+sym_bad_re = re.compile(
+    r"(?:^|_)(?:wave[0-9]+|codex|claude|gemini|challenger|audit_wave[0-9]*|w[0-9]+[a-z]?|finding[0-9]*|p[0-9]+_[0-9]+|high[0-9]+|medium[0-9]+|low[0-9]+)(?:$|_)",
+    re.I,
+)
+
+violations = []
+for path in sorted(root.rglob("*.rs")):
+    if file_bad_re.search(path.stem):
+        violations.append(
+            f"FAIL: process/tool-named file: {path} "
+            "(name by subsystem/behavior, e.g. exec_and_bg_parity.rs instead of codex_wave20_regressions.rs)"
+        )
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        m = sym_def_re.match(line)
+        if m and sym_bad_re.search(m.group(1)):
+            ident = m.group(1)
+            violations.append(
+                f"FAIL: process/tool-named symbol '{ident}' in {path}:{lineno} "
+                "(name by behavior under test, e.g. argv0_gated_on_zsh instead of wave20_high5_argv0)"
+            )
+
+if violations:
+    for v in violations:
+        print(v, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    status=1
+fi
 
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file naming)"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming)"
 fi
 exit "$status"

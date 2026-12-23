@@ -44,7 +44,7 @@ fn run_osh(script: &str) -> (bool, String, String) {
 }
 
 #[test]
-fn w28_multios_closed_fd_no_leak_and_no_cross_fd_clobber() {
+fn multios_closed_fd_no_leak_and_no_cross_fd_clobber() {
     let dir = fresh_dir("multios");
     let d = dir.to_str().expect("utf8");
     let script = format!(
@@ -73,7 +73,7 @@ print -r -- "rc3_a=$rc3_a|rc_both=$rc_both|rc3_b=$rc3_b|rc4_b=$rc4_b"
 }
 
 #[test]
-fn w28_multios_emfile_mid_staging_leaves_no_leaked_fds() {
+fn multios_emfile_mid_staging_leaves_no_leaked_fds() {
     let mut world = MockWorld::new();
     // FDs 0,1,2 open; limit to 5 total FDs (0..5) so a 3-target multio exhausts EMFILE mid-staging.
     world.set_max_fds(Some(5));
@@ -96,7 +96,7 @@ fn w28_multios_emfile_mid_staging_leaves_no_leaked_fds() {
 }
 
 #[test]
-fn w28_dup_both_out_move_fd_and_var_redir_semantics() {
+fn dup_both_out_move_fd_and_var_redir_semantics() {
     let dir = fresh_dir("redirs");
     let d = dir.to_str().expect("utf8");
     let script = format!(
@@ -178,7 +178,7 @@ print -r -- "c10=$rc_closed10|e10=$rc_ext10|both=$rc_both|a4=$rc_after4|emp=$rc_
 }
 
 #[test]
-fn w28_private_fd_isolation_for_zpty_coproc_and_flock() {
+fn private_fd_isolation_for_zpty_coproc_and_flock() {
     let dir = fresh_dir("priv");
     let d = dir.to_str().expect("utf8");
     let script = format!(
@@ -254,7 +254,7 @@ print -r -- "mfd=${{+mfd}}|p=$rc_print|t=$rc_tty|z=$zline|cop=$cop_out|pf=$rc_pf
 }
 
 #[test]
-fn w28_readonly_var_in_sysopen_and_zsystem_flock_leaks_zero_fds() {
+fn readonly_var_in_sysopen_and_zsystem_flock_leaks_zero_fds() {
     let mut world = MockWorld::new();
     world.add_file("/lock_ro", b"");
     let mut sess = ShellSession::new_fast(world, DialectId::Zsh, false);
@@ -282,7 +282,7 @@ fn w28_readonly_var_in_sysopen_and_zsystem_flock_leaks_zero_fds() {
 }
 
 #[test]
-fn w28_nullcmd_subshell_proc_subst_xtrace_and_fast_path_gates() {
+fn nullcmd_subshell_proc_subst_xtrace_and_fast_path_gates() {
     let dir = fresh_dir("misc");
     let d = dir.to_str().expect("utf8");
     let script = format!(

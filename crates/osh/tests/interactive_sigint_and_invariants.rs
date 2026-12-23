@@ -24,7 +24,7 @@ use osh_vm::{
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 #[test]
-fn b1_interactive_sigint_aborts_loop_and_preserves_trap_ignore() {
+fn interactive_sigint_aborts_loop_and_preserves_trap_ignore() {
     let mut world = MockWorld::new();
     world.set_stdin(b"trap '' INT\necho ok\n");
     let mut session = osh::ShellSession::new_fast(world, DialectId::Zsh, true);
@@ -58,7 +58,7 @@ fn b1_interactive_sigint_aborts_loop_and_preserves_trap_ignore() {
 }
 
 #[test]
-fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
+fn funcnest_and_eval_depth_prevent_stack_overflow() {
     let res = Command::new(OSH_BIN)
         .args([
             "zsh",
@@ -107,7 +107,7 @@ fn b2_funcnest_and_eval_depth_prevent_stack_overflow() {
 }
 
 #[test]
-fn b3_jit_preserves_unmaterialized_lazy_specials() {
+fn jit_preserves_unmaterialized_lazy_specials() {
     let script = r#"
 typeset -i i=0 uid_sum=0 opt_sum=0
 while (( i < 64 )); do
@@ -145,7 +145,7 @@ print -r -- "uid_match=$(( uid_sum == expected_uid ))|opt=$opt_sum|ver=$ver_ok|f
 }
 
 #[test]
-fn b4_func_jit_preserves_status_in_else_and_loop_bodies() {
+fn func_jit_preserves_status_in_else_and_loop_bodies() {
     let script = r#"
 f_else() {
   true
@@ -188,7 +188,7 @@ print -r -- "e=$e_bad|w=$w_bad|u=$u_bad"
 }
 
 #[test]
-fn b5_osr_inline_trim_does_not_read_stale_owned_slice() {
+fn osr_inline_trim_does_not_read_stale_owned_slice() {
     let script = r#"
 typeset -A m=( [k]="pre_OLDVAL_suf" )
 typeset -i i=0 bad=0
@@ -222,7 +222,7 @@ print -r -- "bad=$bad"
 }
 
 #[test]
-fn b6_bytecode_bundle_decode_rejects_cyclic_hir_unit() {
+fn bytecode_bundle_decode_rejects_cyclic_hir_unit() {
     let span = Span::new(SourceId(0), 0, 1);
     let mut valid_unit = HirUnit::new(DialectId::Zsh);
     let empty = valid_unit.alloc_stmt(Stmt::Empty, span);
@@ -267,7 +267,7 @@ fn b6_bytecode_bundle_decode_rejects_cyclic_hir_unit() {
 }
 
 #[test]
-fn b7_mir_hoist_does_not_hoist_conditional_branch_guard_epoch() {
+fn mir_hoist_does_not_hoist_conditional_branch_guard_epoch() {
     let sp = Span::new(SourceId(0), 0, 1);
     let mut interner = Interner::new();
     let sym_i = interner.intern_str("i");

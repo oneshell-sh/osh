@@ -12,7 +12,7 @@ The workspace contains 11 crates, 517 non-test `.rs` files, and 199,672 non-test
 python3 -c 'import pathlib; f=[p for p in pathlib.Path("crates").rglob("*.rs") if "tests" not in p.parts and not p.name.startswith("tests")]; a=list(pathlib.Path("crates").rglob("*.rs")); print(len(f), sum(len(p.read_text().splitlines()) for p in f), len(a), sum(len(p.read_text().splitlines()) for p in a))'
 ```
 
-Every crate except `osh-sys` and `osh-jit` enforces `#![forbid(unsafe_code)]`. The script [scripts/check-structure.sh](../scripts/check-structure.sh) enforces zero `unsafe` tokens outside those two crates, a 750-line cap per `.rs` file, zero `.unwrap()` calls in non-test production code, and the `osh-builtins -> osh-vm` seam allowlist (`EvalHost`, `BuiltinDispatcher`, `BuiltinHandler`, `BuiltinLookup`, `ControlFlow`, `NoopEvalHost`, `VmError`).
+Every crate except `osh-sys` and `osh-jit` enforces `#![forbid(unsafe_code)]`. The script [scripts/check-structure.sh](../scripts/check-structure.sh) enforces zero `unsafe` tokens outside those two crates, a 750-line cap per `.rs` file, zero `.unwrap()` calls in non-test production code, the `osh-builtins -> osh-vm` seam allowlist (`EvalHost`, `BuiltinDispatcher`, `BuiltinHandler`, `BuiltinLookup`, `ControlFlow`, `NoopEvalHost`, `VmError`), and domain-only `.rs` file and symbol naming.
 
 ```text
 osh/

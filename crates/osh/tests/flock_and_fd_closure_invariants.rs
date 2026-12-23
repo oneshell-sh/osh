@@ -70,7 +70,7 @@ fn run_osh_bounded(script: &str, timeout: Duration) -> (bool, String, String) {
 }
 
 #[test]
-fn w30_flock_relocation_fails_closed_and_preserves_mutual_exclusion() {
+fn flock_relocation_fails_closed_and_preserves_mutual_exclusion() {
     let dir = fresh_dir("flock-pin");
     let lock = dir.join("pinned.lock");
     let hardlink = dir.join("pinned.hardlink");
@@ -133,7 +133,7 @@ print -r -- "pfd=${{+pfd}}|same=$rc_same|hl=$rc_hl|ex=$rc_ex|multios=$rc_multios
 }
 
 #[test]
-fn w30_function_proc_subst_with_coproc_and_zpty_never_deadlocks() {
+fn function_proc_subst_with_coproc_and_zpty_never_deadlocks() {
     let dir = fresh_dir("psub-helper");
     let d = dir.to_str().expect("utf8");
 
@@ -185,7 +185,7 @@ print -r -- "DONE"
 }
 
 #[test]
-fn w31_exec_command_keeps_proc_subst_args_alive() {
+fn exec_command_keeps_proc_subst_args_alive() {
     let dir = fresh_dir("exec-psub");
     let d = dir.to_str().expect("utf8");
 
@@ -217,7 +217,7 @@ fn w31_exec_command_keeps_proc_subst_args_alive() {
 }
 
 #[test]
-fn w31_nested_permanent_exec_inside_temp_frame_preserves_outer_proc_sub() {
+fn nested_permanent_exec_inside_temp_frame_preserves_outer_proc_sub() {
     let dir = fresh_dir("nested-psub");
     let d = dir.to_str().expect("utf8");
 
@@ -269,7 +269,7 @@ print -r -- "ALL_OK"
 }
 
 #[test]
-fn w31_deterministic_proc_sub_binding_ownership() {
+fn deterministic_proc_sub_binding_ownership() {
     let mut state = osh_state::ShellState::new(DialectId::Zsh, false);
     let mut w = MockWorld::new();
     let (pr, pw) = w.pipe_cloexec().expect("pipe");
@@ -333,7 +333,7 @@ fn w31_deterministic_proc_sub_binding_ownership() {
 }
 
 #[test]
-fn w30_two_phase_reservation_with_occupied_outer_anchor_and_proc_subst() {
+fn two_phase_reservation_with_occupied_outer_anchor_and_proc_subst() {
     let dir = fresh_dir("two-phase");
     let tmp = fresh_dir("two-phase-tmp");
     let d = dir.to_str().expect("utf8");

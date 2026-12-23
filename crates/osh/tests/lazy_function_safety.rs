@@ -83,7 +83,7 @@ fn get_scalar<W: osh_sys::OsWorld>(sess: &ShellSession<W>, name: &str) -> Option
 }
 
 #[test]
-fn p1_1_try_get_without_interner_does_not_poison_oncelock() {
+fn try_get_without_interner_does_not_poison_oncelock() {
     let (archive, _) = build_self_contained_assign_archive("w15_direct_out", "w15_direct_in");
     assert!(archive.is_unloaded_self_contained());
     assert!(archive.try_loaded().is_none());
@@ -115,7 +115,7 @@ fn p1_1_try_get_without_interner_does_not_poison_oncelock() {
 }
 
 #[test]
-fn p1_1_hot_jit_loop_and_func_jit_do_not_poison_cold_lazy_callee() {
+fn hot_jit_loop_and_func_jit_do_not_poison_cold_lazy_callee() {
     let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
     let (archive, root) = build_self_contained_assign_archive("w15_jit_out", "w15_jit_in");
     let fn_sym = sess.state.intern_str("cold_lazy_fn");
@@ -210,7 +210,7 @@ fn p1_1_hot_jit_loop_and_func_jit_do_not_poison_cold_lazy_callee() {
 }
 
 #[test]
-fn p1_1_hot_jit_loop_with_real_zwc_cold_callee() {
+fn hot_jit_loop_with_real_zwc_cold_callee() {
     let dir = unique_tmp_dir("p1-zwc");
     let lib = dir.join("lib.zsh");
     std::fs::write(&lib, "cold_zwc_fn() { w15_zwc_out=\"zwc:$w15_zwc_in\"; }\n")
@@ -274,7 +274,7 @@ fn p1_1_hot_jit_loop_with_real_zwc_cold_callee() {
 }
 
 #[test]
-fn p1_2_inproc_subshell_does_not_leak_child_symbols_into_parent_lazy_archive() {
+fn inproc_subshell_does_not_leak_child_symbols_into_parent_lazy_archive() {
     let dir = unique_tmp_dir("p2-subshell");
     let lib = dir.join("lib.zsh");
     std::fs::write(&lib, "lazy_fn() { w15_sub_out=\"ok:$w15_sub_secret\"; }\n")
@@ -391,7 +391,7 @@ fn p1_2_inproc_subshell_does_not_leak_child_symbols_into_parent_lazy_archive() {
 }
 
 #[test]
-fn p2_8_select_retries_on_eintr_and_dispatches_signal_trap() {
+fn select_retries_on_eintr_and_dispatches_signal_trap() {
     let dir = unique_tmp_dir("p2-select-eintr");
     let ready = dir.join("ready");
     let script = format!(
@@ -451,7 +451,7 @@ fn p2_8_select_retries_on_eintr_and_dispatches_signal_trap() {
 }
 
 #[test]
-fn p1_2_zero_lazy_fork_logical_shares_func_table_arc() {
+fn zero_lazy_fork_logical_shares_func_table_arc() {
     let core = osh_state::CoreState::new(DialectId::Zsh, false);
     let child = core.fork_logical();
     assert!(

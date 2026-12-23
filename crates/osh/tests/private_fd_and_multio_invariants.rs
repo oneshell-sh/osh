@@ -53,7 +53,7 @@ fn run_osh(script: &str) -> (bool, String, String) {
 }
 
 #[test]
-fn w29_rc1_mixed_multios_high_fd_single_redir_no_collision_or_leak() {
+fn mixed_multios_high_fd_single_redir_no_collision_or_leak() {
     let dir = fresh_dir("multios-hi");
     let d = dir.to_str().expect("utf8");
     // Exact Codex #1 counterexample: `print x >a >b 11>c` with FDs 10..12 initially closed,
@@ -93,7 +93,7 @@ print -r -- "rc11=$rc11|mix=$rc_mix|r10=$r10|r11=$r11|r12=$r12"
 }
 
 #[test]
-fn w29_rc1_proc_subst_never_collides_with_exec_fd10_or_command_fd10() {
+fn proc_subst_never_collides_with_exec_fd10_or_command_fd10() {
     let dir = fresh_dir("psub-fd10");
     let d = dir.to_str().expect("utf8");
     // Exact Codex #2 counterexamples:
@@ -129,7 +129,7 @@ print -r -- "exec=$rc_exec|read=$rc_read|got=$got_exec|cmd=$got_cmd|after10=$rc_
 }
 
 #[test]
-fn w29_rc2_coproc_under_reserved_fd_limit_aborts_before_fork_with_no_orphan() {
+fn coproc_under_reserved_fd_limit_aborts_before_fork_with_no_orphan() {
     let dir = fresh_dir("coproc-prefork");
     let marker = dir.join("side_effect");
     let m = marker.to_str().expect("utf8");
@@ -162,7 +162,7 @@ print(f"rc={{p.returncode}}")
 }
 
 #[test]
-fn w29_rc3_zsystem_flock_cross_process_upgrade_and_user_close_semantics() {
+fn zsystem_flock_cross_process_upgrade_and_user_close_semantics() {
     let dir = fresh_dir("flock-posix");
     let lock = dir.join("f.lock");
     std::fs::write(&lock, "").expect("touch lock");
@@ -231,7 +231,7 @@ print -r -- "u1=$rc_u1|held=$rc_other_while_held|released=$rc_other_after_close|
 }
 
 #[test]
-fn w29_rc3_save_fd_propagates_get_cloexec_error_without_leak_or_flag_loss() {
+fn save_fd_propagates_get_cloexec_error_without_leak_or_flag_loss() {
     let mut state = osh_state::ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
     let fd3 = world
@@ -257,7 +257,7 @@ fn w29_rc3_save_fd_propagates_get_cloexec_error_without_leak_or_flag_loss() {
 }
 
 #[test]
-fn w29_rc4_deeply_nested_hir_verifies_and_decodes_without_stack_overflow() {
+fn deeply_nested_hir_verifies_and_decodes_without_stack_overflow() {
     // Build a 20,000-deep acyclic `Stmt::List` chain on a tiny 2 MiB thread stack —
     // recursive `verify_hir` would overflow the native stack; iterative heap-stack DFS succeeds.
     let handle = std::thread::Builder::new()

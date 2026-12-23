@@ -212,7 +212,7 @@ zle -N rh_widget; bindkey '^A' rh_widget"
 }
 
 #[test]
-fn predisplay_p0_4_highlight_renders_in_default_and_custom_modes() {
+fn predisplay_highlight_renders_in_default_and_custom_modes() {
     let custom_setup = r#"
 PS1=
 zle_highlight=( fg_start_code:"CDE|3" fg_end_code:"|" bg_start_code:"BCDE|4" bg_end_code:"|" )
