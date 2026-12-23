@@ -50,11 +50,7 @@ detect_target() {
         Linux:x86_64|Linux:amd64) printf '%s\n' "x86_64-unknown-linux-gnu" ;;
         Linux:aarch64|Linux:arm64) printf '%s\n' "aarch64-unknown-linux-gnu" ;;
         Darwin:arm64|Darwin:aarch64) printf '%s\n' "aarch64-apple-darwin" ;;
-        Darwin:x86_64)
-            echo "install.sh: prebuilt macOS Intel (x86_64-apple-darwin) binaries are not published." >&2
-            echo "On Apple Silicon, run outside Rosetta (arm64). Otherwise build from source with scripts/install-local.sh." >&2
-            exit 1
-            ;;
+        Darwin:x86_64) printf '%s\n' "x86_64-apple-darwin" ;;
         *)
             echo "install.sh: unsupported platform ${os}:${arch}" >&2
             exit 1
@@ -289,7 +285,7 @@ run_uninstall() {
             echo "warning: login shell (${active_shell}) points to osh; revert with chsh before uninstalling"
         else
             echo "install.sh: refusing to uninstall while login shell (${active_shell}) points to osh." >&2
-            echo "Revert first: chsh -s \"\$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)\"" >&2
+            echo "Revert first: osh login-shell revert (or chsh -s \"\$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)\")" >&2
             exit 1
         fi
     fi
@@ -491,7 +487,7 @@ main() {
 
     if ! "$TMP_BIN" --version >/dev/null; then
         echo "install.sh: downloaded binary failed --version check; keeping any existing installation" >&2
-        echo "Note: prebuilt Linux binaries require glibc 2.35+. Build from source on older systems: https://github.com/oneshell-sh/osh/blob/main/docs/install.md#build-from-source" >&2
+        echo "Note: prebuilt Linux binaries require glibc 2.28+. Build from source on older systems: https://github.com/oneshell-sh/osh/blob/main/docs/install.md#build-from-source" >&2
         exit 1
     fi
 

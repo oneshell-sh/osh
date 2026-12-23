@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "osh"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "osh-builtins",
  "osh-core",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "osh-builtins"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "osh-core",
  "osh-hir",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "osh-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rkyv",
  "rustc-hash",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "osh-hir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "osh-core",
  "rkyv",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "osh-jit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "osh-core",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "osh-parse"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "osh-core",
  "osh-hir",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "osh-pattern"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fancy-regex",
  "osh-core",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "osh-state"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags",
  "osh-core",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "osh-sys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "osh-core",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "osh-vm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "osh-core",
  "osh-hir",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "osh-zle"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "osh-core",
  "osh-state",

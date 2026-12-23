@@ -4,6 +4,19 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-23
+
+### Added
+- Built-in `osh login-shell [status|set <zsh|bash> [--dry-run]|revert [--dry-run]]` command that smoke-tests the dialect shim before touching `/etc/shells` or `chsh`, records the previous shell in `$XDG_CONFIG_HOME/osh/previous-shell` (or `~/.config/osh/previous-shell`), and safely reverts without selecting an `osh` shim.
+- Cross-agent `SKILL.md` (`skills/osh/SKILL.md`) for Claude Code, Codex, Antigravity, OpenCode, Cursor, Gemini CLI, and Copilot (bundled in release tarballs).
+- Shell-aware quick-start hint (`Quick start: osh bash|dash|zsh`) printed at the bottom of bare `osh` help output and `osh login-shell status` pointer in `osh doctor`.
+- `manylinux_2_28` Linux release builds (`glibc 2.28+` ABI gate via `readelf -V`) and prebuilt macOS Intel (`x86_64-apple-darwin`) release tarball with Mach-O architecture verification in `.github/workflows/release.yml`.
+
+### Fixed
+- Avoid macOS PTY test cleanup `PermissionError` (`os.killpg`) race in `audit_wave3_bash`, `audit_wave5_bash_comp`, `bash_prompt`, and `zsh_autosuggest_regressions`.
+- Hardened `scripts/install.sh` with canonical path identity checks, account-shell-first uninstall guard, preflight checks shared with `--dry-run`, `--version` auto-`v` normalization, `glibc 2.28+` failure hint, and `x86_64-apple-darwin` target support.
+- Two-argument `zcompile <out.zwc> <src>` now stamps the real source inode for streaming `.zwc` cache hits, native Zsh `.zwc` header validation converts `start` from wordcode offset to bytes against byte `len`/`strs`, and version- or schema-mismatched `OSHB` bundles fall back silently while corrupt files still report `invalid description`.
+
 ## [0.1.1] - 2026-12-22
 
 ### Added

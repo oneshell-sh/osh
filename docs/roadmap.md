@@ -1,6 +1,13 @@
 # OneShell (osh) roadmap
 
-This document tracks what shipped in `0.1.1`, what comes next, and what is out of scope.
+This document tracks what shipped in `0.1.2`, what comes next, and what is out of scope.
+
+## Shipped in 0.1.2
+
+- Built-in safe login-shell commands (`osh login-shell status|set <zsh|bash>|revert`) with shim smoke-testing, `/etc/shells` deduplication, previous-shell recording, and `--dry-run`.
+- Cross-agent `SKILL.md` (`skills/osh/SKILL.md`) bundled in release tarballs for Claude Code, Codex, Antigravity, OpenCode, Cursor, Gemini CLI, and Copilot.
+- Shell-aware quick-start hint on bare `osh` help output and `osh login-shell status` pointer in `osh doctor`.
+- Cross-platform GitHub Release binaries for `x86_64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-apple-darwin`, and `x86_64-apple-darwin`, plus macOS PTY teardown race fixes.
 
 ## Shipped in 0.1.1
 

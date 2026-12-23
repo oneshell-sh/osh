@@ -36,7 +36,7 @@
 
 ## Install
 
-**Script** (Linux x86-64/arm64, macOS arm64):
+**Script** (Linux x86-64/arm64, macOS arm64/x86-64):
 
 ```sh
 curl -fsSL https://oneshell.sh/install.sh | bash
@@ -59,6 +59,8 @@ cargo binstall osh && osh install-shims
 ```text
 Read https://oneshell.sh/setup.md and set up osh safely on this machine.
 ```
+
+**Agent Skill (`SKILL.md`)** for Claude Code, Codex, Antigravity, OpenCode, and Cursor: [`skills/osh/SKILL.md`](https://github.com/oneshell-sh/osh/blob/main/skills/osh/SKILL.md) (also bundled in release tarballs).
 
 > **Note:** If you switch your login shell with `chsh`, revert it first using `PATH=/usr/bin:/bin` before uninstalling. See the full [installation, `chsh`, upgrade, and uninstall guide](https://github.com/oneshell-sh/osh/blob/main/docs/install.md).
 

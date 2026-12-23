@@ -38,7 +38,7 @@ Supported flags and environment variables:
 | `--uninstall` | Remove `osh` and matching symlinks from the shims directory |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Avoid GitHub API rate limits or download from a private repository (or authenticate `gh`) |
 
-Prebuilt archives are published for `x86_64-unknown-linux-gnu` (`glibc 2.35+`), `aarch64-unknown-linux-gnu` (`glibc 2.35+`), and `aarch64-apple-darwin`. Older Linux distributions and Intel macOS (`x86_64-apple-darwin`) should build from source with `scripts/install-local.sh`.
+Prebuilt archives are published for `x86_64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-apple-darwin`, and `x86_64-apple-darwin`. Older Linux distributions should build from source with `scripts/install-local.sh`.
 
 ### Homebrew
 
@@ -60,6 +60,18 @@ osh install-shims
 ```
 
 Because the binary lives in `~/.cargo/bin/osh`, `osh install-shims` creates shims in `~/.cargo/libexec/osh` (not `~/.local/libexec/osh`). Run `osh shims-dir` to confirm the active shim directory.
+
+### Agent Skill (Claude Code, Codex, Antigravity, OpenCode, Cursor)
+
+OneShell ships a self-contained Agent Skill at [`skills/osh/SKILL.md`](../skills/osh/SKILL.md) (also bundled in release tarballs). Inspect it before installing, then place it in your agent's skills directory (for example `~/.agents/skills/osh/SKILL.md`, `~/.claude/skills/osh/SKILL.md`, or `~/.codex/skills/osh/SKILL.md`):
+
+```sh
+mkdir -p ~/.agents/skills/osh
+curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/v0.1.2/skills/osh/SKILL.md \
+  -o ~/.agents/skills/osh/SKILL.md
+```
+
+For one-off agent setup without installing the skill, point the agent at `https://oneshell.sh/setup.md`.
 
 ## Build from source
 
@@ -118,13 +130,11 @@ osh dash -c 'echo strict-posix'
 
 ## Setting `osh` as your default login shell
 
-Pick the dialect shim (`zsh` or `bash`, never bare `osh`), smoke-test it, register it in `/etc/shells` without duplicates, change your login shell, and verify in a new login session:
+Use the built-in safe command (never register bare `osh`). It smoke-tests the dialect shim with `-lic exit`, records your previous shell, registers the shim in `/etc/shells` without duplicates, and runs `chsh`:
 
 ```sh
-SHIM="$(osh shims-dir)/zsh"   # or /bash; never bare osh
-"$SHIM" -lic exit \
-  && { grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null; } \
-  && chsh -s "$SHIM"             # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
+osh login-shell set zsh --dry-run   # preview without modifying system files
+osh login-shell set zsh             # or: bash
 ```
 
 In a new login session, confirm with:
@@ -132,9 +142,18 @@ In a new login session, confirm with:
 ```sh
 echo "$SHELL"
 "$SHELL" --version
-# Zsh shim:  zsh 5.9.3 (osh 0.1.1)
+# Zsh shim:  zsh 5.9.3 (osh 0.1.2)
 # Bash shim: GNU bash, version 5.3.0(1)-osh
 osh --version
+```
+
+Manual equivalent (for older releases or environments without `chsh`):
+
+```sh
+SHIM="$(osh shims-dir)/zsh"   # or /bash; never bare osh
+"$SHIM" -lic exit \
+  && { grep -qxF "$SHIM" /etc/shells || printf '%s\n' "$SHIM" | sudo tee -a /etc/shells >/dev/null; } \
+  && chsh -s "$SHIM"             # or: sudo usermod -s "$SHIM" "$USER" (Linux without chsh)
 ```
 
 ## Upgrading
@@ -148,12 +167,12 @@ Re-run the command matching your install method:
 
 ## Uninstalling (rollback first)
 
-Revert your login shell **first** using `PATH=/usr/bin:/bin` so `chsh` resolves the system shell instead of the `osh` shim:
+Revert your login shell **first**:
 
 ```sh
-chsh -s <recorded-shell>
-# Fallback if you did not record it:
-chsh -s "$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)"
+osh login-shell revert
+# Manual fallback using system PATH:
+# chsh -s "$(PATH=/usr/bin:/bin command -v zsh || PATH=/usr/bin:/bin command -v bash || echo /bin/sh)"
 ```
 
 Then remove the package and shims for your install method:
