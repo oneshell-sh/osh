@@ -25,9 +25,14 @@ This document tracks what shipped in `0.1.2`, what comes next, and what is out o
 
 ## Next milestones
 
-1. **Close the remaining upstream Zsh gap.** Fix the single tracked failing case in `A05execution.ztst` and decide whether to keep or gate the 4 `xpass_only` files where `osh` passes upstream `XFail` cases.
-2. **Interactive ZLE and completion ergonomics.** Keep expanding real-world dogfooding coverage for prompts, plugins, completion widgets, and interactive startup latency.
-3. **Runtime seam narrowing.** Move remaining non-seam helpers imported by `osh-builtins` from `osh-vm` into `osh-state` or dedicated host methods.
+1. **Runtime seam narrowing (`0.1.3`, landed on `main`).** Moved remaining non-seam helpers imported by `osh-builtins` from `osh-vm` behind `EvalHost` default methods and enforced the allowlist in `scripts/check-structure.sh`.
+2. **Cross-install `osh login-shell` and release reliability (`0.1.3`, landed on `main`).** Recognized other `osh` installs and dangling `*/libexec/osh/<dialect>` shims in `osh login-shell`, and consolidated macOS release builds onto a single `macos-latest` runner to avoid queue contention.
+3. **Interactive ZLE and completion ergonomics.** Keep expanding real-world dogfooding coverage for prompts, plugins, completion widgets, and interactive startup latency.
+
+### Upstream Zsh 5.9.3 baseline policy
+
+- **`A05execution.ztst` (1 pinned known gap).** Upstream `Test/A05execution.ztst:399-400` marks `wait %%` returning `0` as a `# TBD` bug in Zsh 5.9.3. OneShell intentionally keeps the POSIX-correct `127` exit status and pins that single case in `scripts/ztst-upstream-baseline.json`.
+- **4 `xpass_only` files.** `D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst` pass upstream `XFail` cases; they stay gated under `xpass_only` in `scripts/ztst-upstream-baseline.json` so real regressions still fail CI.
 
 ## Non-goals
 

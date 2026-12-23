@@ -4,6 +4,14 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Narrowed the `osh-builtins -> osh-vm` runtime seam by moving `store_text`, `element_text`, `eval_store_value`, `eval_element_value`, `expand_prompt`, `run_trap_text`, `report_arith_error`, and `read_zwc_manifest` behind object-safe `EvalHost` default methods, and added a structural gate in `scripts/check-structure.sh` enforcing the allowlist.
+- Consolidated macOS release builds in `.github/workflows/release.yml` onto a single `macos-latest` runner producing both `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs to reduce runner queue contention.
+- Recorded the upstream Zsh 5.9.3 `A05execution.ztst` (`wait %%` POSIX `127` vs upstream `# TBD` `0`) and 4 `xpass_only` policy decision in `docs/roadmap.md`.
+
+### Fixed
+- `osh login-shell` now recognizes other `osh` installations (`*/osh`, symlinks resolving to `osh`, and dangling `*/libexec/osh/<dialect>` shims) instead of checking only the running binary's inode and active `shims_dir`.
+
 ## [0.1.2] - 2026-12-23
 
 ### Added
