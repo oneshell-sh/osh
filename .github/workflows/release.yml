@@ -80,55 +80,45 @@ jobs:
           path: dist/osh-*.tar.gz
 
   build-macos:
-    name: Build ${{ matrix.target }}
+    name: Build macOS (arm64 + x86_64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch: arm64
-          - target: x86_64-apple-darwin
-            arch: x86_64
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build release binary
-        run: cargo build --release --locked --bin osh --target "${{ matrix.target }}"
-      - name: Verify Mach-O architecture
-        env:
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          BIN="target/${TARGET}/release/osh"
-          INFO="$(file "${BIN}")"
-          echo "${INFO}"
-          case "${INFO}" in
-            *"${ARCH}"*) ;;
-            *)
-              echo "FAIL: expected ${ARCH} Mach-O binary, got: ${INFO}" >&2
-              exit 1
-              ;;
-          esac
-      - name: Package tarball
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build, verify, and package macOS binaries
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
-          TARGET: ${{ matrix.target }}
         run: |
-          PKG_DIR="osh-${TAG}-${TARGET}"
-          mkdir -p "dist/${PKG_DIR}/skills/osh"
-          cp "target/${TARGET}/release/osh" "dist/${PKG_DIR}/osh"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
-          cp skills/osh/SKILL.md "dist/${PKG_DIR}/skills/osh/SKILL.md"
-          chmod 0755 "dist/${PKG_DIR}/osh"
-          tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          for spec in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x86_64"; do
+            TARGET="${spec%%:*}"
+            ARCH="${spec##*:}"
+            echo "=== Building ${TARGET} (${ARCH}) ==="
+            cargo build --release --locked --bin osh --target "${TARGET}"
+            BIN="target/${TARGET}/release/osh"
+            INFO="$(file "${BIN}")"
+            echo "${INFO}"
+            case "${INFO}" in
+              *"${ARCH}"*) ;;
+              *)
+                echo "FAIL: expected ${ARCH} Mach-O binary, got: ${INFO}" >&2
+                exit 1
+                ;;
+            esac
+            PKG_DIR="osh-${TAG}-${TARGET}"
+            mkdir -p "dist/${PKG_DIR}/skills/osh"
+            cp "${BIN}" "dist/${PKG_DIR}/osh"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
+            cp skills/osh/SKILL.md "dist/${PKG_DIR}/skills/osh/SKILL.md"
+            chmod 0755 "dist/${PKG_DIR}/osh"
+            tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-macos
           path: dist/osh-*.tar.gz
 
   publish:
