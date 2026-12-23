@@ -595,7 +595,7 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     }
 
     if let Some(ref p) = prompt {
-        let expanded = osh_vm::expand_prompt_with_host(p.as_bytes(), state, world, host);
+        let expanded = host.expand_prompt(p.as_bytes(), state, world);
         let _ = write_all_fd(world, Fd::STDERR, expanded.as_bytes());
     }
 

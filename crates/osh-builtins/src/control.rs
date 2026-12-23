@@ -82,7 +82,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
         && let Some(TrapAction::Run { source, dialect }) =
             state.core.traps.remove(TrapTrigger::Exit)
     {
-        let res = osh_vm::run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
+        let res = host.run_trap_text(state, world, TrapTrigger::Exit, dialect, &source);
         let _ = state.core.traps.remove(TrapTrigger::Exit);
         if let Err(VmError::Exit(ex) | VmError::Control(ControlFlow::Exit(ex))) = res {
             state.core.last_status = ex;
@@ -692,7 +692,7 @@ pub(crate) fn builtin_let<W: OsWorld>(
                         VmError::Arith(msg) if is_let_subscript_arith_err(expr.as_bytes(), msg)
                     );
                 let cmd_prefix = if is_sub_err { "" } else { "let" };
-                osh_vm::report_arith_error(state, world, cmd_prefix, err)?;
+                host.report_arith_error(state, world, cmd_prefix, err)?;
                 if is_sub_err {
                     return Err(VmError::Aborted(ExitStatus::FAILURE));
                 }

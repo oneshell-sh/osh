@@ -6,7 +6,7 @@ use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot, adopt_text_base};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, StoreAttr, VmError};
+use osh_vm::{EvalHost, VmError};
 
 pub(super) use super::slot_ops::{
     find_slot_location, local_frame_idx, report_var_state_err, report_var_state_err_opts,
@@ -492,32 +492,30 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             let none = VarFlags::empty();
             update_slot_flags(state, sym, none, opts.remove_flags, None, make_local)?;
         }
-        let mut store = |attr: StoreAttr, text: &[u8]| {
-            let mut eval = |raw: &[u8]| host.eval_arith(state, world, raw);
+        let mut store = |for_elements: bool, text: &[u8]| {
             let text = SmallBytes::from_slice(text);
-            let joined = match &appended_to {
-                Some(old) => attr
-                    .element(text, &mut eval)
-                    .and_then(|new| attr.join(old.clone(), &new, &mut eval)),
-                None => Ok(text),
-            };
-            joined
-                .and_then(|text| attr.scalar(text, eval))
-                .map_err(|err| match err {
-                    VmError::Arith(msg) if state.core.options.dialect != DialectId::Zsh => {
-                        VmError::Arith(format!("{cmd_name}: {msg}"))
-                    }
-                    err => err,
-                })
+            host.eval_store_value(
+                new_flags,
+                for_elements,
+                appended_to.clone(),
+                text,
+                state,
+                world,
+            )
+            .map_err(|err| match err {
+                VmError::Arith(msg) if state.core.options.dialect != DialectId::Zsh => {
+                    VmError::Arith(format!("{cmd_name}: {msg}"))
+                }
+                err => err,
+            })
         };
-        let element_attr = StoreAttr::of_elements(new_flags, dialect);
         let initial_val = match val_opt {
             // The value goes to element 0 of an array that exists.
             Some(v) if is_bash && (existing_is_assoc || (existing_is_arr && !opts.assoc)) => {
-                Some(store(element_attr, v)?)
+                Some(store(true, v)?)
             }
             Some(v) if opts.assoc && is_bash => {
-                let first = store(element_attr, v)?.to_scalar_bytes(b' ');
+                let first = store(true, v)?.to_scalar_bytes(b' ');
                 Some(Value::AssocArray(Arc::new(
                     [(SmallBytes::from("0"), first)].into_iter().collect(),
                 )))
@@ -525,10 +523,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             Some(_) if opts.assoc => Some(Value::AssocArray(Arc::default())),
             Some(v) if is_local_special_arr && v.is_empty() => Some(Value::DenseArray(Vec::new())),
             Some(v) if opts.array || is_local_special_arr => {
-                let first = store(element_attr, v)?.to_scalar_bytes(b' ');
+                let first = store(true, v)?.to_scalar_bytes(b' ');
                 Some(Value::indexed(vec![first], is_bash))
             }
-            Some(v) => Some(store(StoreAttr::of(new_flags, dialect), v)?),
+            Some(v) => Some(store(false, v)?),
             None if opts.assoc && !existing_is_assoc && !typeset_to_unset => {
                 Some(Value::AssocArray(Arc::default()))
             }

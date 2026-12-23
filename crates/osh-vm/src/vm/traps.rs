@@ -19,10 +19,10 @@ use crate::vm::ShellVm;
 /// # Errors
 ///
 /// Returns what ends the text early, such as `exit` or a fatal error.
-pub fn run_trap_text<W: OsWorld>(
+pub fn run_trap_text<W: OsWorld, H: EvalHost<W> + ?Sized>(
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    host: &mut H,
     trigger: TrapTrigger,
     dialect: DialectId,
     source: &SmallBytes,

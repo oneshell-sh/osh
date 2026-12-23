@@ -36,7 +36,7 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, expand_prompt_with_host, store_text};
+use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::io_columns::format_print_columns;
@@ -386,7 +386,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        store_text(sym, SmallBytes::from(out), state, world, host)?;
+        host.store_text(sym, SmallBytes::from(out), state, world)?;
     } else {
         return write_print_output(state, world, out_fd, &out);
     }
@@ -469,7 +469,7 @@ fn expand_print_prompt<W: OsWorld>(
         cur = out;
     }
     if state.core.options.get(osh_core::OptId::PromptPercent) {
-        return Ok(expand_prompt_with_host(&cur, state, world, host));
+        return Ok(host.expand_prompt(&cur, state, world));
     }
     Ok(SmallBytes::from(cur))
 }

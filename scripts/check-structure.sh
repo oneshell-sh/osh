@@ -174,7 +174,122 @@ then
     status=1
 fi
 
+# 5. Verify `osh-builtins` imports only allowed seam symbols from `osh-vm`.
+if ! python3 - "$ROOT" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1]) / "crates" / "osh-builtins" / "src"
+ALLOWED = {
+    "BuiltinDispatcher",
+    "BuiltinHandler",
+    "BuiltinLookup",
+    "ControlFlow",
+    "EvalHost",
+    "NoopEvalHost",
+    "VmError",
+}
+
+def strip_comments_and_strings(text: str) -> str:
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if text.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        ch = text[i]
+        if ch in ('"',):
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append('""')
+            continue
+        if ch in ("b", "c", "r") and text[i:i+2] in ('r"', 'r#') or (ch in ("b", "c") and i + 1 < n and text[i+1] == "r"):
+            raw_start = i + 1 if ch in ("b", "c") else i
+            j = raw_start + 1
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                end_tok = '"' + "#" * hashes
+                end_idx = text.find(end_tok, j + 1)
+                if end_idx == -1:
+                    break
+                out.append("\n" * text[i:end_idx + len(end_tok)].count("\n"))
+                out.append('""')
+                i = end_idx + len(end_tok)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+use_group_re = re.compile(r"\buse\s+osh_vm::\{([^}]*)\}", re.S)
+inline_re = re.compile(r"\bosh_vm::([A-Za-z_][A-Za-z0-9_]*)")
+violations = []
+
+for path in sorted(root.rglob("*.rs")):
+    cleaned = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+    for m in use_group_re.finditer(cleaned):
+        body = m.group(1)
+        if "::" in body or "{" in body or "*" in body:
+            violations.append(f"{path}: nested/glob osh_vm use group: {{{body.strip()}}}")
+            continue
+        for item in body.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            ident = tok.split(" as ", 1)[0].strip()
+            if ident not in ALLOWED:
+                violations.append(f"{path}: disallowed osh_vm import '{ident}'")
+    for m in inline_re.finditer(cleaned):
+        ident = m.group(1)
+        if ident not in ALLOWED:
+            violations.append(f"{path}: disallowed osh_vm reference 'osh_vm::{ident}'")
+
+if violations:
+    for v in violations:
+        print(v, file=sys.stderr)
+    print(
+        f"FAIL: found {len(violations)} non-seam osh-builtins -> osh-vm reference(s)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+then
+    status=1
+fi
+
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap())"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam)"
 fi
 exit "$status"

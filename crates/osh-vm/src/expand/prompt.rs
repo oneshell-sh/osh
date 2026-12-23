@@ -21,11 +21,11 @@ pub fn expand_prompt(input: &[u8], state: &ShellState, world: &dyn OsWorld) -> S
 
 /// Expands Zsh prompt escapes with [`EvalHost`] support for `zsh_directory_name` (`%~` / `%c`).
 #[must_use]
-pub fn expand_prompt_with_host<W: OsWorld>(
+pub fn expand_prompt_with_host<W: OsWorld, H: EvalHost<W> + ?Sized>(
     input: &[u8],
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    host: &mut H,
 ) -> SmallBytes {
     let dyn_pwd = if input.contains(&b'%')
         && (input.contains(&b'~') || input.contains(&b'c') || input.contains(&b'.'))

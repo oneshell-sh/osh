@@ -35,7 +35,7 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
     }
     let rest = fp.rest();
     if test_only {
-        return run_zcompile_test(world, rest);
+        return run_zcompile_test(world, host, rest);
     }
     let Some(first) = rest.first() else {
         write_builtin_stderr(state, world, "zcompile", "not enough arguments");
@@ -119,6 +119,7 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
 
 fn run_zcompile_test<W: OsWorld>(
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
     rest: &[SmallBytes],
 ) -> Result<ExitStatus, VmError> {
     let Some(file) = rest.first() else {
@@ -127,25 +128,24 @@ fn run_zcompile_test<W: OsWorld>(
     let Some(raw) = read_file_bytes_via_world(world, file.as_bytes()) else {
         return Ok(ExitStatus::FAILURE);
     };
-    let Ok(manifest) = osh_vm::read_zwc_manifest(&raw) else {
+    let Some((mapped, members)) = host.read_zwc_manifest(&raw) else {
         return Ok(ExitStatus::FAILURE);
     };
     if rest.len() == 1 {
-        let header: &[u8] = if manifest.mapped {
+        let header: &[u8] = if mapped {
             b"zwc file (mapped) for zsh-5.9.3\n"
         } else {
             b"zwc file (read) for zsh-5.9.3\n"
         };
         let mut out = Vec::with_capacity(
             header.len()
-                + manifest
-                    .members
+                + members
                     .iter()
                     .map(|m| m.as_bytes().len() + 1)
                     .sum::<usize>(),
         );
         out.extend_from_slice(header);
-        for member in &manifest.members {
+        for member in &members {
             out.extend_from_slice(member.as_bytes());
             out.push(b'\n');
         }
@@ -153,8 +153,7 @@ fn run_zcompile_test<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     let all_match = rest[1..].iter().all(|wanted| {
-        manifest
-            .members
+        members
             .iter()
             .any(|m| m.as_bytes().rsplit(|&b| b == b'/').next() == Some(wanted.as_bytes()))
     });

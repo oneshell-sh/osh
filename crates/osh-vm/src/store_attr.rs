@@ -166,12 +166,12 @@ fn plain_decimal(raw: &[u8]) -> Option<i64> {
 /// # Errors
 ///
 /// Returns an error if the variable is read-only or if its value is not a valid expression.
-pub fn store_text<W: OsWorld>(
+pub fn store_text<W: OsWorld, H: EvalHost<W> + ?Sized>(
     sym: Symbol,
     text: SmallBytes,
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    host: &mut H,
 ) -> Result<(), VmError> {
     let text = match state.core.scopes.try_set_plain_scalar(
         sym,
@@ -201,13 +201,54 @@ pub fn store_text<W: OsWorld>(
 /// # Errors
 ///
 /// Returns an error if the array has the integer attribute and `text` is not a valid expression.
-pub fn element_text<W: OsWorld>(
+pub fn element_text<W: OsWorld, H: EvalHost<W> + ?Sized>(
     sym: Symbol,
     text: SmallBytes,
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    host: &mut H,
 ) -> Result<SmallBytes, VmError> {
     let attr = StoreAttr::of_elements(StoreAttr::flags_of(state, sym), state.core.options.dialect);
     attr.element(text, |raw| host.eval_arith(state, world, raw))
+}
+
+pub(crate) fn eval_store_value<W: OsWorld, H: EvalHost<W> + ?Sized>(
+    flags: VarFlags,
+    for_elements: bool,
+    old_append: Option<SmallBytes>,
+    text: SmallBytes,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut H,
+) -> Result<Value, VmError> {
+    let dialect = state.core.options.dialect;
+    let attr = if for_elements {
+        StoreAttr::of_elements(flags, dialect)
+    } else {
+        StoreAttr::of(flags, dialect)
+    };
+    let mut eval = |raw: &[u8]| host.eval_arith(state, world, raw);
+    let joined = match old_append {
+        Some(old) => attr
+            .element(text, &mut eval)
+            .and_then(|new| attr.join(old, &new, &mut eval))?,
+        None => text,
+    };
+    attr.scalar(joined, eval)
+}
+
+pub(crate) fn eval_element_value<W: OsWorld, H: EvalHost<W> + ?Sized>(
+    flags: VarFlags,
+    old_append: Option<SmallBytes>,
+    text: SmallBytes,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut H,
+) -> Result<SmallBytes, VmError> {
+    let attr = StoreAttr::of_elements(flags, state.core.options.dialect);
+    let mut eval = |raw: &[u8]| host.eval_arith(state, world, raw);
+    match old_append {
+        Some(old) => attr.join(old, &text, &mut eval),
+        None => attr.element(text, eval),
+    }
 }

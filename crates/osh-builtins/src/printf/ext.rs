@@ -3,7 +3,7 @@
 use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol, split_subscript};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, store_text};
+use osh_vm::{EvalHost, VmError};
 
 use super::spec::{FmtSpec, char_display_width, eval_int_arg};
 use crate::util::{get_var_scalar, is_valid_ident, write_builtin_stderr};
@@ -360,7 +360,7 @@ pub(super) fn store_printf_scalar<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     }
-    match store_text(sym, SmallBytes::from(combined), state, world, host) {
+    match host.store_text(sym, SmallBytes::from(combined), state, world) {
         Ok(()) => Ok(status),
         Err(VmError::State(err)) if is_bash => {
             write_builtin_stderr(state, world, "printf", &state.describe_error(&err));

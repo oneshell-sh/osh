@@ -7,7 +7,7 @@ use osh_core::{Fd, SmallBytes};
 use osh_state::ShellState;
 use osh_state::comp_state::{CompGroup, CompMatch, CompMenuState};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, expand_prompt_with_host};
+use osh_vm::{EvalHost, VmError};
 
 use crate::util::{shell_quote_zsh, write_all_fd};
 
@@ -262,7 +262,7 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
         let visible_matches: Vec<&CompMatch> = g.matches.iter().filter(|m| !m.hidden).collect();
         if !visible_matches.is_empty() {
             for exp in &g.explanations {
-                let rendered = expand_prompt_with_host(exp.as_bytes(), state, world, host);
+                let rendered = host.expand_prompt(exp.as_bytes(), state, world);
                 if !any {
                     out.extend_from_slice(b"\r\n");
                     any = true;
@@ -295,7 +295,7 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
             }
         }
         for msg in &g.messages {
-            let rendered = expand_prompt_with_host(msg.as_bytes(), state, world, host);
+            let rendered = host.expand_prompt(msg.as_bytes(), state, world);
             if !any {
                 out.extend_from_slice(b"\r\n");
                 any = true;

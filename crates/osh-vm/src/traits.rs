@@ -1,8 +1,8 @@
 //! Host evaluation and builtin dispatch seams decoupling `osh-vm` from frontends and builtins.
 
-use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol};
 use osh_hir::HirUnit;
-use osh_state::ShellState;
+use osh_state::{ShellState, TrapTrigger, Value, VarFlags};
 use osh_sys::{FileMeta, OsWorld};
 
 use crate::arith::ArithVal;
@@ -174,6 +174,125 @@ pub trait EvalHost<W: OsWorld> {
         Err(VmError::Runtime(
             "arithmetic needs a parser, which this host lacks".to_owned(),
         ))
+    }
+
+    /// Assigns `text` to the variable `sym` using its active attributes (`declare -i`, case map).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the variable is read-only or its value is not a valid expression.
+    fn store_text(
+        &mut self,
+        sym: Symbol,
+        text: SmallBytes,
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> Result<(), VmError> {
+        crate::store_attr::store_text(sym, text, state, world, self)
+    }
+
+    /// Converts `text` for an element of array variable `sym` using its active attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the array has the integer attribute and `text` is invalid.
+    fn element_text(
+        &mut self,
+        sym: Symbol,
+        text: SmallBytes,
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> Result<SmallBytes, VmError> {
+        crate::store_attr::element_text(sym, text, state, world, self)
+    }
+
+    /// Evaluates and converts `text` into a [`Value`] according to `flags` and optional append base.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if arithmetic evaluation fails for numeric variable attributes.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors typeset assignment context (flags, element mode, append base, value)"
+    )]
+    fn eval_store_value(
+        &mut self,
+        flags: VarFlags,
+        for_elements: bool,
+        old_append: Option<SmallBytes>,
+        text: SmallBytes,
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> Result<Value, VmError> {
+        crate::store_attr::eval_store_value(
+            flags,
+            for_elements,
+            old_append,
+            text,
+            state,
+            world,
+            self,
+        )
+    }
+
+    /// Evaluates and converts `text` for an array element according to `flags`.
+    /// When `old_append` is `Some(old)`, joins the already-converted `text` onto `old` for `+=`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if arithmetic evaluation fails for numeric array attributes.
+    fn eval_element_value(
+        &mut self,
+        flags: VarFlags,
+        old_append: Option<SmallBytes>,
+        text: SmallBytes,
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> Result<SmallBytes, VmError> {
+        crate::store_attr::eval_element_value(flags, old_append, text, state, world, self)
+    }
+
+    /// Expands Zsh prompt escape sequences with `zsh_directory_name` support.
+    fn expand_prompt(&mut self, input: &[u8], state: &mut ShellState, world: &mut W) -> SmallBytes {
+        crate::expand::expand_prompt_with_host(input, state, world, self)
+    }
+
+    /// Runs the body of trap `trigger` under `dialect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on control flow (`exit`) or fatal runtime failure.
+    fn run_trap_text(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        trigger: TrapTrigger,
+        dialect: DialectId,
+        source: &SmallBytes,
+    ) -> Result<ExitStatus, VmError> {
+        crate::vm::run_trap_text(state, world, self, trigger, dialect, source)
+    }
+
+    /// Formats and writes an arithmetic diagnostic for `command` to stderr.
+    ///
+    /// # Errors
+    ///
+    /// Returns `err` unchanged if it is not an arithmetic or state error.
+    fn report_arith_error(
+        &mut self,
+        state: &ShellState,
+        world: &mut W,
+        command: &str,
+        err: VmError,
+    ) -> Result<(), VmError> {
+        crate::vm::diag::report_arith_error(state, world, command, err)
+    }
+
+    /// Reads `(mapped, members)` manifest metadata from an `OSHB` `.zwc` bundle.
+    fn read_zwc_manifest(&mut self, bytes: &[u8]) -> Option<(bool, Vec<SmallBytes>)> {
+        crate::read_zwc_manifest(bytes)
+            .ok()
+            .map(|m| (m.mapped, m.members))
     }
 }
 

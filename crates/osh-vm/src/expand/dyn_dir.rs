@@ -65,10 +65,10 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
 ///
 /// Returns `None` if `zsh_directory_name` is undefined, already executing on the call stack
 /// (preventing infinite recursion during `PS4` xtrace), or returns non-zero.
-pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
+pub(crate) fn contract_dynamic_named_dir<W: OsWorld, H: EvalHost<W> + ?Sized>(
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    host: &mut H,
     pwd: &[u8],
 ) -> Option<SmallBytes> {
     let fn_sym = state.core.interner.lookup(b"zsh_directory_name")?;
