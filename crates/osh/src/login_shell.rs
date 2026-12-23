@@ -298,11 +298,10 @@ fn detect_account_login_shell() -> Option<String> {
             return None;
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        return text
-            .split_whitespace()
+        text.split_whitespace()
             .nth(1)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(str::to_owned)
     }
     #[cfg(not(target_os = "macos"))]
     {
