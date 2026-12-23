@@ -189,13 +189,31 @@ fn normalized_dir_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Returns `true` when `candidate` points to the given `osh` binary or any shim in `shims_dir`.
+/// Returns `true` when `candidate` points to any `osh` binary or dialect shim.
 #[must_use]
 pub fn is_osh_shell_path(
     candidate: &Path,
     bin_path: Option<&Path>,
     shims_dir: Option<&Path>,
 ) -> bool {
+    if candidate.file_name() == Some(std::ffi::OsStr::new("osh")) {
+        return true;
+    }
+    if std::fs::canonicalize(candidate)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n == std::ffi::OsStr::new("osh")))
+        == Some(true)
+    {
+        return true;
+    }
+    if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+        && SHIM_NAMES.contains(&name)
+        && let Some(parent) = candidate.parent()
+        && parent.file_name() == Some(std::ffi::OsStr::new("osh"))
+        && parent.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("libexec"))
+    {
+        return true;
+    }
     if let Some(bin) = bin_path
         && (candidate == bin || same_unix_file(candidate, bin))
     {

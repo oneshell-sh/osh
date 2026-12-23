@@ -132,6 +132,59 @@ fn login_shell_revert_dry_run_and_record_filtering() {
 }
 
 #[test]
+fn login_shell_recognizes_other_osh_installs_and_dangling_shims() {
+    let dir = make_temp_dir("ls-cross-install");
+    let other_bin = dir.join("other/bin/osh");
+    let other_shims = dir.join("other/libexec/osh");
+    let active_bin = dir.join("active/bin/osh");
+    let active_shims = dir.join("active/libexec/osh");
+    fs::create_dir_all(other_bin.parent().expect("other bin parent")).expect("mkdir other/bin");
+    fs::create_dir_all(&other_shims).expect("mkdir other/libexec/osh");
+    fs::create_dir_all(active_bin.parent().expect("active bin parent")).expect("mkdir active/bin");
+    fs::create_dir_all(&active_shims).expect("mkdir active/libexec/osh");
+    fs::write(&other_bin, b"").expect("create other osh");
+    fs::write(&active_bin, b"").expect("create active osh");
+
+    #[cfg(unix)]
+    {
+        let other_zsh = other_shims.join("zsh");
+        std::os::unix::fs::symlink(&other_bin, &other_zsh).expect("symlink other zsh");
+        assert!(osh::login_shell::is_osh_shell_path(
+            &other_zsh,
+            Some(&active_bin),
+            Some(&active_shims),
+        ));
+        let picked = osh::login_shell::pick_revert_target(
+            other_zsh.to_str(),
+            Some("/bin/sh\n"),
+            Some(&active_bin),
+            Some(&active_shims),
+            &["/bin/sh"],
+        );
+        assert_eq!(picked, Some(PathBuf::from("/bin/sh")));
+
+        let dangling = dir.join("removed/libexec/osh/bash");
+        assert!(osh::login_shell::is_osh_shell_path(
+            &dangling,
+            Some(&active_bin),
+            Some(&active_shims),
+        ));
+    }
+
+    for system in ["/usr/bin/zsh", "/bin/bash", "/opt/homebrew/bin/zsh"] {
+        assert!(
+            !osh::login_shell::is_osh_shell_path(
+                std::path::Path::new(system),
+                Some(&active_bin),
+                Some(&active_shims),
+            ),
+            "system shell falsely matched: {system}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bare_osh_prints_shell_specific_quick_start_hint() {
     let out_bash = Command::new(OSH_BIN)
         .env("SHELL", "/bin/bash")
