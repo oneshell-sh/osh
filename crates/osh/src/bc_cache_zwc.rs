@@ -24,7 +24,7 @@ pub(crate) enum ZwcStreamProbe {
     Absent,
     /// Existing `.zwc` is older than source or fails metadata freshness check.
     Stale,
-    /// Valid foreign Zsh C `.zwc` dump (silently fall back to source / `bytecode` cache).
+    /// Valid foreign Zsh C `.zwc` dump or compatible-header incompatible-version `OSHB` bundle (silently fall back to source / `bytecode` cache).
     ForeignValid,
     /// Existing non-stale `.zwc` failed structural header or checksum validation.
     Corrupted {
@@ -71,11 +71,43 @@ fn validate_zsh_zwc_header(raw: &[u8]) -> Option<bool> {
         }
     };
     // FD_PRELEN = 12 wordcodes (48 bytes), followed by FDHead { start, len, npats, strs }.
-    let start = u64::from(read_u32(48));
+    // `start` is a wordcode offset (4 bytes/word), while `len` and `strs` are byte lengths.
+    let start_bytes = u64::from(read_u32(48)).saturating_mul(4);
     let len = u64::from(read_u32(52));
     let npats = u64::from(read_u32(56));
-    let total_words = (raw.len() / 4) as u64;
-    Some(start.saturating_add(len) <= total_words && npats <= len)
+    let strs = u64::from(read_u32(60));
+    let total_bytes = raw.len() as u64;
+    Some(
+        start_bytes >= 64
+            && start_bytes.saturating_add(len) <= total_bytes
+            && strs <= len
+            && npats <= len,
+    )
+}
+
+fn is_benign_incompatible_oshb(raw: &[u8], err: &BytecodeCodecError) -> bool {
+    match err {
+        BytecodeCodecError::VersionMismatch { found, .. } => (1..=1024).contains(found),
+        BytecodeCodecError::SchemaMismatch { .. } => {
+            // OSHB v10 header is 80 bytes: checksum at 16..24 over 24..80+wire_len, wire_len at 72..80.
+            if raw.len() < 80 {
+                return false;
+            }
+            let wire_len_u64 = u64::from_le_bytes(raw[72..80].try_into().unwrap_or([0; 8]));
+            let Ok(wire_len) = usize::try_from(wire_len_u64) else {
+                return false;
+            };
+            let Some(wire_end) = 80usize
+                .checked_add(wire_len)
+                .filter(|&end| end <= raw.len())
+            else {
+                return false;
+            };
+            let expected_csum = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
+            fast_hash64(&raw[24..wire_end]) == expected_csum
+        }
+        _ => false,
+    }
 }
 
 /// Writes Zsh-compatible `<prefix><zwc_path>: invalid description: <name>\n` diagnostic to stderr.
@@ -273,11 +305,15 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
         Err(res) => return res,
     };
     if backing.as_bytes().starts_with(b"OSHB") {
-        let Ok((stamp, entries)) =
-            decode_bytecode_bundle_lazy(backing, None, source, source_id, interner)
-        else {
-            return make_corrupted_zwc(zwc_path, src_path);
-        };
+        let raw_keep = Arc::clone(&backing);
+        let (stamp, entries) =
+            match decode_bytecode_bundle_lazy(backing, None, source, source_id, interner) {
+                Ok(decoded) => decoded,
+                Err(ref err) if is_benign_incompatible_oshb(raw_keep.as_bytes(), err) => {
+                    return ZwcLoadResult::Stale;
+                }
+                Err(_) => return make_corrupted_zwc(zwc_path, src_path),
+            };
         if stamp.size != source.len() as u64 || stamp.content_hash != fast_hash64(source) {
             return ZwcLoadResult::Stale;
         }
@@ -315,6 +351,9 @@ pub(crate) fn probe_zwc_for_stream<W: OsWorld>(
                 zwc_path,
             },
             Err(BytecodeCodecError::StampMismatch) => ZwcStreamProbe::Stale,
+            Err(ref err) if is_benign_incompatible_oshb(backing.as_bytes(), err) => {
+                ZwcStreamProbe::ForeignValid
+            }
             Err(_) => {
                 let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
                 ZwcStreamProbe::Corrupted {

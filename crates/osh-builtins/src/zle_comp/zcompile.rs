@@ -63,6 +63,31 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
             std::slice::from_ref(first),
         );
     }
+    if rest.len() == 2 {
+        let src = &rest[1];
+        match host.compile_zwc_file(
+            state,
+            world,
+            src,
+            &zwc_path,
+            unaliased,
+            mapped,
+            std::slice::from_ref(src),
+        ) {
+            Ok(status) => return Ok(status),
+            Err(VmError::Sys(_)) if read_file_bytes_via_world(world, src.as_bytes()).is_none() => {
+                let name = String::from_utf8_lossy(src.as_bytes());
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "zcompile",
+                    &format!("can't read file: {name}"),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let mut combined = Vec::new();
     for src_arg in &rest[1..] {
         let Some(bytes) = read_file_bytes_via_world(world, src_arg.as_bytes()) else {

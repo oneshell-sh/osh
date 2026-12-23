@@ -370,3 +370,258 @@ fn cache_eviction_removes_stale_tmp_files_only() {
         "unrelated non-temp file must not be evicted"
     );
 }
+
+fn build_synthetic_zsh_zwc(
+    little: bool,
+    start_words: u32,
+    len_bytes: u32,
+    npats: u32,
+    strs_bytes: u32,
+    total_bytes: usize,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; total_bytes];
+    let magic = if little {
+        [0x07u8, 0x06, 0x05, 0x04]
+    } else {
+        [0x04u8, 0x05, 0x06, 0x07]
+    };
+    buf[0..4].copy_from_slice(&magic);
+    let write_u32 = |b: &mut [u8], off: usize, v: u32| {
+        let bytes = if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        };
+        b[off..off + 4].copy_from_slice(&bytes);
+    };
+    write_u32(&mut buf, 48, start_words);
+    write_u32(&mut buf, 52, len_bytes);
+    write_u32(&mut buf, 56, npats);
+    write_u32(&mut buf, 60, strs_bytes);
+    buf
+}
+
+#[test]
+fn foreign_zsh_zwc_larger_than_quarter_file_falls_back_silently() {
+    let tmp = TempDir::new("foreign-zsh-zwc");
+    let cache_dir = tmp.path.join("cache");
+    let lib = tmp.path.join("lib.zsh");
+    let zwc = tmp.path.join("lib.zsh.zwc");
+    fs::write(&lib, "print -r -- foreign-ok\n").expect("write lib");
+
+    // Valid LE and BE headers where `start = 28` wordcodes (112 bytes), `len = 400` bytes
+    // (`start + len = 428 > total_words = 256`), which used to fail due to word/byte mismatch.
+    for little in [true, false] {
+        let raw = build_synthetic_zsh_zwc(little, 28, 400, 4, 360, 1024);
+        fs::write(&zwc, &raw).expect("write synthetic zwc");
+        fs::set_permissions(&zwc, fs::Permissions::from_mode(0o644)).expect("chmod zwc 0644");
+        let out = Command::new(OSH_BIN)
+            .args(["zsh", "-fc", &format!("source '{}'", lib.display())])
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("source with synthetic foreign zwc");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "foreign-ok\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "valid foreign zsh .zwc (little={little}) must fall back silently"
+        );
+    }
+
+    // Corrupted native Zsh headers must still emit `invalid description`.
+    for (label, args) in [
+        ("start_plus_len_overflow", (28u32, 920u32, 4u32, 360u32)),
+        ("npats_gt_len", (28u32, 400u32, 401u32, 360u32)),
+        ("strs_gt_len", (28u32, 400u32, 4u32, 401u32)),
+    ] {
+        let raw = build_synthetic_zsh_zwc(true, args.0, args.1, args.2, args.3, 1024);
+        fs::write(&zwc, &raw).expect("write corrupt foreign zwc");
+        fs::set_permissions(&zwc, fs::Permissions::from_mode(0o644)).expect("chmod zwc 0644");
+        let out = Command::new(OSH_BIN)
+            .args(["zsh", "-fc", &format!("source '{}'", lib.display())])
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("source with corrupt foreign zwc");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "foreign-ok\n");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("invalid description"),
+            "corrupt foreign zsh .zwc ({label}) must emit invalid description, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // When real /usr/bin/zsh exists, verify its zcompile output falls back silently.
+    let real_zsh = Path::new("/usr/bin/zsh");
+    if real_zsh.is_file() {
+        let big = tmp.path.join("real_big.zsh");
+        let mut body = String::from("print -r -- real-zsh-ok\n");
+        for i in 0..80 {
+            body.push_str(&format!("_v_{i}={i}\n"));
+        }
+        fs::write(&big, body).expect("write real_big.zsh");
+        let zc = Command::new(real_zsh)
+            .args(["-fc", &format!("zcompile '{}'", big.display())])
+            .output()
+            .expect("run real zsh zcompile");
+        assert!(
+            zc.status.success(),
+            "real zsh zcompile failed: {}",
+            String::from_utf8_lossy(&zc.stderr)
+        );
+        let out = Command::new(OSH_BIN)
+            .args(["zsh", "-fc", &format!("source '{}'", big.display())])
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("source real zsh zwc in osh");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "real-zsh-ok\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "real /usr/bin/zsh .zwc must not emit invalid description"
+        );
+    }
+}
+
+#[test]
+fn oshb_schema_and_version_mismatch_fall_back_silently_while_corrupt_warns() {
+    let tmp = TempDir::new("oshb-compat");
+    let cache_dir = tmp.path.join("cache");
+    let lib = tmp.path.join("lib.zsh");
+    let zwc = tmp.path.join("lib.zsh.zwc");
+    fs::write(&lib, "print -r -- compat-ok\n").expect("write lib");
+    zcompile_file(&lib, &cache_dir);
+    let orig = fs::read(&zwc).expect("read zwc");
+
+    let run_source = || {
+        Command::new(OSH_BIN)
+            .args(["zsh", "-fc", &format!("source '{}'", lib.display())])
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("source lib")
+    };
+
+    // Schema mismatch with valid wire_checksum -> silent fallback.
+    let mut diff_schema = orig.clone();
+    diff_schema[8] ^= 0xFF;
+    recompute_wire_checksum(&mut diff_schema);
+    fs::write(&zwc, &diff_schema).expect("write diff_schema zwc");
+    let out = run_source();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "compat-ok\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "",
+        "schema mismatch with valid wire checksum must fall back silently"
+    );
+
+    // Schema mismatch + corrupted payload (invalid wire_checksum) -> must warn.
+    let mut corrupt_schema = diff_schema;
+    if let Some(last) = corrupt_schema.last_mut() {
+        *last ^= 0xAA;
+    }
+    fs::write(&zwc, &corrupt_schema).expect("write corrupt_schema zwc");
+    let out = run_source();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "compat-ok\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid description"),
+        "schema mismatch with bad checksum must emit invalid description, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Older valid OSHB version (9) -> silent fallback.
+    let mut old_ver = orig.clone();
+    old_ver[4..8].copy_from_slice(&9u32.to_le_bytes());
+    fs::write(&zwc, &old_ver).expect("write old_ver zwc");
+    let out = run_source();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "compat-ok\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "",
+        "older valid OSHB version must fall back silently"
+    );
+
+    // ASCII garbage version (`corr`) -> must warn.
+    let mut garbage_ver = orig;
+    garbage_ver[4..8].copy_from_slice(b"corr");
+    fs::write(&zwc, &garbage_ver).expect("write garbage_ver zwc");
+    let out = run_source();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "compat-ok\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid description"),
+        "garbage OSHB version must emit invalid description, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn zcompile_two_arg_single_source_stamps_real_source_for_stream_hit() {
+    let tmp = TempDir::new("two-arg-stamp");
+    let cache_dir = tmp.path.join("cache");
+    let lib = tmp.path.join("comp.zsh");
+    let zwc = tmp.path.join("comp.zsh.zwc");
+    let mut body = String::from("COMP_LOADED=yes\nprint -r -- two-arg-ok\n");
+    for i in 0..80 {
+        body.push_str(&format!("# padding line {i:04} for cache threshold\n"));
+    }
+    fs::write(&lib, &body).expect("write lib");
+    let lib_ino = fs::metadata(&lib).expect("stat lib").ino();
+
+    let zc = Command::new(OSH_BIN)
+        .args([
+            "zsh",
+            "-fc",
+            &format!("zcompile -R '{}' '{}'", zwc.display(), lib.display()),
+        ])
+        .env("OSH_CACHE_DIR", &cache_dir)
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("run zcompile -R");
+    assert!(
+        zc.status.success(),
+        "zcompile -R failed: {}",
+        String::from_utf8_lossy(&zc.stderr)
+    );
+
+    let zwc_bytes = fs::read(&zwc).expect("read zwc");
+    assert!(zwc_bytes.len() >= HEADER_LEN, "zwc too short");
+    let stamped_ino = u64::from_le_bytes(zwc_bytes[32..40].try_into().expect("ino bytes"));
+    assert_eq!(
+        stamped_ino, lib_ino,
+        "zcompile -R <out.zwc> <src> must stamp real source inode instead of temp file"
+    );
+
+    let out = Command::new(OSH_BIN)
+        .args([
+            "zsh",
+            "-fc",
+            &format!("source '{}'; print -r -- $COMP_LOADED", lib.display()),
+        ])
+        .env("OSH_CACHE_DIR", &cache_dir)
+        .env_remove("OSH_NO_CACHE")
+        .output()
+        .expect("source two-arg zwc");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "two-arg-ok\nyes\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    let oshbc_count = fs::read_dir(&cache_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "oshbc"))
+        .count();
+    assert_eq!(
+        oshbc_count, 0,
+        "fresh zcompile -R .zwc should hit streaming path without writing .oshbc"
+    );
+}
