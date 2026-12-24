@@ -240,7 +240,7 @@ impl KeyDecoder {
             }
         }
         match first {
-            0x1b => self.decode_escape(world, fd, esc_standalone, has_exact_binding),
+            0x1b => self.decode_escape(world, fd, esc_standalone, keytimeout_ms, has_exact_binding),
             0x7f => {
                 self.consume(1);
                 ReadKeyOutcome::Event(KeyEvent::new(b"\x7f", KeyKind::Backspace))
@@ -288,8 +288,22 @@ impl KeyDecoder {
         world: &mut W,
         fd: Fd,
         esc_standalone: bool,
+        keytimeout_ms: i32,
         has_esc_binding: impl Fn(&[u8]) -> bool,
     ) -> ReadKeyOutcome {
+        if self.available() < 2 && keytimeout_ms > 0 {
+            let ready = world
+                .poll_readable(&[fd], keytimeout_ms.min(500))
+                .unwrap_or_default();
+            if ready.iter().any(|r| r.readable) {
+                match self.read_more(world, fd) {
+                    FillStatus::Ready => {}
+                    FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+                    FillStatus::Resized => self.pending_resize = true,
+                    FillStatus::Eof => {}
+                }
+            }
+        }
         if self.available() < 2 {
             self.consume(1);
             return ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape));
@@ -590,28 +604,5 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use osh_sys::MockWorld;
-
-    #[test]
-    fn alt_enter_decodes_as_shift_enter_unless_esc_is_standalone() {
-        for raw in [b"\x1b\r".as_slice(), b"\x1b\n".as_slice()] {
-            let mut world = MockWorld::new();
-            world.set_stdin(raw);
-            let mut dec = KeyDecoder::new();
-            assert_eq!(
-                dec.next_event(&mut world, Fd::STDIN, false, |_| false),
-                ReadKeyOutcome::Event(KeyEvent::new(raw, KeyKind::ShiftEnter))
-            );
-
-            let mut world_vi = MockWorld::new();
-            world_vi.set_stdin(raw);
-            let mut dec_vi = KeyDecoder::new();
-            assert_eq!(
-                dec_vi.next_event(&mut world_vi, Fd::STDIN, true, |_| false),
-                ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape))
-            );
-        }
-    }
-}
+#[path = "input_tests.rs"]
+mod tests;

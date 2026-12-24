@@ -212,10 +212,18 @@ pub fn term_supports_modern_ux(term: &[u8]) -> bool {
     if term.is_empty() {
         return false;
     }
+    let starts_screen_ci = |pfx: &[u8]| {
+        term.len() >= pfx.len() && term[..pfx.len()].eq_ignore_ascii_case(pfx)
+    };
     !term.eq_ignore_ascii_case(b"dumb")
         && !term.eq_ignore_ascii_case(b"vt100")
         && !term.eq_ignore_ascii_case(b"vt220")
+        && !term.eq_ignore_ascii_case(b"vt52")
         && !term.eq_ignore_ascii_case(b"linux")
+        && !term.eq_ignore_ascii_case(b"ansi")
+        && !term.eq_ignore_ascii_case(b"screen")
+        && !starts_screen_ci(b"screen.")
+        && !starts_screen_ci(b"screen-")
 }
 
 /// Returns `true` when modern terminal UX (`DEC 2026` / `OSC 133`) is enabled for `state`.
@@ -658,5 +666,33 @@ fn char_display_width(ch: char) -> usize {
         2
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::term_supports_modern_ux;
+
+    #[test]
+    fn term_supports_modern_ux_excludes_legacy_and_screen() {
+        for legacy in [
+            b"".as_slice(),
+            b"dumb",
+            b"DUMB",
+            b"vt100",
+            b"vt220",
+            b"vt52",
+            b"linux",
+            b"ansi",
+            b"screen",
+            b"screen-256color",
+            b"screen.xterm-256color",
+            b"SCREEN.xterm",
+        ] {
+            assert!(!term_supports_modern_ux(legacy), "should reject {legacy:?}");
+        }
+        for modern in [b"xterm-256color".as_slice(), b"tmux-256color", b"xterm-kitty"] {
+            assert!(term_supports_modern_ux(modern), "should allow {modern:?}");
+        }
     }
 }

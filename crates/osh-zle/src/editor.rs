@@ -173,6 +173,9 @@ impl ZleEditor {
 
         // 2. Enter raw terminal mode under a strict RAII restore guard.
         let mut raw_guard = RawModeGuard::enter(world, Fd::STDIN, self.observer.0.clone());
+        if crate::render::modern_tty_enabled(state) && raw_guard.world().isatty(out_fd) {
+            raw_guard.enable_bracketed_paste(out_fd);
+        }
 
         // 3. Expand primary prompt and right prompt.
         self.expand_primary_prompts(state, raw_guard.world_mut(), host);

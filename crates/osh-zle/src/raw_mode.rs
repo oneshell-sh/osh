@@ -11,6 +11,7 @@ pub(crate) struct RawModeGuard<'w, W: OsWorld> {
     world: &'w mut W,
     fd: Fd,
     saved: Option<SavedTermios>,
+    paste_out_fd: Option<Fd>,
     pub(crate) observer: Option<ZleObserver>,
 }
 
@@ -28,11 +29,24 @@ impl<'w, W: OsWorld> RawModeGuard<'w, W> {
             world,
             fd,
             saved,
+            paste_out_fd: None,
             observer,
         }
     }
 
+    pub(crate) fn enable_bracketed_paste(&mut self, out_fd: Fd) {
+        crate::render::write_all_fd(self.world, out_fd, b"\x1b[?2004h");
+        self.paste_out_fd = Some(out_fd);
+    }
+
+    fn disable_bracketed_paste(&mut self) {
+        if let Some(fd) = self.paste_out_fd.take() {
+            crate::render::write_all_fd(self.world, fd, b"\x1b[?2004l");
+        }
+    }
+
     pub(crate) fn restore_now(&mut self) {
+        self.disable_bracketed_paste();
         if let Some(saved) = self.saved.as_ref() {
             if self.world.raw_mode_restore(self.fd, saved).is_ok() {
                 self.saved = None;
@@ -56,6 +70,7 @@ impl<'w, W: OsWorld> RawModeGuard<'w, W> {
 
 impl<W: OsWorld> Drop for RawModeGuard<'_, W> {
     fn drop(&mut self) {
+        self.disable_bracketed_paste();
         if let Some(saved) = self.saved.as_ref()
             && self.world.raw_mode_restore(self.fd, saved).is_ok()
         {
