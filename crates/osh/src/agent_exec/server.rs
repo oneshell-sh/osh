@@ -9,23 +9,24 @@ use osh_sys::{FdIo, FsOps, HostInfo, UnixWorld};
 
 use super::capture::{TruncateMode, open_anon_capture_fd, open_devnull_high};
 use super::proto::{ProtoLineReader, StaticPolicyCache, build_static_policy};
+use super::request::{IdValue, parse_agent_request};
 use super::{
     AgentSessionConfig, TurnOptions, build_agent_session, capture_initial_env, current_cwd,
-    dup_saved_fd, exec_turn_in_session, resolve_cwd, snapshot_exported_env, write_all_raw,
+    dup_saved_fd, exec_turn_raw, resolve_cwd, snapshot_exported_env, write_all_raw,
 };
 use crate::agent_inspect::inspect_source;
-use crate::agent_json::{JsonValue, JsonWriter, parse_json};
+use crate::agent_json::{JsonValue, JsonWriter};
 use crate::session::ShellSession;
 
 const MAX_SNAPSHOTS: usize = 16;
 const WRITER_INIT_CAP: usize = 4096;
-const WRITER_MAX_CAP: usize = 65_536;
+const WRITER_MAX_CAP: usize = 256 * 1024;
 
 fn flush_writer(world: &mut UnixWorld, proto_out: Fd, writer: &mut JsonWriter) {
     writer.push_newline();
     let _ = write_all_raw(world, proto_out, writer.as_bytes());
     if writer.out.capacity() > WRITER_MAX_CAP {
-        writer.out = String::with_capacity(WRITER_INIT_CAP);
+        writer.out = Vec::with_capacity(WRITER_INIT_CAP);
     } else {
         writer.clear();
     }
@@ -35,12 +36,12 @@ fn write_proto_error(
     world: &mut UnixWorld,
     proto_out: Fd,
     writer: &mut JsonWriter,
-    id: &JsonValue,
+    id: &IdValue<'_>,
     msg: &str,
 ) {
     writer.clear();
     writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-    writer.write_value(id);
+    id.write_to(writer);
     writer.raw(",\"op\":\"error\",\"ok\":false,\"error\":");
     writer.write_str(msg);
     writer.raw("}");
@@ -274,7 +275,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                     &mut session.world,
                     fds.proto_out,
                     &mut writer,
-                    &JsonValue::Null,
+                    &IdValue::Null,
                     "invalid UTF-8 in request line",
                 );
                 continue;
@@ -283,21 +284,21 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
         if trimmed.is_empty() {
             continue;
         }
-        let req = match parse_json(trimmed) {
+        let req = match parse_agent_request(trimmed) {
             Ok(v) => v,
             Err(err) => {
                 write_proto_error(
                     &mut session.world,
                     fds.proto_out,
                     &mut writer,
-                    &JsonValue::Null,
+                    &IdValue::Null,
                     &err,
                 );
                 continue;
             }
         };
-        let id = req.get("id").cloned().unwrap_or(JsonValue::Null);
-        let Some(op) = req.get("op").and_then(JsonValue::as_str) else {
+        let id = req.id;
+        let Some(op) = req.op.as_deref() else {
             write_proto_error(
                 &mut session.world,
                 fds.proto_out,
@@ -314,7 +315,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 let pid = session.world.pid().0;
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":");
                 writer.write_str(op);
                 writer.raw(",\"ok\":true,\"engine\":\"osh-rust\",\"version\":");
@@ -329,7 +330,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 flush_writer(&mut session.world, fds.proto_out, &mut writer);
             }
             "inspect" => {
-                let Some(command) = req.get("command").and_then(JsonValue::as_str) else {
+                let Some(command) = req.command.as_deref() else {
                     write_proto_error(
                         &mut session.world,
                         fds.proto_out,
@@ -339,7 +340,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                     );
                     continue;
                 };
-                let (dialect, label) = match req.get("dialect").and_then(JsonValue::as_str) {
+                let (dialect, label) = match req.dialect.as_deref() {
                     Some(d) => match parse_dialect_override(d, cfg.dialect, &cfg.dialect_label) {
                         Ok(pair) => pair,
                         Err(msg) => {
@@ -358,7 +359,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 let report = inspect_source(command.as_bytes(), dialect, &label, &cfg.policy);
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"inspect\",\"ok\":");
                 writer.write_bool(report.ok);
                 writer.raw(",");
@@ -367,7 +368,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 flush_writer(&mut session.world, fds.proto_out, &mut writer);
             }
             "exec" => {
-                let Some(command) = req.get("command").and_then(JsonValue::as_str) else {
+                let Some(command) = req.command.as_deref() else {
                     write_proto_error(
                         &mut session.world,
                         fds.proto_out,
@@ -377,21 +378,23 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                     );
                     continue;
                 };
-                let stdin_data = req
-                    .get("stdin")
-                    .and_then(JsonValue::as_str)
-                    .filter(|s| !s.is_empty());
+                let stdin_data = req.stdin.as_deref().filter(|s| !s.is_empty());
                 let max_output = req
-                    .get("max_output")
-                    .and_then(JsonValue::as_u64)
+                    .max_output
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(cfg.max_output);
-                let timeout_ms = req
-                    .get("timeout_ms")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(cfg.timeout_ms);
-                let truncate = match req.get("truncate") {
-                    Some(v) => match v.as_str().and_then(TruncateMode::parse_str) {
+                let timeout_ms = req.timeout_ms.unwrap_or(cfg.timeout_ms);
+                let truncate = if req.truncate_invalid {
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &mut writer,
+                        &id,
+                        "invalid truncate mode: expected head, tail, or middle",
+                    );
+                    continue;
+                } else if let Some(raw) = req.truncate.as_deref() {
+                    match TruncateMode::parse_str(raw) {
                         Some(mode) => mode,
                         None => {
                             write_proto_error(
@@ -403,10 +406,11 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                             );
                             continue;
                         }
-                    },
-                    None => cfg.truncate,
+                    }
+                } else {
+                    cfg.truncate
                 };
-                let saved_cwd = match req.get("cwd").and_then(JsonValue::as_str) {
+                let saved_cwd = match req.cwd.as_deref() {
                     Some(dir) => {
                         let prev = resolve_cwd(&session.world, Some(&mut cwd_cache));
                         let nfb = match NulFreeBytes::new(dir.as_bytes()) {
@@ -440,25 +444,22 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                     }
                     None => None,
                 };
-                let saved_env = match req.get("env") {
-                    Some(v) => match v.as_object() {
-                        Some(obj) => match apply_temp_env(&mut session, obj) {
-                            Ok(s) => Some(s),
-                            Err(msg) => {
-                                if let Some(prev) = saved_cwd {
-                                    restore_saved_cwd(&mut session, &prev, &mut cwd_cache);
-                                }
-                                write_proto_error(
-                                    &mut session.world,
-                                    fds.proto_out,
-                                    &mut writer,
-                                    &id,
-                                    &msg,
-                                );
-                                continue;
-                            }
-                        },
-                        None => {
+                let saved_env = if req.env_invalid {
+                    if let Some(prev) = saved_cwd {
+                        restore_saved_cwd(&mut session, &prev, &mut cwd_cache);
+                    }
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &mut writer,
+                        &id,
+                        "'env' must be an object",
+                    );
+                    continue;
+                } else if let Some(ref obj) = req.env {
+                    match apply_temp_env(&mut session, obj) {
+                        Ok(s) => Some(s),
+                        Err(msg) => {
                             if let Some(prev) = saved_cwd {
                                 restore_saved_cwd(&mut session, &prev, &mut cwd_cache);
                             }
@@ -467,14 +468,15 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                                 fds.proto_out,
                                 &mut writer,
                                 &id,
-                                "'env' must be an object",
+                                &msg,
                             );
                             continue;
                         }
-                    },
-                    None => None,
+                    }
+                } else {
+                    None
                 };
-                let outcome = exec_turn_in_session(
+                let outcome = exec_turn_raw(
                     &mut session,
                     command,
                     &cfg.dialect_label,
@@ -499,17 +501,17 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 }
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"exec\",");
                 outcome.write_fields(&mut writer, &cfg.dialect_label);
                 writer.raw("}");
+                session
+                    .world
+                    .restore_agent_capture_bufs(outcome.out_buf, outcome.err_buf);
                 flush_writer(&mut session.world, fds.proto_out, &mut writer);
             }
             "state" => {
-                let include_env = req
-                    .get("include_env")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
+                let include_env = req.include_env.unwrap_or(false);
                 let cwd = resolve_cwd(&session.world, Some(&mut cwd_cache));
                 let exit_code = session.state.core.last_status.code();
                 let env_map = snapshot_exported_env(&session);
@@ -517,7 +519,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 let aliases = sorted_alias_names(&session);
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"state\",\"ok\":true,\"dialect\":");
                 writer.write_str(&cfg.dialect_label);
                 writer.raw(",\"cwd\":");
@@ -540,7 +542,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 flush_writer(&mut session.world, fds.proto_out, &mut writer);
             }
             "snapshot" => {
-                let Some(name) = req.get("name").and_then(JsonValue::as_str) else {
+                let Some(name) = req.name.as_deref() else {
                     write_proto_error(
                         &mut session.world,
                         fds.proto_out,
@@ -564,7 +566,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 snapshots.insert(name.to_owned(), (session.state.clone(), cwd.clone()));
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"snapshot\",\"ok\":true,\"name\":");
                 writer.write_str(name);
                 writer.raw(",\"cwd\":");
@@ -575,7 +577,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 flush_writer(&mut session.world, fds.proto_out, &mut writer);
             }
             "restore" => {
-                let Some(name) = req.get("name").and_then(JsonValue::as_str) else {
+                let Some(name) = req.name.as_deref() else {
                     write_proto_error(
                         &mut session.world,
                         fds.proto_out,
@@ -625,7 +627,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 session.state = saved_state.clone();
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"restore\",\"ok\":true,\"name\":");
                 writer.write_str(name);
                 writer.raw(",\"cwd\":");
@@ -637,7 +639,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                 let names: Vec<String> = snapshots.keys().cloned().collect();
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"snapshots\",\"ok\":true,\"snapshots\":");
                 writer.write_str_array(&names);
                 writer.raw("}");
@@ -650,7 +652,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
                     snapshots.clear();
                     writer.clear();
                     writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                    writer.write_value(&id);
+                    id.write_to(&mut writer);
                     writer.raw(",\"op\":\"reset\",\"ok\":true,\"dialect\":");
                     writer.write_str(&cfg.dialect_label);
                     writer.raw(",\"cwd\":");
@@ -665,7 +667,7 @@ fn run_agent_server_inner(cfg: &AgentSessionConfig, fast_exit: bool) -> i32 {
             "close" => {
                 writer.clear();
                 writer.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
-                writer.write_value(&id);
+                id.write_to(&mut writer);
                 writer.raw(",\"op\":\"close\",\"ok\":true}");
                 flush_writer(&mut session.world, fds.proto_out, &mut writer);
                 break;

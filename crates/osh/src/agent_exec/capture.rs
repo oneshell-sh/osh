@@ -41,6 +41,94 @@ pub(super) struct CapturedStream {
     pub(super) truncated: bool,
 }
 
+/// Either an owned formatted stream or a zero-copy byte range inside an inline capture buffer.
+pub(super) enum TurnStream {
+    Owned(CapturedStream),
+    InlineSlice {
+        start: usize,
+        end: usize,
+        total_bytes: u64,
+        truncated: bool,
+    },
+}
+
+impl TurnStream {
+    #[inline]
+    pub(super) const fn total_bytes(&self) -> u64 {
+        match self {
+            Self::Owned(s) => s.total_bytes,
+            Self::InlineSlice { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn truncated(&self) -> bool {
+        match self {
+            Self::Owned(s) => s.truncated,
+            Self::InlineSlice { truncated, .. } => *truncated,
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_json(&self, w: &mut crate::agent_json::JsonWriter, backing: &[u8]) {
+        match self {
+            Self::Owned(s) => w.write_str(&s.text),
+            Self::InlineSlice { start, end, .. } => {
+                w.write_bytes_lossy_str(&backing[*start..*end]);
+            }
+        }
+    }
+
+    pub(super) fn into_captured(self, backing: &[u8]) -> CapturedStream {
+        match self {
+            Self::Owned(s) => s,
+            Self::InlineSlice {
+                start,
+                end,
+                total_bytes,
+                truncated,
+            } => CapturedStream {
+                text: bytes_slice_to_string(&backing[start..end]),
+                total_bytes,
+                truncated,
+            },
+        }
+    }
+}
+
+pub(super) fn truncate_turn_stream(
+    bytes: &[u8],
+    max_output: usize,
+    mode: TruncateMode,
+) -> TurnStream {
+    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if bytes.len() <= max_output {
+        return TurnStream::InlineSlice {
+            start: 0,
+            end: bytes.len(),
+            total_bytes,
+            truncated: false,
+        };
+    }
+    match mode {
+        TruncateMode::Head => TurnStream::InlineSlice {
+            start: 0,
+            end: max_output,
+            total_bytes,
+            truncated: true,
+        },
+        TruncateMode::Tail => TurnStream::InlineSlice {
+            start: bytes.len().saturating_sub(max_output),
+            end: bytes.len(),
+            total_bytes,
+            truncated: true,
+        },
+        TruncateMode::Middle => {
+            TurnStream::Owned(truncate_in_memory_slice(bytes, max_output, mode))
+        }
+    }
+}
+
 pub(super) fn open_anon_capture_fd(world: &mut UnixWorld) -> Result<Fd, String> {
     world
         .create_anon_capture_fd()

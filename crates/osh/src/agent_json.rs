@@ -1,6 +1,11 @@
 //! Minimal zero-dependency RFC 8259 JSON parser and serializer for host agent commands.
 
+mod scan;
+
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+pub(crate) use scan::find_byte_swar;
 
 const MAX_JSON_DEPTH: usize = 128;
 
@@ -76,32 +81,50 @@ impl JsonValue {
 /// Returns a descriptive error string on malformed syntax, invalid escapes, control
 /// characters in strings, excessive nesting, or trailing non-whitespace bytes.
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-        depth: 0,
-    };
+    let mut parser = JsonParser::new(input);
     parser.skip_ws();
     let value = parser.parse_value()?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(format!("trailing characters at byte {}", parser.pos));
+    if !parser.is_eof() {
+        return Err(format!("trailing characters at byte {}", parser.pos()));
     }
     Ok(value)
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
+    #[inline]
+    pub(crate) const fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub(crate) const fn is_eof(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+
+    #[inline]
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn skip_ws(&mut self) {
+    pub(crate) fn skip_ws(&mut self) {
         while let Some(b) = self.peek() {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
@@ -111,7 +134,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+    pub(crate) fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
         match self.peek() {
             Some(b) if b == expected => {
                 self.pos += 1;
@@ -125,7 +148,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
+    pub(crate) fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
         let Some(b) = self.peek() else {
             return Err("unexpected EOF".to_owned());
@@ -161,54 +184,48 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
+        self.parse_string_cow().map(Cow::into_owned)
+    }
+
+    /// Parses a JSON string, borrowing directly from `input` when unescaped.
+    pub(crate) fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, String> {
         self.expect_byte(b'"')?;
         let start = self.pos;
         let bytes = self.bytes;
-        let mut i = start;
-        while let Some(&b) = bytes.get(i) {
-            if b == b'"' {
-                self.pos = i + 1;
-                return std::str::from_utf8(&bytes[start..i])
-                    .map(str::to_owned)
-                    .map_err(|_| format!("invalid UTF-8 at byte {start}"));
-            }
-            if b == b'\\' {
-                let mut out = String::with_capacity(i - start + 16);
-                let prefix = std::str::from_utf8(&bytes[start..i])
-                    .map_err(|_| format!("invalid UTF-8 at byte {start}"))?;
-                out.push_str(prefix);
-                self.pos = i + 1;
-                self.parse_escape(&mut out)?;
-                let mut chunk_start = self.pos;
-                while let Some(&cb) = bytes.get(self.pos) {
-                    if cb == b'"' {
-                        let tail = std::str::from_utf8(&bytes[chunk_start..self.pos])
-                            .map_err(|_| format!("invalid UTF-8 at byte {chunk_start}"))?;
-                        out.push_str(tail);
-                        self.pos += 1;
-                        return Ok(out);
-                    }
-                    if cb == b'\\' {
-                        let run = std::str::from_utf8(&bytes[chunk_start..self.pos])
-                            .map_err(|_| format!("invalid UTF-8 at byte {chunk_start}"))?;
-                        out.push_str(run);
-                        self.pos += 1;
-                        self.parse_escape(&mut out)?;
-                        chunk_start = self.pos;
-                    } else if cb < 0x20 {
-                        return Err(format!("unescaped control character at byte {}", self.pos));
-                    } else {
-                        self.pos += 1;
-                    }
-                }
-                return Err("unterminated string".to_owned());
-            }
-            if b < 0x20 {
-                return Err(format!("unescaped control character at byte {i}"));
-            }
-            i += 1;
+        let i = scan::find_json_escape_utf8(bytes, start);
+        let Some(&b) = bytes.get(i) else {
+            return Err("unterminated string".to_owned());
+        };
+        if b == b'"' {
+            self.pos = i + 1;
+            return Ok(Cow::Borrowed(&self.input[start..i]));
         }
-        Err("unterminated string".to_owned())
+        if b < 0x20 {
+            return Err(format!("unescaped control character at byte {i}"));
+        }
+        let mut out = String::with_capacity(i - start + 16);
+        out.push_str(&self.input[start..i]);
+        self.pos = i + 1;
+        self.parse_escape(&mut out)?;
+        let mut chunk_start = self.pos;
+        loop {
+            let j = scan::find_json_escape_utf8(bytes, chunk_start);
+            let Some(&cb) = bytes.get(j) else {
+                return Err("unterminated string".to_owned());
+            };
+            if cb == b'"' {
+                out.push_str(&self.input[chunk_start..j]);
+                self.pos = j + 1;
+                return Ok(Cow::Owned(out));
+            }
+            if cb < 0x20 {
+                return Err(format!("unescaped control character at byte {j}"));
+            }
+            out.push_str(&self.input[chunk_start..j]);
+            self.pos = j + 1;
+            self.parse_escape(&mut out)?;
+            chunk_start = self.pos;
+        }
     }
 
     fn parse_escape(&mut self, out: &mut String) -> Result<(), String> {
@@ -320,12 +337,16 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn enter_nested(&mut self) -> Result<(), String> {
+    pub(crate) fn enter_nested(&mut self) -> Result<(), String> {
         if self.depth >= MAX_JSON_DEPTH {
             return Err("JSON nesting depth limit exceeded".to_owned());
         }
         self.depth += 1;
         Ok(())
+    }
+
+    pub(crate) fn leave_nested(&mut self) {
+        self.depth -= 1;
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
@@ -369,8 +390,7 @@ impl<'a> JsonParser<'a> {
                 return Err(format!("missing exponent digits at byte {start}"));
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number UTF-8".to_owned())?;
+        let text = &self.input[start..self.pos];
         if !is_float && let Ok(n) = text.parse::<i64>() {
             return Ok(JsonValue::Int(n));
         }
@@ -387,7 +407,7 @@ impl<'a> JsonParser<'a> {
 /// Compact single-line JSON encoder without external dependencies.
 #[derive(Default, Debug)]
 pub struct JsonWriter {
-    pub out: String,
+    pub out: Vec<u8>,
 }
 
 impl JsonWriter {
@@ -401,7 +421,7 @@ impl JsonWriter {
     #[must_use]
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            out: String::with_capacity(cap),
+            out: Vec::with_capacity(cap),
         }
     }
 
@@ -413,80 +433,67 @@ impl JsonWriter {
     /// Borrows the encoded UTF-8 bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        self.out.as_bytes()
+        &self.out
     }
 
     /// Appends a newline terminator directly onto the buffer.
     pub fn push_newline(&mut self) {
-        self.out.push('\n');
+        self.out.push(b'\n');
     }
 
     /// Consumes the writer and returns the encoded JSON string.
     #[must_use]
     pub fn finish(self) -> String {
-        self.out
+        String::from_utf8(self.out).unwrap_or_default()
     }
 
     /// Appends raw ASCII JSON syntax bytes.
+    #[inline]
     pub fn raw(&mut self, s: &str) {
-        self.out.push_str(s);
+        self.out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Appends raw JSON syntax bytes directly.
+    #[inline]
+    pub fn raw_bytes(&mut self, b: &[u8]) {
+        self.out.extend_from_slice(b);
     }
 
     /// Writes `null`.
+    #[inline]
     pub fn write_null(&mut self) {
-        self.out.push_str("null");
+        self.out.extend_from_slice(b"null");
     }
 
     /// Writes `true` or `false`.
+    #[inline]
     pub fn write_bool(&mut self, v: bool) {
-        self.out.push_str(if v { "true" } else { "false" });
+        self.out
+            .extend_from_slice(if v { b"true" } else { b"false" });
     }
 
     /// Writes a signed 64-bit integer.
+    #[inline]
     pub fn write_i64(&mut self, v: i64) {
-        use std::fmt::Write;
-        let _ = write!(self.out, "{v}");
+        scan::push_i64_decimal(&mut self.out, v);
     }
 
     /// Writes an unsigned 64-bit integer.
+    #[inline]
     pub fn write_u64(&mut self, v: u64) {
-        use std::fmt::Write;
-        let _ = write!(self.out, "{v}");
+        scan::push_u64_decimal(&mut self.out, v);
     }
 
-    /// Writes an escaped JSON string using bulk slices for unescaped runs.
+    /// Writes an escaped JSON string using SWAR scanning for unescaped runs.
+    #[inline]
     pub fn write_str(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        self.out.reserve(bytes.len() + 2);
-        self.out.push('"');
-        let mut chunk_start = 0;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = match b {
-                b'"' => Some("\\\""),
-                b'\\' => Some("\\\\"),
-                0x08 => Some("\\b"),
-                0x0c => Some("\\f"),
-                b'\n' => Some("\\n"),
-                b'\r' => Some("\\r"),
-                b'\t' => Some("\\t"),
-                0x00..=0x1f => None,
-                _ => continue,
-            };
-            if i > chunk_start {
-                self.out.push_str(&s[chunk_start..i]);
-            }
-            if let Some(seq) = esc {
-                self.out.push_str(seq);
-            } else {
-                use std::fmt::Write;
-                let _ = write!(self.out, "\\u{:04x}", u32::from(b));
-            }
-            chunk_start = i + 1;
-        }
-        if chunk_start < bytes.len() {
-            self.out.push_str(&s[chunk_start..]);
-        }
-        self.out.push('"');
+        scan::write_utf8_escaped(&mut self.out, s.as_bytes());
+    }
+
+    /// Writes arbitrary bytes as an escaped JSON string with lossy UTF-8 replacement.
+    #[inline]
+    pub fn write_bytes_lossy_str(&mut self, bytes: &[u8]) {
+        scan::write_bytes_lossy_escaped(&mut self.out, bytes);
     }
 
     /// Writes a JSON string or `null`.
@@ -499,28 +506,28 @@ impl JsonWriter {
 
     /// Writes a JSON array of strings.
     pub fn write_str_array(&mut self, items: &[String]) {
-        self.out.push('[');
+        self.out.push(b'[');
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
-                self.out.push(',');
+                self.out.push(b',');
             }
             self.write_str(item);
         }
-        self.out.push(']');
+        self.out.push(b']');
     }
 
     /// Writes a JSON object mapping sorted string keys to string values.
     pub fn write_kv_map(&mut self, map: &BTreeMap<String, String>) {
-        self.out.push('{');
+        self.out.push(b'{');
         for (i, (k, v)) in map.iter().enumerate() {
             if i > 0 {
-                self.out.push(',');
+                self.out.push(b',');
             }
             self.write_str(k);
-            self.out.push(':');
+            self.out.push(b':');
             self.write_str(v);
         }
-        self.out.push('}');
+        self.out.push(b'}');
     }
 
     /// Writes an arbitrary [`JsonValue`].
@@ -530,32 +537,32 @@ impl JsonWriter {
             JsonValue::Bool(b) => self.write_bool(*b),
             JsonValue::Int(n) => self.write_i64(*n),
             JsonValue::Float(f) if f.is_finite() => {
-                use std::fmt::Write;
-                let _ = write!(self.out, "{f}");
+                let s = f.to_string();
+                self.out.extend_from_slice(s.as_bytes());
             }
             JsonValue::Float(_) => self.write_null(),
             JsonValue::Str(s) => self.write_str(s),
             JsonValue::Array(items) => {
-                self.out.push('[');
+                self.out.push(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        self.out.push(',');
+                        self.out.push(b',');
                     }
                     self.write_value(item);
                 }
-                self.out.push(']');
+                self.out.push(b']');
             }
             JsonValue::Object(map) => {
-                self.out.push('{');
+                self.out.push(b'{');
                 for (i, (k, v)) in map.iter().enumerate() {
                     if i > 0 {
-                        self.out.push(',');
+                        self.out.push(b',');
                     }
                     self.write_str(k);
-                    self.out.push(':');
+                    self.out.push(b':');
                     self.write_value(v);
                 }
-                self.out.push('}');
+                self.out.push(b'}');
             }
         }
     }
@@ -661,5 +668,17 @@ mod tests {
         assert!(w.as_bytes().is_empty());
         w.write_str("plain_ascii_chunk");
         assert_eq!(w.as_bytes(), b"\"plain_ascii_chunk\"");
+    }
+
+    #[test]
+    fn parse_string_cow_borrows_unescaped_and_owns_escaped() {
+        let mut p1 = JsonParser::new(r#""plain_borrowed_value""#);
+        let c1 = p1.parse_string_cow().expect("borrowed");
+        assert!(matches!(c1, Cow::Borrowed("plain_borrowed_value")));
+
+        let mut p2 = JsonParser::new(r#""has\nescape\"end""#);
+        let c2 = p2.parse_string_cow().expect("owned");
+        assert!(matches!(c2, Cow::Owned(_)));
+        assert_eq!(c2.as_ref(), "has\nescape\"end");
     }
 }
