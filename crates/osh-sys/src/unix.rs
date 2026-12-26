@@ -76,25 +76,23 @@ impl UnixWorld {
     ///
     /// Uses `memfd_create` on Linux and falls back to an unlinked temp file in `$TMPDIR` or `/tmp`.
     pub fn create_anon_capture_fd(&mut self) -> Result<Fd, SysError> {
-        let mut raw_fd: Option<Fd> = None;
         #[cfg(target_os = "linux")]
-        {
+        let fd = {
             // SAFETY: `c"osh_cap"` is a valid NUL-terminated static C string and `MFD_CLOEXEC`
             // is a valid `memfd_create` flag.
-            let fd = unsafe { libc::memfd_create(c"osh_cap".as_ptr(), libc::MFD_CLOEXEC) };
-            if fd >= 0 {
-                raw_fd = Some(Fd::new(fd).map_err(|_| SysError::new(libc::EBADF, "memfd_create"))?);
+            let raw = unsafe { libc::memfd_create(c"osh_cap".as_ptr(), libc::MFD_CLOEXEC) };
+            if raw >= 0 {
+                Fd::new(raw).map_err(|_| SysError::new(libc::EBADF, "memfd_create"))?
             } else {
                 let err = SysError::last_os_error("memfd_create");
                 if !matches!(err.errno(), libc::ENOSYS | libc::EINVAL) {
                     return Err(err);
                 }
+                self.open_unlinked_capture_temp()?
             }
-        }
-        let fd = match raw_fd {
-            Some(fd) => fd,
-            None => self.open_unlinked_capture_temp()?,
         };
+        #[cfg(not(target_os = "linux"))]
+        let fd = self.open_unlinked_capture_temp()?;
         if fd.as_raw() >= 10 {
             let _ = self.set_cloexec(fd, true);
             return Ok(fd);
