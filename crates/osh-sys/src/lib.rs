@@ -61,7 +61,10 @@ pub use types::{
 };
 #[cfg(unix)]
 pub use unix::dl::{BashStrmatchFn, LoadedBuiltins, register_bash_strmatch};
-pub use unix::{UnixWorld, os_environ_count, stack_bounds, visit_os_environ};
+pub use unix::{
+    AgentCaptureOutcome, MAX_INLINE_CAPTURE, UnixWorld, os_environ_count, stack_bounds,
+    visit_os_environ,
+};
 #[cfg(unix)]
 pub use unix::{user_home_for_name, username_for_uid};
 #[cfg(not(unix))]

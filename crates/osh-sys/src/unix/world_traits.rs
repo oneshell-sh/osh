@@ -41,6 +41,7 @@ impl FsOps for UnixWorld {
         if rc != 0 {
             return Err(SysError::last_os_error("chdir"));
         }
+        self.bump_cwd_epoch();
         Ok(())
     }
 

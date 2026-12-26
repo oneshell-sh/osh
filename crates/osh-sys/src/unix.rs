@@ -1,5 +1,6 @@
 //! Unix/POSIX [`crate::OsWorld`] implementation backed by direct `libc` syscalls.
 
+mod capture_buf;
 #[cfg(target_os = "linux")]
 mod clone_spawn;
 mod dirfd;
@@ -18,6 +19,7 @@ use std::mem::MaybeUninit;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal};
 
+pub use capture_buf::{AgentCaptureOutcome, MAX_INLINE_CAPTURE};
 pub use environ::{os_environ_count, visit_os_environ};
 pub use passwd::{user_home_for_name, username_for_uid};
 pub use stack::stack_bounds;
@@ -38,6 +40,8 @@ pub struct UnixWorld {
     spawn_scratch: spawn::SpawnScratch,
     read_bufs: crate::read_buf::SeekableReadBufCache,
     loaded_builtins: dl::LoadedBuiltins,
+    agent_capture: capture_buf::AgentCaptureState,
+    cwd_epoch: u64,
 }
 
 impl UnixWorld {
@@ -50,6 +54,8 @@ impl UnixWorld {
             spawn_scratch: spawn::SpawnScratch::new(),
             read_bufs: crate::read_buf::SeekableReadBufCache::new(),
             loaded_builtins: dl::LoadedBuiltins::new(),
+            agent_capture: capture_buf::AgentCaptureState::new(),
+            cwd_epoch: 0,
         }
     }
 
@@ -178,6 +184,7 @@ impl FdIo for UnixWorld {
     }
 
     fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` takes a raw FD and a minimum target FD integer.
         let new_raw = unsafe { libc::fcntl(fd.as_raw(), libc::F_DUPFD_CLOEXEC, min_fd.as_raw()) };
@@ -233,6 +240,12 @@ impl FdIo for UnixWorld {
     }
 
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+        if self.agent_capture.is_active() && (from.as_raw() <= 2 || to.as_raw() <= 2) {
+            self.spill_agent_capture();
+            if to.as_raw() <= 2 {
+                self.agent_capture.stdio_dirty = true;
+            }
+        }
         self.read_bufs.unix_flush_fd(from);
         self.read_bufs.unix_flush_fd(to);
         loop {
@@ -249,6 +262,10 @@ impl FdIo for UnixWorld {
     }
 
     fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+        if self.agent_capture.is_active() && fd.as_raw() <= 2 {
+            self.spill_agent_capture();
+            self.agent_capture.stdio_dirty = true;
+        }
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `close` operates only on an integer file descriptor number.
         let rc = unsafe { libc::close(fd.as_raw()) };
@@ -310,6 +327,7 @@ impl FdIo for UnixWorld {
     }
 
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
         let n = unsafe {
@@ -332,6 +350,7 @@ impl FdIo for UnixWorld {
         raw: bool,
         out: &mut Vec<u8>,
     ) -> Result<Option<bool>, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_read_until_byte(fd, delim, raw, out)
     }
 
@@ -340,6 +359,7 @@ impl FdIo for UnixWorld {
     }
 
     fn seek_fd(&mut self, fd: Fd, offset: i64, whence: crate::SeekWhence) -> Result<u64, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         let raw_whence = match whence {
             crate::SeekWhence::Start => libc::SEEK_SET,
@@ -356,6 +376,10 @@ impl FdIo for UnixWorld {
     }
 
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+        if let Some(n) = self.agent_capture.try_write_inline(fd, buf) {
+            return Ok(n);
+        }
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid readable byte slice of length `buf.len()`.
         let n = unsafe { libc::write(fd.as_raw(), buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
@@ -381,6 +405,7 @@ impl FdIo for UnixWorld {
     }
 
     fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         let raw_len = libc::off_t::try_from(len).map_err(|_| SysError::invalid("ftruncate"))?;
         loop {
@@ -455,6 +480,7 @@ impl ProcessOps for UnixWorld {
     }
 
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.spawn_scratch, &self.signals)
     }
@@ -464,6 +490,7 @@ impl ProcessOps for UnixWorld {
         spec: &SpawnSpec,
         envp: &[NulFreeBytes],
     ) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, envp, &mut self.spawn_scratch, &self.signals)
     }
@@ -473,11 +500,13 @@ impl ProcessOps for UnixWorld {
         spec: &SpawnSpec,
         envp: &[NulFreeBytes],
     ) -> Result<(), SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         fork_exec::exec_replace_with_envp(spec, envp, &mut self.spawn_scratch)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         // SAFETY: `osh` maintains a strictly single-threaded process; `fork` is safe to invoke.
         let rc = unsafe { libc::fork() };
@@ -485,6 +514,7 @@ impl ProcessOps for UnixWorld {
             Err(SysError::last_os_error("fork"))
         } else if rc == 0 {
             self.signals.uninstall_self_pipe();
+            self.agent_capture.reset_in_child();
             Ok(ForkOutcome::Child)
         } else {
             Ok(ForkOutcome::Parent { child: Pid(rc) })
@@ -529,11 +559,13 @@ impl ProcessOps for UnixWorld {
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_multio_tee(input, outputs)
     }
 
     fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_multio_cat(inputs, output)
     }
@@ -552,6 +584,10 @@ impl ProcessOps for UnixWorld {
 
     fn loaded_builtin_names(&self) -> Vec<Vec<u8>> {
         self.loaded_builtins.names()
+    }
+
+    fn flush_inline_output(&mut self) {
+        self.spill_if_inline();
     }
 
     fn call_loaded_builtin(&self, name: &[u8], args: &[&[u8]]) -> Result<i32, String> {
