@@ -383,41 +383,58 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                     },
                     None => cfg.truncate,
                 };
-                if let Some(dir) = req.get("cwd").and_then(JsonValue::as_str) {
-                    let nfb = match NulFreeBytes::new(dir.as_bytes()) {
-                        Ok(b) => b,
-                        Err(_) => {
+                let saved_cwd = match req.get("cwd").and_then(JsonValue::as_str) {
+                    Some(dir) => {
+                        let prev = current_cwd(&session.world);
+                        let nfb = match NulFreeBytes::new(dir.as_bytes()) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                write_proto_error(
+                                    &mut session.world,
+                                    fds.proto_out,
+                                    &id,
+                                    "cwd contains NUL byte",
+                                );
+                                continue;
+                            }
+                        };
+                        if let Err(e) = session.world.chdir(&nfb) {
                             write_proto_error(
                                 &mut session.world,
                                 fds.proto_out,
                                 &id,
-                                "cwd contains NUL byte",
+                                &format!("cannot enter cwd '{dir}': {}", e.reason()),
                             );
                             continue;
                         }
-                    };
-                    if let Err(e) = session.world.chdir(&nfb) {
-                        write_proto_error(
-                            &mut session.world,
-                            fds.proto_out,
-                            &id,
-                            &format!("cannot enter cwd '{dir}': {}", e.reason()),
-                        );
-                        continue;
+                        let resolved = current_cwd(&session.world);
+                        set_shell_pwd(&mut session, &resolved);
+                        Some(prev)
                     }
-                    let resolved = current_cwd(&session.world);
-                    set_shell_pwd(&mut session, &resolved);
-                }
+                    None => None,
+                };
                 let saved_env = match req.get("env") {
                     Some(v) => match v.as_object() {
                         Some(obj) => match apply_temp_env(&mut session, obj) {
                             Ok(s) => Some(s),
                             Err(msg) => {
+                                if let Some(prev) = saved_cwd
+                                    && let Ok(nfb) = NulFreeBytes::new(prev.as_bytes())
+                                    && session.world.chdir(&nfb).is_ok()
+                                {
+                                    set_shell_pwd(&mut session, &prev);
+                                }
                                 write_proto_error(&mut session.world, fds.proto_out, &id, &msg);
                                 continue;
                             }
                         },
                         None => {
+                            if let Some(prev) = saved_cwd
+                                && let Ok(nfb) = NulFreeBytes::new(prev.as_bytes())
+                                && session.world.chdir(&nfb).is_ok()
+                            {
+                                set_shell_pwd(&mut session, &prev);
+                            }
                             write_proto_error(
                                 &mut session.world,
                                 fds.proto_out,
@@ -449,6 +466,12 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                 if let Some(saved) = saved_env {
                     restore_temp_env(&mut session, saved);
                     env_cache.0 = None;
+                }
+                if let Some(prev) = saved_cwd
+                    && let Ok(nfb) = NulFreeBytes::new(prev.as_bytes())
+                    && session.world.chdir(&nfb).is_ok()
+                {
+                    set_shell_pwd(&mut session, &prev);
                 }
                 let mut w = JsonWriter::new();
                 w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
