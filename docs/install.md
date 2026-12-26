@@ -30,7 +30,8 @@ Supported flags and environment variables:
 
 | Flag / variable | Description |
 | --- | --- |
-| `--blood` | Install the drop-in Blood edition from `oneshell-sh/osh-blood` (includes pre-releases) |
+| `--blood` | Install the experimental Blood edition from `oneshell-sh/osh-blood` (isolated to `~/.local/opt/osh-blood/bin` with `--no-shims` by default; includes pre-releases) |
+| `--replace` | Allow `--blood` to overwrite an existing non-Blood `osh` binary at `--dest` (still refuses overwriting an active login shell) |
 | `--version <tag\|latest>` | Install a specific release tag (default: `latest`) |
 | `--dest <dir>` | Binary install directory (default: `~/.local/bin`) |
 | `--shims-dir <dir>` | Override the multicall shims directory |

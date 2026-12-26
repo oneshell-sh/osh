@@ -41,7 +41,7 @@ Pick one method matching the user's preference:
   curl -fsSL https://oneshell.sh/install.sh | bash -s -- --dry-run
   curl -fsSL https://oneshell.sh/install.sh | bash
   ```
-  Flags: `--blood`, `--version <tag|latest>`, `--dest <dir>` (default `~/.local/bin`), `--shims-dir <dir>`, `--no-shims`, `--dry-run`, `--uninstall`.
+  Flags: `--blood` (isolated to `~/.local/opt/osh-blood/bin` with `--no-shims` by default), `--replace`, `--version <tag|latest>`, `--dest <dir>` (default `~/.local/bin`), `--shims-dir <dir>`, `--no-shims`, `--dry-run`, `--uninstall`.
   Add `~/.local/bin` to `PATH` if missing. Shims live in `~/.local/libexec/osh`.
 
 - **Homebrew** (macOS and Linux):
