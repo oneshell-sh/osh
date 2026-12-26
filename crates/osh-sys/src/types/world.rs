@@ -80,6 +80,17 @@ pub trait FdIo {
     }
     /// Writes up to `buf.len()` bytes to `fd`.
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
+    /// Begins zero-syscall in-process `Fd::STDOUT` capture for a pure builtin substitution.
+    ///
+    /// Returns `true` if supported by this world; callers must pair every `true` return with
+    /// [`Self::finish_inproc_stdout_capture`].
+    fn begin_inproc_stdout_capture(&mut self) -> bool {
+        false
+    }
+    /// Ends an active in-process `Fd::STDOUT` capture and returns the captured bytes.
+    fn finish_inproc_stdout_capture(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
     /// Retrieves metadata for an already-open descriptor (`fstat`).
     fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
     /// Truncates an already-open writable descriptor to `len` bytes (`ftruncate`).

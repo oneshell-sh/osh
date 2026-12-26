@@ -378,6 +378,16 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         _ => return Ok(None),
     }
 
+    // Fast zero-syscall path: capture stdout directly in memory when stderr is untouched.
+    if redirs.stderr_actions.is_empty() && ctx.world.begin_inproc_stdout_capture() {
+        let res = ctx
+            .builtins
+            .run_builtin(cmd, args, ctx.state, ctx.world, ctx.host);
+        let raw = ctx.world.finish_inproc_stdout_capture();
+        ctx.state.core.last_status = unwrap_isolated_status(res)?;
+        return Ok(Some(strip_trailing_newlines(raw)));
+    }
+
     let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
     let mut saved = SavedFdFrame::new();
     let setup = saved

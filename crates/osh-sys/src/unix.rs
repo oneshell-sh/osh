@@ -376,6 +376,9 @@ impl FdIo for UnixWorld {
     }
 
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+        if let Some(n) = self.agent_capture.try_write_inproc_stdout(fd, buf) {
+            return Ok(n);
+        }
         if let Some(n) = self.agent_capture.try_write_inline(fd, buf) {
             return Ok(n);
         }
@@ -387,6 +390,17 @@ impl FdIo for UnixWorld {
             return Err(SysError::last_os_error("write"));
         }
         Ok(n as usize)
+    }
+
+    #[inline]
+    fn begin_inproc_stdout_capture(&mut self) -> bool {
+        self.agent_capture.begin_inproc_stdout();
+        true
+    }
+
+    #[inline]
+    fn finish_inproc_stdout_capture(&mut self) -> Vec<u8> {
+        self.agent_capture.finish_inproc_stdout()
     }
 
     fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
