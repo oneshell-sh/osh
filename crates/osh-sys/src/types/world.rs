@@ -153,6 +153,8 @@ pub trait ProcessOps {
     fn loaded_builtin_names(&self) -> Vec<Vec<u8>> {
         Vec::new()
     }
+    /// Flushes any in-memory stdio capture buffers before invoking an opaque foreign callback.
+    fn flush_inline_output(&mut self) {}
     /// Invokes a previously loaded dynamic builtin with `args` (excluding `argv[0]`).
     fn call_loaded_builtin(&self, name: &[u8], _args: &[&[u8]]) -> Result<i32, String> {
         Err(format!("{}: not loaded", String::from_utf8_lossy(name)))
