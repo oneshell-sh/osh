@@ -31,6 +31,9 @@ fn shell(options: &[&str]) -> Command {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir("/");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     command
 }
 

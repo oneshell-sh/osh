@@ -11,14 +11,16 @@ pub fn run(dialect: &str, script: &str) -> String {
         "--dialect=sh" | "sh" => "sh",
         other => panic!("unsupported recorded test dialect: {other}"),
     };
-    let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args([applet, "-f", "-c", script])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+    cmd.args([applet, "-f", "-c", script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir("/tmp")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run osh");
+        .stdin(Stdio::null());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let output = cmd.output().expect("run osh");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     for line in String::from_utf8_lossy(&output.stderr).lines() {
         text += without_prefix(line);

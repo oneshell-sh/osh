@@ -7,13 +7,15 @@
 use std::process::Command;
 
 fn inherited_ignored_traps(args: &[&str]) -> Vec<String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+    cmd.args(args)
         .arg("trap")
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .expect("probe inherited traps");
+        .env("PATH", "/usr/bin:/bin");
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let output = cmd.output().expect("probe inherited traps");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| line.starts_with("trap -- '' "))
@@ -24,13 +26,15 @@ fn inherited_ignored_traps(args: &[&str]) -> Vec<String> {
 fn check(args: &[&str], cases: &[(&str, &str)]) {
     let inherited = inherited_ignored_traps(args);
     for (script, expected) in cases {
-        let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+        cmd.args(args)
             .arg(format!("{{ {script}\n}} 2>&1; echo $?"))
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .output()
-            .expect("run osh");
+            .env("PATH", "/usr/bin:/bin");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = cmd.output().expect("run osh");
         let text = String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = text
             .lines()

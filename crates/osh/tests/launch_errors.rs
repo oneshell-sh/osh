@@ -37,14 +37,16 @@ impl Drop for TempDir {
 
 fn check(dir: &Path, args: &[&str], cases: &[(&str, &str)]) {
     for (script, expected) in cases {
-        let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+        cmd.args(args)
             .arg(format!("{{ {script}\n}} 2>&1; echo $?"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .current_dir(dir)
-            .output()
-            .expect("run osh");
+            .current_dir(dir);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = cmd.output().expect("run osh");
         let text = String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = text
             .lines()

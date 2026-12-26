@@ -31,6 +31,8 @@ jobs:
               - 'Cargo.lock'
               - 'crates/**'
               - 'scripts/check-structure.sh'
+              - 'scripts/check-coverage.sh'
+              - 'scripts/coverage-baseline.json'
               - 'scripts/check-ztst.sh'
               - 'scripts/run-ztst.py'
               - 'scripts/run-upstream-ztst.py'
@@ -111,6 +113,64 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --locked
+
+  coverage:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@nextest
+      - name: Install build deps and UTF-8 locale
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf libncurses-dev libpcre2-dev locales
+          sudo locale-gen en_US.UTF-8
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zsh-5.9.3-prefix
+          key: zsh-5.9.3-bin-ubuntu-24.04-b028730f
+      - name: Build control Zsh 5.9.3
+        env:
+          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.3-prefix
+          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.3-src
+        run: |
+          if [[ ! -x "$ZSH_PREFIX/bin/zsh" ]]; then
+            rm -rf "$ZSH_SRC" "$ZSH_PREFIX"
+            git clone --depth 1 --branch zsh-5.9.3 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
+            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "b028730f2476139d657ff4e329ff5c9a6f9781f7" ]]
+            (cd "$ZSH_SRC" && ./Util/preconfig && ./configure --prefix="$ZSH_PREFIX" --enable-multibyte --enable-pcre --with-tcsetpgrp && make -j"$(nproc)" install.bin install.modules install.fns)
+            rm -rf "$ZSH_SRC"
+          fi
+      - name: Use control Zsh 5.9.3 as /usr/bin/zsh
+        run: |
+          sudo ln -sf "$RUNNER_TEMP/zsh-5.9.3-prefix/bin/zsh" /usr/bin/zsh
+          sudo mkdir -p /usr/share/zsh
+          sudo ln -sfn "$RUNNER_TEMP/zsh-5.9.3-prefix/share/zsh/5.9.3" /usr/share/zsh/5.9.3
+          /usr/bin/zsh -fc '[[ $ZSH_VERSION == 5.9.3 && ${options[rcs]} == off ]]'
+          /usr/bin/bash --version | head -1
+      - name: Coverage evaluator self-check
+        run: bash scripts/check-coverage.sh --self-check
+      - name: Measure and gate Rust coverage
+        run: bash scripts/check-coverage.sh --baseline scripts/coverage-baseline.json --lcov target/coverage/lcov.info --json-out target/coverage/summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-coverage
+          path: |
+            target/coverage/lcov.info
+            target/coverage/summary.json
+          retention-days: 14
 
   macos:
     needs: changes

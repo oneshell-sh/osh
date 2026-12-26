@@ -8,16 +8,18 @@ use std::process::{Command, Stdio};
 
 /// Runs `script` from standard input. Error messages are shortened to the line that they name.
 fn run(script: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .arg("bash")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+    cmd.arg("bash")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run osh");
+        .stderr(Stdio::piped());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd.spawn().expect("run osh");
     let mut stdin = child.stdin.take().expect("piped stdin");
     stdin.write_all(script.as_bytes()).expect("write script");
     drop(stdin);

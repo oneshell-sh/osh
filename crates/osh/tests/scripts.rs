@@ -16,16 +16,19 @@ fn check(dialect: &str, name: &str) {
     let no_rc = if dialect == "bash" { "--norc" } else { "-f" };
     let (mut reader, writer) = std::io::pipe().expect("pipe");
     let writer_err = writer.try_clone().expect("clone pipe writer");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args([dialect, no_rc, &script])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+    cmd.args([dialect, no_rc, &script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer))
-        .stderr(Stdio::from(writer_err))
-        .spawn()
-        .expect("run osh");
+        .stderr(Stdio::from(writer_err));
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd.spawn().expect("run osh");
+    drop(cmd);
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).expect("read output");
     let _ = child.wait().expect("wait osh");

@@ -32,6 +32,9 @@ fn run_shell(bin: &str, arg0: &str, home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env("PATH", path_env)
         .stdin(Stdio::null());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     cmd.output().expect("execute shell")
 }
 

@@ -6,13 +6,15 @@ use std::process::Command;
 
 /// Runs `script` and returns its output, followed by its error messages without their prefix.
 fn run(script: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_osh"))
-        .args(["bash", "-c", script])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_osh"));
+    cmd.args(["bash", "-c", script])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .current_dir(std::env::temp_dir())
-        .output()
-        .expect("run osh");
+        .current_dir(std::env::temp_dir());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let output = cmd.output().expect("run osh");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     for line in String::from_utf8_lossy(&output.stderr).lines() {
         text += line.split_once(": line ").map_or(line, |(_, rest)| rest);

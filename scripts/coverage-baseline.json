@@ -1,0 +1,69 @@
+{
+  "schema": "osh-rust-coverage-baseline-v1",
+  "margins": {
+    "workspace_pct": 1.0,
+    "crate_pct": 2.0
+  },
+  "workspace": {
+    "min_line_pct": 71.5,
+    "min_function_pct": 77.5,
+    "min_region_pct": 68.9
+  },
+  "crates": {
+    "osh": {
+      "min_line_pct": 76.4,
+      "min_function_pct": 79.1,
+      "min_region_pct": 74.6
+    },
+    "osh-builtins": {
+      "min_line_pct": 57.2,
+      "min_function_pct": 65.0,
+      "min_region_pct": 53.6
+    },
+    "osh-core": {
+      "min_line_pct": 92.0,
+      "min_function_pct": 89.2,
+      "min_region_pct": 92.6
+    },
+    "osh-hir": {
+      "min_line_pct": 89.0,
+      "min_function_pct": 90.2,
+      "min_region_pct": 85.4
+    },
+    "osh-jit": {
+      "min_line_pct": 89.7,
+      "min_function_pct": 90.7,
+      "min_region_pct": 87.4
+    },
+    "osh-parse": {
+      "min_line_pct": 83.2,
+      "min_function_pct": 89.9,
+      "min_region_pct": 79.3
+    },
+    "osh-pattern": {
+      "min_line_pct": 65.0,
+      "min_function_pct": 64.5,
+      "min_region_pct": 62.3
+    },
+    "osh-state": {
+      "min_line_pct": 84.0,
+      "min_function_pct": 83.6,
+      "min_region_pct": 83.4
+    },
+    "osh-sys": {
+      "min_line_pct": 74.4,
+      "min_function_pct": 75.2,
+      "min_region_pct": 73.3
+    },
+    "osh-vm": {
+      "min_line_pct": 67.6,
+      "min_function_pct": 72.1,
+      "min_region_pct": 63.6
+    },
+    "osh-zle": {
+      "min_line_pct": 59.6,
+      "min_function_pct": 75.2,
+      "min_region_pct": 58.4
+    }
+  }
+}
