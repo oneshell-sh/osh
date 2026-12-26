@@ -264,7 +264,9 @@ bindkey '^T' ml-report
     .expect("write .zshrc");
 
     let py_driver = r#"
-import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
+import errno, faulthandler, fcntl, os, pty, select, signal, struct, sys, termios, time
+
+faulthandler.dump_traceback_later(25, exit=True)
 
 osh_bin, zdotdir, ml_report = sys.argv[1], sys.argv[2], sys.argv[3]
 master, slave = pty.openpty()
@@ -276,31 +278,59 @@ env["HOME"] = zdotdir
 env["TERM"] = "xterm-256color"
 env.pop("OSH_TERM_INTEGRATION", None)
 
-def attach_ctty():
-    os.setsid()
-    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-
-proc = subprocess.Popen(
-    [osh_bin, "zsh", "-i"],
-    stdin=slave,
-    stdout=slave,
-    stderr=slave,
-    env=env,
-    preexec_fn=attach_ctty,
-    close_fds=True,
-)
+pid = os.fork()
+if pid == 0:
+    try:
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        os.close(master)
+        os.close(slave)
+        os.execve(osh_bin, [osh_bin, "zsh", "-o", "NO_GLOBAL_RCS", "-i"], env)
+    except BaseException:
+        os._exit(127)
 os.close(slave)
+os.set_blocking(master, False)
 
 buf = bytearray()
+reaped = False
+
+def write_all(data: bytes, timeout: float = 5.0):
+    view = memoryview(data)
+    written = 0
+    deadline = time.monotonic() + timeout
+    while written < len(view):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise AssertionError(f"timeout writing {data!r} to PTY after {written} bytes")
+        _, w, _ = select.select([], [master], [], min(0.1, rem))
+        if not w:
+            continue
+        try:
+            n = os.write(master, view[written:])
+            written += n
+        except BlockingIOError:
+            continue
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                continue
+            raise
 
 def drain(dur: float):
     end = time.monotonic() + dur
     while time.monotonic() < end:
-        r, _, _ = select.select([master], [], [], 0.03)
+        rem = max(0.01, end - time.monotonic())
+        r, _, _ = select.select([master], [], [], min(0.03, rem))
         if r:
             try:
                 chunk = os.read(master, 8192)
+            except BlockingIOError:
+                continue
             except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
                 if e.errno == errno.EIO:
                     break
                 raise
@@ -319,7 +349,11 @@ def read_until(needle: bytes, start_pos: int = 0, timeout: float = 5.0) -> int:
         if r:
             try:
                 chunk = os.read(master, 8192)
+            except BlockingIOError:
+                continue
             except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
                 if e.errno == errno.EIO:
                     break
                 raise
@@ -330,6 +364,19 @@ def read_until(needle: bytes, start_pos: int = 0, timeout: float = 5.0) -> int:
         f"timeout waiting for {needle!r} from {start_pos}; tail={bytes(buf[-1400:])!r}"
     )
 
+def wait_exit(timeout: float = 5.0) -> int:
+    global reaped
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            reaped = True
+            if os.WIFEXITED(status):
+                return os.WEXITSTATUS(status)
+            return -os.WTERMSIG(status) if os.WIFSIGNALED(status) else 1
+        drain(0.03)
+    raise AssertionError(f"timeout waiting for osh exit; tail={bytes(buf[-1200:])!r}")
+
 try:
     pos = read_until(b"MP_LINE1")
     pos = read_until(b"> ", start_pos=pos)
@@ -337,7 +384,7 @@ try:
 
     # 1. Immediate zle -I + multiline reset-prompt reclaim + bracketed paste + visible accept-line.
     before = len(buf)
-    os.write(master, b"\x12")
+    write_all(b"\x12")
     pos = read_until(b"PROTO_ACCEPT_OK\r\n", start_pos=before)
     pos = read_until(b"> ", start_pos=pos)
     pick_out = bytes(buf[before:])
@@ -357,7 +404,7 @@ try:
 
     # 2. comptest-style empty BUFFER + zle -I + accept-line without reset-prompt stays quiet.
     before = len(buf)
-    os.write(master, b"\x19")
+    write_all(b"\x19")
     pos = read_until(b"QUIET_END", start_pos=before)
     pos = read_until(b"MP_LINE1", start_pos=pos)
     pos = read_until(b"> ", start_pos=pos)
@@ -367,13 +414,13 @@ try:
     )
 
     # 3. Emacs multiline up-line / down-line.
-    os.write(master, b"\x07")
+    write_all(b"\x07")
     drain(0.15)
-    os.write(master, b"\x10X")
+    write_all(b"\x10X")
     drain(0.1)
-    os.write(master, b"\x0eY")
+    write_all(b"\x0eY")
     drain(0.1)
-    os.write(master, b"\x14")
+    write_all(b"\x14")
     end = time.monotonic() + 4.0
     while (not os.path.exists(ml_report) or os.path.getsize(ml_report) == 0) and time.monotonic() < end:
         drain(0.05)
@@ -381,11 +428,11 @@ try:
     pos = read_until(b"> ", start_pos=pos)
 
     # 4. unset zle_bracketed_paste suppresses ?2004h / ?2004l.
-    os.write(master, b"unset zle_bracketed_paste\r")
+    write_all(b"unset zle_bracketed_paste\r")
     pos = read_until(b"> ", start_pos=pos)
     drain(0.1)
     before = len(buf)
-    os.write(master, b"echo BP_OFF_OK\r")
+    write_all(b"echo BP_OFF_OK\r")
     pos = read_until(b"BP_OFF_OK\r\n", start_pos=before)
     pos = read_until(b"> ", start_pos=pos)
     bp_off_out = bytes(buf[before:])
@@ -394,14 +441,32 @@ try:
         f"unset zle_bracketed_paste still emitted ?2004h/?2004l: {bp_off_out!r}"
     )
 
-    os.write(master, b"exit 0\r")
-    rc = proc.wait(timeout=5.0)
+    write_all(b"exit 0\r")
+    rc = wait_exit(timeout=5.0)
     assert rc == 0, f"osh exited {rc}; tail={bytes(buf[-1200:])!r}"
 finally:
-    if proc.poll() is None:
-        proc.kill()
-        proc.wait()
-    os.close(master)
+    faulthandler.cancel_dump_traceback_later()
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    if not reaped:
+        for fn in (os.killpg, os.kill):
+            try:
+                fn(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline:
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if done == pid:
+                    reaped = True
+                    break
+            except ChildProcessError:
+                reaped = True
+                break
+            time.sleep(0.02)
 "#;
 
     let output = Command::new("python3")
