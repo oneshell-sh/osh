@@ -30,6 +30,7 @@ Supported flags and environment variables:
 
 | Flag / variable | Description |
 | --- | --- |
+| `--blood` | Install the drop-in Blood edition from `oneshell-sh/osh-blood` (includes pre-releases) |
 | `--version <tag\|latest>` | Install a specific release tag (default: `latest`) |
 | `--dest <dir>` | Binary install directory (default: `~/.local/bin`) |
 | `--shims-dir <dir>` | Override the multicall shims directory |
@@ -67,7 +68,7 @@ OneShell ships a self-contained Agent Skill at [`skills/osh/SKILL.md`](../skills
 
 ```sh
 mkdir -p ~/.agents/skills/osh
-curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/v0.1.2/skills/osh/SKILL.md \
+curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/v0.1.3/skills/osh/SKILL.md \
   -o ~/.agents/skills/osh/SKILL.md
 ```
 
@@ -142,7 +143,7 @@ In a new login session, confirm with:
 ```sh
 echo "$SHELL"
 "$SHELL" --version
-# Zsh shim:  zsh 5.9.3 (osh 0.1.2)
+# Zsh shim:  zsh 5.9.3 (osh 0.1.3)
 # Bash shim: GNU bash, version 5.3.0(1)-osh
 osh --version
 ```

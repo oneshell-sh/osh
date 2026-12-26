@@ -4,12 +4,20 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-26
+
+### Added
+- Added `--blood` flag to `scripts/install.sh` to install the drop-in Blood edition from `oneshell-sh/osh-blood` (resolving pre-releases for Linux x86-64/ARM64 and macOS Apple Silicon).
+
 ### Changed
 - Narrowed the `osh-builtins -> osh-vm` runtime seam by moving `store_text`, `element_text`, `eval_store_value`, `eval_element_value`, `expand_prompt`, `run_trap_text`, `report_arith_error`, and `read_zwc_manifest` behind object-safe `EvalHost` default methods, and added a structural gate in `scripts/check-structure.sh` enforcing the allowlist.
 - Consolidated macOS release builds in `.github/workflows/release.yml` onto a single `macos-latest` runner producing both `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs to reduce runner queue contention.
 - Recorded the upstream Zsh 5.9.3 `A05execution.ztst` (`wait %%` POSIX `127` vs upstream `# TBD` `0`) and 4 `xpass_only` policy decision in `docs/roadmap.md`.
 
 ### Fixed
+- Improved interactive ZLE editing, `fd_watch` multiplexing, autosuggestions, Atuin inline protocol rendering, raw-mode handling, and PTY parity, and hardened SSH/Mosh `ESC` timeouts, `TERM` guards, and bracketed paste cleanup.
+- Fixed Zsh `exec` redirection assignment persistence (`A04redirect.ztst` #71) so assignment-only `exec` persists only with `POSIX_BUILTINS` or when no redirections are attached.
+- Fixed macOS `osh login-shell` smoke test (`-lic "exit 0"`) and resolved `/bin/true` vs `/usr/bin/true` in `exec_and_bg_parity`.
 - `osh login-shell` now recognizes other `osh` installations (`*/osh`, symlinks resolving to `osh`, and dangling `*/libexec/osh/<dialect>` shims) instead of checking only the running binary's inode and active `shims_dir`.
 
 ## [0.1.2] - 2026-12-23

@@ -1,6 +1,13 @@
 # OneShell (osh) roadmap
 
-This document tracks what shipped in `0.1.2`, what comes next, and what is out of scope.
+This document tracks what shipped in `0.1.3`, what comes next, and what is out of scope.
+
+## Shipped in 0.1.3
+
+- Interactive ZLE editing, `fd_watch` multiplexing, autosuggestions, Atuin inline protocol rendering, SSH/Mosh `ESC` timeout hardening, `TERM` guards, and bracketed paste cleanup.
+- Narrowed the `osh-builtins -> osh-vm` runtime seam behind object-safe `EvalHost` default methods with structural gate enforcement.
+- Cross-install `osh login-shell` detection (including dangling `*/libexec/osh/<dialect>` shims), macOS smoke-test fix (`-lic "exit 0"`), Zsh `exec` redirection assignment fix (`A04redirect.ztst` #71), and single-runner macOS release builds.
+- `scripts/install.sh --blood` support for installing the drop-in Blood edition pre-release from `oneshell-sh/osh-blood`.
 
 ## Shipped in 0.1.2
 
@@ -25,9 +32,7 @@ This document tracks what shipped in `0.1.2`, what comes next, and what is out o
 
 ## Next milestones
 
-1. **Runtime seam narrowing (`0.1.3`, landed on `main`).** Moved remaining non-seam helpers imported by `osh-builtins` from `osh-vm` behind `EvalHost` default methods and enforced the allowlist in `scripts/check-structure.sh`.
-2. **Cross-install `osh login-shell` and release reliability (`0.1.3`, landed on `main`).** Recognized other `osh` installs and dangling `*/libexec/osh/<dialect>` shims in `osh login-shell`, and consolidated macOS release builds onto a single `macos-latest` runner to avoid queue contention.
-3. **Interactive ZLE and completion ergonomics.** Keep expanding real-world dogfooding coverage for prompts, plugins, completion widgets, and interactive startup latency.
+1. **Interactive ZLE and completion ergonomics.** Keep expanding real-world dogfooding coverage for prompts, plugins, completion widgets, and interactive startup latency.
 
 ### Upstream Zsh 5.9.3 baseline policy
 
