@@ -102,6 +102,63 @@ with OshAgent("osh", dialect="bash", cwd="/tmp/work", allow_write_dirs=["/tmp/wo
 
 Run `python3 scripts/osh_agent_client.py --selftest --bin osh` to verify an installed binary.
 
+## MCP server
+
+[`scripts/osh_mcp_server.py`](../scripts/osh_mcp_server.py) wraps `OshAgent` in a zero-dependency MCP server using line-delimited JSON-RPC 2.0 over `stdin`/`stdout`. It lazily starts one persistent `osh agent` session on the first `tools/call` and closes it cleanly on EOF.
+
+CLI flags (matching `osh agent`):
+
+- `--bin <path>` (default `osh`)
+- `--dialect <zsh|bash|sh|dash>` (default `bash`)
+- `--cwd <dir>`
+- `--max-output <bytes>` (`>= 0`)
+- `--timeout-ms <ms>` (`>= 0`)
+- `--truncate <head|tail|middle>`
+- `--no-jit`, `--no-external`, `--no-write-redir`, `--no-network`
+- `--allow-cmd <name>`, `--deny-cmd <name>`, `--allow-write-dir <dir>` (repeatable)
+- `--clear-env`, `--env KEY=VAL` (repeatable)
+
+Exposed MCP tools:
+
+| Tool | Required | Optional | Purpose |
+| --- | --- | --- | --- |
+| `inspect` | `command` | `dialect` (`zsh\|bash\|sh\|dash`) | Static parse and policy check (`isError: true` if syntax fails or `policy.allowed` is false) |
+| `exec` | `command` | `stdin`, `max_output`, `timeout_ms`, `truncate`, `cwd`, `env` | Execute in persistent session; per-turn `cwd`/`env` restore after the turn |
+| `snapshot` | `name` | — | Save named in-memory checkpoint |
+| `restore` | `name` | — | Restore named checkpoint and cwd |
+| `state` | — | `include_env` | Current dialect, cwd, exit code, exported env count, functions, aliases |
+| `snapshots` | — | — | List saved snapshot names |
+| `reset` | — | — | Reset session state, cwd, and snapshots |
+
+Example stdio invocation and MCP client config:
+
+```sh
+python3 scripts/osh_mcp_server.py --bin osh --dialect bash --cwd /path/to/workspace --allow-write-dir /path/to/workspace
+```
+
+```json
+{
+  "mcpServers": {
+    "oneshell": {
+      "command": "python3",
+      "args": [
+        "/path/to/osh/scripts/osh_mcp_server.py",
+        "--bin", "osh",
+        "--dialect", "bash",
+        "--cwd", "/path/to/workspace",
+        "--allow-write-dir", "/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
+Verify the MCP server against any `osh` binary with:
+
+```sh
+python3 scripts/test_osh_mcp.py --bin osh
+```
+
 ## Rust embedding API
 
 ```rust
@@ -111,3 +168,37 @@ use osh_state::ExecPolicy;
 ```
 
 Run `osh inspect --help`, `osh exec --help`, or `osh agent --help` for concise CLI usage.
+
+## Benchmarks (R2 verified)
+
+Measured on Linux x86_64 (`--rounds 7`, median).
+
+### `bench-agent.py` (end-to-end IPC, 7-round median)
+
+| Workload | Rust (`osh`) | Blood (`osh-blood`) | Baseline comparison |
+| --- | --- | --- | --- |
+| `agent echo hi` (clean env) | 12.0 µs | 10.9 µs | — |
+| `agent echo hi` (100 env) | 10.7 µs | 10.7 µs | — |
+| `agent exec 4KB payload` | 33.0 µs | 38.7 µs | — |
+| `agent inspect nested` | 17.0 µs | 16.0 µs | — |
+| `agent snap+export+restore` (100 env) | 34.9 µs | 36.6 µs | — |
+| 50x cold spawn `osh exec` | 814 µs/call | 581 µs/call | `/usr/bin/bash`: 1,005 µs, `/usr/bin/zsh`: 973 µs |
+| 200k arithmetic loop | 0.40–0.68 ms | 0.29 ms | Bash 5.3: 192–203 ms |
+
+### Pure server CPU (`file -> /dev/null`)
+
+| Workload | Rust (`osh`) | Blood (`osh-blood`) |
+| --- | --- | --- |
+| `:` | 0.95 µs | 1.12 µs |
+| `echo hi` | 1.10 µs | 1.24 µs |
+| `$(echo sub)` | 2.80 µs | 1.92 µs |
+| `64KB ping` JSON | 41.6 µs | 99.1 µs |
+| `64KB stdout` | 29.6 µs | 51.1 µs |
+| `64KB assign` | 87.3 µs | 240.9 µs |
+| `64KB inspect` | 75.7 µs | 133.1 µs |
+| `300KB spill` | 251.9 µs | 219.8 µs |
+
+### Syscalls per turn (`strace -c`, 200x `echo hi`)
+
+- Rust (`osh`): **1.56** syscalls/turn
+- Blood (`osh-blood`): **1.41** syscalls/turn
