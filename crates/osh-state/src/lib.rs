@@ -68,6 +68,7 @@ mod option_table;
 pub mod private_fd;
 pub mod rng;
 pub mod scope;
+mod scope_export_diff;
 mod scope_frame;
 mod scope_nameref;
 mod scope_ops;

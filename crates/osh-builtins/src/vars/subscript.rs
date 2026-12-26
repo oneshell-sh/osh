@@ -252,15 +252,18 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
                 )
             });
         if !exists {
+            state.core.scopes.note_export_sym(sym);
             let slot = VarSlot::new(sym, Some(ensure_empty(opts.assoc)), non_ro_add);
             state.core.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
-        } else if let Some(si) = state.core.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
-            && let ScopeCell::Slot(ref mut slot) =
+        } else if let Some(si) = state.core.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym) {
+            state.core.scopes.note_export_sym(sym);
+            if let ScopeCell::Slot(ref mut slot) =
                 state.core.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
-        {
-            slot.flags.remove(opts.remove_flags);
-            slot.flags |= non_ro_add;
-            state.core.scopes.mark_export_change(GLOBAL_FRAME_IDX);
+            {
+                slot.flags.remove(opts.remove_flags);
+                slot.flags |= non_ro_add;
+                state.core.scopes.mark_export_change(GLOBAL_FRAME_IDX);
+            }
         }
     } else {
         let exists = state.core.scopes.get(sym).is_some();
@@ -507,10 +510,13 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         let n = match eval_bash_subscript_idx(key, state, world, host) {
             Ok(n) => n,
             Err(err) => {
-                if state.core.options.dialect == DialectId::Bash
-                    && let ScopeCell::Slot(slot) = &mut state.core.scopes.frames[fi].slots[si]
-                {
-                    slot.flags = opts.applied_to(slot.flags);
+                if state.core.options.dialect == DialectId::Bash {
+                    if let Some(sym) = state.core.scopes.frames[fi].slots[si].name() {
+                        state.core.scopes.note_export_sym(sym);
+                    }
+                    if let ScopeCell::Slot(slot) = &mut state.core.scopes.frames[fi].slots[si] {
+                        slot.flags = opts.applied_to(slot.flags);
+                    }
                 }
                 return Err(err);
             }

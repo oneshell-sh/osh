@@ -187,6 +187,7 @@ fn refresh_bashopts_var(state: &mut ShellState) {
         .filter_map(|(n, on)| on.then_some(n))
         .collect::<Vec<_>>()
         .join(":");
+    state.core.scopes.note_export_sym(sym);
     if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
         slot.value = Some(Value::Scalar(SmallBytes::from(joined)));
         if slot.flags.contains(VarFlags::EXPORT) {

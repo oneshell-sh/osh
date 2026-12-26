@@ -353,6 +353,7 @@ impl ScopeStack {
             Ok((_, LookupHit::Missing | LookupHit::UnsetShadow { .. })) => {}
             Err(_) => return false,
         }
+        self.note_export_sym(name);
         let mut frame = self.take_recycled_frame(ScopeKind::TempEnv);
         frame.push_slot(VarSlot::new(
             name,

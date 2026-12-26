@@ -205,6 +205,7 @@ impl ShellState {
 
     pub(crate) fn seed(&mut self, name: &str, value: Value, flags: VarFlags) {
         let name = self.intern_str(name);
+        self.core.scopes.note_export_sym(name);
         let slot = ScopeCell::Slot(VarSlot::new(name, Some(value), flags));
         let frame = &mut self.core.scopes.frames[GLOBAL_FRAME_IDX];
         if let Some(index) = frame.find_slot(name) {

@@ -65,6 +65,7 @@ impl ScopeStack {
         subscript: Option<SmallBytes>,
         flags: VarFlags,
     ) {
+        self.note_export_sym(name);
         if subscript.is_some() {
             self.has_sub_namerefs = true;
         }
@@ -128,6 +129,7 @@ impl ScopeStack {
         let Some(slot_idx) = self.frames[frame_idx].find_slot(name) else {
             return;
         };
+        self.note_export_sym(name);
         if let ScopeCell::Nameref {
             ref mut target,
             ref mut subscript,
@@ -165,6 +167,7 @@ impl ScopeStack {
             ScopeCell::Nameref { flags, .. } => *flags,
             _ => return,
         };
+        self.note_export_sym(name);
         let new_flags = (old_flags | add_flags).difference(rem_flags);
         let value = scalar_val.map(crate::value::Value::Scalar);
         self.frames[frame_idx].slots[slot_idx] =
@@ -306,6 +309,7 @@ impl ScopeStack {
         if is_readonly {
             return Err(StateError::ReadonlyVariable { name });
         }
+        self.note_export_sym(name);
         let active_local = self.local_target_frame_idx();
         let erase_binding = frame > GLOBAL_FRAME_IDX && frame < active_local;
         self.frames[frame].ensure_index();
@@ -348,6 +352,7 @@ impl ScopeStack {
         }
 
         let active_local = self.local_target_frame_idx();
+        self.note_export_sym(resolved);
         self.bash_assoc_default_buckets.retain(|&s| s != resolved);
         self.frames[frame].ensure_index();
         if reveal_outer && frame > GLOBAL_FRAME_IDX && frame < active_local {
@@ -392,6 +397,7 @@ impl ScopeStack {
         if let Some((peer_sym, _)) = tied_peer
             && let Some(peer_slot) = self.frames[frame].find_slot(peer_sym)
         {
+            self.note_export_sym(peer_sym);
             self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow { name: peer_sym };
         }
         self.bump_epoch_pub();

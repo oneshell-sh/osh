@@ -99,6 +99,14 @@ pub(super) fn update_slot_flags(
             }));
         }
         let old_export = slot.flags.contains(VarFlags::EXPORT);
+        let export_will_change =
+            ((slot.flags & !remove) | add).contains(VarFlags::EXPORT) != old_export;
+        if export_will_change {
+            state.core.scopes.note_export_sym(sym);
+        }
+        let Some(ScopeCell::Slot(slot)) = state.core.scopes.frames[fi].slots.get_mut(si) else {
+            return Ok(());
+        };
         slot.flags.remove(remove);
         slot.flags |= add;
         let export_changed = slot.flags.contains(VarFlags::EXPORT) != old_export;

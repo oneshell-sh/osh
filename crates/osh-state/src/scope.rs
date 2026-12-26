@@ -200,6 +200,7 @@ pub struct ScopeStack {
     global_positional: Vec<SmallBytes>,
     pub(crate) export_epoch: u64,
     pub(crate) cached_envp: Option<CachedEnvp>,
+    pub(crate) export_diff: crate::scope_export_diff::ExportDiffLog,
     pub(crate) frame_storage_pool: Vec<RecycledFrameStorage>,
     /// Sticky guard set once any `VarFlags::PRIVATE` variable is declared so variable lookup
     /// skips active-local-frame scans in 1 predicted branch on scripts without private vars.
@@ -238,6 +239,7 @@ impl ScopeStack {
             global_positional: Vec::new(),
             export_epoch: 0,
             cached_envp: None,
+            export_diff: crate::scope_export_diff::ExportDiffLog::default(),
             frame_storage_pool: Vec::new(),
             has_private_vars: false,
             has_sub_namerefs: false,
@@ -297,6 +299,7 @@ impl ScopeStack {
 
     /// Pushes a new scope frame and increments `scope_epoch`.
     pub fn push_frame(&mut self, frame: ScopeFrame) {
+        self.note_export_frame(&frame);
         let non_empty = !frame.slots.is_empty();
         let is_temp = matches!(frame.kind, ScopeKind::TempEnv);
         if matches!(frame.kind, ScopeKind::Function { .. }) {
@@ -318,6 +321,7 @@ impl ScopeStack {
         if self.frames.len() <= GLOBAL_FRAME_IDX + 1 {
             return None;
         }
+        self.note_export_top_frame();
         let popped = self.frames.pop()?;
         if matches!(popped.kind, ScopeKind::Function { .. }) {
             self.func_frame_depth = self.func_frame_depth.saturating_sub(1);
@@ -536,6 +540,7 @@ impl ScopeStack {
             return Err(StateError::ReadonlyVariable { name: peer_sym });
         }
 
+        self.note_export_sym(resolved);
         self.frames[frame].ensure_index();
         self.clear_unset_cell(frame, slot);
         if self.frames[frame].getopts_cursor.is_some() && Some(resolved) == self.optind_sym {
@@ -544,6 +549,7 @@ impl ScopeStack {
         if let Some((peer_sym, _)) = tied_peer
             && let Some(peer_slot) = self.frames[frame].find_slot(peer_sym)
         {
+            self.note_export_sym(peer_sym);
             self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow { name: peer_sym };
         }
         self.bump_epoch();
@@ -614,6 +620,7 @@ impl ScopeStack {
         slot: VarSlot,
     ) {
         let sym = slot.name;
+        self.note_export_sym(sym);
         if self.frames[frame_idx].getopts_cursor.is_some() && Some(sym) == self.optind_sym {
             self.frames[frame_idx].getopts_cursor = None;
         }
