@@ -176,7 +176,7 @@ impl ExecPolicy {
 }
 
 /// Resolves `raw_path` relative to `cwd` by canonicalizing the longest existing ancestor
-/// (following dangling symlinks up to [`MAX_SYMLINK_RESOLVE_DEPTH`] hops) and lexically
+/// (following dangling symlinks up to `MAX_SYMLINK_RESOLVE_DEPTH` hops) and lexically
 /// normalizing remaining `.` / `..` segments.
 #[must_use]
 pub fn resolve_target_path(cwd: &str, raw_path: &str) -> String {
