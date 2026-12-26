@@ -528,6 +528,18 @@ pub(crate) fn load_single_module<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
+    if let Some(pol) = state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_network_module(canon.as_bytes())
+    {
+        state.core.last_policy_denied = Some(reason.clone());
+        write_builtin_stderr(
+            state,
+            world,
+            "zmodload",
+            &format!("policy denied: {reason}"),
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
     let mut status = ExitStatus::SUCCESS;
     let was_loaded = state.session.modules.is_loaded(canon.as_bytes());
     let mut enabled = if was_loaded {

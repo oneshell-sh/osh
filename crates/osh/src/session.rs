@@ -28,7 +28,7 @@ pub struct ShellSession<W: OsWorld> {
     pub(crate) host: SessionHost,
     raw_argv0: SmallBytes,
     host_argv0: SmallBytes,
-    exit_requested: bool,
+    pub(crate) exit_requested: bool,
 }
 
 impl<W: OsWorld> ShellSession<W> {

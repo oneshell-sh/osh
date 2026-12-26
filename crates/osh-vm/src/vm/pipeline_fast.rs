@@ -123,7 +123,8 @@ pub(super) fn try_exec_pipeline_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     pipe_stderr: &[bool],
     pipes: &[(Fd, Fd)],
 ) -> Result<Option<Vec<ExitStatus>>, VmError> {
-    if !can_run_pipeline_fast(ctx, stages.len(), pipes)
+    if ctx.state.core.exec_policy.is_some()
+        || !can_run_pipeline_fast(ctx, stages.len(), pipes)
         || ctx.state.core.options.get(OptId::Restricted)
     {
         return Ok(None);
@@ -167,7 +168,8 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
     pipe_stderr: &[bool],
 ) -> Result<Option<SmallBytes>, VmError> {
     let n = stages.len();
-    if n < 2
+    if ctx.state.core.exec_policy.is_some()
+        || n < 2
         || ctx.state.core.options.get(OptId::Xtrace)
         || ctx.state.core.traps.get(TrapTrigger::Debug).is_some()
         || ctx.state.core.traps.get(TrapTrigger::Zerr).is_some()
