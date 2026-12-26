@@ -545,4 +545,41 @@ mod tests {
         let deep = "[".repeat(MAX_JSON_DEPTH + 1) + &"]".repeat(MAX_JSON_DEPTH + 1);
         assert!(parse_json(&deep).is_err());
     }
+
+    #[test]
+    fn handles_non_finite_float_and_control_escapes() {
+        let mut w = JsonWriter::new();
+        w.write_value(&JsonValue::Float(f64::NAN));
+        assert_eq!(w.finish(), "null");
+        let mut w2 = JsonWriter::new();
+        w2.write_value(&JsonValue::Float(f64::INFINITY));
+        assert_eq!(w2.finish(), "null");
+        let mut w3 = JsonWriter::new();
+        w3.write_str("\u{0008}\u{000c}\n\r\t\"\\/\u{001f}");
+        assert_eq!(w3.finish(), r#""\b\f\n\r\t\"\\/\u001f""#);
+        let parsed = parse_json(r#""\b\f\/""#).expect("valid escapes");
+        assert_eq!(parsed.as_str(), Some("\u{0008}\u{000c}/"));
+    }
+
+    #[test]
+    fn rejects_more_malformed_tokens() {
+        for bad in [
+            "{\"a\":1 \"b\":2}",
+            "{1:2}",
+            "[1 2]",
+            "[1,]",
+            "tru",
+            "fals",
+            "nul",
+            "\"\\x\"",
+            "\"\\u12\"",
+            "\"\\uD800x\"",
+            "\"\\uD800\\u0041\"",
+            "\"unterminated",
+            "-",
+            "1e+",
+        ] {
+            assert!(parse_json(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
 }
