@@ -687,6 +687,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     let mut slot =
                         VarSlot::new(sym, None, effective_add.difference(effective_remove));
                     slot.justify_width = opts.justify_width.unwrap_or(0);
+                    state.core.scopes.note_export_sym(sym);
                     state.core.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
                     skip_flag_update = true;
                 }

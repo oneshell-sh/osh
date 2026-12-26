@@ -11,6 +11,115 @@ use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
 use crate::vm::ShellVm;
 
+/// Returns `true` when the active host deadline has expired, latching `timed_out` and status 124.
+pub(crate) fn check_deadline_expired<W: OsWorld>(state: &mut ShellState, world: &W) -> bool {
+    if state.core.timed_out {
+        return true;
+    }
+    let Some(deadline_ns) = state.core.deadline_ns else {
+        return false;
+    };
+    let now_ns =
+        i64::try_from(osh_state::monotonic_to_ns(world.monotonic_now())).unwrap_or(i64::MAX);
+    if now_ns >= deadline_ns {
+        state.core.timed_out = true;
+        state.core.last_status = ExitStatus(124);
+        return true;
+    }
+    false
+}
+
+/// Returns `Some(Pgid(0))` when a deadline is active and no interactive foreground job exists.
+pub(crate) fn deadline_spawn_pgid(
+    state: &ShellState,
+    fg: Option<osh_core::Pgid>,
+) -> Option<osh_core::Pgid> {
+    fg.or_else(|| {
+        state
+            .core
+            .deadline_ns
+            .is_some()
+            .then_some(osh_core::Pgid(0))
+    })
+}
+
+fn kill_deadline_child<W: OsWorld>(world: &mut W, pid: osh_core::Pid, own_pgrp: bool) {
+    if own_pgrp {
+        let _ = world.send_signal(osh_sys::KillTarget::Pgid(osh_core::Pgid(pid.0)), Signal(9));
+    }
+    let _ = world.send_signal(osh_sys::KillTarget::Pid(pid), Signal(9));
+}
+
+/// Waits for `pid`, killing it (and its process group if `own_pgrp`) when `deadline_ns` expires.
+pub(crate) fn wait_pid_deadline<W: OsWorld>(
+    world: &mut W,
+    state: &mut ShellState,
+    pid: osh_core::Pid,
+    own_pgrp: bool,
+) -> ExitStatus {
+    if state.core.deadline_ns.is_none() {
+        return crate::vm::pipeline::wait_for_exit_status(world, pid);
+    }
+    let opts = osh_sys::WaitOpts {
+        nohang: false,
+        untraced: false,
+    };
+    loop {
+        match world.wait_pid(pid, opts) {
+            Ok(osh_sys::WaitStatus::Exited(st)) => return st,
+            Ok(osh_sys::WaitStatus::Signaled(sig) | osh_sys::WaitStatus::Stopped(sig)) => {
+                return ExitStatus::from_signal(sig);
+            }
+            Ok(osh_sys::WaitStatus::Running) => return ExitStatus::SUCCESS,
+            Err(err) if err.is_interrupted() => {
+                if check_deadline_expired(state, world) {
+                    kill_deadline_child(world, pid, own_pgrp);
+                    let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
+                    return ExitStatus(124);
+                }
+            }
+            Err(_) => return ExitStatus::FAILURE,
+        }
+    }
+}
+
+/// Reads `fd` to EOF, stopping and killing `child` if `deadline_ns` expires on `EINTR`.
+pub(crate) fn read_all_fd_deadline<W: OsWorld>(
+    world: &mut W,
+    state: &mut ShellState,
+    fd: osh_core::Fd,
+    child: Option<(osh_core::Pid, bool)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.is_interrupted() => {
+                if check_deadline_expired(state, world) {
+                    if let Some((pid, own_pgrp)) = child {
+                        kill_deadline_child(world, pid, own_pgrp);
+                    }
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+pub(crate) fn attach_deadline_pgrp<W: OsWorld>(
+    world: &mut W,
+    child: osh_core::Pid,
+    own_pgrp: bool,
+) {
+    if own_pgrp {
+        let _ = world.setpgid(child, osh_core::Pgid(child.0));
+    }
+}
+
 /// Runs the text of the trap for `trigger`.
 ///
 /// In Bash, a trap does not set itself off. It leaves `PIPESTATUS` alone, and the traps that

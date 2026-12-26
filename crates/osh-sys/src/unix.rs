@@ -1,5 +1,6 @@
 //! Unix/POSIX [`crate::OsWorld`] implementation backed by direct `libc` syscalls.
 
+mod capture_buf;
 #[cfg(target_os = "linux")]
 mod clone_spawn;
 mod dirfd;
@@ -18,6 +19,7 @@ use std::mem::MaybeUninit;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal};
 
+pub use capture_buf::{AgentCaptureOutcome, MAX_INLINE_CAPTURE};
 pub use environ::{os_environ_count, visit_os_environ};
 pub use passwd::{user_home_for_name, username_for_uid};
 pub use stack::stack_bounds;
@@ -38,6 +40,8 @@ pub struct UnixWorld {
     spawn_scratch: spawn::SpawnScratch,
     read_bufs: crate::read_buf::SeekableReadBufCache,
     loaded_builtins: dl::LoadedBuiltins,
+    agent_capture: capture_buf::AgentCaptureState,
+    cwd_epoch: u64,
 }
 
 impl UnixWorld {
@@ -50,6 +54,8 @@ impl UnixWorld {
             spawn_scratch: spawn::SpawnScratch::new(),
             read_bufs: crate::read_buf::SeekableReadBufCache::new(),
             loaded_builtins: dl::LoadedBuiltins::new(),
+            agent_capture: capture_buf::AgentCaptureState::new(),
+            cwd_epoch: 0,
         }
     }
 
@@ -64,6 +70,79 @@ impl UnixWorld {
     #[inline]
     pub fn signal_bridge_mut(&mut self) -> &mut SignalBridge {
         &mut self.signals
+    }
+
+    /// Allocates an anonymous read/write capture descriptor guaranteed `>= 10` with `FD_CLOEXEC`.
+    ///
+    /// Uses `memfd_create` on Linux and falls back to an unlinked temp file in `$TMPDIR` or `/tmp`.
+    pub fn create_anon_capture_fd(&mut self) -> Result<Fd, SysError> {
+        #[cfg(target_os = "linux")]
+        let fd = {
+            // SAFETY: `c"osh_cap"` is a valid NUL-terminated static C string and `MFD_CLOEXEC`
+            // is a valid `memfd_create` flag.
+            let raw = unsafe { libc::memfd_create(c"osh_cap".as_ptr(), libc::MFD_CLOEXEC) };
+            if raw >= 0 {
+                Fd::new(raw).map_err(|_| SysError::new(libc::EBADF, "memfd_create"))?
+            } else {
+                let err = SysError::last_os_error("memfd_create");
+                if !matches!(err.errno(), libc::ENOSYS | libc::EINVAL) {
+                    return Err(err);
+                }
+                self.open_unlinked_capture_temp()?
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fd = self.open_unlinked_capture_temp()?;
+        if fd.as_raw() >= 10 {
+            let _ = self.set_cloexec(fd, true);
+            return Ok(fd);
+        }
+        let min_fd = Fd::new(10).map_err(|_| SysError::invalid("create_anon_capture_fd"))?;
+        let lifted = self.dup_high_cloexec(fd, min_fd)?;
+        let _ = self.close_fd(fd);
+        Ok(lifted)
+    }
+
+    fn open_unlinked_capture_temp(&mut self) -> Result<Fd, SysError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::var_os("TMPDIR")
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || std::path::PathBuf::from("/tmp"),
+                std::path::PathBuf::from,
+            );
+        let pid = std::process::id();
+        let flags = OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            trunc: false,
+            append: false,
+            excl: true,
+            cloexec: true,
+            nonblock: false,
+        };
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = base.join(format!("osh-cap-{pid}-{nanos}-{seq}"));
+            let path_s = path.to_string_lossy();
+            let nfb = NulFreeBytes::new(path_s.as_bytes())
+                .map_err(|_| SysError::invalid("create_anon_capture_fd"))?;
+            match self.open_fd(&nfb, flags, 0o600) {
+                Ok(fd) => {
+                    let _ = <Self as crate::FsOps>::unlink_path(self, &nfb);
+                    return Ok(fd);
+                }
+                Err(e) if e.errno() == libc::EEXIST => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(SysError::new(libc::EEXIST, "open_unlinked_capture_temp"))
     }
 }
 
@@ -103,6 +182,7 @@ impl FdIo for UnixWorld {
     }
 
     fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` takes a raw FD and a minimum target FD integer.
         let new_raw = unsafe { libc::fcntl(fd.as_raw(), libc::F_DUPFD_CLOEXEC, min_fd.as_raw()) };
@@ -158,6 +238,12 @@ impl FdIo for UnixWorld {
     }
 
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+        if self.agent_capture.is_active() && (from.as_raw() <= 2 || to.as_raw() <= 2) {
+            self.spill_agent_capture();
+            if to.as_raw() <= 2 {
+                self.agent_capture.stdio_dirty = true;
+            }
+        }
         self.read_bufs.unix_flush_fd(from);
         self.read_bufs.unix_flush_fd(to);
         loop {
@@ -174,6 +260,10 @@ impl FdIo for UnixWorld {
     }
 
     fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+        if self.agent_capture.is_active() && fd.as_raw() <= 2 {
+            self.spill_agent_capture();
+            self.agent_capture.stdio_dirty = true;
+        }
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `close` operates only on an integer file descriptor number.
         let rc = unsafe { libc::close(fd.as_raw()) };
@@ -235,6 +325,7 @@ impl FdIo for UnixWorld {
     }
 
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
         let n = unsafe {
@@ -257,6 +348,7 @@ impl FdIo for UnixWorld {
         raw: bool,
         out: &mut Vec<u8>,
     ) -> Result<Option<bool>, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_read_until_byte(fd, delim, raw, out)
     }
 
@@ -265,6 +357,7 @@ impl FdIo for UnixWorld {
     }
 
     fn seek_fd(&mut self, fd: Fd, offset: i64, whence: crate::SeekWhence) -> Result<u64, SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         let raw_whence = match whence {
             crate::SeekWhence::Start => libc::SEEK_SET,
@@ -281,6 +374,13 @@ impl FdIo for UnixWorld {
     }
 
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+        if let Some(n) = self.agent_capture.try_write_inproc_stdout(fd, buf) {
+            return Ok(n);
+        }
+        if let Some(n) = self.agent_capture.try_write_inline(fd, buf) {
+            return Ok(n);
+        }
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid readable byte slice of length `buf.len()`.
         let n = unsafe { libc::write(fd.as_raw(), buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
@@ -288,6 +388,17 @@ impl FdIo for UnixWorld {
             return Err(SysError::last_os_error("write"));
         }
         Ok(n as usize)
+    }
+
+    #[inline]
+    fn begin_inproc_stdout_capture(&mut self) -> bool {
+        self.agent_capture.begin_inproc_stdout();
+        true
+    }
+
+    #[inline]
+    fn finish_inproc_stdout_capture(&mut self) -> Vec<u8> {
+        self.agent_capture.finish_inproc_stdout()
     }
 
     fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
@@ -306,6 +417,7 @@ impl FdIo for UnixWorld {
     }
 
     fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.spill_if_inline_fd(fd);
         self.read_bufs.unix_flush_fd(fd);
         let raw_len = libc::off_t::try_from(len).map_err(|_| SysError::invalid("ftruncate"))?;
         loop {
@@ -380,6 +492,7 @@ impl ProcessOps for UnixWorld {
     }
 
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.spawn_scratch, &self.signals)
     }
@@ -389,6 +502,7 @@ impl ProcessOps for UnixWorld {
         spec: &SpawnSpec,
         envp: &[NulFreeBytes],
     ) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, envp, &mut self.spawn_scratch, &self.signals)
     }
@@ -398,11 +512,13 @@ impl ProcessOps for UnixWorld {
         spec: &SpawnSpec,
         envp: &[NulFreeBytes],
     ) -> Result<(), SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         fork_exec::exec_replace_with_envp(spec, envp, &mut self.spawn_scratch)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         // SAFETY: `osh` maintains a strictly single-threaded process; `fork` is safe to invoke.
         let rc = unsafe { libc::fork() };
@@ -410,6 +526,7 @@ impl ProcessOps for UnixWorld {
             Err(SysError::last_os_error("fork"))
         } else if rc == 0 {
             self.signals.uninstall_self_pipe();
+            self.agent_capture.reset_in_child();
             Ok(ForkOutcome::Child)
         } else {
             Ok(ForkOutcome::Parent { child: Pid(rc) })
@@ -454,11 +571,13 @@ impl ProcessOps for UnixWorld {
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_multio_tee(input, outputs)
     }
 
     fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.spill_if_inline();
         self.read_bufs.unix_flush_all();
         spawn::spawn_multio_cat(inputs, output)
     }
@@ -477,6 +596,10 @@ impl ProcessOps for UnixWorld {
 
     fn loaded_builtin_names(&self) -> Vec<Vec<u8>> {
         self.loaded_builtins.names()
+    }
+
+    fn flush_inline_output(&mut self) {
+        self.spill_if_inline();
     }
 
     fn call_loaded_builtin(&self, name: &[u8], args: &[&[u8]]) -> Result<i32, String> {
@@ -528,6 +651,34 @@ impl SignalOps for UnixWorld {
     fn is_signal_ignored(&self, sig: Signal) -> bool {
         environ::is_signal_ignored(sig)
     }
+
+    fn set_alarm_ms(&mut self, ms: u64) {
+        let value = if ms == 0 {
+            libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            }
+        } else {
+            let secs = libc::time_t::try_from(ms / 1000).unwrap_or(libc::time_t::MAX);
+            let usecs = ((ms % 1000) * 1000) as libc::suseconds_t;
+            libc::timeval {
+                tv_sec: secs,
+                tv_usec: usecs,
+            }
+        };
+        let it = libc::itimerval {
+            it_interval: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            it_value: value,
+        };
+        // SAFETY: `it` is a fully initialized `libc::itimerval` passed by const pointer;
+        // `old_value` is null.
+        unsafe {
+            let _ = libc::setitimer(libc::ITIMER_REAL, &raw const it, std::ptr::null_mut());
+        }
+    }
 }
 
 #[inline]
@@ -541,5 +692,49 @@ fn set_raw_errno(val: libc::c_int) {
     // SAFETY: `errno_ptr` returns the current thread's valid writable `errno` pointer.
     unsafe {
         *errno_ptr() = val;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anon_capture_fd_is_high_cloexec_seekable_and_truncatable() {
+        let mut world = UnixWorld::new();
+        let fd = world.create_anon_capture_fd().expect("anon capture fd");
+        assert!(fd.as_raw() >= 10);
+        assert!(world.get_cloexec(fd).expect("cloexec"));
+        assert_eq!(world.write_fd(fd, b"hello world").expect("write"), 11);
+        assert_eq!(
+            world.seek_fd(fd, 0, crate::SeekWhence::End).expect("end"),
+            11
+        );
+        world.ftruncate_fd(fd, 0).expect("truncate");
+        assert_eq!(
+            world.seek_fd(fd, 0, crate::SeekWhence::End).expect("end"),
+            0
+        );
+        world.close_fd(fd).expect("close");
+    }
+
+    #[test]
+    fn set_alarm_ms_fires_sigalrm_and_disarms() {
+        let mut world = UnixWorld::new();
+        let sig = Signal(libc::SIGALRM);
+        let mask = SignalSet::from_raw(1u64 << (libc::SIGALRM as u32));
+        world
+            .set_signal_disposition(sig, SigDisp::Catch)
+            .expect("catch SIGALRM");
+        let _ = world.take_pending_signals_masked(mask);
+        world.set_alarm_ms(30);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let fired = world.take_pending_signals_masked(mask);
+        assert!((fired.as_raw() & mask.as_raw()) != 0, "expected SIGALRM");
+        world.set_alarm_ms(0);
+        let _ = world.take_pending_signals_masked(mask);
+        world
+            .set_signal_disposition(sig, SigDisp::Default)
+            .expect("restore SIGALRM");
     }
 }

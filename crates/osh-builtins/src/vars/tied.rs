@@ -361,6 +361,7 @@ pub(super) fn materialize_unhidden_lazy_special<W: OsWorld>(
     } else {
         GLOBAL_FRAME_IDX
     };
+    state.core.scopes.note_export_sym(sym);
     state.core.scopes.frames[frame_idx].put_slot(osh_state::VarSlot::new(sym, Some(val), flags));
     true
 }

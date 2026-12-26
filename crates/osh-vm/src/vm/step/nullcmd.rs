@@ -9,7 +9,8 @@ use crate::redir::apply_redirs_unrestored;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
-use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
+use crate::vm::pipeline::FgJobControl;
+use crate::vm::traps::{deadline_spawn_pgid, wait_pid_deadline};
 
 fn is_cfor_loop(chunk: &crate::bytecode::BytecodeChunk, break_pc: u32) -> bool {
     chunk.loop_meta.iter().any(|m| {
@@ -217,32 +218,48 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.host
             .eval_bytes(ctx.state, ctx.world, dialect, null_cmd.as_bytes())
     } else if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
-        match NulFreeBytes::new(null_cmd.as_bytes()) {
-            Ok(argv0) => {
-                let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
-                let spec = build_external_spawn_spec(
-                    ctx.state,
-                    prog,
-                    vec![argv0],
+        if let Some(pol) = ctx.state.core.exec_policy.clone()
+            && let Err(reason) = pol.check_external_resolved(prog.as_bytes(), null_cmd.as_bytes())
+        {
+            Ok(crate::vm::external::deny_external_policy(
+                ctx.state, ctx.world, reason,
+            ))
+        } else {
+            match NulFreeBytes::new(null_cmd.as_bytes()) {
+                Ok(argv0) => {
+                    let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
+                    let spawn_pgid = deadline_spawn_pgid(
+                        ctx.state,
+                        fg.as_ref().map(FgJobControl::next_spawn_pgid),
+                    );
+                    let own_pgrp = fg.is_none() && spawn_pgid == Some(osh_core::Pgid(0));
+                    let spec = build_external_spawn_spec(
+                        ctx.state,
+                        prog,
+                        vec![argv0],
+                        ctx.state
+                            .core
+                            .scopes
+                            .export_env_pairs(&ctx.state.core.interner),
+                        Vec::new(),
+                        spawn_pgid,
+                    );
                     ctx.state
                         .core
-                        .scopes
-                        .export_env_pairs(&ctx.state.core.interner),
-                    Vec::new(),
-                    fg.as_ref().map(FgJobControl::next_spawn_pgid),
-                );
-                Ok(match ctx.world.spawn_external(&spec) {
-                    Ok(pid) => match fg.as_mut() {
-                        Some(job) => {
-                            job.attach_child(ctx.world, pid, true);
-                            job.wait_single(ctx.state, ctx.world, pid, |_| null_cmd.clone())
-                        }
-                        None => wait_for_exit_status(ctx.world, pid),
-                    },
-                    Err(_) => ExitStatus::NOT_FOUND,
-                })
+                        .record_spawned(&String::from_utf8_lossy(spec.program.as_bytes()));
+                    Ok(match ctx.world.spawn_external(&spec) {
+                        Ok(pid) => match fg.as_mut() {
+                            Some(job) => {
+                                job.attach_child(ctx.world, pid, true);
+                                job.wait_single(ctx.state, ctx.world, pid, |_| null_cmd.clone())
+                            }
+                            None => wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp),
+                        },
+                        Err(_) => ExitStatus::NOT_FOUND,
+                    })
+                }
+                Err(_) => Err(VmError::Runtime("nullcmd contains NUL".to_owned())),
             }
-            Err(_) => Err(VmError::Runtime("nullcmd contains NUL".to_owned())),
         }
     } else {
         Ok(ExitStatus::NOT_FOUND)

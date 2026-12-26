@@ -54,6 +54,7 @@ pub mod cwd;
 mod diag;
 mod emulation;
 pub mod epoch_set;
+pub mod exec_policy;
 mod exec_tables;
 pub mod fd_ops;
 pub mod file_test;
@@ -67,6 +68,7 @@ mod option_table;
 pub mod private_fd;
 pub mod rng;
 pub mod scope;
+mod scope_export_diff;
 mod scope_frame;
 mod scope_nameref;
 mod scope_ops;
@@ -105,6 +107,7 @@ pub use cwd::logical_cwd;
 pub use diag::{Message, format_zsh_visible_bytes, write_diag_stderr, zsh_diag_prefix};
 pub use emulation::StickyEmulation;
 pub use epoch_set::{EpochSet, JitProtectorKey};
+pub use exec_policy::ExecPolicy;
 pub use fd_ops::{
     ForkChildPolicy, PRIVATE_FD_MIN, check_user_fd, close_private_handle, dup_high_unreserved,
     dup_protected_slot, lift_to_protected_slot, prepare_forked_child_fds,

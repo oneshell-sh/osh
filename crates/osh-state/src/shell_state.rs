@@ -486,6 +486,7 @@ impl ShellState {
         ) {
             return;
         }
+        self.core.scopes.note_export_sym(pid_sym);
         self.core.scopes.frames[frame].ensure_index();
         self.core.scopes.frames[frame].slots[slot] = ScopeCell::UnsetShadow { name: pid_sym };
         self.core.scopes.bump_epoch_pub();

@@ -8,8 +8,8 @@ use crate::error::VmError;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::build_external_spawn_spec;
-use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
-use crate::vm::traps::poll_signal_traps_after_fg_child;
+use crate::vm::pipeline::FgJobControl;
+use crate::vm::traps::{deadline_spawn_pgid, poll_signal_traps_after_fg_child, wait_pid_deadline};
 
 pub(crate) fn is_exec_file<W: OsWorld>(world: &W, path: &NulFreeBytes) -> bool {
     if world.spawn_validates_program() {
@@ -199,6 +199,12 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(error.report(ctx.state, ctx.world, cmd, None));
     };
 
+    if let Some(pol) = ctx.state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_external_resolved(program.as_bytes(), cmd)
+    {
+        return Ok(deny_external_policy(ctx.state, ctx.world, reason));
+    }
+
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let base_envp = ctx
         .state
@@ -230,13 +236,15 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let spawn_pgid = deadline_spawn_pgid(ctx.state, fg.as_ref().map(FgJobControl::next_spawn_pgid));
+    let own_pgrp = fg.is_none() && spawn_pgid == Some(osh_core::Pgid(0));
     let spec = build_external_spawn_spec(
         ctx.state,
         program,
         c_argv,
         Vec::new(),
         Vec::new(),
-        fg.as_ref().map(FgJobControl::next_spawn_pgid),
+        spawn_pgid,
     );
     let direct_exec = std::mem::take(&mut ctx.vm.direct_exec_in_child);
     if direct_exec
@@ -276,20 +284,20 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
+    ctx.state
+        .core
+        .record_spawned(&String::from_utf8_lossy(spec.program.as_bytes()));
     match ctx.world.spawn_external_with_envp(&spec, envp) {
-        Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv),
+        Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv, own_pgrp),
         Err(err) => {
             if err.is_not_found()
                 && ctx.state.core.options.dialect == DialectId::Zsh
                 && is_exec_file(ctx.world, &spec.program)
-                && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
-                    ctx,
-                    &spec,
-                    fg.as_ref().map(FgJobControl::next_spawn_pgid),
-                )
+                && let Some(new_spec) =
+                    crate::vm::autoload::build_slashless_shebang_spec(ctx, &spec, spawn_pgid)
                 && let Ok(pid) = ctx.world.spawn_external_with_envp(&new_spec, envp)
             {
-                return finish_spawned_child(ctx, &mut fg, pid, argv);
+                return finish_spawned_child(ctx, &mut fg, pid, argv, own_pgrp);
             }
             let err_cmd = if !has_slash && err.is_not_found() {
                 spec.program.as_bytes()
@@ -316,13 +324,14 @@ fn finish_spawned_child<W: OsWorld, B: BuiltinDispatcher<W>>(
     fg: &mut Option<FgJobControl>,
     pid: osh_core::Pid,
     argv: &[SmallBytes],
+    own_pgrp: bool,
 ) -> Result<ExitStatus, VmError> {
     let st = match fg.as_mut() {
         Some(job) => {
             job.attach_child(ctx.world, pid, true);
             job.wait_single(ctx.state, ctx.world, pid, |_| format_argv_cmd(argv))
         }
-        None => wait_for_exit_status(ctx.world, pid),
+        None => wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp),
     };
     ctx.state.core.last_status = st;
     poll_signal_traps_after_fg_child(ctx)?;
@@ -340,6 +349,19 @@ pub(crate) fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
 
 /// Spawns an external program directly (used by `command` and `exec` builtins)
 /// with interactive foreground process-group handoff, signal resets, and TTY reclaim.
+pub(crate) fn deny_external_policy<W: OsWorld>(
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    reason: String,
+) -> ExitStatus {
+    let msg = format!("osh: policy denied: {reason}\n");
+    state.core.last_policy_denied = Some(reason);
+    let _ = osh_sys::write_all_fd(world, Fd::STDERR, msg.as_bytes());
+    let status = ExitStatus(126);
+    state.core.last_status = status;
+    status
+}
+
 pub(crate) fn spawn_direct_fg<W: OsWorld>(
     state: &mut osh_state::ShellState,
     world: &mut W,
@@ -349,15 +371,19 @@ pub(crate) fn spawn_direct_fg<W: OsWorld>(
     display_argv: &[SmallBytes],
     builtin_name: Option<&str>,
 ) -> Result<ExitStatus, VmError> {
+    let cmd = display_argv.first().map_or(&[][..], SmallBytes::as_bytes);
+    if let Some(pol) = state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_external_resolved(program.as_bytes(), cmd)
+    {
+        return Ok(deny_external_policy(state, world, reason));
+    }
     let mut fg = FgJobControl::enter_observed(state, world, None);
-    let spec = build_external_spawn_spec(
-        state,
-        program,
-        argv,
-        envp,
-        Vec::new(),
-        fg.as_ref().map(FgJobControl::next_spawn_pgid),
-    );
+    let spawn_pgid = deadline_spawn_pgid(state, fg.as_ref().map(FgJobControl::next_spawn_pgid));
+    let own_pgrp = fg.is_none() && spawn_pgid == Some(osh_core::Pgid(0));
+    let spec = build_external_spawn_spec(state, program, argv, envp, Vec::new(), spawn_pgid);
+    state
+        .core
+        .record_spawned(&String::from_utf8_lossy(spec.program.as_bytes()));
     match world.spawn_external(&spec) {
         Ok(pid) => {
             let status = match fg.as_mut() {
@@ -365,7 +391,7 @@ pub(crate) fn spawn_direct_fg<W: OsWorld>(
                     job.attach_child(world, pid, true);
                     job.wait_single(state, world, pid, |_| format_argv_cmd(display_argv))
                 }
-                None => wait_for_exit_status(world, pid),
+                None => wait_pid_deadline(world, state, pid, own_pgrp),
             };
             Ok(status)
         }

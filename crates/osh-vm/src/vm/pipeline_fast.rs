@@ -16,7 +16,6 @@ use crate::vm::exec::build_external_spawn_spec;
 use crate::vm::inproc::with_subshell_guard;
 use crate::vm::pipeline::{
     FgJobControl, read_all_fd, strip_trailing_newlines, unwrap_isolated_status,
-    wait_for_exit_status,
 };
 
 pub(super) use pipeline_stage::resolve_external_stage;
@@ -86,13 +85,18 @@ pub(super) fn reap_children<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(job) => job.wait_children(ctx.state, ctx.world, &children, false, |st| {
             SmallBytes::from(osh_hir::format_zsh_stmt(unit, stmt_id, &st.core.interner))
         }),
-        None => children
-            .into_iter()
-            .map(|entry| match entry {
-                Ok(pid) => wait_for_exit_status(ctx.world, pid),
-                Err(st) => st,
-            })
-            .collect(),
+        None => {
+            let own_pgrp = ctx.state.core.deadline_ns.is_some();
+            children
+                .into_iter()
+                .map(|entry| match entry {
+                    Ok(pid) => {
+                        crate::vm::traps::wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp)
+                    }
+                    Err(st) => st,
+                })
+                .collect()
+        }
     }
 }
 
@@ -123,7 +127,8 @@ pub(super) fn try_exec_pipeline_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     pipe_stderr: &[bool],
     pipes: &[(Fd, Fd)],
 ) -> Result<Option<Vec<ExitStatus>>, VmError> {
-    if !can_run_pipeline_fast(ctx, stages.len(), pipes)
+    if ctx.state.core.deadline_ns.is_some()
+        || !can_run_pipeline_fast(ctx, stages.len(), pipes)
         || ctx.state.core.options.get(OptId::Restricted)
     {
         return Ok(None);
@@ -167,7 +172,8 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
     pipe_stderr: &[bool],
 ) -> Result<Option<SmallBytes>, VmError> {
     let n = stages.len();
-    if n < 2
+    if ctx.state.core.deadline_ns.is_some()
+        || n < 2
         || ctx.state.core.options.get(OptId::Xtrace)
         || ctx.state.core.traps.get(TrapTrigger::Debug).is_some()
         || ctx.state.core.traps.get(TrapTrigger::Zerr).is_some()
@@ -416,6 +422,34 @@ fn exec_prepared_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+fn stage_allowed_by_policy(pol: &osh_state::ExecPolicy, stage: &PreparedStage) -> bool {
+    let invoked = stage
+        .argv
+        .first()
+        .map_or(stage.program.as_bytes(), NulFreeBytes::as_bytes);
+    if pol
+        .check_external_resolved(stage.program.as_bytes(), invoked)
+        .is_err()
+    {
+        return false;
+    }
+    let check_write = pol.no_write_redir || !pol.allow_write_dirs.is_empty();
+    if check_write || pol.no_network {
+        for action in &stage.fd_actions {
+            if let osh_sys::FdAction::Open { path, flags, .. } = action {
+                let raw = path.as_bytes();
+                if pol.no_network && osh_state::ExecPolicy::is_network_path(raw) {
+                    return false;
+                }
+                if check_write && flags.write && raw != b"/dev/null" {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     stages: Vec<(usize, PreparedStage)>,
@@ -424,6 +458,11 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
     give_tty: bool,
     mut on_stage_pipes: impl FnMut(&mut W, usize),
 ) -> Option<Vec<Result<Pid, ExitStatus>>> {
+    if let Some(pol) = ctx.state.core.exec_policy.as_deref()
+        && !stages.iter().all(|(_, s)| stage_allowed_by_policy(pol, s))
+    {
+        return None;
+    }
     let core = &mut ctx.state.core;
     let envp = core.scopes.export_env_pairs_cached(&core.interner);
     if crate::vm::unwind::needs_zsh_argv0_strip(ctx.state, &envp) {
@@ -460,6 +499,9 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
         );
         match ctx.world.spawn_external_with_envp(&spec, env_slice) {
             Ok(pid) => {
+                ctx.state
+                    .core
+                    .record_spawned(&String::from_utf8_lossy(spec.program.as_bytes()));
                 if let Some(job) = fg.as_deref_mut() {
                     job.attach_child(ctx.world, pid, give_tty);
                 }

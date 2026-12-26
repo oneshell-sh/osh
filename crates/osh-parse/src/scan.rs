@@ -25,11 +25,24 @@ pub const fn is_meta(b: u8) -> bool {
     )
 }
 
+const PLAIN_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'.' | b'/' | b'-' | b',' | b':')
+            || b >= 0x80;
+        i += 1;
+    }
+    t
+};
+
 /// Returns `true` if `b` is an ordinary character in every place of every dialect.
 #[inline]
 #[must_use]
 pub const fn is_plain(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b',' | b':') || b >= 0x80
+    PLAIN_LUT[b as usize]
 }
 
 /// Returns the index after the `'` that closes the one at `open`.
@@ -695,5 +708,20 @@ impl Scanner {
             }
         }
         (bytes, b"")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain;
+
+    #[test]
+    fn is_plain_lut_matches_reference_for_all_bytes() {
+        for b in 0u8..=255 {
+            let expected = b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.' | b'/' | b'-' | b',' | b':')
+                || b >= 0x80;
+            assert_eq!(is_plain(b), expected, "mismatch for byte {b:#04x}");
+        }
     }
 }

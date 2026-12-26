@@ -147,6 +147,7 @@ pub(crate) fn run_loaded_builtin<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let raw_args: Vec<&[u8]> = args.iter().map(SmallBytes::as_bytes).collect();
+    world.flush_inline_output();
     match world.call_loaded_builtin(name, &raw_args) {
         Ok(rc) => Ok(ExitStatus(rc)),
         Err(msg) => {

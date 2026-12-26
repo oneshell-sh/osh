@@ -459,7 +459,8 @@ fn dispatch_mode(
         | RunMode::InstallShims(_)
         | RunMode::Doctor
         | RunMode::LoginShell(_)
-        | RunMode::Cache(_) => ExitStatus::SUCCESS,
+        | RunMode::Cache(_)
+        | RunMode::Agent(_) => ExitStatus::SUCCESS,
     }
 }
 

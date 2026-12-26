@@ -17,7 +17,8 @@ use crate::vm::assign::special::{
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
 use crate::vm::external::format_argv_cmd;
-use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
+use crate::vm::pipeline::FgJobControl;
+use crate::vm::traps::{deadline_spawn_pgid, wait_pid_deadline};
 
 fn allow_command_exec(state: &osh_state::ShellState) -> bool {
     state.core.options.dialect != DialectId::Zsh
@@ -461,6 +462,15 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
     };
 
+    if let Some(pol) = ctx.state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_external_resolved(program.as_bytes(), command)
+    {
+        let _ = saved.restore(ctx.state, ctx.world);
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+        let status = crate::vm::external::deny_external_policy(ctx.state, ctx.world, reason);
+        return Ok(Some(status));
+    }
+
     if !clear_env {
         let mut entry = Vec::with_capacity(2 + program.as_bytes().len());
         entry.extend_from_slice(b"_=");
@@ -549,21 +559,21 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
-        let spec = build_external_spawn_spec(
-            ctx.state,
-            program,
-            c_argv,
-            envp,
-            Vec::new(),
-            fg.as_ref().map(FgJobControl::next_spawn_pgid),
-        );
+        let spawn_pgid =
+            deadline_spawn_pgid(ctx.state, fg.as_ref().map(FgJobControl::next_spawn_pgid));
+        let own_pgrp = fg.is_none() && spawn_pgid == Some(osh_core::Pgid(0));
+        let spec =
+            build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), spawn_pgid);
+        ctx.state
+            .core
+            .record_spawned(&String::from_utf8_lossy(spec.program.as_bytes()));
         match ctx.world.spawn_external(&spec) {
             Ok(pid) => match fg.as_mut() {
                 Some(job) => {
                     job.attach_child(ctx.world, pid, true);
                     job.wait_single(ctx.state, ctx.world, pid, |_| format_argv_cmd(rest))
                 }
-                None => wait_for_exit_status(ctx.world, pid),
+                None => wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp),
             },
             Err(error) => {
                 exec_spawn_failed = true;

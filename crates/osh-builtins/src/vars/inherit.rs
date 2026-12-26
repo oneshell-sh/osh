@@ -138,6 +138,7 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
         .justify_width
         .unwrap_or_else(|| existing_slot.as_ref().map_or(0, |s| s.justify_width));
     slot.tied_peer = existing_slot.and_then(|s| s.tied_peer);
+    state.core.scopes.note_export_sym(sym);
     state.core.scopes.frames[target_fi].put_slot(slot);
     state.core.scopes.bump_epoch_pub();
     state.core.scopes.mark_export_change(target_fi);

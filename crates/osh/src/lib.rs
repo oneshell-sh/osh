@@ -5,6 +5,10 @@
 //! Wires `osh-state`, `osh-parse`, `osh-vm`, `osh-builtins`, and `osh-sys` into
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
+pub mod agent_cli;
+pub mod agent_exec;
+pub mod agent_inspect;
+pub mod agent_json;
 mod alias_snapshot;
 mod bash_script_hist;
 pub mod bc_cache;
@@ -26,6 +30,19 @@ pub mod startup;
 mod stdin_loop;
 mod zle_host;
 
+pub use agent_cli::{
+    AgentCommand, AgentInput, parse_agent_args, run_agent_command, run_agent_command_and_exit,
+};
+pub use agent_exec::{
+    AgentSessionConfig, DEFAULT_MAX_OUTPUT, ExecOutcome, TruncateMode, build_agent_session,
+    exec_in_session, run_agent_server, run_agent_server_and_exit, run_exec_cli,
+    run_exec_cli_and_exit,
+};
+pub use agent_inspect::{
+    InspectCommand, InspectFeatures, InspectPolicyResult, InspectRedir, InspectReport,
+    inspect_source,
+};
+pub use agent_json::{JsonValue, JsonWriter, parse_json};
 pub use cli::{
     CliConfig, CliError, CliOption, RunMode, help_text, help_text_for, parse_args, version_banner,
     version_banner_for,

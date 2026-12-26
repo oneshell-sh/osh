@@ -300,9 +300,11 @@ impl SessionHost {
             }
         }
 
-        let small_eval_key = (origin == ParseOrigin::Eval && file_ctx.is_none())
-            .then(|| SmallEvalCache::key_for(self, state, force_comments, source))
-            .flatten();
+        let small_eval_key = (matches!(origin, ParseOrigin::Eval | ParseOrigin::CommandString)
+            && file_ctx.is_none()
+            && !bash_hist_is_active(state))
+        .then(|| SmallEvalCache::key_for(self, state, force_comments, source))
+        .flatten();
         if let Some(key) = small_eval_key
             && let Some(chunks) = self.small_eval_cache.get(key, source)
             && chunks.len() == 1
@@ -548,6 +550,7 @@ impl SessionHost {
         vm.tail_exit_eligible = allow_tail;
         if let Some(key) = small_eval_key
             && !saw_open_heredoc
+            && !bash_hist_is_active(state)
             && unit_count == 1
             && let Some(chunk) = single_chunk
         {

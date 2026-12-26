@@ -80,6 +80,17 @@ pub trait FdIo {
     }
     /// Writes up to `buf.len()` bytes to `fd`.
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
+    /// Begins zero-syscall in-process `Fd::STDOUT` capture for a pure builtin substitution.
+    ///
+    /// Returns `true` if supported by this world; callers must pair every `true` return with
+    /// [`Self::finish_inproc_stdout_capture`].
+    fn begin_inproc_stdout_capture(&mut self) -> bool {
+        false
+    }
+    /// Ends an active in-process `Fd::STDOUT` capture and returns the captured bytes.
+    fn finish_inproc_stdout_capture(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
     /// Retrieves metadata for an already-open descriptor (`fstat`).
     fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
     /// Truncates an already-open writable descriptor to `len` bytes (`ftruncate`).
@@ -153,6 +164,8 @@ pub trait ProcessOps {
     fn loaded_builtin_names(&self) -> Vec<Vec<u8>> {
         Vec::new()
     }
+    /// Flushes any in-memory stdio capture buffers before invoking an opaque foreign callback.
+    fn flush_inline_output(&mut self) {}
     /// Invokes a previously loaded dynamic builtin with `args` (excluding `argv[0]`).
     fn call_loaded_builtin(&self, name: &[u8], _args: &[&[u8]]) -> Result<i32, String> {
         Err(format!("{}: not loaded", String::from_utf8_lossy(name)))
@@ -180,6 +193,8 @@ pub trait SignalOps {
     fn is_signal_ignored(&self, _sig: Signal) -> bool {
         false
     }
+    /// Arms or disarms a one-shot wall-clock `SIGALRM` timer (`0` disarms).
+    fn set_alarm_ms(&mut self, _ms: u64) {}
 }
 
 /// Filesystem navigation, metadata lookup, directory listing, and umask control.

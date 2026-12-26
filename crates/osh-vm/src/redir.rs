@@ -567,6 +567,22 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_path: &[u8],
     mode: OpenMode,
 ) -> Result<Fd, VmError> {
+    if let Some(pol) = ctx.state.core.exec_policy.clone() {
+        let denial = pol.check_network(raw_path).err().or_else(|| {
+            (mode != OpenMode::Read).then(|| {
+                let cwd = ctx
+                    .world
+                    .getcwd()
+                    .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
+                    .unwrap_or_default();
+                pol.check_write_redir_resolved(&cwd, &String::from_utf8_lossy(raw_path))
+            })?
+        });
+        if let Some(reason) = denial {
+            ctx.state.core.last_policy_denied = Some(reason.clone());
+            return Err(VmError::Runtime(format!("policy denied: {reason}")));
+        }
+    }
     if mode != OpenMode::Read && ctx.state.core.options.get(osh_core::OptId::Restricted) {
         if ctx.state.core.options.dialect == DialectId::Bash {
             return Err(VmError::Runtime(format!(
