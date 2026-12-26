@@ -99,7 +99,7 @@ fn read_range(world: &mut UnixWorld, fd: Fd, offset: u64, len: usize) -> Vec<u8>
         return Vec::new();
     }
     let mut out = Vec::with_capacity(len.min(64 * 1024));
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 32768];
     while out.len() < len {
         let want = (len - out.len()).min(buf.len());
         match world.read_fd(fd, &mut buf[..want]) {
@@ -159,6 +159,104 @@ fn middle_plan(total: u64, max_output: usize) -> Option<(usize, usize, String)> 
     Some((head_len, tail_len, final_marker))
 }
 
+#[inline]
+fn bytes_to_string(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+#[inline]
+fn bytes_slice_to_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+pub(super) fn truncate_in_memory(
+    mut bytes: Vec<u8>,
+    max_output: usize,
+    mode: TruncateMode,
+) -> CapturedStream {
+    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if bytes.len() <= max_output {
+        return CapturedStream {
+            text: bytes_to_string(bytes),
+            total_bytes,
+            truncated: false,
+        };
+    }
+    let text = match mode {
+        TruncateMode::Head => {
+            bytes.truncate(max_output);
+            bytes_to_string(bytes)
+        }
+        TruncateMode::Tail => {
+            let start = bytes.len().saturating_sub(max_output);
+            bytes_slice_to_string(&bytes[start..])
+        }
+        TruncateMode::Middle => match middle_plan(total_bytes, max_output) {
+            Some((head_len, tail_len, marker)) => {
+                let tail_start = bytes.len().saturating_sub(tail_len);
+                let mut combined = Vec::with_capacity(head_len + marker.len() + tail_len);
+                combined.extend_from_slice(&bytes[..head_len]);
+                combined.extend_from_slice(marker.as_bytes());
+                combined.extend_from_slice(&bytes[tail_start..]);
+                bytes_to_string(combined)
+            }
+            None => {
+                bytes.truncate(max_output);
+                bytes_to_string(bytes)
+            }
+        },
+    };
+    CapturedStream {
+        text,
+        total_bytes,
+        truncated: true,
+    }
+}
+
+pub(super) fn truncate_in_memory_slice(
+    bytes: &[u8],
+    max_output: usize,
+    mode: TruncateMode,
+) -> CapturedStream {
+    let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if bytes.len() <= max_output {
+        return CapturedStream {
+            text: bytes_slice_to_string(bytes),
+            total_bytes,
+            truncated: false,
+        };
+    }
+    let text = match mode {
+        TruncateMode::Head => bytes_slice_to_string(&bytes[..max_output]),
+        TruncateMode::Tail => {
+            let start = bytes.len().saturating_sub(max_output);
+            bytes_slice_to_string(&bytes[start..])
+        }
+        TruncateMode::Middle => match middle_plan(total_bytes, max_output) {
+            Some((head_len, tail_len, marker)) => {
+                let tail_start = bytes.len().saturating_sub(tail_len);
+                let mut combined = Vec::with_capacity(head_len + marker.len() + tail_len);
+                combined.extend_from_slice(&bytes[..head_len]);
+                combined.extend_from_slice(marker.as_bytes());
+                combined.extend_from_slice(&bytes[tail_start..]);
+                bytes_to_string(combined)
+            }
+            None => bytes_slice_to_string(&bytes[..max_output]),
+        },
+    };
+    CapturedStream {
+        text,
+        total_bytes,
+        truncated: true,
+    }
+}
+
 pub(super) fn read_captured_fd(
     world: &mut UnixWorld,
     fd: Fd,
@@ -171,7 +269,7 @@ pub(super) fn read_captured_fd(
         let len = usize::try_from(total_bytes).unwrap_or(max_output);
         let bytes = read_range(world, fd, 0, len);
         return CapturedStream {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
+            text: bytes_to_string(bytes),
             total_bytes,
             truncated: false,
         };
@@ -196,7 +294,7 @@ pub(super) fn read_captured_fd(
         },
     };
     CapturedStream {
-        text: String::from_utf8_lossy(&out).into_owned(),
+        text: bytes_to_string(out),
         total_bytes,
         truncated: true,
     }
