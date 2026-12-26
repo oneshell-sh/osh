@@ -315,3 +315,124 @@ pub fn run_agent_command(cmd: AgentCommand) -> i32 {
         AgentCommand::Agent { session } => run_agent_server(&session),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<SmallBytes> {
+        items.iter().map(|&s| SmallBytes::from(s)).collect()
+    }
+
+    #[test]
+    fn parses_valid_variants_and_help() {
+        assert!(matches!(
+            parse_agent_args(&args(&["osh", "inspect", "--help"])),
+            Ok(AgentCommand::Help(_))
+        ));
+        assert!(matches!(
+            parse_agent_args(&args(&["osh", "exec", "-h"])),
+            Ok(AgentCommand::Help(_))
+        ));
+        assert!(matches!(
+            parse_agent_args(&args(&["osh", "agent", "--help"])),
+            Ok(AgentCommand::Help(_))
+        ));
+
+        let cmd = parse_agent_args(&args(&[
+            "osh",
+            "exec",
+            "--dialect=zsh",
+            "--cwd=/tmp",
+            "--max-output=128",
+            "--timeout-ms=500",
+            "--truncate=middle",
+            "--no-jit",
+            "--clear-env",
+            "--env=K=V",
+            "--no-external",
+            "--no-write-redir",
+            "--no-network",
+            "--allow-cmd=echo",
+            "--deny-cmd=rm",
+            "--allow-write-dir=/tmp",
+            "-c",
+            "echo hi",
+        ]))
+        .expect("valid exec args");
+        assert!(matches!(cmd, AgentCommand::Exec { .. }));
+
+        let ins_file = parse_agent_args(&args(&["osh", "inspect", "--file=/tmp/a.sh"]))
+            .expect("valid inspect file");
+        assert!(matches!(
+            ins_file,
+            AgentCommand::Inspect {
+                input: AgentInput::File(_),
+                ..
+            }
+        ));
+
+        let ins_stdin = parse_agent_args(&args(&["osh", "inspect"])).expect("valid inspect stdin");
+        assert!(matches!(
+            ins_stdin,
+            AgentCommand::Inspect {
+                input: AgentInput::Stdin,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_flags_and_values() {
+        for bad in [
+            &["osh", "inspect", "--dialect=fish"][..],
+            &["osh", "inspect", "--dialect="],
+            &["osh", "inspect", "--dialect"],
+            &["osh", "inspect", "-c", "a", "-c", "b"],
+            &["osh", "inspect", "--file", "a", "--file", "b"],
+            &["osh", "inspect", "-c", "a", "--file", "b"],
+            &["osh", "exec", "--max-output=nope"],
+            &["osh", "exec", "--timeout-ms=nope"],
+            &["osh", "exec", "--truncate=bogus"],
+            &["osh", "exec", "--env=NOEQ"],
+            &["osh", "exec", "--env==val"],
+            &["osh", "exec", "--unknown"],
+            &["osh", "agent", "-c", "echo hi"],
+        ] {
+            let err = parse_agent_args(&args(bad)).expect_err("expected error");
+            assert_eq!(err.exit_code, 2, "unexpected exit code for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn run_agent_command_handles_help_and_missing_file() {
+        assert_eq!(run_agent_command(AgentCommand::Help("ok")), 0);
+        assert_eq!(
+            run_agent_command(AgentCommand::Inspect {
+                dialect: DialectId::Bash,
+                dialect_label: "bash".to_owned(),
+                policy: ExecPolicy::default(),
+                input: AgentInput::File("/nonexistent/osh_agent_test_missing.sh".to_owned()),
+            }),
+            2
+        );
+        assert_eq!(
+            run_agent_command(AgentCommand::Exec {
+                session: AgentSessionConfig {
+                    dialect: DialectId::Bash,
+                    dialect_label: "bash".to_owned(),
+                    cwd: None,
+                    max_output: DEFAULT_MAX_OUTPUT,
+                    timeout_ms: 0,
+                    truncate: TruncateMode::Head,
+                    jit_enabled: true,
+                    clear_env: false,
+                    env_overrides: Vec::new(),
+                    policy: ExecPolicy::default(),
+                },
+                input: AgentInput::File("/nonexistent/osh_agent_test_missing.sh".to_owned()),
+            }),
+            2
+        );
+    }
+}
