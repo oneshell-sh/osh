@@ -214,6 +214,8 @@ fn run_unset<W: OsWorld>(
             if let Err(err) = unset_res {
                 report_unset_err(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
+            } else {
+                state.sync_zle_line_var(sym);
             }
             if let Some((peer_name, _)) = super::tied::special_tied_peer(state, raw)
                 && !super::tied::is_hidden_special(state, raw)

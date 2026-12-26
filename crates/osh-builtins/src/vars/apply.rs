@@ -658,6 +658,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     status = ExitStatus::FAILURE;
                     continue;
                 }
+                state.sync_zle_line_var(sym);
             } else if !already_exists {
                 if opts.remove_flags.contains(VarFlags::HIDE_SPECIAL)
                     && materialize_unhidden_lazy_special(name_b, false, state, world)

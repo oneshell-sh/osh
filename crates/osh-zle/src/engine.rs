@@ -38,6 +38,11 @@ impl ZleEngine for ZleEditor {
         }
         Some(ExitStatus::SUCCESS)
     }
+
+    fn begin_invalidate(&mut self) -> Option<(osh_core::Fd, Vec<u8>)> {
+        let fd = self.active_out_fd.unwrap_or(osh_core::Fd::STDERR);
+        self.renderer.trash_display().map(|bytes| (fd, bytes))
+    }
 }
 
 impl ZleEditor {
@@ -298,5 +303,223 @@ mod tests {
         assert_eq!(ed.last_widget.as_bytes(), b"prev-widget");
         assert_eq!(ed.buffer.text(), "echo changed");
         assert_eq!(ed.buffer.cursor_char(), 12);
+    }
+
+    #[test]
+    fn begin_invalidate_is_idempotent_and_reset_prompt_reclaims_multiline_rows() {
+        use osh_core::Fd;
+        use osh_sys::MockWorld;
+
+        type WidgetCallback = Box<dyn FnMut(&mut ShellState, &mut MockWorld)>;
+        struct TestHost {
+            prompt: &'static [u8],
+            run: Option<WidgetCallback>,
+        }
+        impl crate::ZleHost<MockWorld> for TestHost {
+            fn expand_prompt(
+                &mut self,
+                _: &mut ShellState,
+                _: &mut MockWorld,
+                _: &[u8],
+            ) -> osh_core::SmallBytes {
+                osh_core::SmallBytes::from_slice(self.prompt)
+            }
+            fn run_hook_list(
+                &mut self,
+                _: &mut ShellState,
+                _: &mut MockWorld,
+                _: &[u8],
+                _: &[osh_core::SmallBytes],
+            ) {
+            }
+            fn invoke_widget_fn(
+                &mut self,
+                state: &mut ShellState,
+                world: &mut MockWorld,
+                _: &[u8],
+                _: &[osh_core::SmallBytes],
+            ) -> i32 {
+                if let Some(f) = self.run.as_mut() {
+                    f(state, world);
+                }
+                0
+            }
+        }
+
+        let mut ed = crate::ZleEditor::new();
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDERR, "/dev/pts/0");
+        ed.active_out_fd = Some(Fd::STDERR);
+        let frame = crate::render::RenderFrame {
+            prompt: b"\nLINE1\n> ",
+            rprompt: b"",
+            predisplay: "",
+            buffer: "abc",
+            cursor_byte: 3,
+            postdisplay: "",
+            region_highlight: &[],
+            zle_highlight: &[],
+            nearcolor: false,
+            status_line: None,
+            menu_rows: &[],
+            term_cols: 80,
+            clear_screen: false,
+            suppress_termcap: false,
+            modern_tty: false,
+        };
+        ed.renderer.render(&mut world, Fd::STDERR, &frame);
+        let first = ed.begin_invalidate();
+        assert_eq!(first, Some((Fd::STDERR, b"\r\n".to_vec())));
+        assert_eq!(ed.begin_invalidate(), None);
+
+        ed.renderer.reclaim_trashed_for_reset();
+        let before = world.stderr_bytes().len();
+        ed.renderer.render(&mut world, Fd::STDERR, &frame);
+        let after = &world.stderr_bytes()[before..];
+        assert!(
+            after.starts_with(b"\x1b[3A\r\x1b[J"),
+            "expected reclaim of 3 rows (2 prompt newlines + 1 trashed), got {after:?}"
+        );
+
+        // `zle -I` + `zle reset-prompt` + `accept-line` renders the selected command and CRLF.
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        state.ensure_zle_mut().widgets.define_user("pick", "pick");
+        state
+            .ensure_zle_mut()
+            .keymaps
+            .bind(b"main", b"\x12", "pick");
+        let mut tty = MockWorld::new();
+        tty.set_tty(Fd::STDIN, "/dev/pts/0");
+        tty.set_tty(Fd::STDERR, "/dev/pts/0");
+        tty.set_stdin(b"\x12");
+        let mut host = TestHost {
+            prompt: b"\nLINE1\n> ",
+            run: Some(Box::new(|st, _w| {
+                let engine = st.zle_ref().and_then(|z| z.engine.clone()).expect("engine");
+                let mut guard = engine.lock().expect("lock");
+                let _ = guard.begin_invalidate();
+                st.ensure_zle_mut().display.trashed = true;
+                let _ = guard.run_widget(b"reset-prompt", st);
+                st.ensure_zle_mut().display.reset_prompt = true;
+                st.publish_zle_line("echo PICKED", "");
+                let _ = guard.run_widget(b"accept-line", st);
+            })),
+        };
+        let mut ed = crate::ZleEditor::new();
+        let res = ed.read_line(&mut state, &mut tty, &mut host);
+        assert_eq!(
+            res,
+            crate::ReadLineResult::Line(osh_core::SmallBytes::from("echo PICKED"))
+        );
+        let out = String::from_utf8_lossy(tty.stderr_bytes());
+        assert!(
+            out.contains("echo PICKED") && out.ends_with("\r\n"),
+            "expected selected command and trailing CRLF: {out:?}"
+        );
+
+        // `zle -I` + empty BUFFER + `accept-line` without `reset-prompt` (`comptest`) suppresses redraw/CRLF.
+        let mut state2 = ShellState::new(DialectId::Zsh, true);
+        state2
+            .ensure_zle_mut()
+            .widgets
+            .define_user("finish", "finish");
+        state2
+            .ensure_zle_mut()
+            .keymaps
+            .bind(b"main", b"\x18", "finish");
+        let mut tty2 = MockWorld::new();
+        tty2.set_tty(Fd::STDIN, "/dev/pts/0");
+        tty2.set_tty(Fd::STDERR, "/dev/pts/0");
+        tty2.set_stdin(b"\x18");
+        let mut host2 = TestHost {
+            prompt: b"> ",
+            run: Some(Box::new(|st, w| {
+                let engine = st.zle_ref().and_then(|z| z.engine.clone()).expect("engine");
+                let mut guard = engine.lock().expect("lock");
+                if let Some((fd, bytes)) = guard.begin_invalidate() {
+                    crate::render::write_all_fd(w, fd, &bytes);
+                }
+                st.ensure_zle_mut().display.trashed = true;
+                crate::render::write_all_fd(w, Fd::STDERR, b"COMPTEST_MARKER");
+                let _ = guard.run_widget(b"accept-line", st);
+            })),
+        };
+        let mut ed2 = crate::ZleEditor::new();
+        let res2 = ed2.read_line(&mut state2, &mut tty2, &mut host2);
+        assert_eq!(
+            res2,
+            crate::ReadLineResult::Line(osh_core::SmallBytes::empty())
+        );
+        let out2 = String::from_utf8_lossy(tty2.stderr_bytes());
+        assert!(
+            out2.ends_with("COMPTEST_MARKER"),
+            "expected no extra redraw or CRLF after comptest finish: {out2:?}"
+        );
+    }
+
+    #[test]
+    fn emacs_up_down_line_and_bracketed_paste_respect_unset() {
+        use osh_core::Fd;
+        use osh_sys::MockWorld;
+
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        let mut ed = crate::ZleEditor::new();
+        ed.buffer
+            .set_text_and_cursor_char("echo line1\necho line2".to_owned(), 16);
+        let ev = crate::input::KeyEvent::default();
+        assert!(ed.run_line_widget(b"up-line", &ev, &mut state).is_some());
+        assert_eq!(ed.buffer.cursor_char(), 5);
+        assert!(ed.run_line_widget(b"down-line", &ev, &mut state).is_some());
+        assert_eq!(ed.buffer.cursor_char(), 16);
+
+        // With `TERM=xterm-256color`, seeding sets `zle_bracketed_paste`; unsetting disables emits.
+        let mut state2 = ShellState::new(DialectId::Zsh, true);
+        assign(&mut state2, "TERM", Value::Scalar("xterm-256color".into()));
+        state2.seed_zle_bracketed_paste();
+        assert!(crate::fd_watch::resolve_bracketed_paste_seqs(&state2).is_some());
+        let sym_bp = state2
+            .core
+            .interner
+            .lookup(b"zle_bracketed_paste")
+            .expect("bp");
+        state2.core.scopes.unset_var(sym_bp).expect("unset bp");
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDIN, "/dev/pts/0");
+        world.set_tty(Fd::STDERR, "/dev/pts/0");
+        world.set_stdin(b"\r");
+        struct PromptHost;
+        impl crate::ZleHost<MockWorld> for PromptHost {
+            fn expand_prompt(
+                &mut self,
+                _: &mut ShellState,
+                _: &mut MockWorld,
+                _: &[u8],
+            ) -> osh_core::SmallBytes {
+                osh_core::SmallBytes::from("> ")
+            }
+            fn run_hook_list(
+                &mut self,
+                _: &mut ShellState,
+                _: &mut MockWorld,
+                _: &[u8],
+                _: &[osh_core::SmallBytes],
+            ) {
+            }
+            fn invoke_widget_fn(
+                &mut self,
+                _: &mut ShellState,
+                _: &mut MockWorld,
+                _: &[u8],
+                _: &[osh_core::SmallBytes],
+            ) -> i32 {
+                0
+            }
+        }
+        let _ = ed.read_line(&mut state2, &mut world, &mut PromptHost);
+        let out = String::from_utf8_lossy(world.stderr_bytes());
+        assert!(
+            !out.contains("\x1b[?2004h") && !out.contains("\x1b[?2004l"),
+            "unset zle_bracketed_paste must suppress ?2004h/?2004l: {out:?}"
+        );
     }
 }

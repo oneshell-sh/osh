@@ -110,6 +110,8 @@ impl ZleEditor {
             }
             b"reset-prompt" => {
                 self.expand_primary_prompts(state, world, host);
+                self.renderer.reclaim_trashed_for_reset();
+                state.ensure_zle_mut().display.reset_prompt = true;
             }
             _ => {}
         }
@@ -274,11 +276,20 @@ impl ZleEditor {
             b"redisplay" => {
                 self.renderer.invalidate_prompt();
             }
+            b"up-line" => {
+                self.move_emacs_vertical(-1, repeat_count);
+            }
+            b"down-line" => {
+                self.move_emacs_vertical(1, repeat_count);
+            }
             b"up-line-or-history"
             | b"up-history"
             | b"up-line-or-search"
             | b"up-line-or-beginning-search"
             | b"history-beginning-search-backward" => {
+                if name == b"up-line-or-history" && self.move_emacs_vertical(-1, repeat_count) {
+                    return Some(LoopAction::Continue);
+                }
                 self.history_nav
                     .up(&mut self.buffer, &state.session.history);
             }
@@ -287,6 +298,9 @@ impl ZleEditor {
             | b"down-line-or-search"
             | b"down-line-or-beginning-search"
             | b"history-beginning-search-forward" => {
+                if name == b"down-line-or-history" && self.move_emacs_vertical(1, repeat_count) {
+                    return Some(LoopAction::Continue);
+                }
                 self.history_nav
                     .down(&mut self.buffer, &state.session.history);
             }
@@ -308,6 +322,39 @@ impl ZleEditor {
             _ => return None,
         }
         Some(LoopAction::Continue)
+    }
+
+    fn move_emacs_vertical(&mut self, dir: isize, count: usize) -> bool {
+        let text = self.buffer.text();
+        if !text.contains('\n') {
+            return false;
+        }
+        let cursor = self.buffer.cursor_byte();
+        let col = crate::vi::lines::line_col_char(text, cursor);
+        let (mut ls, mut le) = crate::vi::lines::line_bounds(text, cursor);
+        let mut moved = false;
+        for _ in 0..count.max(1) {
+            let next = if dir < 0 {
+                crate::vi::lines::prev_line_bounds(text, ls)
+            } else {
+                crate::vi::lines::next_line_bounds(text, ls)
+            };
+            let Some((nls, nle)) = next else {
+                break;
+            };
+            ls = nls;
+            le = nle;
+            moved = true;
+        }
+        if !moved {
+            return false;
+        }
+        let target = text[ls..le]
+            .char_indices()
+            .nth(col)
+            .map_or(le, |(rel, _)| ls + rel);
+        self.buffer.set_cursor_byte(target);
+        true
     }
 
     pub(crate) fn handle_completion_menu_key(

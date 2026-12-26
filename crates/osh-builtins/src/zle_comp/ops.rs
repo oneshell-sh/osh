@@ -255,11 +255,25 @@ fn list_fd_handlers<W: OsWorld>(
 
 /// `zle -I` — invalidates the current ZLE display so external output does not collide
 /// with the prompt.
-pub(super) fn zle_invalidate(state: &mut ShellState) -> Result<ExitStatus, VmError> {
+pub(super) fn zle_invalidate<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
     if !state.zle_ref().is_some_and(|z| z.active) {
         return Ok(ExitStatus::FAILURE);
     }
-    state.ensure_zle_mut().display.invalidate = true;
+    if let Some(engine) = state.zle_ref().and_then(|z| z.engine.clone())
+        && let Ok(mut guard) = engine.try_lock()
+    {
+        let bytes_opt = guard.begin_invalidate();
+        drop(guard);
+        if let Some((fd, bytes)) = bytes_opt {
+            write_all_fd(world, fd, &bytes)?;
+        }
+        state.ensure_zle_mut().display.trashed = true;
+    } else {
+        state.ensure_zle_mut().display.invalidate = true;
+    }
     Ok(ExitStatus::SUCCESS)
 }
 

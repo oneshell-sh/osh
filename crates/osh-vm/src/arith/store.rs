@@ -137,6 +137,7 @@ impl NumberStore {
                 .core
                 .scopes
                 .create_number(sym, value, format, policy.allexport())?;
+            state.sync_zle_line_var(sym);
             return Ok(stored);
         }
         if let Target::Baseless(base) = target {
@@ -146,6 +147,7 @@ impl NumberStore {
             .core
             .scopes
             .set_var(sym, value, AssignScope::Default, policy)?;
+        state.sync_zle_line_var(sym);
         Ok(stored)
     }
 }

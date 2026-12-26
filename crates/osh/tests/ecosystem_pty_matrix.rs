@@ -489,6 +489,233 @@ finally:
     }
 
     #[test]
+    fn ecosystem_atuin_history_selection_zsh() {
+        if !has_cmd("atuin") {
+            return;
+        }
+        let script = format!(
+            "{PY_PRELUDE}\n{}",
+            r#"
+def seed_atuin(env, cmd):
+    hid = subprocess.check_output(["atuin", "history", "start", "--", cmd], env=env, text=True).strip()
+    subprocess.run(["atuin", "history", "end", "--exit", "0", "--duration", "1000", "--", hid], env=env, check=True)
+
+def run_with_dsr(init_cmds, steps, env_extra, dsr_row=5):
+    master, proc = _open_pty_proc("zsh", env_extra=env_extra, cols=100, rows=24)
+    buf = bytearray()
+    def drain_dsr(dur):
+        end = time.monotonic() + dur
+        while time.monotonic() < end:
+            r, _, _ = select.select([master], [], [], 0.03)
+            if r:
+                try:
+                    d = os.read(master, 8192)
+                    if not d:
+                        break
+                    buf.extend(d)
+                    if b"\x1b[6n" in d:
+                        os.write(master, f"\x1b[{dsr_row};3R".encode())
+                except OSError as e:
+                    if e.errno == errno.EIO:
+                        break
+                    raise
+    try:
+        drain_dsr(0.35)
+        pos = len(buf)
+        for i, cmd in enumerate(init_cmds):
+            mark = f"__AT_INIT_{i}_{pos}__".encode()
+            os.write(master, (cmd + "\r").encode())
+            os.write(master, f"echo {mark.decode()}\r".encode())
+            end = time.monotonic() + 6.0
+            while buf.find(mark, pos) == -1 and time.monotonic() < end:
+                drain_dsr(0.05)
+            idx = buf.find(mark, pos)
+            assert idx != -1, f"timeout init {mark!r}: {bytes(buf[-1200:])!r}"
+            pos = idx + len(mark)
+        drain_dsr(0.15)
+        step_slices = []
+        for send_bytes, wait_sec in steps:
+            before = len(buf)
+            if send_bytes:
+                os.write(master, send_bytes)
+            drain_dsr(wait_sec)
+            step_slices.append(bytes(buf[before:]))
+        os.write(master, b"exit 0\r")
+        proc.wait(timeout=4.0)
+        assert proc.returncode == 0, f"zsh exited {proc.returncode}: {bytes(buf[-1200:])!r}"
+        return bytes(buf), step_slices
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+try:
+    ac = cfg / "atuin"
+    ac.mkdir(parents=True, exist_ok=True)
+    env = dict(base_env, ATUIN_CONFIG_DIR=str(ac), ATUIN_SESSION="01900000000070008000000000000001")
+    seed_env = dict(os.environ, **env)
+    seed_atuin(seed_env, "echo ATUIN_SEL_111")
+
+    # 1. enter_accept = true visibly renders prompt + selected command before execution.
+    (ac / "config.toml").write_text("auto_sync = false\nupdate_check = false\nenter_accept = true\n")
+    _, slices = run_with_dsr(
+        ['eval "$(atuin init zsh --disable-up-arrow)"'],
+        [(b"\x12", 0.7), (b"ATUIN_SEL_111", 0.4), (b"\r", 0.7)],
+        env,
+    )
+    enter_out = slices[2]
+    assert b"echo ATUIN_SEL_111" in enter_out, f"enter_accept=true hid selected cmd: {enter_out!r}"
+    assert b"\x1b]133;C\x07ATUIN_SEL_111\r\n" in enter_out, f"enter_accept=true did not execute: {enter_out!r}"
+    assert b"\x1b[?2004h" in enter_out, f"bracketed paste was not re-enabled after atuin: {enter_out!r}"
+
+    # 2. Prefix + autosuggest-style wrapper + Ctrl-R + Tab + Right + Enter does not duplicate ghost text.
+    (ac / "config.toml").write_text("auto_sync = false\nupdate_check = false\nenter_accept = false\n")
+    wrap_rc = r'''
+_as_modify() {
+    local orig_buffer="$BUFFER"
+    local orig_postdisplay="$POSTDISPLAY"
+    POSTDISPLAY=
+    zle "$1" -- "${@:2}"
+    if [[ "$BUFFER" = "$orig_buffer"* && "$orig_postdisplay" = "${BUFFER:$#orig_buffer}"* ]]; then
+        POSTDISPLAY="${orig_postdisplay:$(($#BUFFER - $#orig_buffer))}"
+        return 0
+    fi
+    [[ "$BUFFER" = "echo " ]] && POSTDISPLAY='ATUIN_SEL_111'
+}
+_as_accept() { BUFFER="$BUFFER$POSTDISPLAY"; POSTDISPLAY=; zle "$1" -- "${@:2}"; }
+_w_si() { _as_modify orig-self-insert "$@"; }
+_w_ar() { _as_modify orig-atuin-search "$@"; }
+_w_fw() { _as_accept orig-forward-char "$@"; }
+zle -A self-insert orig-self-insert; zle -N self-insert _w_si
+zle -A atuin-search orig-atuin-search; zle -N atuin-search _w_ar
+zle -A forward-char orig-forward-char; zle -N forward-char _w_fw
+'''
+    _, slices = run_with_dsr(
+        ['eval "$(atuin init zsh --disable-up-arrow)"', wrap_rc.replace("\n", "; ")],
+        [(b"echo ", 0.3), (b"\x12", 0.7), (b"ATUIN_SEL_111", 0.4), (b"\t", 0.5), (b"\x1b[C", 0.3), (b"\r", 0.5)],
+        env,
+    )
+    run_out = slices[5]
+    assert b"ATUIN_SEL_111ATUIN_SEL_111" not in run_out, f"duplicated ghost suffix after atuin: {run_out!r}"
+    assert b"\x1b]133;C\x07ATUIN_SEL_111\r\n" in run_out, f"wrapped atuin selection failed: {run_out!r}"
+
+    # 3. Multiline prompt + inline_height = 10 emits newline before DSR and reclaims 3 rows on reset-prompt.
+    (ac / "config.toml").write_text('auto_sync = false\nupdate_check = false\nenter_accept = false\nstyle = "compact"\ninline_height = 10\n')
+    _, slices = run_with_dsr(
+        ['PROMPT=$\'\\nLINE1_AT\\n> \'', 'eval "$(atuin init zsh --disable-up-arrow)"'],
+        [(b"\x12", 0.7), (b"ATUIN_SEL_111", 0.4), (b"\r", 0.6), (b"\r", 0.5)],
+        env,
+    )
+    ctrl_r_out, enter_sel_out, run_sel_out = slices[0], slices[2], slices[3]
+    assert b"\r\n" in ctrl_r_out.split(b"\x1b[6n")[0], f"zle -I did not move below prompt before inline atuin: {ctrl_r_out[:80]!r}"
+    assert b"\x1b[3A\r\x1b[J" in enter_sel_out, f"reset-prompt did not reclaim multiline prompt: {enter_sel_out!r}"
+    assert b"\x1b[?2004h" in enter_sel_out, f"inline atuin did not re-enable bracketed paste: {enter_sel_out!r}"
+    assert b"\x1b]133;C\x07ATUIN_SEL_111\r\n" in run_sel_out, f"inline atuin selection did not execute: {run_sel_out!r}"
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+"#
+        );
+        run_py_pty(&script, &[]);
+    }
+
+    #[test]
+    fn ecosystem_atuin_with_real_zsh_plugins() {
+        if !has_cmd("atuin") {
+            return;
+        }
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let as_path =
+            home.join(".dotfiles/zsh-custom-plugins/zsh-autosuggestions/zsh-autosuggestions.zsh");
+        let sh_path = home.join(
+            ".dotfiles/zsh-custom-plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh",
+        );
+        if !as_path.is_file() || !sh_path.is_file() {
+            return;
+        }
+        let as_str = as_path.display().to_string();
+        let sh_str = sh_path.display().to_string();
+        let script = format!(
+            "{PY_PRELUDE}\n{}",
+            r#"
+as_path, sh_path = sys.argv[2], sys.argv[3]
+def run_dsr(init_cmds, steps, env_extra):
+    master, proc = _open_pty_proc("zsh", env_extra=env_extra, cols=100, rows=24)
+    buf = bytearray()
+    def drain_dsr(dur):
+        end = time.monotonic() + dur
+        while time.monotonic() < end:
+            r, _, _ = select.select([master], [], [], 0.03)
+            if r:
+                try:
+                    d = os.read(master, 8192)
+                    if not d: break
+                    buf.extend(d)
+                    if b"\x1b[6n" in d: os.write(master, b"\x1b[5;3R")
+                except OSError as e:
+                    if e.errno == errno.EIO: break
+                    raise
+    try:
+        drain_dsr(0.35)
+        pos = len(buf)
+        for i, cmd in enumerate(init_cmds):
+            mark = f"__AT_RP_{i}_{pos}__".encode()
+            os.write(master, (cmd + "\r").encode())
+            os.write(master, f"print -r -- {mark.decode()}\r".encode())
+            end = time.monotonic() + 6.0
+            while buf.find(mark, pos) == -1 and time.monotonic() < end: drain_dsr(0.05)
+            idx = buf.find(mark, pos)
+            assert idx != -1, f"timeout init {mark!r}: {bytes(buf[-1200:])!r}"
+            pos = idx + len(mark)
+        drain_dsr(0.15)
+        out = []
+        for send_bytes, wait_sec in steps:
+            before = len(buf)
+            os.write(master, send_bytes)
+            drain_dsr(wait_sec)
+            out.append(bytes(buf[before:]))
+        os.write(master, b"exit 0\r")
+        proc.wait(timeout=4.0)
+        assert proc.returncode == 0, f"zsh exited {proc.returncode}: {bytes(buf[-1200:])!r}"
+        return out
+    finally:
+        if proc.poll() is None: proc.kill(); proc.wait()
+        os.close(master)
+
+try:
+    ac = cfg / "atuin"
+    ac.mkdir(parents=True, exist_ok=True)
+    hist = tmp / "zsh_history"
+    hist.write_text("echo ATUIN_REAL_PLUG_777\n")
+    env = dict(base_env, ATUIN_CONFIG_DIR=str(ac), ATUIN_SESSION="01900000000070008000000000000002")
+    senv = dict(os.environ, **env)
+    hid = subprocess.check_output(["atuin", "history", "start", "--", "echo ATUIN_REAL_PLUG_777"], env=senv, text=True).strip()
+    subprocess.run(["atuin", "history", "end", "--exit", "0", "--duration", "1000", "--", hid], env=senv, check=True)
+    init = [f'HISTFILE="{hist}"; HISTSIZE=50; SAVEHIST=50; fc -R', f'source "{as_path}"', f'source "{sh_path}"', 'eval "$(atuin init zsh --disable-up-arrow)"']
+    (ac / "config.toml").write_text("auto_sync = false\nupdate_check = false\nenter_accept = false\n")
+    s = run_dsr(init, [(b"echo ", 0.45), (b"\x12", 0.7), (b"ATUIN_REAL_PLUG_777", 0.4), (b"\t", 0.5), (b"\x1b[C", 0.35), (b"\r", 0.5)], env)
+    assert b"ATUIN_REAL_PLUG_777" in s[0], f"real autosuggest ghost text missing: {s[0]!r}"
+    assert b"ATUIN_REAL_PLUG_777ATUIN_REAL_PLUG_777" not in s[5], f"duplicated ghost suffix: {s[5]!r}"
+    assert b"\x1b]133;C\x07ATUIN_REAL_PLUG_777\r\n" in s[5], f"real-plugin selection failed: {s[5]!r}"
+    (ac / "config.toml").write_text('auto_sync = false\nupdate_check = false\nenter_accept = true\nstyle = "compact"\ninline_height = 10\n')
+    s = run_dsr([r"PROMPT=$'\nRP1\n> '"] + init, [(b"\x12", 0.7), (b"ATUIN_REAL_PLUG_777", 0.4), (b"\r", 0.7)], env)
+    assert b"\r\n" in s[0].split(b"\x1b[6n")[0], f"zle -I newline missing before DSR: {s[0][:80]!r}"
+    assert b"\x1b[3A\r\x1b[J" in s[2], f"reset-prompt reclaim missing: {s[2]!r}"
+    assert b"\x1b[?2004h" in s[2], f"bracketed paste re-enable missing: {s[2]!r}"
+    plain = __import__("re").sub(rb"\x1b\[[0-9;]*m", b"", s[2])
+    ci, oi = plain.find(b"echo ATUIN_REAL_PLUG_777"), plain.find(b"\x1b]133;C\x07")
+    assert ci != -1 and oi != -1 and ci < oi, f"enter_accept hid selected cmd: {s[2]!r}"
+    assert b"\x1b]133;C\x07ATUIN_REAL_PLUG_777\r\n" in s[2], f"enter_accept did not execute: {s[2]!r}"
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+"#
+        );
+        run_py_pty(&script, &[&as_str, &sh_str]);
+    }
+
+    #[test]
     fn ecosystem_sigwinch_live_resize_zsh() {
         let script = format!(
             "{PY_PRELUDE}\n{}",

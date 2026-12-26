@@ -206,3 +206,223 @@ sys.exit(rc)
         );
     }
 }
+
+#[test]
+fn pty_atuin_protocol_multiline_bracketed_paste_and_up_down_line() {
+    let zdotdir = make_temp_dir("atuin-proto");
+    let ml_report = zdotdir.join("ml_report.txt");
+    let zshrc = zdotdir.join(".zshrc");
+
+    fs::write(
+        &zshrc,
+        format!(
+            r#"
+PROMPT=$'\nMP_LINE1\n> '
+ML_REPORT="{}"
+
+_pick_accept() {{
+    zle -I
+    printf 'TUI_START\r\n' >/dev/tty
+    zle reset-prompt
+    RBUFFER=""
+    LBUFFER="__atuin_accept__:echo PROTO_ACCEPT_OK"
+    LBUFFER="${{LBUFFER#__atuin_accept__:}}"
+    printf '%s' "${{zle_bracketed_paste[1]}}" >/dev/tty
+    zle accept-line
+}}
+zle -N pick-accept _pick_accept
+bindkey '^R' pick-accept
+
+_quiet_finish() {{
+    zle -I
+    printf 'QUIET_END' >/dev/tty
+    BUFFER=""
+    zle accept-line
+}}
+zle -N quiet-finish _quiet_finish
+bindkey '^Y' quiet-finish
+
+_ml_setup() {{
+    BUFFER=$'echo L1\necho L2'
+    CURSOR=12
+}}
+_ml_report() {{
+    print -r -- "ML:[$BUFFER]|C=[$CURSOR]" > "$ML_REPORT"
+    BUFFER=""
+    zle accept-line
+}}
+zle -N ml-setup _ml_setup
+zle -N ml-report _ml_report
+bindkey '^G' ml-setup
+bindkey '^P' up-line
+bindkey '^N' down-line
+bindkey '^T' ml-report
+"#,
+            ml_report.display()
+        ),
+    )
+    .expect("write .zshrc");
+
+    let py_driver = r#"
+import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+osh_bin, zdotdir, ml_report = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+
+env = os.environ.copy()
+env["ZDOTDIR"] = zdotdir
+env["HOME"] = zdotdir
+env["TERM"] = "xterm-256color"
+env.pop("OSH_TERM_INTEGRATION", None)
+
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [osh_bin, "zsh", "-i"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    preexec_fn=attach_ctty,
+    close_fds=True,
+)
+os.close(slave)
+
+buf = bytearray()
+
+def drain(dur: float):
+    end = time.monotonic() + dur
+    while time.monotonic() < end:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+
+def read_until(needle: bytes, start_pos: int = 0, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        idx = buf.find(needle, start_pos)
+        if idx != -1:
+            return idx + len(needle)
+        rem = max(0.01, deadline - time.monotonic())
+        r, _, _ = select.select([master], [], [], min(0.1, rem))
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+    raise AssertionError(
+        f"timeout waiting for {needle!r} from {start_pos}; tail={bytes(buf[-1400:])!r}"
+    )
+
+try:
+    pos = read_until(b"MP_LINE1")
+    pos = read_until(b"> ", start_pos=pos)
+    drain(0.1)
+
+    # 1. Immediate zle -I + multiline reset-prompt reclaim + bracketed paste + visible accept-line.
+    before = len(buf)
+    os.write(master, b"\x12")
+    pos = read_until(b"PROTO_ACCEPT_OK\r\n", start_pos=before)
+    pos = read_until(b"> ", start_pos=pos)
+    pick_out = bytes(buf[before:])
+    assert b"TUI_START" in pick_out, f"missing TUI_START: {pick_out!r}"
+    pre_tui, after_tui = pick_out.split(b"TUI_START", 1)
+    assert b"\r\n" in pre_tui, f"zle -I did not emit newline before TUI output: {pre_tui!r}"
+    assert b"\x1b[3A\r\x1b[J" in after_tui, f"reset-prompt did not reclaim 3 rows: {after_tui!r}"
+    assert b"\x1b[?2004h" in after_tui, f"zle_bracketed_paste[1] missing ?2004h: {after_tui!r}"
+    cmd_idx = pick_out.find(b"echo PROTO_ACCEPT_OK")
+    osc_idx = pick_out.find(b"\x1b]133;C\x07")
+    assert cmd_idx != -1 and osc_idx != -1 and cmd_idx < osc_idx, (
+        f"selected cmd not visibly rendered before OSC 133;C: {pick_out!r}"
+    )
+    assert b"\x1b]133;C\x07PROTO_ACCEPT_OK\r\n" in pick_out, (
+        f"accept-line did not execute PROTO_ACCEPT_OK: {pick_out!r}"
+    )
+
+    # 2. comptest-style empty BUFFER + zle -I + accept-line without reset-prompt stays quiet.
+    before = len(buf)
+    os.write(master, b"\x19")
+    pos = read_until(b"QUIET_END", start_pos=before)
+    pos = read_until(b"MP_LINE1", start_pos=pos)
+    pos = read_until(b"> ", start_pos=pos)
+    quiet_out = bytes(buf[before:])
+    assert b"QUIET_END\x1b[?2004l" in quiet_out, (
+        f"unexpected output between QUIET_END and raw restore: {quiet_out!r}"
+    )
+
+    # 3. Emacs multiline up-line / down-line.
+    os.write(master, b"\x07")
+    drain(0.15)
+    os.write(master, b"\x10X")
+    drain(0.1)
+    os.write(master, b"\x0eY")
+    drain(0.1)
+    os.write(master, b"\x14")
+    end = time.monotonic() + 4.0
+    while (not os.path.exists(ml_report) or os.path.getsize(ml_report) == 0) and time.monotonic() < end:
+        drain(0.05)
+    assert os.path.exists(ml_report), f"ml_report not written; tail={bytes(buf[-1200:])!r}"
+    pos = read_until(b"> ", start_pos=pos)
+
+    # 4. unset zle_bracketed_paste suppresses ?2004h / ?2004l.
+    os.write(master, b"unset zle_bracketed_paste\r")
+    pos = read_until(b"> ", start_pos=pos)
+    drain(0.1)
+    before = len(buf)
+    os.write(master, b"echo BP_OFF_OK\r")
+    pos = read_until(b"BP_OFF_OK\r\n", start_pos=before)
+    pos = read_until(b"> ", start_pos=pos)
+    bp_off_out = bytes(buf[before:])
+    assert b"BP_OFF_OK" in bp_off_out, f"missing BP_OFF_OK: {bp_off_out!r}"
+    assert b"\x1b[?2004h" not in bp_off_out and b"\x1b[?2004l" not in bp_off_out, (
+        f"unset zle_bracketed_paste still emitted ?2004h/?2004l: {bp_off_out!r}"
+    )
+
+    os.write(master, b"exit 0\r")
+    rc = proc.wait(timeout=5.0)
+    assert rc == 0, f"osh exited {rc}; tail={bytes(buf[-1200:])!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    os.close(master)
+"#;
+
+    let output = Command::new("python3")
+        .args(["-c", py_driver, OSH_BIN])
+        .arg(&zdotdir)
+        .arg(&ml_report)
+        .output()
+        .expect("run PTY atuin protocol driver");
+
+    let ml_got = fs::read_to_string(&ml_report).unwrap_or_default();
+    let _ = fs::remove_dir_all(&zdotdir);
+
+    assert!(
+        output.status.success(),
+        "PTY atuin protocol test failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        ml_got, "ML:[echoX L1\necho YL2]|C=[15]\n",
+        "unexpected emacs multiline up-line/down-line result"
+    );
+}

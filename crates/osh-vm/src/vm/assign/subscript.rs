@@ -509,8 +509,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|s| s.value.as_ref())
                 .map(|v| v.to_scalar_bytes(b' '))
                 .unwrap_or_default();
-            let var_name = resolve_var_name_lossy(ctx, var);
-            let rhs_scalar = rhs.into_scalar();
+            let (var_name, rhs_scalar) = (resolve_var_name_lossy(ctx, var), rhs.into_scalar());
             let updated = apply_scalar_subscript_assign(
                 ctx,
                 &var_name,
@@ -519,12 +518,14 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 &rhs_scalar,
                 append,
             )?;
-            let container = Value::Scalar(updated);
-            ctx.state
-                .core
+            let c = &mut ctx.state.core;
+            let res = c
                 .scopes
-                .set_var(var, container, scope, &ctx.state.core.options)
-                .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+                .set_var(var, Value::Scalar(updated), scope, &c.options);
+            res.map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+            if !env_prefix {
+                ctx.state.sync_zle_line_var(var);
+            }
             Ok(())
         }
     }

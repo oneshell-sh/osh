@@ -179,7 +179,10 @@ pub fn store_text<W: OsWorld, H: EvalHost<W> + ?Sized>(
         AssignScope::Default,
         &state.core.options,
     )? {
-        None => return Ok(()),
+        None => {
+            state.sync_zle_line_var(sym);
+            return Ok(());
+        }
         Some(t) => t,
     };
     let attr = StoreAttr::of(StoreAttr::flags_of(state, sym), state.core.options.dialect);
@@ -192,6 +195,7 @@ pub fn store_text<W: OsWorld, H: EvalHost<W> + ?Sized>(
         .core
         .scopes
         .set_var(sym, value, AssignScope::Default, &state.core.options)?;
+    state.sync_zle_line_var(sym);
     Ok(())
 }
 

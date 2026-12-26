@@ -256,3 +256,94 @@ run_session(check_magic_space_slices)
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn lbuffer_and_rbuffer_writes_sync_buffer_and_cursor_live_inside_wrapped_widgets() {
+    let script = r#"
+REPORT="$1"
+_inner_pick() {
+    RBUFFER=""
+    LBUFFER="echo SELECTED_CMD"
+    print -r -- "INNER:B=[$BUFFER]|L=[$LBUFFER]|R=[$RBUFFER]|C=[$CURSOR]" >> "$REPORT"
+}
+_outer_wrap() {
+    local orig="$BUFFER"
+    _inner_pick
+    print -r -- "OUTER:O=[$orig]|B=[$BUFFER]|L=[$LBUFFER]|R=[$RBUFFER]|C=[$CURSOR]" >> "$REPORT"
+    BUFFER+="_OK"
+    (( CURSOR = $#BUFFER - 3 ))
+    print -r -- "AFTER:B=[$BUFFER]|L=[$LBUFFER]|R=[$RBUFFER]|C=[$CURSOR]" >> "$REPORT"
+}
+zle -N outer-wrap _outer_wrap
+bindkey '^R' outer-wrap
+"#;
+    let dir = std::env::temp_dir().join(format!("osh-zle-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let report = dir.join("report.txt");
+    std::fs::write(
+        dir.join(".zshrc"),
+        format!(
+            "PROMPT='P> '\n{}",
+            script.replace("$1", &report.display().to_string())
+        ),
+    )
+    .expect("write .zshrc");
+
+    let driver = r#"
+import errno, os, pty, select, subprocess, sys, time
+osh, zdot, report = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+p = subprocess.Popen(
+    [osh, "zsh", "-i"], stdin=slave, stdout=slave, stderr=slave,
+    env=dict(os.environ, ZDOTDIR=zdot, TERM="xterm-256color"),
+    close_fds=True, start_new_session=True,
+)
+os.close(slave)
+buf = bytearray()
+def wait_for(pred, limit=6.0):
+    end = time.monotonic() + limit
+    while time.monotonic() < end and not pred():
+        r, _, _ = select.select([master], [], [], 0.04)
+        if r:
+            try:
+                d = os.read(master, 8192)
+                if not d: break
+                buf.extend(d)
+            except OSError as e:
+                if e.errno == errno.EIO: break
+                raise
+try:
+    wait_for(lambda: b"P> " in buf)
+    os.write(master, b"echo TAIL\x1b[D\x1b[D\x1b[D\x1b[D")
+    wait_for(lambda: b"TAIL" in buf)
+    os.write(master, b"\x12")
+    wait_for(lambda: os.path.exists(report) and os.path.getsize(report) >= 120)
+    os.write(master, b"\x03exit\r")
+    p.wait(timeout=3)
+finally:
+    if p.poll() is None:
+        p.kill(); p.wait()
+    os.close(master)
+"#;
+    let out = Command::new("python3")
+        .args(["-c", driver, OSH_BIN])
+        .arg(&dir)
+        .arg(&report)
+        .output()
+        .expect("run live sync PTY driver");
+    let got = std::fs::read_to_string(&report).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        got,
+        "INNER:B=[echo SELECTED_CMD]|L=[echo SELECTED_CMD]|R=[]|C=[17]\n\
+OUTER:O=[echo TAIL]|B=[echo SELECTED_CMD]|L=[echo SELECTED_CMD]|R=[]|C=[17]\n\
+AFTER:B=[echo SELECTED_CMD_OK]|L=[echo SELECTED_CMD]|R=[_OK]|C=[17]\n"
+    );
+}

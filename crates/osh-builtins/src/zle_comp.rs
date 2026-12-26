@@ -27,6 +27,7 @@ pub(crate) fn builtin_zle<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     state.session.modules.load("zsh/zle");
+    state.seed_zle_bracketed_paste();
     // `zle` with 0 arguments checks whether a ZLE widget is currently active.
     let Some(first) = args.first() else {
         return Ok(if state.zle_ref().is_some_and(|z| z.active) {
@@ -79,7 +80,7 @@ pub(crate) fn builtin_zle<W: OsWorld>(
             }
         }
         b"-F" | b"-FL" | b"-LF" | b"-Fw" | b"-wF" => ops::zle_fd_handler(args, state, world),
-        b"-I" => ops::zle_invalidate(state),
+        b"-I" => ops::zle_invalidate(state, world),
         b"-R" | b"-Rc" | b"-cR" => ops::zle_redisplay(args, state),
         b"-M" => ops::zle_message(&args[1..], state, world),
         b"-U" => ops::zle_unget(&args[1..], state, world),

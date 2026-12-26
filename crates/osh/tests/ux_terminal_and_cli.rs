@@ -39,8 +39,14 @@ fn run_tty_zle(setup: &str, keys: &[u8]) -> (String, String) {
 #[test]
 fn dec2026_and_osc133_emit_on_modern_term_and_respect_opt_out() {
     let (_out, err) = run_tty_zle("TERM=xterm-256color; PS1='%# '", b"echo hi\r\x04");
-    assert!(err.contains("\x1b[?2004h"), "missing bracketed paste enable: {err:?}");
-    assert!(err.contains("\x1b[?2004l"), "missing bracketed paste disable: {err:?}");
+    assert!(
+        err.contains("\x1b[?2004h"),
+        "missing bracketed paste enable: {err:?}"
+    );
+    assert!(
+        err.contains("\x1b[?2004l"),
+        "missing bracketed paste disable: {err:?}"
+    );
     assert!(err.contains("\x1b[?2026h"), "missing sync start: {err:?}");
     assert!(err.contains("\x1b[?2026l"), "missing sync end: {err:?}");
     assert!(err.contains("\x1b]133;A\x07"), "missing OSC 133;A: {err:?}");
@@ -60,9 +66,7 @@ fn dec2026_and_osc133_emit_on_modern_term_and_respect_opt_out() {
     ] {
         let (_o, e) = run_tty_zle(setup, b"echo hi\r\x04");
         assert!(
-            !e.contains("\x1b[?2004h")
-                && !e.contains("\x1b[?2026h")
-                && !e.contains("\x1b]133;"),
+            !e.contains("\x1b[?2004h") && !e.contains("\x1b[?2026h") && !e.contains("\x1b]133;"),
             "unexpected modern sequences for {setup}: {e:?}"
         );
     }

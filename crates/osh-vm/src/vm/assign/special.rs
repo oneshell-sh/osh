@@ -557,10 +557,11 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
 /// NUL byte, keep at most the first 4 whitespace-separated fields, and strip from the first
 /// `,` onward inside a 4th `memo=...` field.
 pub(super) fn normalize_region_highlight_if_zle(state: &mut ShellState, sym: Symbol) {
-    if state.core.options.dialect != DialectId::Zsh
-        || !state.zle_ref().is_some_and(|z| z.active)
-        || state.core.interner.try_resolve(sym) != Some(b"region_highlight")
-    {
+    if state.core.options.dialect != DialectId::Zsh || !state.zle_ref().is_some_and(|z| z.active) {
+        return;
+    }
+    state.sync_zle_line_var(sym);
+    if state.core.interner.try_resolve(sym) != Some(b"region_highlight") {
         return;
     }
     for frame in state.core.scopes.frames.iter_mut().rev() {

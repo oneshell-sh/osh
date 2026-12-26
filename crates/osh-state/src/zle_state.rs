@@ -21,6 +21,10 @@ pub struct DisplayRequest {
     pub invalidate: bool,
     pub redraw: bool,
     pub clear_list: bool,
+    /// `zle -I` already moved below the active display immediately.
+    pub trashed: bool,
+    /// `zle reset-prompt` ran during the current widget turn.
+    pub reset_prompt: bool,
 }
 
 /// Lazily initialized Bash GNU Readline state backing the `bind` builtin.
@@ -61,6 +65,8 @@ pub struct ZleState {
     pub display: DisplayRequest,
     /// `zle -f nolast`: keep the previous `LASTWIDGET` when the running widget ends.
     pub nolast: bool,
+    /// Ensures `$zle_bracketed_paste` is seeded at most once so `unset` persists.
+    pub bracketed_paste_seeded: bool,
     line_end: Option<LineEnd>,
 }
 

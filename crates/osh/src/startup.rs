@@ -84,6 +84,9 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
     if interactive {
         session.init_interactive_signals();
         session.init_terminal_size();
+        if is_zsh {
+            session.state.seed_zle_bracketed_paste();
+        }
     }
 
     let implicit_cmd_arg0 =

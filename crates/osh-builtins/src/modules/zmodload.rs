@@ -536,6 +536,9 @@ pub(crate) fn load_single_module<W: OsWorld>(
         Vec::new()
     };
     state.session.modules.load(canon.clone());
+    if canon.as_bytes() == b"zsh/zle" {
+        state.seed_zle_bracketed_paste();
+    }
     if canon.as_bytes() == b"zsh/complist" {
         let _ = state.ensure_zle_mut().keymaps.new_keymap("menuselect");
     }

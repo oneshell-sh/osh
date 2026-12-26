@@ -1,7 +1,7 @@
 //! `zle -F` file-descriptor multiplexing and `zle -I` / `zle -R` / `zle -M`
 //! display-request handling for [`ZleEditor`].
 
-use osh_core::{ExitStatus, Fd};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_state::{DisplayRequest, LineEnd, ShellState};
 use osh_sys::OsWorld;
 
@@ -9,7 +9,7 @@ use crate::ZleHost;
 use crate::editor::ZleEditor;
 use crate::input::{SIGINT, SIGWINCH, ZLE_SIGNAL_MASK};
 use crate::raw_mode::RawModeGuard;
-use crate::sync::sync_term_dimensions;
+use crate::sync::{read_array, sync_term_dimensions};
 use crate::trace::{ZleTraceEvent, emit, emit_signal_poll};
 
 /// Maximum consecutive polls a watched fd may stay immediately readable while its
@@ -38,6 +38,37 @@ pub(crate) fn stdin_is_ready<W: OsWorld>(world: &mut W) -> bool {
             evs.iter()
                 .any(|e| e.fd == Fd::STDIN && (e.readable || e.hangup))
         })
+}
+
+pub(crate) struct AppliedDisplay {
+    pub requested_redraw: bool,
+    pub was_invalidated: bool,
+    pub was_trashed: bool,
+    pub reset_prompt: bool,
+}
+
+impl AppliedDisplay {
+    pub(crate) const fn any(self) -> bool {
+        self.requested_redraw || self.was_trashed || self.reset_prompt
+    }
+}
+
+pub(crate) fn resolve_bracketed_paste_seqs(state: &ShellState) -> Option<(SmallBytes, SmallBytes)> {
+    if !crate::render::modern_tty_enabled(state)
+        || state.zle_ref().is_some_and(|z| z.tc_transform.is_some())
+    {
+        return None;
+    }
+    if state.core.options.dialect == DialectId::Zsh {
+        let arr = read_array(state, "zle_bracketed_paste");
+        let start = arr.first()?.clone();
+        let end = arr.get(1).cloned().unwrap_or_default();
+        return Some((start, end));
+    }
+    Some((
+        SmallBytes::from("\x1b[?2004h"),
+        SmallBytes::from("\x1b[?2004l"),
+    ))
 }
 
 impl ZleEditor {
@@ -261,11 +292,13 @@ impl ZleEditor {
         state: &mut ShellState,
         world: &mut W,
         out_fd: Fd,
-    ) -> bool {
+    ) -> AppliedDisplay {
         let DisplayRequest {
             invalidate,
             redraw,
             clear_list,
+            trashed,
+            reset_prompt,
         } = std::mem::take(&mut state.ensure_zle_mut().display);
         if clear_list {
             self.completion.clear();
@@ -278,7 +311,65 @@ impl ZleEditor {
         } else if redraw {
             self.renderer.invalidate_prompt();
         }
-        invalidate || redraw || clear_list
+        AppliedDisplay {
+            requested_redraw: invalidate || redraw || clear_list,
+            was_invalidated: invalidate,
+            was_trashed: trashed,
+            reset_prompt,
+        }
+    }
+
+    pub(crate) fn finalize_accept_display<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        disp: AppliedDisplay,
+        dirty_render: bool,
+        state: &mut ShellState,
+        raw_guard: &mut RawModeGuard<'_, W>,
+        host: &mut H,
+        out_fd: Fd,
+    ) -> SmallBytes {
+        let suppress_final_frame = (disp.was_invalidated || disp.was_trashed)
+            && self.buffer.is_completely_empty()
+            && !disp.reset_prompt;
+        if suppress_final_frame {
+            self.clear_next_frame = false;
+            self.invoke_lifecycle_widget(b"zle-line-finish", state, raw_guard.world_mut(), host);
+            let raw_line = self.buffer.full_line();
+            raw_guard.restore_now();
+            self.renderer.reset();
+            return raw_line;
+        }
+        if disp.requested_redraw && state.zle_ref().is_some_and(|z| z.status_msg.is_some()) {
+            self.render_current(state, raw_guard.world_mut(), out_fd);
+        }
+        let needs_clean_redraw = self.renderer.had_overlay()
+            || !self.buffer.postdisplay().is_empty()
+            || self.completion.is_active()
+            || state.zle_ref().is_some_and(|z| z.status_msg.is_some());
+        let needs_accept_render =
+            needs_clean_redraw || dirty_render || disp.was_trashed || disp.reset_prompt;
+        if needs_accept_render {
+            if needs_clean_redraw {
+                self.buffer.clear_postdisplay();
+                self.completion.clear();
+                state.ensure_zle_mut().status_msg = None;
+            }
+            if dirty_render || disp.was_trashed || disp.reset_prompt {
+                self.invoke_lifecycle_widget(
+                    b"zle-line-pre-redraw",
+                    state,
+                    raw_guard.world_mut(),
+                    host,
+                );
+            }
+            self.render_current(state, raw_guard.world_mut(), out_fd);
+        }
+        self.invoke_lifecycle_widget(b"zle-line-finish", state, raw_guard.world_mut(), host);
+        let raw_line = self.buffer.full_line();
+        raw_guard.restore_now();
+        self.renderer
+            .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
+        raw_line
     }
 
     fn invoke_fd_handler_synced<W: OsWorld, H: ZleHost<W>>(

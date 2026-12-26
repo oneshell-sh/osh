@@ -80,6 +80,7 @@ pub struct ZleEditor {
     pub(crate) quote_next: bool,
     pub(crate) vi: ViState,
     output_fd_override: Option<Fd>,
+    pub(crate) active_out_fd: Option<Fd>,
     prompt_expanded: SmallBytes,
     rprompt_expanded: SmallBytes,
     pub(crate) clear_next_frame: bool,
@@ -167,14 +168,20 @@ impl ZleEditor {
         let out_fd = self
             .output_fd_override
             .unwrap_or_else(|| select_output_fd(world));
+        self.active_out_fd = Some(out_fd);
+        if state.core.options.dialect == osh_core::DialectId::Zsh {
+            state.seed_zle_bracketed_paste();
+        }
 
         // 1. Run `zle-line-init` user hook if registered.
         self.invoke_lifecycle_widget(b"zle-line-init", state, world, host);
 
         // 2. Enter raw terminal mode under a strict RAII restore guard.
         let mut raw_guard = RawModeGuard::enter(world, Fd::STDIN, self.observer.0.clone());
-        if crate::render::modern_tty_enabled(state) && raw_guard.world().isatty(out_fd) {
-            raw_guard.enable_bracketed_paste(out_fd);
+        if raw_guard.world().isatty(out_fd)
+            && let Some((start, end)) = crate::fd_watch::resolve_bracketed_paste_seqs(state)
+        {
+            raw_guard.enable_bracketed_paste(out_fd, start.as_bytes(), end);
         }
 
         // 3. Expand primary prompt and right prompt.
@@ -324,8 +331,9 @@ impl ZleEditor {
 
             match action {
                 LoopAction::Continue => {
-                    let requested_redraw =
-                        self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
+                    let requested_redraw = self
+                        .apply_zle_display_requests(state, raw_guard.world_mut(), out_fd)
+                        .any();
                     let coalesce_redraw = !requested_redraw
                         && state.zle_ref().is_none_or(|z| z.status_msg.is_none())
                         && state.zle_ref().is_none_or(|z| z.unread_keys.is_empty())
@@ -352,8 +360,7 @@ impl ZleEditor {
                     }
                 }
                 LoopAction::Accept => {
-                    let was_invalidated = state.zle_ref().is_some_and(|z| z.display.invalidate);
-                    let requested_redraw =
+                    let disp =
                         self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
                     let full = self.buffer.full_line();
                     if !host.is_line_complete(full.as_bytes()) {
@@ -361,7 +368,7 @@ impl ZleEditor {
                             || !self.buffer.postdisplay().is_empty()
                             || self.completion.is_active()
                             || state.zle_ref().is_some_and(|z| z.status_msg.is_some());
-                        if had_overlay || dirty_render || requested_redraw {
+                        if had_overlay || dirty_render || disp.any() {
                             if had_overlay {
                                 self.buffer.clear_postdisplay();
                                 self.completion.clear();
@@ -394,43 +401,14 @@ impl ZleEditor {
                         self.render_current(state, raw_guard.world_mut(), out_fd);
                         continue;
                     }
-                    if requested_redraw && state.zle_ref().is_some_and(|z| z.status_msg.is_some()) {
-                        self.render_current(state, raw_guard.world_mut(), out_fd);
-                    }
-                    let needs_clean_redraw = self.renderer.had_overlay()
-                        || !self.buffer.postdisplay().is_empty()
-                        || self.completion.is_active()
-                        || state.zle_ref().is_some_and(|z| z.status_msg.is_some());
-                    if needs_clean_redraw || dirty_render {
-                        if needs_clean_redraw {
-                            self.buffer.clear_postdisplay();
-                            self.completion.clear();
-                            state.ensure_zle_mut().status_msg = None;
-                        }
-                        if dirty_render {
-                            self.invoke_lifecycle_widget(
-                                b"zle-line-pre-redraw",
-                                state,
-                                raw_guard.world_mut(),
-                                host,
-                            );
-                        }
-                        self.render_current(state, raw_guard.world_mut(), out_fd);
-                    }
-                    self.invoke_lifecycle_widget(
-                        b"zle-line-finish",
+                    let raw_line = self.finalize_accept_display(
+                        disp,
+                        dirty_render,
                         state,
-                        raw_guard.world_mut(),
+                        &mut raw_guard,
                         host,
+                        out_fd,
                     );
-                    let raw_line = self.buffer.full_line();
-                    raw_guard.restore_now();
-                    if was_invalidated {
-                        self.renderer.reset();
-                    } else {
-                        self.renderer
-                            .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
-                    }
 
                     let final_line = if state.get_zsh_option("bang_hist").unwrap_or(true) {
                         let cwd = raw_guard.world().getcwd().map_or_else(

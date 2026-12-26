@@ -212,9 +212,8 @@ pub fn term_supports_modern_ux(term: &[u8]) -> bool {
     if term.is_empty() {
         return false;
     }
-    let starts_screen_ci = |pfx: &[u8]| {
-        term.len() >= pfx.len() && term[..pfx.len()].eq_ignore_ascii_case(pfx)
-    };
+    let starts_screen_ci =
+        |pfx: &[u8]| term.len() >= pfx.len() && term[..pfx.len()].eq_ignore_ascii_case(pfx);
     !term.eq_ignore_ascii_case(b"dumb")
         && !term.eq_ignore_ascii_case(b"vt100")
         && !term.eq_ignore_ascii_case(b"vt220")
@@ -271,6 +270,7 @@ pub(crate) struct ScreenRenderer {
     prev_end_row: usize,
     last_prompt: Option<Vec<u8>>,
     prev_had_overlay: bool,
+    trashed_rows: Option<usize>,
 }
 
 impl ScreenRenderer {
@@ -283,10 +283,41 @@ impl ScreenRenderer {
         self.prev_end_row = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
+        self.trashed_rows = None;
     }
 
     /// Forces the next render frame to emit the full prompt text (used by `zle -R`).
     pub(crate) fn invalidate_prompt(&mut self) {
+        self.last_prompt = None;
+    }
+
+    /// Moves below the current rendered frame immediately on `zle -I` and records the
+    /// row distance so a subsequent `zle reset-prompt` can reclaim those rows.
+    pub(crate) fn trash_display(&mut self) -> Option<Vec<u8>> {
+        if self.trashed_rows.is_some() {
+            return None;
+        }
+        let down = self.prev_end_row.saturating_sub(self.prev_cursor_row);
+        let mut out = Vec::with_capacity(16);
+        if down > 0 {
+            let _ = write!(ByteWriter(&mut out), "\x1b[{down}B");
+        }
+        out.extend_from_slice(b"\r\n");
+        self.trashed_rows = Some(self.prev_end_row + 1);
+        self.prev_cursor_row = 0;
+        self.prev_end_row = 0;
+        self.last_prompt = None;
+        self.prev_had_overlay = false;
+        Some(out)
+    }
+
+    /// Restores row tracking saved by [`Self::trash_display`] so `zle reset-prompt`
+    /// redraws over the original prompt instead of duplicating it.
+    pub(crate) fn reclaim_trashed_for_reset(&mut self) {
+        if let Some(rows) = self.trashed_rows.take() {
+            self.prev_cursor_row = rows;
+            self.prev_end_row = rows;
+        }
         self.last_prompt = None;
     }
 
@@ -298,6 +329,7 @@ impl ScreenRenderer {
         self.prev_end_row = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
+        self.trashed_rows = None;
     }
 
     /// Moves the cursor to the bottom rendered row of the current frame, writes `suffix`
@@ -316,6 +348,7 @@ impl ScreenRenderer {
         self.prev_end_row = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
+        self.trashed_rows = None;
     }
 
     /// Renders `frame` into a single byte buffer and flushes it via one `write_fd` call.
@@ -325,6 +358,7 @@ impl ScreenRenderer {
         out_fd: Fd,
         frame: &RenderFrame<'_>,
     ) {
+        self.trashed_rows = None;
         let cols = frame.term_cols.max(1);
         let prompt_clean = strip_zsh_zero_width_markers(frame.prompt);
         let rprompt_clean = strip_zsh_zero_width_markers(frame.rprompt);
@@ -691,7 +725,11 @@ mod tests {
         ] {
             assert!(!term_supports_modern_ux(legacy), "should reject {legacy:?}");
         }
-        for modern in [b"xterm-256color".as_slice(), b"tmux-256color", b"xterm-kitty"] {
+        for modern in [
+            b"xterm-256color".as_slice(),
+            b"tmux-256color",
+            b"xterm-kitty",
+        ] {
             assert!(term_supports_modern_ux(modern), "should allow {modern:?}");
         }
     }

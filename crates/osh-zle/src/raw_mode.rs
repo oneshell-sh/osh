@@ -1,6 +1,6 @@
 //! RAII terminal raw-mode guard with retry-on-drop and optional trace observer hooks.
 
-use osh_core::Fd;
+use osh_core::{Fd, SmallBytes};
 use osh_sys::{OsWorld, SavedTermios};
 
 use crate::trace::{ZleObserver, ZleTraceEvent, emit};
@@ -11,7 +11,7 @@ pub(crate) struct RawModeGuard<'w, W: OsWorld> {
     world: &'w mut W,
     fd: Fd,
     saved: Option<SavedTermios>,
-    paste_out_fd: Option<Fd>,
+    paste_disable: Option<(Fd, SmallBytes)>,
     pub(crate) observer: Option<ZleObserver>,
 }
 
@@ -29,19 +29,23 @@ impl<'w, W: OsWorld> RawModeGuard<'w, W> {
             world,
             fd,
             saved,
-            paste_out_fd: None,
+            paste_disable: None,
             observer,
         }
     }
 
-    pub(crate) fn enable_bracketed_paste(&mut self, out_fd: Fd) {
-        crate::render::write_all_fd(self.world, out_fd, b"\x1b[?2004h");
-        self.paste_out_fd = Some(out_fd);
+    pub(crate) fn enable_bracketed_paste(&mut self, out_fd: Fd, start: &[u8], end: SmallBytes) {
+        if !start.is_empty() {
+            crate::render::write_all_fd(self.world, out_fd, start);
+        }
+        if !end.is_empty() {
+            self.paste_disable = Some((out_fd, end));
+        }
     }
 
     fn disable_bracketed_paste(&mut self) {
-        if let Some(fd) = self.paste_out_fd.take() {
-            crate::render::write_all_fd(self.world, fd, b"\x1b[?2004l");
+        if let Some((fd, end)) = self.paste_disable.take() {
+            crate::render::write_all_fd(self.world, fd, end.as_bytes());
         }
     }
 
