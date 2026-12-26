@@ -5,8 +5,9 @@ use osh_state::ExecPolicy;
 use osh_sys::{FdIo, UnixWorld};
 
 use crate::agent_inspect::inspect_source;
+use crate::agent_json::find_byte_swar;
 
-const READ_CHUNK: usize = 8192;
+const READ_CHUNK: usize = 32_768;
 const POLICY_CACHE_SLOTS: usize = 64;
 
 /// Buffered NDJSON line reader yielding borrowed slices without per-line `Vec` allocations.
@@ -27,7 +28,7 @@ impl ProtoLineReader {
 
     fn read_until_newline(&mut self, world: &mut UnixWorld) -> Option<(usize, usize)> {
         loop {
-            if let Some(rel) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+            if let Some(rel) = find_byte_swar(&self.buf[self.pos..], b'\n') {
                 let start = self.pos;
                 let end = start + rel;
                 self.pos = end + 1;
