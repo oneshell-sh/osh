@@ -125,30 +125,38 @@ fn exec_prefix_assign_without_cmd_matches_dialect_persistence() {
         assert_eq!(rc, 0, "args={args:?} stderr={stderr}");
         assert_eq!(stdout.trim(), expected, "args={args:?} stdout={stdout:?}");
     }
+
+    let zsh_redir = r#"x=43; x=NotUsed exec 3>/dev/null; echo "x=$x""#;
+    let (rc, stdout, stderr) = run_osh(&["zsh", "-fc", zsh_redir]);
+    assert_eq!(rc, 0, "zsh_redir stderr={stderr}");
+    assert_eq!(stdout.trim(), "x=43", "zsh_redir stdout={stdout:?}");
+
+    let zsh_posix_redir = r#"setopt POSIX_BUILTINS; x=45; x=Used exec 3>/dev/null; echo "x=$x""#;
+    let (rc, stdout, stderr) = run_osh(&["zsh", "-fc", zsh_posix_redir]);
+    assert_eq!(rc, 0, "zsh_posix_redir stderr={stderr}");
+    assert_eq!(stdout.trim(), "x=Used", "zsh_posix_redir stdout={stdout:?}");
 }
 
 #[test]
 fn zsh_command_exec_respects_posix_builtins() {
-    let (rc_zsh, _, _) = run_osh(&["zsh", "-fc", "command exec /bin/true"]);
+    let true_bin = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let cmd = format!("command exec {true_bin}");
+    let posix_cmd = format!("setopt POSIX_BUILTINS; command exec {true_bin}");
+
+    let (rc_zsh, _, _) = run_osh(&["zsh", "-fc", &cmd]);
     assert_eq!(rc_zsh, 127);
 
-    let (rc_zsh_posix, _, _) = run_osh(&[
-        "zsh",
-        "-fc",
-        "setopt POSIX_BUILTINS; command exec /bin/true",
-    ]);
+    let (rc_zsh_posix, _, _) = run_osh(&["zsh", "-fc", &posix_cmd]);
     assert_eq!(rc_zsh_posix, 0);
 
-    let (rc_bash, _, _) = run_osh(&[
-        "bash",
-        "--norc",
-        "--noprofile",
-        "-c",
-        "command exec /bin/true",
-    ]);
+    let (rc_bash, _, _) = run_osh(&["bash", "--norc", "--noprofile", "-c", &cmd]);
     assert_eq!(rc_bash, 0);
 
-    let (rc_dash, _, _) = run_osh(&["dash", "-c", "command exec /bin/true"]);
+    let (rc_dash, _, _) = run_osh(&["dash", "-c", &cmd]);
     assert_eq!(rc_dash, 0);
 }
 

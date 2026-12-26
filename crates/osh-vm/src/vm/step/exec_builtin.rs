@@ -334,8 +334,8 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
-            let persist_assigns = ctx.state.core.options.dialect == DialectId::Zsh
-                || ctx.state.core.options.posix_builtins();
+            let persist_assigns = ctx.state.core.options.posix_builtins()
+                || (ctx.state.core.options.dialect == DialectId::Zsh && cmd.redirs.is_empty());
             let assign_res = if persist_assigns {
                 apply_assignments(ctx, unit, &cmd.assigns, false)
             } else {

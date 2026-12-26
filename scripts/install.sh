@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+EXPLICIT_REPO=0
+if [[ -n "${OSH_REPO:-}" ]]; then
+    EXPLICIT_REPO=1
+fi
 REPO="${OSH_REPO:-oneshell-sh/osh}"
+BLOOD_EDITION=0
 VERSION="latest"
 DEST="${HOME}/.local/bin"
 WITH_SHIMS=1
@@ -14,13 +19,16 @@ SYSTEM_BIN_DIRS=(/bin /usr/bin /sbin /usr/sbin /usr/local/bin /opt/homebrew/bin)
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--version <tag|latest>] [--dest <dir>] [--shims-dir <dir>] [--no-shims] [--dry-run] [--uninstall]
+Usage: install.sh [--blood] [--version <tag|latest>] [--dest <dir>] [--shims-dir <dir>] [--no-shims] [--dry-run] [--uninstall]
 
 Downloads a prebuilt `osh` release tarball from GitHub Releases, verifies its
 SHA256 checksum, validates the staged binary, installs `osh` into <dir>
 (default: ~/.local/bin), and installs multicall shims (zsh, bash, rbash, sh,
 dash) via `osh --install-shims`.
 
+Use --blood to install the drop-in Blood edition from oneshell-sh/osh-blood
+(resolves the latest release including pre-releases; Linux x86-64/ARM64 and
+macOS Apple Silicon).
 Use --uninstall to remove `osh` and matching symlinks from the shims directory.
 Use --dry-run to inspect planned actions without network requests or writes.
 
@@ -369,6 +377,13 @@ parse_args() {
                 [[ -n "$SHIMS_DIR" ]] || { echo "install.sh: --shims-dir requires a directory" >&2; exit 2; }
                 shift
                 ;;
+            --blood)
+                BLOOD_EDITION=1
+                if [[ "$EXPLICIT_REPO" -eq 0 ]]; then
+                    REPO="oneshell-sh/osh-blood"
+                fi
+                shift
+                ;;
             --no-shims)
                 WITH_SHIMS=0
                 SHIMS_DIR=""
@@ -407,6 +422,10 @@ main() {
     local -a auth_args=()
 
     target="$(detect_target)"
+    if [[ "$BLOOD_EDITION" -eq 1 && "$target" == "x86_64-apple-darwin" ]]; then
+        echo "install.sh: prebuilt Blood binaries target Linux x86-64/ARM64 and macOS Apple Silicon; build from source on Intel macOS" >&2
+        exit 1
+    fi
     tag="$VERSION"
     if [[ "$tag" != "latest" && "$tag" != v* ]]; then
         tag="v${tag}"
@@ -445,7 +464,16 @@ main() {
     fi
 
     if [[ "$tag" == "latest" ]]; then
-        if has_gh_auth; then
+        if [[ "$BLOOD_EDITION" -eq 1 ]]; then
+            if has_gh_auth; then
+                tag="$(gh release list --repo "$REPO" --limit 1 --json tagName --jq '.[0].tagName')"
+            else
+                tag="$(curl -fsSL ${auth_args[@]+"${auth_args[@]}"} \
+                    "https://api.github.com/repos/${REPO}/releases?per_page=1" \
+                    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                    | head -n1)"
+            fi
+        elif has_gh_auth; then
             tag="$(gh release view --repo "$REPO" --json tagName --jq '.tagName')"
         elif [[ -n "$token" ]]; then
             tag="$(curl -fsSL ${auth_args[@]+"${auth_args[@]}"} \

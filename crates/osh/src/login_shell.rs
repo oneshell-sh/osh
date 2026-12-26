@@ -465,7 +465,7 @@ fn run_set(host_argv0: &[u8], dialect: LoginDialect, dry_run: bool) -> i32 {
         return 1;
     }
     let shim_str = shim.display().to_string();
-    let smoke = match Command::new(&shim).args(["-lic", "exit"]).output() {
+    let smoke = match Command::new(&shim).args(["-lic", "exit 0"]).output() {
         Ok(out) => out,
         Err(err) => {
             eprintln!("osh: failed to smoke-test {shim_str}: {err}");
@@ -474,7 +474,7 @@ fn run_set(host_argv0: &[u8], dialect: LoginDialect, dry_run: bool) -> i32 {
     };
     if !smoke.status.success() {
         eprintln!(
-            "osh: smoke test failed ({shim_str} -lic exit -> {}); aborting",
+            "osh: smoke test failed ({shim_str} -lic 'exit 0' -> {}); aborting",
             smoke.status
         );
         let stderr = String::from_utf8_lossy(&smoke.stderr);
