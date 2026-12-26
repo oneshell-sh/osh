@@ -193,7 +193,7 @@ pub(crate) fn unescape_bytes_ex(
                 out.push(input[i]);
                 i += 1;
             }
-            b'0' | b'1'..=b'7' if input[i] == b'0' || allow_bare_octal => {
+            b'0'..=b'7' if input[i] == b'0' || allow_bare_octal => {
                 if input[i] == b'0' {
                     i += 1;
                 }

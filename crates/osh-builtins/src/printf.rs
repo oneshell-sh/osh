@@ -619,7 +619,7 @@ fn format_arg<W: OsWorld>(
             report_number(state, world, read.error, status);
             let f = read.value;
             if f.is_nan() {
-                let body = if matches!(spec.conv, b'F' | b'E' | b'G') {
+                let body = if matches!(spec.conv, b'E'..=b'G') {
                     "NAN"
                 } else {
                     "nan"
@@ -638,7 +638,7 @@ fn format_arg<W: OsWorld>(
                 ""
             };
             if f.is_infinite() {
-                let body = if matches!(spec.conv, b'F' | b'E' | b'G') {
+                let body = if matches!(spec.conv, b'E'..=b'G') {
                     "INF"
                 } else {
                     "inf"

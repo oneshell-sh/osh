@@ -73,7 +73,7 @@ impl StrIndexing {
                 if bytes.is_ascii() {
                     bytes.len()
                 } else {
-                    std::str::from_utf8(bytes).map_or_else(|_| bytes.len(), |t| t.chars().count())
+                    std::str::from_utf8(bytes).map_or(bytes.len(), |t| t.chars().count())
                 }
             }
             Self::Multibyte(loc) => {
