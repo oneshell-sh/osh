@@ -16,7 +16,6 @@ use crate::vm::exec::build_external_spawn_spec;
 use crate::vm::inproc::with_subshell_guard;
 use crate::vm::pipeline::{
     FgJobControl, read_all_fd, strip_trailing_newlines, unwrap_isolated_status,
-    wait_for_exit_status,
 };
 
 pub(super) use pipeline_stage::resolve_external_stage;
@@ -86,13 +85,18 @@ pub(super) fn reap_children<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(job) => job.wait_children(ctx.state, ctx.world, &children, false, |st| {
             SmallBytes::from(osh_hir::format_zsh_stmt(unit, stmt_id, &st.core.interner))
         }),
-        None => children
-            .into_iter()
-            .map(|entry| match entry {
-                Ok(pid) => wait_for_exit_status(ctx.world, pid),
-                Err(st) => st,
-            })
-            .collect(),
+        None => {
+            let own_pgrp = ctx.state.core.deadline_ns.is_some();
+            children
+                .into_iter()
+                .map(|entry| match entry {
+                    Ok(pid) => {
+                        crate::vm::traps::wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp)
+                    }
+                    Err(st) => st,
+                })
+                .collect()
+        }
     }
 }
 
@@ -124,6 +128,8 @@ pub(super) fn try_exec_pipeline_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     pipes: &[(Fd, Fd)],
 ) -> Result<Option<Vec<ExitStatus>>, VmError> {
     if ctx.state.core.exec_policy.is_some()
+        || ctx.state.core.audit_spawned.is_some()
+        || ctx.state.core.deadline_ns.is_some()
         || !can_run_pipeline_fast(ctx, stages.len(), pipes)
         || ctx.state.core.options.get(OptId::Restricted)
     {
@@ -169,6 +175,8 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
 ) -> Result<Option<SmallBytes>, VmError> {
     let n = stages.len();
     if ctx.state.core.exec_policy.is_some()
+        || ctx.state.core.audit_spawned.is_some()
+        || ctx.state.core.deadline_ns.is_some()
         || n < 2
         || ctx.state.core.options.get(OptId::Xtrace)
         || ctx.state.core.traps.get(TrapTrigger::Debug).is_some()

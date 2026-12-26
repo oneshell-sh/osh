@@ -1,11 +1,15 @@
 //! CLI parsing and dispatch for host-only `osh inspect`, `osh exec`, and `osh agent`.
 
+mod help;
+
 use std::io::Read;
 
 use osh_core::{DialectId, SmallBytes};
 use osh_state::ExecPolicy;
 
-use crate::agent_exec::{AgentSessionConfig, DEFAULT_MAX_OUTPUT, run_agent_server, run_exec_cli};
+use crate::agent_exec::{
+    AgentSessionConfig, DEFAULT_MAX_OUTPUT, TruncateMode, run_agent_server, run_exec_cli,
+};
 use crate::agent_inspect::inspect_source;
 use crate::cli::CliError;
 
@@ -20,6 +24,7 @@ pub enum AgentInput {
 /// Parsed host-only agent subcommand.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum AgentCommand {
+    Help(&'static str),
     Inspect {
         dialect: DialectId,
         dialect_label: String,
@@ -54,6 +59,17 @@ fn parse_dialect_flag(raw: &str) -> Result<(DialectId, String), CliError> {
     }
 }
 
+fn parse_env_pair(raw: &str) -> Result<(SmallBytes, SmallBytes), CliError> {
+    let Some(eq) = raw.find('=') else {
+        return Err(cli_err(format!("--env: expected KEY=VAL, got '{raw}'")));
+    };
+    let key = &raw[..eq];
+    if key.is_empty() {
+        return Err(cli_err(format!("--env: empty variable name in '{raw}'")));
+    }
+    Ok((SmallBytes::from(key), SmallBytes::from(&raw[eq + 1..])))
+}
+
 fn next_arg(args: &[SmallBytes], idx: &mut usize, flag: &str) -> Result<String, CliError> {
     *idx += 1;
     let Some(val) = args.get(*idx) else {
@@ -62,12 +78,32 @@ fn next_arg(args: &[SmallBytes], idx: &mut usize, flag: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(val.as_bytes()).into_owned())
 }
 
+fn take_flag_value(
+    args: &[SmallBytes],
+    idx: &mut usize,
+    arg: &str,
+    flag: &str,
+) -> Result<Option<String>, CliError> {
+    if arg == flag {
+        return next_arg(args, idx, flag).map(Some);
+    }
+    if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        if rest.is_empty() {
+            return Err(cli_err(format!(
+                "{flag}: option requires a non-empty value"
+            )));
+        }
+        return Ok(Some(rest.to_owned()));
+    }
+    Ok(None)
+}
+
 /// Parses `osh inspect|exec|agent ...` arguments starting with `raw_args[1]`.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] with exit code `2` on unknown options, missing arguments,
-/// invalid dialect/numeric values, or conflicting `-c` and `--file` inputs.
+/// empty `--flag=`, invalid dialect/numeric/env values, or conflicting `-c` and `--file` inputs.
 pub fn parse_agent_args(raw_args: &[SmallBytes]) -> Result<AgentCommand, CliError> {
     let sub = raw_args
         .get(1)
@@ -76,12 +112,23 @@ pub fn parse_agent_args(raw_args: &[SmallBytes]) -> Result<AgentCommand, CliErro
     let is_inspect = sub == b"inspect";
     let is_exec = sub == b"exec";
     let is_agent = sub == b"agent";
+    let help_text = if is_inspect {
+        help::INSPECT_HELP
+    } else if is_exec {
+        help::EXEC_HELP
+    } else {
+        help::AGENT_HELP
+    };
 
     let mut dialect = DialectId::Bash;
     let mut dialect_label = "bash".to_owned();
     let mut cwd: Option<String> = None;
     let mut max_output = DEFAULT_MAX_OUTPUT;
+    let mut timeout_ms = 0u64;
+    let mut truncate = TruncateMode::Head;
     let mut jit_enabled = true;
+    let mut clear_env = false;
+    let mut env_overrides: Vec<(SmallBytes, SmallBytes)> = Vec::new();
     let mut policy = ExecPolicy::default();
     let mut cmd_arg: Option<String> = None;
     let mut file_arg: Option<String> = None;
@@ -89,81 +136,71 @@ pub fn parse_agent_args(raw_args: &[SmallBytes]) -> Result<AgentCommand, CliErro
     let mut idx = 2usize;
     while idx < raw_args.len() {
         let arg = String::from_utf8_lossy(raw_args[idx].as_bytes()).into_owned();
-        match arg.as_str() {
-            "--dialect" => {
-                let val = next_arg(raw_args, &mut idx, "--dialect")?;
-                let (d, label) = parse_dialect_flag(&val)?;
-                dialect = d;
-                dialect_label = label;
+        if matches!(arg.as_str(), "--help" | "-h") {
+            return Ok(AgentCommand::Help(help_text));
+        }
+        if let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--dialect")? {
+            let (d, label) = parse_dialect_flag(&val)?;
+            dialect = d;
+            dialect_label = label;
+        } else if let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--allow-cmd")? {
+            policy.allow_cmds.push(SmallBytes::from(val));
+        } else if let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--deny-cmd")? {
+            policy.deny_cmds.push(SmallBytes::from(val));
+        } else if let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--allow-write-dir")? {
+            policy.allow_write_dirs.push(SmallBytes::from(val));
+        } else if (is_exec || is_agent)
+            && let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--cwd")?
+        {
+            cwd = Some(val);
+        } else if (is_exec || is_agent)
+            && let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--max-output")?
+        {
+            max_output = raw
+                .parse::<usize>()
+                .map_err(|_| cli_err(format!("--max-output: invalid byte count '{raw}'")))?;
+        } else if (is_exec || is_agent)
+            && let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--timeout-ms")?
+        {
+            timeout_ms = raw
+                .parse::<u64>()
+                .map_err(|_| cli_err(format!("--timeout-ms: invalid duration '{raw}'")))?;
+        } else if (is_exec || is_agent)
+            && let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--truncate")?
+        {
+            truncate = TruncateMode::parse_str(&raw).ok_or_else(|| {
+                cli_err(format!(
+                    "--truncate: invalid mode '{raw}': expected head, tail, or middle"
+                ))
+            })?;
+        } else if (is_exec || is_agent)
+            && let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--env")?
+        {
+            env_overrides.push(parse_env_pair(&raw)?);
+        } else if (is_inspect || is_exec)
+            && let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--file")?
+        {
+            if file_arg.is_some() {
+                return Err(cli_err("--file specified more than once"));
             }
-            "--no-external" => policy.no_external = true,
-            "--no-write-redir" => policy.no_write_redir = true,
-            "--no-network" => policy.no_network = true,
-            "--allow-cmd" => {
-                let val = next_arg(raw_args, &mut idx, "--allow-cmd")?;
-                policy.allow_cmds.push(SmallBytes::from(val));
-            }
-            "--deny-cmd" => {
-                let val = next_arg(raw_args, &mut idx, "--deny-cmd")?;
-                policy.deny_cmds.push(SmallBytes::from(val));
-            }
-            "--cwd" if is_exec || is_agent => {
-                cwd = Some(next_arg(raw_args, &mut idx, "--cwd")?);
-            }
-            "--max-output" if is_exec || is_agent => {
-                let raw = next_arg(raw_args, &mut idx, "--max-output")?;
-                max_output = raw
-                    .parse::<usize>()
-                    .map_err(|_| cli_err(format!("--max-output: invalid byte count '{raw}'")))?;
-            }
-            "--no-jit" if is_exec || is_agent => {
-                jit_enabled = false;
-            }
-            "-c" if is_inspect || is_exec => {
-                if cmd_arg.is_some() {
-                    return Err(cli_err("-c specified more than once"));
+            file_arg = Some(val);
+        } else {
+            match arg.as_str() {
+                "--no-external" => policy.no_external = true,
+                "--no-write-redir" => policy.no_write_redir = true,
+                "--no-network" => policy.no_network = true,
+                "--no-jit" if is_exec || is_agent => jit_enabled = false,
+                "--clear-env" if is_exec || is_agent => clear_env = true,
+                "-c" if is_inspect || is_exec => {
+                    if cmd_arg.is_some() {
+                        return Err(cli_err("-c specified more than once"));
+                    }
+                    cmd_arg = Some(next_arg(raw_args, &mut idx, "-c")?);
                 }
-                cmd_arg = Some(next_arg(raw_args, &mut idx, "-c")?);
-            }
-            "--file" if is_inspect || is_exec => {
-                if file_arg.is_some() {
-                    return Err(cli_err("--file specified more than once"));
+                other => {
+                    let name = String::from_utf8_lossy(sub);
+                    return Err(cli_err(format!("{name}: unknown option '{other}'")));
                 }
-                file_arg = Some(next_arg(raw_args, &mut idx, "--file")?);
-            }
-            other if other.starts_with("--dialect=") => {
-                let (d, label) = parse_dialect_flag(&other["--dialect=".len()..])?;
-                dialect = d;
-                dialect_label = label;
-            }
-            other if other.starts_with("--allow-cmd=") => {
-                policy
-                    .allow_cmds
-                    .push(SmallBytes::from(&other["--allow-cmd=".len()..]));
-            }
-            other if other.starts_with("--deny-cmd=") => {
-                policy
-                    .deny_cmds
-                    .push(SmallBytes::from(&other["--deny-cmd=".len()..]));
-            }
-            other if (is_exec || is_agent) && other.starts_with("--cwd=") => {
-                cwd = Some(other["--cwd=".len()..].to_owned());
-            }
-            other if (is_exec || is_agent) && other.starts_with("--max-output=") => {
-                let raw = &other["--max-output=".len()..];
-                max_output = raw
-                    .parse::<usize>()
-                    .map_err(|_| cli_err(format!("--max-output: invalid byte count '{raw}'")))?;
-            }
-            other if (is_inspect || is_exec) && other.starts_with("--file=") => {
-                if file_arg.is_some() {
-                    return Err(cli_err("--file specified more than once"));
-                }
-                file_arg = Some(other["--file=".len()..].to_owned());
-            }
-            other => {
-                let name = String::from_utf8_lossy(sub);
-                return Err(cli_err(format!("{name}: unknown option '{other}'")));
             }
         }
         idx += 1;
@@ -176,16 +213,18 @@ pub fn parse_agent_args(raw_args: &[SmallBytes]) -> Result<AgentCommand, CliErro
                 dialect_label,
                 cwd,
                 max_output,
+                timeout_ms,
+                truncate,
                 jit_enabled,
+                clear_env,
+                env_overrides,
                 policy,
             },
         });
     }
 
     let input = match (cmd_arg, file_arg) {
-        (Some(_), Some(_)) => {
-            return Err(cli_err("cannot specify both -c and --file"));
-        }
+        (Some(_), Some(_)) => return Err(cli_err("cannot specify both -c and --file")),
         (Some(c), None) => AgentInput::Command(c),
         (None, Some(f)) => AgentInput::File(f),
         (None, None) => AgentInput::Stdin,
@@ -205,7 +244,11 @@ pub fn parse_agent_args(raw_args: &[SmallBytes]) -> Result<AgentCommand, CliErro
                 dialect_label,
                 cwd,
                 max_output,
+                timeout_ms,
+                truncate,
                 jit_enabled,
+                clear_env,
+                env_overrides,
                 policy,
             },
             input,
@@ -233,6 +276,10 @@ fn read_input_bytes(input: &AgentInput) -> Result<Vec<u8>, String> {
 #[must_use]
 pub fn run_agent_command(cmd: AgentCommand) -> i32 {
     match cmd {
+        AgentCommand::Help(text) => {
+            print!("{text}");
+            0
+        }
         AgentCommand::Inspect {
             dialect,
             dialect_label,

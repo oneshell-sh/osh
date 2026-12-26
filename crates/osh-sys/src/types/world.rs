@@ -180,6 +180,8 @@ pub trait SignalOps {
     fn is_signal_ignored(&self, _sig: Signal) -> bool {
         false
     }
+    /// Arms or disarms a one-shot wall-clock `SIGALRM` timer (`0` disarms).
+    fn set_alarm_ms(&mut self, _ms: u64) {}
 }
 
 /// Filesystem navigation, metadata lookup, directory listing, and umask control.

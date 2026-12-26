@@ -25,6 +25,7 @@ use crate::vm::pipeline_fast::{
 };
 use crate::vm::step::special::try_exec_subshell_inproc;
 use crate::vm::time_report::{Stopwatch, is_zsh_job};
+use crate::vm::traps::{attach_deadline_pgrp, read_all_fd_deadline, wait_pid_deadline};
 
 /// Executes a multi-stage or timed [`Stmt::Pipeline`] with `lastpipe`, `pipestatus`,
 /// `pipefail`, and `!` negation.
@@ -210,6 +211,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     let run_last_in_parent = ctx.state.core.options.lastpipe();
     let fork_count = if run_last_in_parent { n - 1 } else { n };
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
+    let own_pgrp = fg.is_none() && ctx.state.core.deadline_ns.is_some();
     let mut child_pids: Vec<Pid> = Vec::with_capacity(fork_count);
 
     for i in 0..fork_count {
@@ -218,6 +220,8 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ctx.vm.allow_exec_replace = true;
                 if let Some(job) = fg.as_ref() {
                     job.init_forked_fg_child(ctx.state, ctx.world, !run_last_in_parent);
+                } else {
+                    attach_deadline_pgrp(ctx.world, Pid(0), own_pgrp);
                 }
                 ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
                 ctx.state.reset_subshell_exit_traps();
@@ -253,6 +257,8 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(ForkOutcome::Parent { child }) => {
                 if let Some(job) = fg.as_mut() {
                     job.attach_child(ctx.world, child, !run_last_in_parent);
+                } else {
+                    attach_deadline_pgrp(ctx.world, child, own_pgrp);
                 }
                 child_pids.push(child);
             }
@@ -381,11 +387,14 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(err);
     }
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
+    let own_pgrp = fg.is_none() && ctx.state.core.deadline_ns.is_some();
     let st = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.vm.allow_exec_replace = true;
             if let Some(job) = fg.as_ref() {
                 job.init_forked_fg_child(ctx.state, ctx.world, true);
+            } else {
+                attach_deadline_pgrp(ctx.world, Pid(0), own_pgrp);
             }
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
@@ -403,7 +412,10 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
                     SmallBytes::from(format_zsh_stmt(unit, body, &st.core.interner))
                 })
             }
-            None => wait_for_exit_status(ctx.world, child),
+            None => {
+                attach_deadline_pgrp(ctx.world, child, own_pgrp);
+                wait_pid_deadline(ctx.world, ctx.state, child, own_pgrp)
+            }
         },
         Err(err) if is_enosys(err) => {
             let res = unwrap_isolated_status(ctx.exec_substatement_isolated(unit, body));
@@ -538,9 +550,11 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     reparse_src: Option<&[u8]>,
 ) -> Result<Vec<u8>, VmError> {
     let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
+    let own_pgrp = ctx.state.core.deadline_ns.is_some();
     let (raw, st) = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.vm.allow_exec_replace = true;
+            attach_deadline_pgrp(ctx.world, Pid(0), own_pgrp);
             ctx.state.core.subshell_depth = ctx.state.core.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
             clear_bash_cmd_subst_errexit(ctx.state);
@@ -559,10 +573,14 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             finish_child_and_exit(ctx, run_res, true, true);
         }
         Ok(ForkOutcome::Parent { child }) => {
+            attach_deadline_pgrp(ctx.world, child, own_pgrp);
             let _ = ctx.world.close_fd(wfd);
-            let raw = read_all_fd(ctx.world, rfd);
+            let raw = read_all_fd_deadline(ctx.world, ctx.state, rfd, Some((child, own_pgrp)));
             let _ = ctx.world.close_fd(rfd);
-            (raw, wait_for_exit_status(ctx.world, child))
+            (
+                raw,
+                wait_pid_deadline(ctx.world, ctx.state, child, own_pgrp),
+            )
         }
         Err(err) if is_enosys(err) => {
             let (raw, run_res) = capture_stdout_inproc(ctx, rfd, wfd, |c| match reparse_src {

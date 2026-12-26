@@ -632,6 +632,10 @@ impl ShellVm {
             frames.push(root_frame);
 
             loop {
+                if traps::check_deadline_expired(state, world) {
+                    self.drain_all_frames(&mut frames, state, world, host);
+                    return Ok(ExitStatus(124));
+                }
                 if state.core.options.no_exec() {
                     step::report_no_exec_bad_subst(&cur_chunk.unit, state, world);
                     self.drain_all_frames(&mut frames, state, world, host);

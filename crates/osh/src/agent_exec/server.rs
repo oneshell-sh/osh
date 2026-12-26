@@ -1,15 +1,22 @@
 //! Persistent stateful NDJSON protocol server (`osh agent`).
 
-use osh_core::{DialectId, Fd};
-use osh_sys::{FdIo, HostInfo, UnixWorld};
+use std::collections::BTreeMap;
 
+use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes, Symbol};
+use osh_hir::AssignScope;
+use osh_state::{ShellState, Value, VarFlags, VarSlot};
+use osh_sys::{FdIo, FsOps, HostInfo, UnixWorld};
+
+use super::capture::{TruncateMode, open_anon_capture_fd, open_devnull_high};
 use super::{
-    AgentSessionConfig, build_agent_session, capture_process_env, current_cwd, dup_saved_fd,
-    exec_in_session, snapshot_exported_env, write_all_raw,
+    AgentSessionConfig, TurnOptions, build_agent_session, capture_initial_env, current_cwd,
+    dup_saved_fd, exec_turn_in_session, snapshot_exported_env, write_all_raw,
 };
 use crate::agent_inspect::inspect_source;
 use crate::agent_json::{JsonValue, JsonWriter, parse_json};
 use crate::session::ShellSession;
+
+const MAX_SNAPSHOTS: usize = 16;
 
 struct ProtoLineReader {
     fd: Fd,
@@ -125,49 +132,147 @@ fn sorted_alias_names(session: &ShellSession<UnixWorld>) -> Vec<String> {
     names
 }
 
+fn apply_temp_env(
+    session: &mut ShellSession<UnixWorld>,
+    overrides: &BTreeMap<String, JsonValue>,
+) -> Result<Vec<(Symbol, Option<VarSlot>)>, String> {
+    let mut saved = Vec::with_capacity(overrides.len());
+    let opts = session.state.core.options;
+    for (k, v) in overrides {
+        let Some(val_str) = v.as_str() else {
+            restore_temp_env(session, saved);
+            return Err(format!("env override '{k}' must be a string"));
+        };
+        if k.is_empty() || k.contains('=') {
+            restore_temp_env(session, saved);
+            return Err(format!("invalid env key '{k}'"));
+        }
+        let sym = session.state.intern(k.as_bytes());
+        let prev = session.state.core.scopes.get(sym).cloned();
+        saved.push((sym, prev));
+        let _ = session.state.core.scopes.set_var(
+            sym,
+            Value::Scalar(SmallBytes::from(val_str)),
+            AssignScope::Export,
+            &opts,
+        );
+    }
+    Ok(saved)
+}
+
+fn restore_temp_env(session: &mut ShellSession<UnixWorld>, saved: Vec<(Symbol, Option<VarSlot>)>) {
+    let opts = session.state.core.options;
+    for (sym, prev) in saved.into_iter().rev() {
+        let _ = session.state.core.scopes.unset_var(sym);
+        if let Some(slot) = prev
+            && let Some(val) = slot.value
+        {
+            let scope = if slot.flags.contains(VarFlags::EXPORT) {
+                AssignScope::Export
+            } else {
+                AssignScope::Global
+            };
+            let _ = session.state.core.scopes.set_var(sym, val, scope, &opts);
+        }
+    }
+}
+
+fn set_shell_pwd(session: &mut ShellSession<UnixWorld>, dir: &str) {
+    let sym = session.state.intern(b"PWD");
+    let opts = session.state.core.options;
+    let _ = session.state.core.scopes.set_var(
+        sym,
+        Value::Scalar(SmallBytes::from(dir)),
+        AssignScope::Export,
+        &opts,
+    );
+}
+
+fn startup_err(msg: &str) -> i32 {
+    let mut world = UnixWorld::new();
+    let line = format!("osh: {msg}\n");
+    let _ = write_all_raw(&mut world, Fd::STDERR, line.as_bytes());
+    2
+}
+
+struct PersistentFds {
+    proto_in: Fd,
+    proto_out: Fd,
+    proto_err: Fd,
+    cap_out: Fd,
+    cap_err: Fd,
+    devnull: Fd,
+}
+
+impl PersistentFds {
+    fn open(world: &mut UnixWorld) -> Result<Self, String> {
+        let proto_in = dup_saved_fd(world, Fd::STDIN)?;
+        let proto_out = dup_saved_fd(world, Fd::STDOUT).inspect_err(|_| {
+            let _ = world.close_fd(proto_in);
+        })?;
+        let proto_err = dup_saved_fd(world, Fd::STDERR).inspect_err(|_| {
+            let _ = world.close_fd(proto_in);
+            let _ = world.close_fd(proto_out);
+        })?;
+        let cap_out = open_anon_capture_fd(world).inspect_err(|_| {
+            let _ = world.close_fd(proto_in);
+            let _ = world.close_fd(proto_out);
+            let _ = world.close_fd(proto_err);
+        })?;
+        let cap_err = open_anon_capture_fd(world).inspect_err(|_| {
+            let _ = world.close_fd(proto_in);
+            let _ = world.close_fd(proto_out);
+            let _ = world.close_fd(proto_err);
+            let _ = world.close_fd(cap_out);
+        })?;
+        let devnull = open_devnull_high(world).inspect_err(|_| {
+            let _ = world.close_fd(proto_in);
+            let _ = world.close_fd(proto_out);
+            let _ = world.close_fd(proto_err);
+            let _ = world.close_fd(cap_out);
+            let _ = world.close_fd(cap_err);
+        })?;
+        Ok(Self {
+            proto_in,
+            proto_out,
+            proto_err,
+            cap_out,
+            cap_err,
+            devnull,
+        })
+    }
+
+    fn close(self, world: &mut UnixWorld) {
+        for fd in [
+            self.cap_out,
+            self.cap_err,
+            self.devnull,
+            self.proto_in,
+            self.proto_out,
+            self.proto_err,
+        ] {
+            let _ = world.close_fd(fd);
+        }
+    }
+}
+
 /// Runs the persistent stateful NDJSON protocol server (`osh agent`).
 #[must_use]
 pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
-    let env_pairs = capture_process_env();
+    let env_pairs = capture_initial_env(cfg);
     let (mut session, initial_cwd) = match build_agent_session(cfg, &env_pairs, None) {
         Ok(pair) => pair,
-        Err(msg) => {
-            let mut world = UnixWorld::new();
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_raw(&mut world, Fd::STDERR, line.as_bytes());
-            return 2;
-        }
+        Err(msg) => return startup_err(&msg),
+    };
+    let fds = match PersistentFds::open(&mut session.world) {
+        Ok(f) => f,
+        Err(msg) => return startup_err(&msg),
     };
 
-    let proto_in = match dup_saved_fd(&mut session.world, Fd::STDIN) {
-        Ok(fd) => fd,
-        Err(msg) => {
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_raw(&mut session.world, Fd::STDERR, line.as_bytes());
-            return 2;
-        }
-    };
-    let proto_out = match dup_saved_fd(&mut session.world, Fd::STDOUT) {
-        Ok(fd) => fd,
-        Err(msg) => {
-            let _ = session.world.close_fd(proto_in);
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_raw(&mut session.world, Fd::STDERR, line.as_bytes());
-            return 2;
-        }
-    };
-    let proto_err = match dup_saved_fd(&mut session.world, Fd::STDERR) {
-        Ok(fd) => fd,
-        Err(msg) => {
-            let _ = session.world.close_fd(proto_in);
-            let _ = session.world.close_fd(proto_out);
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_raw(&mut session.world, Fd::STDERR, line.as_bytes());
-            return 2;
-        }
-    };
+    let mut snapshots: BTreeMap<String, (ShellState, String)> = BTreeMap::new();
+    let mut env_cache: (Option<u64>, BTreeMap<String, String>) = (None, BTreeMap::new());
+    let mut reader = ProtoLineReader::new(fds.proto_in);
 
-    let mut reader = ProtoLineReader::new(proto_in);
     while let Some(raw_line) = reader.read_line(&mut session.world) {
         let line_str = String::from_utf8_lossy(&raw_line);
         let trimmed = line_str.trim();
@@ -177,7 +282,7 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
         let req = match parse_json(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                write_proto_error(&mut session.world, proto_out, &JsonValue::Null, &err);
+                write_proto_error(&mut session.world, fds.proto_out, &JsonValue::Null, &err);
                 continue;
             }
         };
@@ -185,7 +290,7 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
         let Some(op) = req.get("op").and_then(JsonValue::as_str) else {
             write_proto_error(
                 &mut session.world,
-                proto_out,
+                fds.proto_out,
                 &id,
                 "missing or non-string 'op'",
             );
@@ -209,14 +314,14 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                 w.write_str(&cwd);
                 w.raw(",\"pid\":");
                 w.write_i64(i64::from(pid));
-                w.raw(",\"capabilities\":[\"inspect\",\"exec\",\"state\",\"reset\",\"close\",\"policy\",\"stdin\"]}");
-                write_proto_line(&mut session.world, proto_out, w.finish());
+                w.raw(",\"capabilities\":[\"inspect\",\"exec\",\"state\",\"reset\",\"close\",\"policy\",\"stdin\",\"timeout\",\"truncate\",\"snapshot\",\"audit\"]}");
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
             }
             "inspect" => {
                 let Some(command) = req.get("command").and_then(JsonValue::as_str) else {
                     write_proto_error(
                         &mut session.world,
-                        proto_out,
+                        fds.proto_out,
                         &id,
                         "missing or non-string 'command'",
                     );
@@ -226,7 +331,7 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                     Some(d) => match parse_dialect_override(d, cfg.dialect, &cfg.dialect_label) {
                         Ok(pair) => pair,
                         Err(msg) => {
-                            write_proto_error(&mut session.world, proto_out, &id, &msg);
+                            write_proto_error(&mut session.world, fds.proto_out, &id, &msg);
                             continue;
                         }
                     },
@@ -241,13 +346,13 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                 w.raw(",");
                 report.write_fields(&mut w);
                 w.raw("}");
-                write_proto_line(&mut session.world, proto_out, w.finish());
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
             }
             "exec" => {
                 let Some(command) = req.get("command").and_then(JsonValue::as_str) else {
                     write_proto_error(
                         &mut session.world,
-                        proto_out,
+                        fds.proto_out,
                         &id,
                         "missing or non-string 'command'",
                     );
@@ -259,21 +364,99 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                     .and_then(JsonValue::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(cfg.max_output);
-                let outcome = exec_in_session(
+                let timeout_ms = req
+                    .get("timeout_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(cfg.timeout_ms);
+                let truncate = match req.get("truncate") {
+                    Some(v) => match v.as_str().and_then(TruncateMode::parse_str) {
+                        Some(mode) => mode,
+                        None => {
+                            write_proto_error(
+                                &mut session.world,
+                                fds.proto_out,
+                                &id,
+                                "invalid truncate mode: expected head, tail, or middle",
+                            );
+                            continue;
+                        }
+                    },
+                    None => cfg.truncate,
+                };
+                if let Some(dir) = req.get("cwd").and_then(JsonValue::as_str) {
+                    let nfb = match NulFreeBytes::new(dir.as_bytes()) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            write_proto_error(
+                                &mut session.world,
+                                fds.proto_out,
+                                &id,
+                                "cwd contains NUL byte",
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(e) = session.world.chdir(&nfb) {
+                        write_proto_error(
+                            &mut session.world,
+                            fds.proto_out,
+                            &id,
+                            &format!("cannot enter cwd '{dir}': {}", e.reason()),
+                        );
+                        continue;
+                    }
+                    let resolved = current_cwd(&session.world);
+                    set_shell_pwd(&mut session, &resolved);
+                }
+                let saved_env = match req.get("env") {
+                    Some(v) => match v.as_object() {
+                        Some(obj) => match apply_temp_env(&mut session, obj) {
+                            Ok(s) => Some(s),
+                            Err(msg) => {
+                                write_proto_error(&mut session.world, fds.proto_out, &id, &msg);
+                                continue;
+                            }
+                        },
+                        None => {
+                            write_proto_error(
+                                &mut session.world,
+                                fds.proto_out,
+                                &id,
+                                "'env' must be an object",
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                if saved_env.is_some() {
+                    env_cache.0 = None;
+                }
+                let outcome = exec_turn_in_session(
                     &mut session,
                     command,
                     &cfg.dialect_label,
                     &cfg.policy,
-                    Some(stdin_data),
-                    max_output,
+                    TurnOptions {
+                        stdin: Some(stdin_data),
+                        max_output,
+                        timeout_ms,
+                        truncate,
+                        reuse_fds: Some((fds.cap_out, fds.cap_err, fds.devnull)),
+                        env_cache: Some(&mut env_cache),
+                    },
                 );
+                if let Some(saved) = saved_env {
+                    restore_temp_env(&mut session, saved);
+                    env_cache.0 = None;
+                }
                 let mut w = JsonWriter::new();
                 w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
                 w.write_value(&id);
                 w.raw(",\"op\":\"exec\",");
                 outcome.write_fields(&mut w, &cfg.dialect_label);
                 w.raw("}");
-                write_proto_line(&mut session.world, proto_out, w.finish());
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
             }
             "state" => {
                 let include_env = req
@@ -307,11 +490,108 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                     w.write_null();
                 }
                 w.raw("}");
-                write_proto_line(&mut session.world, proto_out, w.finish());
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
+            }
+            "snapshot" => {
+                let Some(name) = req.get("name").and_then(JsonValue::as_str) else {
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &id,
+                        "missing or non-string 'name'",
+                    );
+                    continue;
+                };
+                if !snapshots.contains_key(name) && snapshots.len() >= MAX_SNAPSHOTS {
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &id,
+                        "snapshot limit reached (max 16)",
+                    );
+                    continue;
+                }
+                let cwd = current_cwd(&session.world);
+                snapshots.insert(name.to_owned(), (session.state.clone(), cwd.clone()));
+                let mut w = JsonWriter::new();
+                w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
+                w.write_value(&id);
+                w.raw(",\"op\":\"snapshot\",\"ok\":true,\"name\":");
+                w.write_str(name);
+                w.raw(",\"cwd\":");
+                w.write_str(&cwd);
+                w.raw(",\"snapshot_count\":");
+                w.write_u64(u64::try_from(snapshots.len()).unwrap_or(u64::MAX));
+                w.raw("}");
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
+            }
+            "restore" => {
+                let Some(name) = req.get("name").and_then(JsonValue::as_str) else {
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &id,
+                        "missing or non-string 'name'",
+                    );
+                    continue;
+                };
+                let Some((saved_state, saved_cwd)) = snapshots.get(name) else {
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &id,
+                        &format!("unknown snapshot: {name}"),
+                    );
+                    continue;
+                };
+                let nfb = match NulFreeBytes::new(saved_cwd.as_bytes()) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        write_proto_error(
+                            &mut session.world,
+                            fds.proto_out,
+                            &id,
+                            "saved cwd contains NUL byte",
+                        );
+                        continue;
+                    }
+                };
+                if let Err(e) = session.world.chdir(&nfb) {
+                    write_proto_error(
+                        &mut session.world,
+                        fds.proto_out,
+                        &id,
+                        &format!("cannot restore cwd '{saved_cwd}': {}", e.reason()),
+                    );
+                    continue;
+                }
+                session.state = saved_state.clone();
+                env_cache = (None, BTreeMap::new());
+                let mut w = JsonWriter::new();
+                w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
+                w.write_value(&id);
+                w.raw(",\"op\":\"restore\",\"ok\":true,\"name\":");
+                w.write_str(name);
+                w.raw(",\"cwd\":");
+                w.write_str(saved_cwd);
+                w.raw("}");
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
+            }
+            "snapshots" => {
+                let names: Vec<String> = snapshots.keys().cloned().collect();
+                let mut w = JsonWriter::new();
+                w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
+                w.write_value(&id);
+                w.raw(",\"op\":\"snapshots\",\"ok\":true,\"snapshots\":");
+                w.write_str_array(&names);
+                w.raw("}");
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
             }
             "reset" => match build_agent_session(cfg, &env_pairs, Some(&initial_cwd)) {
                 Ok((new_session, cwd)) => {
                     session = new_session;
+                    snapshots.clear();
+                    env_cache = (None, BTreeMap::new());
                     let mut w = JsonWriter::new();
                     w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
                     w.write_value(&id);
@@ -320,10 +600,10 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                     w.raw(",\"cwd\":");
                     w.write_str(&cwd);
                     w.raw("}");
-                    write_proto_line(&mut session.world, proto_out, w.finish());
+                    write_proto_line(&mut session.world, fds.proto_out, w.finish());
                 }
                 Err(msg) => {
-                    write_proto_error(&mut session.world, proto_out, &id, &msg);
+                    write_proto_error(&mut session.world, fds.proto_out, &id, &msg);
                 }
             },
             "close" => {
@@ -331,13 +611,13 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
                 w.raw("{\"schema\":\"osh.agent.v1\",\"id\":");
                 w.write_value(&id);
                 w.raw(",\"op\":\"close\",\"ok\":true}");
-                write_proto_line(&mut session.world, proto_out, w.finish());
+                write_proto_line(&mut session.world, fds.proto_out, w.finish());
                 break;
             }
             other => {
                 write_proto_error(
                     &mut session.world,
-                    proto_out,
+                    fds.proto_out,
                     &id,
                     &format!("unknown op: {other}"),
                 );
@@ -345,8 +625,6 @@ pub fn run_agent_server(cfg: &AgentSessionConfig) -> i32 {
         }
     }
 
-    let _ = session.world.close_fd(proto_in);
-    let _ = session.world.close_fd(proto_out);
-    let _ = session.world.close_fd(proto_err);
+    fds.close(&mut session.world);
     0
 }

@@ -65,6 +65,81 @@ impl UnixWorld {
     pub fn signal_bridge_mut(&mut self) -> &mut SignalBridge {
         &mut self.signals
     }
+
+    /// Allocates an anonymous read/write capture descriptor guaranteed `>= 10` with `FD_CLOEXEC`.
+    ///
+    /// Uses `memfd_create` on Linux and falls back to an unlinked temp file in `$TMPDIR` or `/tmp`.
+    pub fn create_anon_capture_fd(&mut self) -> Result<Fd, SysError> {
+        let mut raw_fd: Option<Fd> = None;
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `c"osh_cap"` is a valid NUL-terminated static C string and `MFD_CLOEXEC`
+            // is a valid `memfd_create` flag.
+            let fd = unsafe { libc::memfd_create(c"osh_cap".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd >= 0 {
+                raw_fd = Some(Fd::new(fd).map_err(|_| SysError::new(libc::EBADF, "memfd_create"))?);
+            } else {
+                let err = SysError::last_os_error("memfd_create");
+                if !matches!(err.errno(), libc::ENOSYS | libc::EINVAL) {
+                    return Err(err);
+                }
+            }
+        }
+        let fd = match raw_fd {
+            Some(fd) => fd,
+            None => self.open_unlinked_capture_temp()?,
+        };
+        if fd.as_raw() >= 10 {
+            let _ = self.set_cloexec(fd, true);
+            return Ok(fd);
+        }
+        let min_fd = Fd::new(10).map_err(|_| SysError::invalid("create_anon_capture_fd"))?;
+        let lifted = self.dup_high_cloexec(fd, min_fd)?;
+        let _ = self.close_fd(fd);
+        Ok(lifted)
+    }
+
+    fn open_unlinked_capture_temp(&mut self) -> Result<Fd, SysError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::var_os("TMPDIR")
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || std::path::PathBuf::from("/tmp"),
+                std::path::PathBuf::from,
+            );
+        let pid = std::process::id();
+        let flags = OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            trunc: false,
+            append: false,
+            excl: true,
+            cloexec: true,
+            nonblock: false,
+        };
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = base.join(format!("osh-cap-{pid}-{nanos}-{seq}"));
+            let path_s = path.to_string_lossy();
+            let nfb = NulFreeBytes::new(path_s.as_bytes())
+                .map_err(|_| SysError::invalid("create_anon_capture_fd"))?;
+            match self.open_fd(&nfb, flags, 0o600) {
+                Ok(fd) => {
+                    let _ = <Self as crate::FsOps>::unlink_path(self, &nfb);
+                    return Ok(fd);
+                }
+                Err(e) if e.errno() == libc::EEXIST => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(SysError::new(libc::EEXIST, "open_unlinked_capture_temp"))
+    }
 }
 
 impl FdIo for UnixWorld {
@@ -528,6 +603,34 @@ impl SignalOps for UnixWorld {
     fn is_signal_ignored(&self, sig: Signal) -> bool {
         environ::is_signal_ignored(sig)
     }
+
+    fn set_alarm_ms(&mut self, ms: u64) {
+        let value = if ms == 0 {
+            libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            }
+        } else {
+            let secs = libc::time_t::try_from(ms / 1000).unwrap_or(libc::time_t::MAX);
+            let usecs = ((ms % 1000) * 1000) as libc::suseconds_t;
+            libc::timeval {
+                tv_sec: secs,
+                tv_usec: usecs,
+            }
+        };
+        let it = libc::itimerval {
+            it_interval: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            it_value: value,
+        };
+        // SAFETY: `it` is a fully initialized `libc::itimerval` passed by const pointer;
+        // `old_value` is null.
+        unsafe {
+            let _ = libc::setitimer(libc::ITIMER_REAL, &raw const it, std::ptr::null_mut());
+        }
+    }
 }
 
 #[inline]
@@ -541,5 +644,49 @@ fn set_raw_errno(val: libc::c_int) {
     // SAFETY: `errno_ptr` returns the current thread's valid writable `errno` pointer.
     unsafe {
         *errno_ptr() = val;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anon_capture_fd_is_high_cloexec_seekable_and_truncatable() {
+        let mut world = UnixWorld::new();
+        let fd = world.create_anon_capture_fd().expect("anon capture fd");
+        assert!(fd.as_raw() >= 10);
+        assert!(world.get_cloexec(fd).expect("cloexec"));
+        assert_eq!(world.write_fd(fd, b"hello world").expect("write"), 11);
+        assert_eq!(
+            world.seek_fd(fd, 0, crate::SeekWhence::End).expect("end"),
+            11
+        );
+        world.ftruncate_fd(fd, 0).expect("truncate");
+        assert_eq!(
+            world.seek_fd(fd, 0, crate::SeekWhence::End).expect("end"),
+            0
+        );
+        world.close_fd(fd).expect("close");
+    }
+
+    #[test]
+    fn set_alarm_ms_fires_sigalrm_and_disarms() {
+        let mut world = UnixWorld::new();
+        let sig = Signal(libc::SIGALRM);
+        let mask = SignalSet::from_raw(1u64 << (libc::SIGALRM as u32));
+        world
+            .set_signal_disposition(sig, SigDisp::Catch)
+            .expect("catch SIGALRM");
+        let _ = world.take_pending_signals_masked(mask);
+        world.set_alarm_ms(30);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let fired = world.take_pending_signals_masked(mask);
+        assert!((fired.as_raw() & mask.as_raw()) != 0, "expected SIGALRM");
+        world.set_alarm_ms(0);
+        let _ = world.take_pending_signals_masked(mask);
+        world
+            .set_signal_disposition(sig, SigDisp::Default)
+            .expect("restore SIGALRM");
     }
 }
