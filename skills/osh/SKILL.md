@@ -154,3 +154,21 @@ SHIMS_DIR="$(osh shims-dir)" && cargo uninstall osh && rm -rf "$SHIMS_DIR"
 ```
 
 Finally remove any `osh` `PATH` export from shell profiles or terminal emulator configs referencing `libexec/osh`.
+
+## 7. Agent script execution (`inspect`, `exec`, `agent`)
+
+For structured scripting, static pre-checks, or persistent shell sessions, prefer the host subcommands over driving interactive PTYs:
+
+```sh
+# Static AST/HIR inspection and policy check without execution (osh.inspect.v1)
+osh inspect --dialect bash --no-write-redir -c 'echo $(ls) > out.txt'
+
+# One-shot structured execution with timeout, scoped writes, and truncation (osh.exec.v1)
+osh exec --dialect bash --cwd /path/to/ws --allow-write-dir /path/to/ws \
+  --timeout-ms 5000 --truncate tail --max-output 65536 -c 'echo ok'
+
+# Persistent stateful NDJSON server (osh.agent.v1) with snapshots and reusable capture FDs
+osh agent --dialect bash --cwd /path/to/ws --allow-write-dir /path/to/ws
+```
+
+Pass `--help` to any subcommand (`osh inspect --help`, `osh exec --help`, `osh agent --help`) for all flags. Note that `ExecPolicy` restricts shell-level commands, redirections, write dirs, and network modules, not already-allowed native binaries after `execve`.
