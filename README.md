@@ -21,7 +21,14 @@
   <a href="https://oneshell.sh">Website</a> &middot;
   <a href="https://oneshell.sh/docs">Docs</a> &middot;
   <a href="https://oneshell.sh/benchmarks">Benchmarks</a> &middot;
+  <a href="https://oneshell.sh/blog">Blog</a> &middot;
+  <a href="https://oneshell.sh/blood">Blood Edition</a> &middot;
+  <a href="https://oneshell.sh/docs#faq">FAQ</a> &middot;
   <a href="https://oneshell.sh/setup.md">Agent Setup</a>
+</p>
+
+<p align="center">
+  <sub>Note: OneShell (<code>osh</code> at <a href="https://oneshell.sh">oneshell.sh</a>) is a separate project from Oils for Unix (<a href="https://oils.pub">oils.pub</a>), which also ships a shell named <code>osh</code>.</sub>
 </p>
 
 <p align="center">
@@ -109,9 +116,16 @@ The 4 `xpass_only` files where `osh` passes upstream `XFail` cases are `D03procs
 | [CONTRIBUTING.md](https://github.com/oneshell-sh/osh/blob/main/CONTRIBUTING.md) | 11-crate workspace layout and full verification suite |
 | [docs/architecture.md](https://github.com/oneshell-sh/osh/blob/main/docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |
 | [docs/ir-spec.md](https://github.com/oneshell-sh/osh/blob/main/docs/ir-spec.md) | Core types, options, state, HIR, bytecode cache, and JIT reference |
-| [docs/roadmap.md](https://github.com/oneshell-sh/osh/blob/main/docs/roadmap.md) | Shipped `0.1.1` scope, upcoming milestones, and non-goals |
-| [CHANGELOG.md](https://github.com/oneshell-sh/osh/blob/main/CHANGELOG.md) | Release notes for `0.1.1` and `0.1.0` |
+| [docs/roadmap.md](https://github.com/oneshell-sh/osh/blob/main/docs/roadmap.md) | Shipped `0.1.3` scope, upcoming milestones, and non-goals |
+| [CHANGELOG.md](https://github.com/oneshell-sh/osh/blob/main/CHANGELOG.md) | Release notes from `0.1.0` through `0.1.3` |
 | [SECURITY.md](https://github.com/oneshell-sh/osh/blob/main/SECURITY.md) | Supported versions and private vulnerability reporting |
+
+## Blog and related projects
+
+- [OneShell (osh): Drop-in Zsh and Bash with a Tier-2 JIT](https://oneshell.sh/blog/introducing-oneshell)
+- [How osh JIT-compiles hot shell loops without LLVM](https://oneshell.sh/blog/inside-osh-tier2-jit-and-formal-verification)
+- [We had a fast shell in Rust. Then we rewrote it in Blood.](https://oneshell.sh/blog/rewriting-oneshell-in-blood)
+- [oneshell-sh/osh-blood](https://github.com/oneshell-sh/osh-blood): experimental Blood `v0.0.23` rewrite (`v0.1.0-alpha.2`, not for production or login shells).
 
 ## Building from source
 

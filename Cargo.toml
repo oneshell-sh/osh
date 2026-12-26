@@ -20,6 +20,8 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.88"
 repository = "https://github.com/oneshell-sh/osh"
+homepage = "https://oneshell.sh"
+documentation = "https://oneshell.sh/docs"
 keywords = ["shell", "zsh", "bash", "posix", "cli"]
 categories = ["command-line-utilities"]
 

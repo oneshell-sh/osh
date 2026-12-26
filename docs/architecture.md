@@ -18,7 +18,7 @@ Every crate except `osh-sys` and `osh-jit` enforces `#![forbid(unsafe_code)]`. T
 osh/
 ├── Cargo.toml             # Workspace manifest, shared lints, published osh-forge-* 0.2.2 deps
 └── crates/
-    ├── osh-core/          # SmallBytes (24B), Symbol, Interner, NulFreeBytes, Fd, DialectId, ShellOptions (40B), BashQuoter
+    ├── osh-core/          # SmallBytes (24B), Symbol, Interner, NulFreeBytes, Fd, DialectId, OptionBits (40B), ShellOptions, BashQuoter
     ├── osh-sys/           # Unsafe boundary #1: 7-trait OsWorld, SysErrorKind, UnixWorld, MockWorld, SignalBridge, TZif/POSIX TZ, xattr, NetOps, LoadedBuiltins
     ├── osh-hir/           # Arena-backed HirUnit, WordExpr, ParamExpand, Redir, verifier, rkyv lazy archive
     ├── osh-pattern/       # Glob compiler and matcher (including (#b)/(#m) captures), FsOps pathname glob, ERE and PCRE facade, RegexCache
@@ -81,7 +81,7 @@ flowchart BT
 - **Single pattern and regex owner.** `osh-pattern` owns `regex` and `fancy-regex` exclusively. Neither `osh-vm` nor `osh-builtins` links a regex crate directly. `osh-pattern` handles Zsh `(#b)` and `(#m)` captures natively, runs `REMATCH_PCRE` on `fancy-regex`, and compiles non-literal globs for `osh-jit`.
 - **Capability-split OS boundary.** `OsWorld` is a blanket supertrait over 7 focused traits (`FdIo`, `ProcessOps`, `SignalOps`, `FsOps`, `TtyOps`, `HostInfo`, and `NetOps`). `SysError::kind()` exposes `SysErrorKind`, keeping raw OS errno constants inside `osh-sys`.
 - **Lifecycle-split shell state.** `ShellState` separates `CoreState` (subshell copy-on-write variables, options, aliases, functions, traps, `path_table`, and `RngState`) from `SessionState` (jobs, directory stack, history, `HistFileTracker`, `zprof`, `ztcp_sessions`, `zftp`, `zcurses`, `zgdbm`, lazy `Option<Box<ZleState>>`, lazy `Option<Box<CompletionState>>`, `RegexCache`, and `PcreSpec`). Transient VM scratch lives in `VmScratch` on `ShellVm`.
-- **On-disk `rkyv` bytecode cache (`OSHB` v8).** `crates/osh/src/bc_cache.rs` caches file-backed scripts of 2,048 bytes or more and 2-hit admitted `eval` batches as `rkyv` 0.8 lazy archives. `crates/osh-vm/build.rs` hashes archived `osh-core` types, `osh-hir`, and `osh-vm/src/bytecode*` into `BYTECODE_SCHEMA_HASH`. `crates/osh/build.rs` hashes `osh-parse/src` and the locked `rkyv` version into `OSH_PARSER_SCHEMA_HASH`, keeping parser edits isolated from VM rebuilds.
+- **On-disk `rkyv` bytecode cache (`OSHB` v10).** `crates/osh/src/bc_cache.rs` caches file-backed scripts of 2,048 bytes or more and 2-hit admitted `eval` batches as `rkyv` 0.8 lazy archives with per-group local symbol tables inside `body_blob` (`LazyHirBody`). `crates/osh-vm/build.rs` computes `OSH_BYTECODE_SCHEMA_HASH` over archived `osh-core` types, `osh-hir/src`, `../osh-parse/src` when present in the workspace, `src/bytecode`, and target ABI. `crates/osh/build.rs` computes `OSH_PARSER_SCHEMA_HASH` over `../osh-parse/src`, `CARGO_PKG_VERSION`, and locked `rkyv` and `osh-parse` versions from `Cargo.lock`.
 
 ### Historical `rkyv` cache measurement
 
