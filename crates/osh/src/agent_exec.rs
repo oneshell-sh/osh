@@ -1,6 +1,7 @@
 //! Sandboxed execution engine (`osh exec`) and persistent NDJSON server (`osh agent`).
 
 mod capture;
+mod proto;
 mod server;
 
 use std::collections::BTreeMap;
@@ -10,11 +11,18 @@ use std::time::Instant;
 use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ExecPolicy, Value, monotonic_to_ns};
-use osh_sys::{FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, visit_os_environ};
+use osh_sys::{
+    FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, os_environ_count,
+    visit_os_environ,
+};
 
 pub use self::capture::TruncateMode;
-use self::capture::{open_anon_capture_fd, open_stdin_source, read_captured_fd, reset_capture_fd};
-pub use self::server::run_agent_server;
+use self::capture::{
+    open_stdin_source, read_captured_fd, reset_capture_fd, truncate_in_memory,
+    truncate_in_memory_slice,
+};
+use self::proto::{StaticPolicyCache, build_static_policy};
+pub use self::server::{run_agent_server, run_agent_server_and_exit};
 use crate::agent_inspect::inspect_source;
 use crate::agent_json::JsonWriter;
 use crate::session::ShellSession;
@@ -121,8 +129,11 @@ pub(super) struct TurnOptions<'a> {
     pub(super) max_output: usize,
     pub(super) timeout_ms: u64,
     pub(super) truncate: TruncateMode,
+    pub(super) persistent_stdio: bool,
     pub(super) reuse_fds: Option<(Fd, Fd, Fd)>,
-    pub(super) env_cache: Option<&'a mut (Option<u64>, BTreeMap<String, String>)>,
+    pub(super) cached_cwd: Option<&'a mut (u64, String)>,
+    pub(super) static_policy: Option<&'a ExecPolicy>,
+    pub(super) static_policy_cache: Option<&'a mut StaticPolicyCache>,
 }
 
 pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, SmallBytes)> {
@@ -142,6 +153,61 @@ pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, 
         }
     }
     pairs
+}
+
+/// Builds a clean, non-interactive, no-RC [`ShellSession`] streaming the OS environment
+/// directly into the global scope frame when `cfg.clear_env` is `false`.
+pub(super) fn build_agent_session_from_os_env(
+    cfg: &AgentSessionConfig,
+) -> Result<(ShellSession<UnixWorld>, String), String> {
+    if cfg.clear_env {
+        return build_agent_session(cfg, &cfg.env_overrides, None);
+    }
+    let mut world = UnixWorld::new();
+    if let Some(dir) = cfg.cwd.as_deref() {
+        let nfb =
+            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
+        world
+            .chdir(&nfb)
+            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
+    }
+    let resolved_cwd = current_cwd(&world);
+    let mut session = ShellSession::new_fast(world, cfg.dialect, false);
+    let expected = os_environ_count() + cfg.env_overrides.len();
+    session.state.import_env_bulk(expected, |insert| {
+        visit_os_environ(|k, v| {
+            if !k.is_empty() {
+                insert(k, v);
+            }
+        });
+        for (key, val) in &cfg.env_overrides {
+            insert(key.as_bytes(), val.as_bytes());
+        }
+    });
+    session.init_params_with_pwd(Some(resolved_cwd.as_bytes()));
+    configure_agent_session(&mut session, cfg, &resolved_cwd);
+    Ok((session, resolved_cwd))
+}
+
+fn configure_agent_session(
+    session: &mut ShellSession<UnixWorld>,
+    cfg: &AgentSessionConfig,
+    resolved_cwd: &str,
+) {
+    session.vm.allow_exec_replace = false;
+    session.set_jit_enabled(cfg.jit_enabled && !crate::invocation::env_disables_jit());
+    session.set_disk_cache_enabled(false);
+    session.set_raw_argv0(SmallBytes::from(cfg.dialect_label.as_str()));
+    session.set_invocation_args(SmallBytes::from(cfg.dialect_label.as_str()), Vec::new());
+    let pwd_sym = session.state.intern(b"PWD");
+    let opts = session.state.core.options;
+    let _ = session.state.core.scopes.set_var(
+        pwd_sym,
+        Value::Scalar(SmallBytes::from(resolved_cwd)),
+        AssignScope::Export,
+        &opts,
+    );
+    session.state.core.exec_policy = cfg.policy.is_active().then(|| Arc::new(cfg.policy.clone()));
 }
 
 /// Builds a clean, non-interactive, no-RC [`ShellSession`] configured for host execution.
@@ -164,21 +230,22 @@ pub fn build_agent_session(
     }
     let resolved_cwd = current_cwd(&world);
     let mut session = ShellSession::from_env_pairs(world, cfg.dialect, false, env_pairs);
-    session.vm.allow_exec_replace = false;
-    session.set_jit_enabled(cfg.jit_enabled && !crate::invocation::env_disables_jit());
-    session.set_disk_cache_enabled(false);
-    session.set_raw_argv0(SmallBytes::from(cfg.dialect_label.as_str()));
-    session.set_invocation_args(SmallBytes::from(cfg.dialect_label.as_str()), Vec::new());
-    let pwd_sym = session.state.intern(b"PWD");
-    let opts = session.state.core.options;
-    let _ = session.state.core.scopes.set_var(
-        pwd_sym,
-        Value::Scalar(SmallBytes::from(resolved_cwd.as_str())),
-        AssignScope::Export,
-        &opts,
-    );
-    session.state.core.exec_policy = cfg.policy.is_active().then(|| Arc::new(cfg.policy.clone()));
+    configure_agent_session(&mut session, cfg, &resolved_cwd);
     Ok((session, resolved_cwd))
+}
+
+pub(super) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) -> String {
+    let epoch = world.cwd_epoch();
+    if let Some(c) = cache {
+        if c.0 == epoch && !c.1.is_empty() {
+            return c.1.clone();
+        }
+        let cwd = current_cwd(world);
+        c.0 = epoch;
+        c.1.clone_from(&cwd);
+        return cwd;
+    }
+    current_cwd(world)
 }
 
 pub(super) fn current_cwd(world: &UnixWorld) -> String {
@@ -210,25 +277,6 @@ pub(super) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeM
         }
     }
     map
-}
-
-fn diff_env(
-    before: &BTreeMap<String, String>,
-    after: &BTreeMap<String, String>,
-) -> (BTreeMap<String, String>, Vec<String>) {
-    let mut changed = BTreeMap::new();
-    for (k, v) in after {
-        if before.get(k) != Some(v) {
-            changed.insert(k.clone(), v.clone());
-        }
-    }
-    let mut unset = Vec::new();
-    for k in before.keys() {
-        if !after.contains_key(k) {
-            unset.push(k.clone());
-        }
-    }
-    (changed, unset)
 }
 
 pub(super) fn dup_saved_fd(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
@@ -320,8 +368,11 @@ pub fn exec_in_session(
             max_output,
             timeout_ms: 0,
             truncate: TruncateMode::Head,
+            persistent_stdio: false,
             reuse_fds: None,
-            env_cache: None,
+            cached_cwd: None,
+            static_policy: None,
+            static_policy_cache: None,
         },
     )
 }
@@ -334,128 +385,76 @@ pub(super) fn exec_turn_in_session(
     opts: TurnOptions<'_>,
 ) -> ExecOutcome {
     let started = Instant::now();
-    let cwd_before = current_cwd(&session.world);
+    let mut cached_cwd = opts.cached_cwd;
+    let cwd_before = resolve_cwd(&session.world, cached_cwd.as_deref_mut());
 
-    let static_policy = ExecPolicy {
-        no_external: false,
-        no_write_redir: policy.no_write_redir,
-        no_network: policy.no_network,
-        allow_cmds: Vec::new(),
-        deny_cmds: policy.deny_cmds.clone(),
-        allow_write_dirs: Vec::new(),
+    let owned_static;
+    let static_policy = match opts.static_policy {
+        Some(sp) => Some(sp),
+        None => {
+            owned_static = build_static_policy(policy);
+            owned_static.as_ref()
+        }
     };
-    if static_policy.is_active() {
-        let report = inspect_source(
-            command.as_bytes(),
-            session.state.core.options.dialect,
-            dialect_label,
-            &static_policy,
-        );
-        if report.ok
-            && let Some(reason) = report.policy.violations.into_iter().next()
-        {
+    if let Some(sp) = static_policy {
+        let dialect = session.state.core.options.dialect;
+        let denied = match opts.static_policy_cache {
+            Some(cache) => cache.check(command, dialect, dialect_label, sp),
+            None => {
+                let report = inspect_source(command.as_bytes(), dialect, dialect_label, sp);
+                if report.ok {
+                    report.policy.violations.into_iter().next()
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(reason) = denied {
             let err = format!("policy denied: {reason}");
             return outcome_error(started, cwd_before, 126, Some(reason), err);
         }
     }
 
-    let before_epoch = session.state.core.scopes.export_epoch();
-    let mut env_cache = opts.env_cache;
-    let env_before = match env_cache.as_mut() {
-        Some((cached_epoch, cached_map)) if *cached_epoch == Some(before_epoch) => {
-            std::mem::take(cached_map)
+    let devnull_fd = opts.reuse_fds.map(|(_, _, dn)| dn);
+    let stdin_data = opts.stdin.filter(|s| !s.is_empty());
+    let stdin_pair: Option<(Option<Fd>, Fd)> = if let Some(data) = stdin_data {
+        let saved_in = if opts.persistent_stdio {
+            None
+        } else {
+            match dup_saved_fd(&mut session.world, Fd::STDIN) {
+                Ok(fd) => Some(fd),
+                Err(msg) => return outcome_error(started, cwd_before, 1, None, msg),
+            }
+        };
+        match open_stdin_source(&mut session.world, data, devnull_fd) {
+            Ok((cap_in, _)) => Some((saved_in, cap_in)),
+            Err(msg) => {
+                if let Some(fd) = saved_in {
+                    let _ = session.world.close_fd(fd);
+                }
+                return outcome_error(started, cwd_before, 1, None, msg);
+            }
         }
-        Some((cached_epoch, cached_map)) => {
-            let snap = snapshot_exported_env(session);
-            *cached_epoch = Some(before_epoch);
-            cached_map.clear();
-            snap
-        }
-        None => snapshot_exported_env(session),
+    } else {
+        None
     };
+
+    if let Some((_, cap_in)) = stdin_pair {
+        let _ = session.world.dup2(cap_in, Fd::STDIN);
+    }
 
     session.state.core.last_policy_denied = None;
     session.state.core.audit_spawned = Some(Vec::new());
     session.state.core.timed_out = false;
     session.exit_requested = false;
+    session.state.core.scopes.begin_export_diff();
 
-    let reused = opts.reuse_fds.is_some();
-    let devnull_fd = opts.reuse_fds.map(|(_, _, dn)| dn);
-
-    struct CaptureFds {
-        saved_out: Fd,
-        saved_err: Fd,
-        cap_out: Fd,
-        cap_err: Fd,
-        stdin_pair: Option<(Fd, Fd, bool)>,
-    }
-
-    let setup = (|| -> Result<CaptureFds, String> {
-        let saved_out = dup_saved_fd(&mut session.world, Fd::STDOUT)?;
-        let saved_err = dup_saved_fd(&mut session.world, Fd::STDERR)
-            .inspect_err(|_| close_fds(&mut session.world, &[saved_out]))?;
-        let (cap_out, cap_err) = if let Some((co, ce, _)) = opts.reuse_fds {
-            reset_capture_fd(&mut session.world, co);
-            reset_capture_fd(&mut session.world, ce);
-            (co, ce)
-        } else {
-            let co = open_anon_capture_fd(&mut session.world)
-                .inspect_err(|_| close_fds(&mut session.world, &[saved_out, saved_err]))?;
-            let ce = open_anon_capture_fd(&mut session.world)
-                .inspect_err(|_| close_fds(&mut session.world, &[saved_out, saved_err, co]))?;
-            (co, ce)
-        };
-        let stdin_pair = if let Some(data) = opts.stdin {
-            let saved_in = dup_saved_fd(&mut session.world, Fd::STDIN).inspect_err(|_| {
-                let mut to_close = vec![saved_out, saved_err];
-                if !reused {
-                    to_close.extend([cap_out, cap_err]);
-                }
-                close_fds(&mut session.world, &to_close);
-            })?;
-            let (cap_in, close_in) = open_stdin_source(&mut session.world, data, devnull_fd)
-                .inspect_err(|_| {
-                    let mut to_close = vec![saved_out, saved_err, saved_in];
-                    if !reused {
-                        to_close.extend([cap_out, cap_err]);
-                    }
-                    close_fds(&mut session.world, &to_close);
-                })?;
-            Some((saved_in, cap_in, close_in))
-        } else {
-            None
-        };
-        Ok(CaptureFds {
-            saved_out,
-            saved_err,
-            cap_out,
-            cap_err,
-            stdin_pair,
-        })
-    })();
-
-    let CaptureFds {
-        saved_out,
-        saved_err,
-        cap_out,
-        cap_err,
-        stdin_pair,
-    } = match setup {
-        Ok(fds) => fds,
-        Err(msg) => {
-            session.state.core.audit_spawned = None;
-            if let Some((cached_epoch, cached_map)) = env_cache {
-                *cached_epoch = Some(before_epoch);
-                *cached_map = env_before;
-            }
-            return outcome_error(started, cwd_before, 1, None, msg);
-        }
-    };
-
-    let _ = session.world.dup2(cap_out, Fd::STDOUT);
-    let _ = session.world.dup2(cap_err, Fd::STDERR);
-    if let Some((_, cap_in, _)) = stdin_pair {
-        let _ = session.world.dup2(cap_in, Fd::STDIN);
+    if opts.persistent_stdio
+        && let Some((co, ce, _)) = opts.reuse_fds
+    {
+        session.world.begin_agent_capture(Some(co), Some(ce));
+    } else {
+        session.world.begin_agent_capture(None, None);
     }
 
     if opts.timeout_ms > 0 {
@@ -469,7 +468,11 @@ pub(super) fn exec_turn_in_session(
     }
 
     let _ = session.eval_command_string(command.as_bytes());
-    let timed_out = disarm_alarm(session);
+    let timed_out = if opts.timeout_ms > 0 {
+        disarm_alarm(session)
+    } else {
+        std::mem::replace(&mut session.state.core.timed_out, false)
+    };
     let exit_requested = session.exit_requested;
     session.exit_requested = false;
     let spawned = session.state.core.audit_spawned.take().unwrap_or_default();
@@ -479,41 +482,69 @@ pub(super) fn exec_turn_in_session(
         session.state.core.last_status.code()
     };
 
-    let _ = session.world.dup2(saved_out, Fd::STDOUT);
-    let _ = session.world.dup2(saved_err, Fd::STDERR);
-    close_fds(&mut session.world, &[saved_out, saved_err]);
-    if let Some((saved_in, cap_in, close_in)) = stdin_pair {
-        let _ = session.world.dup2(saved_in, Fd::STDIN);
-        let _ = session.world.close_fd(saved_in);
-        if close_in {
-            let _ = session.world.close_fd(cap_in);
+    let cap_outcome = session.world.finish_agent_capture();
+    let (env_changed, env_unset) = session
+        .state
+        .core
+        .scopes
+        .finish_export_diff(&session.state.core.interner);
+
+    if let Some((saved_in, cap_in)) = stdin_pair {
+        if let Some(fd) = saved_in {
+            let _ = session.world.dup2(fd, Fd::STDIN);
+            let _ = session.world.close_fd(fd);
+        } else if let Some(dn) = devnull_fd {
+            let _ = session.world.dup2(dn, Fd::STDIN);
         }
+        let _ = session.world.close_fd(cap_in);
     }
 
-    let out_cap = read_captured_fd(&mut session.world, cap_out, opts.max_output, opts.truncate);
-    let err_cap = read_captured_fd(&mut session.world, cap_err, opts.max_output, opts.truncate);
-    if !reused {
-        close_fds(&mut session.world, &[cap_out, cap_err]);
-    }
-
-    let cwd = current_cwd(&session.world);
-    let after_epoch = session.state.core.scopes.export_epoch();
-    let (env_changed, env_unset) = if after_epoch == before_epoch {
-        if let Some((cached_epoch, cached_map)) = env_cache {
-            *cached_epoch = Some(before_epoch);
-            *cached_map = env_before;
+    let (out_cap, err_cap) = if !cap_outcome.spilled {
+        if opts.persistent_stdio {
+            let out =
+                truncate_in_memory_slice(&cap_outcome.out_buf, opts.max_output, opts.truncate);
+            let err =
+                truncate_in_memory_slice(&cap_outcome.err_buf, opts.max_output, opts.truncate);
+            session
+                .world
+                .restore_agent_capture_bufs(cap_outcome.out_buf, cap_outcome.err_buf);
+            (out, err)
+        } else {
+            (
+                truncate_in_memory(cap_outcome.out_buf, opts.max_output, opts.truncate),
+                truncate_in_memory(cap_outcome.err_buf, opts.max_output, opts.truncate),
+            )
         }
-        (BTreeMap::new(), Vec::new())
+    } else if opts.persistent_stdio
+        && let Some((co, ce, dn)) = opts.reuse_fds
+    {
+        let out = read_captured_fd(&mut session.world, co, opts.max_output, opts.truncate);
+        let err = read_captured_fd(&mut session.world, ce, opts.max_output, opts.truncate);
+        if out.total_bytes > 0 {
+            reset_capture_fd(&mut session.world, co);
+        }
+        if err.total_bytes > 0 {
+            reset_capture_fd(&mut session.world, ce);
+        }
+        if cap_outcome.stdio_dirty {
+            let _ = session.world.dup2(dn, Fd::STDIN);
+            let _ = session.world.dup2(co, Fd::STDOUT);
+            let _ = session.world.dup2(ce, Fd::STDERR);
+        }
+        (out, err)
+    } else if let Some((co, ce)) = cap_outcome.lazy_caps {
+        let out = read_captured_fd(&mut session.world, co, opts.max_output, opts.truncate);
+        let err = read_captured_fd(&mut session.world, ce, opts.max_output, opts.truncate);
+        close_fds(&mut session.world, &[co, ce]);
+        (out, err)
     } else {
-        let env_after = snapshot_exported_env(session);
-        let diff = diff_env(&env_before, &env_after);
-        if let Some((cached_epoch, cached_map)) = env_cache {
-            *cached_epoch = Some(after_epoch);
-            *cached_map = env_after;
-        }
-        diff
+        (
+            truncate_in_memory(Vec::new(), opts.max_output, opts.truncate),
+            truncate_in_memory(Vec::new(), opts.max_output, opts.truncate),
+        )
     };
 
+    let cwd = resolve_cwd(&session.world, cached_cwd);
     let policy_denied = session.state.core.last_policy_denied.take();
     let (ok, error) = if timed_out {
         (
@@ -548,11 +579,8 @@ pub(super) fn exec_turn_in_session(
     }
 }
 
-/// Runs the one-shot `osh exec` command and returns the process exit code.
-#[must_use]
-pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
-    let env_pairs = capture_initial_env(cfg);
-    let (mut session, _) = match build_agent_session(cfg, &env_pairs, None) {
+fn run_exec_cli_inner(cfg: &AgentSessionConfig, command: &str, fast_exit: bool) -> i32 {
+    let (mut session, _) = match build_agent_session_from_os_env(cfg) {
         Ok(pair) => pair,
         Err(msg) => {
             let mut world = UnixWorld::new();
@@ -571,12 +599,31 @@ pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
             max_output: cfg.max_output,
             timeout_ms: cfg.timeout_ms,
             truncate: cfg.truncate,
+            persistent_stdio: false,
             reuse_fds: None,
-            env_cache: None,
+            cached_cwd: None,
+            static_policy: None,
+            static_policy_cache: None,
         },
     );
     let mut line = outcome.to_exec_json(&cfg.dialect_label);
     line.push('\n');
     let _ = write_all_raw(&mut session.world, Fd::STDOUT, line.as_bytes());
+    if fast_exit {
+        std::mem::forget(session);
+        std::process::exit(0);
+    }
     0
+}
+
+/// Runs the one-shot `osh exec` command and returns the process exit code.
+#[must_use]
+pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
+    run_exec_cli_inner(cfg, command, false)
+}
+
+/// Runs the one-shot `osh exec` command and exits immediately without recursive teardown.
+pub fn run_exec_cli_and_exit(cfg: &AgentSessionConfig, command: &str) -> ! {
+    let code = run_exec_cli_inner(cfg, command, true);
+    std::process::exit(code);
 }

@@ -8,7 +8,8 @@ use osh_core::{DialectId, SmallBytes};
 use osh_state::ExecPolicy;
 
 use crate::agent_exec::{
-    AgentSessionConfig, DEFAULT_MAX_OUTPUT, TruncateMode, run_agent_server, run_exec_cli,
+    AgentSessionConfig, DEFAULT_MAX_OUTPUT, TruncateMode, run_agent_server,
+    run_agent_server_and_exit, run_exec_cli, run_exec_cli_and_exit,
 };
 use crate::agent_inspect::inspect_source;
 use crate::cli::CliError;
@@ -313,6 +314,25 @@ pub fn run_agent_command(cmd: AgentCommand) -> i32 {
             run_exec_cli(&session, &text)
         }
         AgentCommand::Agent { session } => run_agent_server(&session),
+    }
+}
+
+/// Executes a parsed [`AgentCommand`] and exits immediately for host CLI fast paths.
+pub fn run_agent_command_and_exit(cmd: AgentCommand) -> ! {
+    match cmd {
+        AgentCommand::Exec { session, input } => {
+            let source = match read_input_bytes(&input) {
+                Ok(b) => b,
+                Err(msg) => {
+                    eprintln!("osh: {msg}");
+                    std::process::exit(2);
+                }
+            };
+            let text = String::from_utf8_lossy(&source);
+            run_exec_cli_and_exit(&session, &text)
+        }
+        AgentCommand::Agent { session } => run_agent_server_and_exit(&session),
+        other => std::process::exit(run_agent_command(other)),
     }
 }
 

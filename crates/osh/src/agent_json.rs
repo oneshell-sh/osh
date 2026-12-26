@@ -162,29 +162,51 @@ impl<'a> JsonParser<'a> {
 
     fn parse_string(&mut self) -> Result<String, String> {
         self.expect_byte(b'"')?;
-        let mut out = String::new();
-        while let Some(b) = self.peek() {
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => self.parse_escape(&mut out)?,
-                0x00..=0x1f => {
-                    return Err(format!(
-                        "unescaped control character at byte {}",
-                        self.pos - 1
-                    ));
-                }
-                0x20..=0x7f => out.push(b as char),
-                _ => {
-                    let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
-                        .ok()
-                        .and_then(|s| s.chars().next())
-                        .ok_or_else(|| format!("invalid UTF-8 at byte {start}"))?;
-                    out.push(rest);
-                    self.pos = start + rest.len_utf8();
-                }
+        let start = self.pos;
+        let bytes = self.bytes;
+        let mut i = start;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                self.pos = i + 1;
+                return std::str::from_utf8(&bytes[start..i])
+                    .map(str::to_owned)
+                    .map_err(|_| format!("invalid UTF-8 at byte {start}"));
             }
+            if b == b'\\' {
+                let mut out = String::with_capacity(i - start + 16);
+                let prefix = std::str::from_utf8(&bytes[start..i])
+                    .map_err(|_| format!("invalid UTF-8 at byte {start}"))?;
+                out.push_str(prefix);
+                self.pos = i + 1;
+                self.parse_escape(&mut out)?;
+                let mut chunk_start = self.pos;
+                while let Some(&cb) = bytes.get(self.pos) {
+                    if cb == b'"' {
+                        let tail = std::str::from_utf8(&bytes[chunk_start..self.pos])
+                            .map_err(|_| format!("invalid UTF-8 at byte {chunk_start}"))?;
+                        out.push_str(tail);
+                        self.pos += 1;
+                        return Ok(out);
+                    }
+                    if cb == b'\\' {
+                        let run = std::str::from_utf8(&bytes[chunk_start..self.pos])
+                            .map_err(|_| format!("invalid UTF-8 at byte {chunk_start}"))?;
+                        out.push_str(run);
+                        self.pos += 1;
+                        self.parse_escape(&mut out)?;
+                        chunk_start = self.pos;
+                    } else if cb < 0x20 {
+                        return Err(format!("unescaped control character at byte {}", self.pos));
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                return Err("unterminated string".to_owned());
+            }
+            if b < 0x20 {
+                return Err(format!("unescaped control character at byte {i}"));
+            }
+            i += 1;
         }
         Err("unterminated string".to_owned())
     }
@@ -375,6 +397,30 @@ impl JsonWriter {
         Self::default()
     }
 
+    /// Creates an empty writer with preallocated byte capacity.
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+        }
+    }
+
+    /// Clears the writer while retaining its heap buffer.
+    pub fn clear(&mut self) {
+        self.out.clear();
+    }
+
+    /// Borrows the encoded UTF-8 bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.out.as_bytes()
+    }
+
+    /// Appends a newline terminator directly onto the buffer.
+    pub fn push_newline(&mut self) {
+        self.out.push('\n');
+    }
+
     /// Consumes the writer and returns the encoded JSON string.
     #[must_use]
     pub fn finish(self) -> String {
@@ -408,24 +454,37 @@ impl JsonWriter {
         let _ = write!(self.out, "{v}");
     }
 
-    /// Writes an escaped JSON string.
+    /// Writes an escaped JSON string using bulk slices for unescaped runs.
     pub fn write_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        self.out.reserve(bytes.len() + 2);
         self.out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => self.out.push_str("\\\""),
-                '\\' => self.out.push_str("\\\\"),
-                '\u{0008}' => self.out.push_str("\\b"),
-                '\u{000c}' => self.out.push_str("\\f"),
-                '\n' => self.out.push_str("\\n"),
-                '\r' => self.out.push_str("\\r"),
-                '\t' => self.out.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    use std::fmt::Write;
-                    let _ = write!(self.out, "\\u{:04x}", c as u32);
-                }
-                c => self.out.push(c),
+        let mut chunk_start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc = match b {
+                b'"' => Some("\\\""),
+                b'\\' => Some("\\\\"),
+                0x08 => Some("\\b"),
+                0x0c => Some("\\f"),
+                b'\n' => Some("\\n"),
+                b'\r' => Some("\\r"),
+                b'\t' => Some("\\t"),
+                0x00..=0x1f => None,
+                _ => continue,
+            };
+            if i > chunk_start {
+                self.out.push_str(&s[chunk_start..i]);
             }
+            if let Some(seq) = esc {
+                self.out.push_str(seq);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(self.out, "\\u{:04x}", u32::from(b));
+            }
+            chunk_start = i + 1;
+        }
+        if chunk_start < bytes.len() {
+            self.out.push_str(&s[chunk_start..]);
         }
         self.out.push('"');
     }

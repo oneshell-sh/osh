@@ -7,8 +7,8 @@ use std::process;
 
 use osh::{
     EntryKind, RunMode, argv0_basename, help_text_for, install_shims, parse_args, quick_start_hint,
-    resolve_shims_dir, run_agent_command, run_cache, run_cli_and_exit, run_doctor, run_login_shell,
-    version_banner_for,
+    resolve_shims_dir, run_agent_command_and_exit, run_cache, run_cli_and_exit, run_doctor,
+    run_login_shell, version_banner_for,
 };
 
 fn prog_name() -> String {
@@ -81,7 +81,7 @@ fn main() {
             process::exit(run_login_shell(config.host_argv0.as_bytes(), action))
         }
         RunMode::Cache(action) => process::exit(run_cache(action)),
-        RunMode::Agent(cmd) => process::exit(run_agent_command(cmd)),
+        RunMode::Agent(cmd) => run_agent_command_and_exit(cmd),
         _ => run_cli_and_exit(config),
     }
 }
