@@ -46,6 +46,9 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
+    if ctx.state.core.exec_policy.is_some() {
+        return Ok(None);
+    }
     let traced = crate::vm::xtrace::is_xtrace_active(ctx.state);
     if let Some((
         Stmt::Pipeline {

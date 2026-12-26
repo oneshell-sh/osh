@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::emulation::StickyEmulation;
 use crate::epoch_set::EpochSet;
+use crate::exec_policy::ExecPolicy;
 use crate::private_fd::{PrivateFdTable, TraceSink};
 use crate::rng::RngState;
 use crate::scope::{FuncExitTrap, ScopeStack};
@@ -127,6 +128,8 @@ pub struct CoreState {
     pub trap_run: TrapRun,
     pub func_exit_trap: Option<FuncExitTrap>,
     pub active_trap_fns: Vec<Symbol>,
+    pub exec_policy: Option<Arc<ExecPolicy>>,
+    pub last_policy_denied: Option<String>,
 }
 
 impl Default for CoreState {
@@ -196,6 +199,8 @@ impl CoreState {
             trap_run: TrapRun::default(),
             func_exit_trap: None,
             active_trap_fns: Vec::new(),
+            exec_policy: None,
+            last_policy_denied: None,
         }
     }
 

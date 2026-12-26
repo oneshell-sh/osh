@@ -461,6 +461,15 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
     };
 
+    if let Some(pol) = ctx.state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_external_resolved(program.as_bytes(), command)
+    {
+        let _ = saved.restore(ctx.state, ctx.world);
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+        let status = crate::vm::external::deny_external_policy(ctx.state, ctx.world, reason);
+        return Ok(Some(status));
+    }
+
     if !clear_env {
         let mut entry = Vec::with_capacity(2 + program.as_bytes().len());
         entry.extend_from_slice(b"_=");

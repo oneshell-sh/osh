@@ -199,6 +199,12 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(error.report(ctx.state, ctx.world, cmd, None));
     };
 
+    if let Some(pol) = ctx.state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_external_resolved(program.as_bytes(), cmd)
+    {
+        return Ok(deny_external_policy(ctx.state, ctx.world, reason));
+    }
+
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let base_envp = ctx
         .state
@@ -340,6 +346,19 @@ pub(crate) fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
 
 /// Spawns an external program directly (used by `command` and `exec` builtins)
 /// with interactive foreground process-group handoff, signal resets, and TTY reclaim.
+pub(crate) fn deny_external_policy<W: OsWorld>(
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    reason: String,
+) -> ExitStatus {
+    let msg = format!("osh: policy denied: {reason}\n");
+    state.core.last_policy_denied = Some(reason);
+    let _ = osh_sys::write_all_fd(world, Fd::STDERR, msg.as_bytes());
+    let status = ExitStatus(126);
+    state.core.last_status = status;
+    status
+}
+
 pub(crate) fn spawn_direct_fg<W: OsWorld>(
     state: &mut osh_state::ShellState,
     world: &mut W,
@@ -349,6 +368,12 @@ pub(crate) fn spawn_direct_fg<W: OsWorld>(
     display_argv: &[SmallBytes],
     builtin_name: Option<&str>,
 ) -> Result<ExitStatus, VmError> {
+    let cmd = display_argv.first().map_or(&[][..], SmallBytes::as_bytes);
+    if let Some(pol) = state.core.exec_policy.clone()
+        && let Err(reason) = pol.check_external_resolved(program.as_bytes(), cmd)
+    {
+        return Ok(deny_external_policy(state, world, reason));
+    }
     let mut fg = FgJobControl::enter_observed(state, world, None);
     let spec = build_external_spawn_spec(
         state,
