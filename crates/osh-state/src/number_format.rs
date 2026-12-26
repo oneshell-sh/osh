@@ -109,6 +109,10 @@ impl ScopeStack {
         if !slot.flags.contains(VarFlags::INTEGER) || slot.flags.int_base().is_some() {
             return;
         }
+        self.note_export_sym(name);
+        let ScopeCell::Slot(slot) = &mut self.frames[frame].slots[idx] else {
+            return;
+        };
         slot.flags.remove(VarFlags::FIXED);
         slot.flags |= VarFlags::of_int_base(base);
         if slot.flags.contains(VarFlags::EXPORT) {

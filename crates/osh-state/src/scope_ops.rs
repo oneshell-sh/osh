@@ -256,6 +256,7 @@ impl ScopeStack {
         if !is_array && new_flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT) {
             return Ok(InPlaceOutcome::Fallback);
         }
+        self.note_export_sym(target_name);
 
         let mutated = {
             let ScopeCell::Slot(ref mut slot) = self.frames[target_frame].slots[idx] else {
@@ -572,6 +573,7 @@ impl ScopeStack {
 
     /// Seeds a special exported integer global (e.g. `SHLVL`) whose flags survive `unset`.
     pub(crate) fn seed_global_special_int(&mut self, name: Symbol, val: i64) {
+        self.note_export_sym(name);
         let frame = &mut self.frames[GLOBAL_FRAME_IDX];
         let existing = frame.find_slot(name);
         let flags = VarFlags::EXPORT | VarFlags::INTEGER | VarFlags::SPECIAL;
@@ -593,6 +595,7 @@ impl ScopeStack {
         value: Option<Value>,
         flags: VarFlags,
     ) {
+        self.note_export_sym(name);
         let frame = &mut self.frames[frame_idx];
         let slot = VarSlot::new(name, value, flags);
         match frame.find_slot(name) {

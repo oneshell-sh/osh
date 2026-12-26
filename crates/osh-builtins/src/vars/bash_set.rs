@@ -53,6 +53,7 @@ pub(super) fn refresh_exported_bash_opt_var(state: &mut ShellState, name: &[u8])
         return;
     };
     let joined = live_bash_opt_var_value(state, name);
+    state.core.scopes.note_export_sym(sym);
     if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
         slot.value = Some(Value::Scalar(joined));
         if slot.flags.contains(VarFlags::EXPORT) {
