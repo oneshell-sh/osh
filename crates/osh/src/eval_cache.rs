@@ -307,4 +307,63 @@ mod tests {
         assert_eq!(sess2.eval_source(code2).0, 0);
         assert_eq!(sess2.world.stdout_bytes(), b"alpha\nalpha\nbeta\n");
     }
+
+    #[test]
+    fn bash_command_string_hits_small_eval_cache_and_invalidates() {
+        let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Bash, false);
+        assert_eq!(sess.eval_command_string(b"echo hi").0, 0);
+        assert_eq!(sess.eval_command_string(b"echo hi").0, 0);
+
+        // Cache slot for `b"echo hi"` must be populated after the first CommandString turn.
+        let key = super::SmallEvalCache::key_for(&mut sess.host, &sess.state, false, b"echo hi")
+            .expect("eligible key");
+        assert!(sess.host.small_eval_cache.get(key, b"echo hi").is_some());
+
+        // Alias change produces a distinct key and evaluates the new command.
+        assert_eq!(
+            sess.eval_command_string(b"shopt -s expand_aliases; alias greet='echo one'")
+                .0,
+            0
+        );
+        assert_eq!(sess.eval_command_string(b"greet").0, 0);
+        assert_eq!(sess.eval_command_string(b"greet").0, 0);
+        let key_old = super::SmallEvalCache::key_for(&mut sess.host, &sess.state, false, b"greet")
+            .expect("old alias key");
+        assert!(sess.host.small_eval_cache.get(key_old, b"greet").is_some());
+
+        assert_eq!(sess.eval_command_string(b"alias greet='echo two'").0, 0);
+        let key_new = super::SmallEvalCache::key_for(&mut sess.host, &sess.state, false, b"greet")
+            .expect("new alias key");
+        assert_ne!(key_old, key_new);
+        assert_eq!(sess.eval_command_string(b"greet").0, 0);
+
+        // Option/shopt change invalidates the cached parse.
+        assert_eq!(sess.eval_command_string(b"shopt -s nocasematch").0, 0);
+        let key_opt =
+            super::SmallEvalCache::key_for(&mut sess.host, &sess.state, false, b"echo hi")
+                .expect("opt key");
+        assert_ne!(key, key_opt);
+
+        // History expansion enabled on Bash CommandString still never reads/writes stale entries
+        // when `eval_incremental_with_origin` runs with `ParseOrigin::Eval` at depth 0.
+        let mut sess_h = ShellSession::new_fast(MockWorld::new(), DialectId::Bash, false);
+        assert_eq!(sess_h.eval_command_string(b"set -o history; set -H").0, 0);
+        assert_eq!(sess_h.eval_source(b"echo hist_guard").0, 0);
+        let key_h = super::SmallEvalCache::key_for(
+            &mut sess_h.host,
+            &sess_h.state,
+            false,
+            b"echo hist_guard",
+        )
+        .expect("hist key");
+        assert!(
+            sess_h
+                .host
+                .small_eval_cache
+                .get(key_h, b"echo hist_guard")
+                .is_none()
+        );
+
+        assert_eq!(sess.world.stdout_bytes(), b"hi\nhi\none\none\ntwo\n");
+    }
 }
