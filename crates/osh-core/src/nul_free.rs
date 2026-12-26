@@ -142,3 +142,12 @@ impl_try_from_nfb! {
     Vec<u8> => |v| v,
     &SmallBytes => |v| v.as_bytes(),
 }
+
+impl core::str::FromStr for NulFreeBytes {
+    type Err = NulByteError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
