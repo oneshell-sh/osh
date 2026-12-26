@@ -8,7 +8,7 @@ use super::UnixWorld;
 pub const MAX_INLINE_CAPTURE: usize = 256 * 1024;
 
 /// Maximum buffer capacity retained across turns after a turn finishes.
-const RETAIN_CAP_LIMIT: usize = 64 * 1024;
+const RETAIN_CAP_LIMIT: usize = 256 * 1024;
 
 const HIGH_FD_MIN: libc::c_int = 10;
 
@@ -40,6 +40,7 @@ pub(super) struct AgentCaptureState {
     saved_err: Option<Fd>,
     out_buf: Vec<u8>,
     err_buf: Vec<u8>,
+    inproc_cap_stack: Vec<Vec<u8>>,
 }
 
 impl AgentCaptureState {
@@ -56,7 +57,29 @@ impl AgentCaptureState {
             saved_err: None,
             out_buf: Vec::new(),
             err_buf: Vec::new(),
+            inproc_cap_stack: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(super) fn try_write_inproc_stdout(&mut self, fd: Fd, buf: &[u8]) -> Option<usize> {
+        if fd == Fd::STDOUT
+            && let Some(top) = self.inproc_cap_stack.last_mut()
+        {
+            top.extend_from_slice(buf);
+            return Some(buf.len());
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn begin_inproc_stdout(&mut self) {
+        self.inproc_cap_stack.push(Vec::new());
+    }
+
+    #[inline]
+    pub(super) fn finish_inproc_stdout(&mut self) -> Vec<u8> {
+        self.inproc_cap_stack.pop().unwrap_or_default()
     }
 
     #[inline]
@@ -99,6 +122,7 @@ impl AgentCaptureState {
         self.saved_err = None;
         self.out_buf.clear();
         self.err_buf.clear();
+        self.inproc_cap_stack.clear();
     }
 }
 
@@ -300,7 +324,7 @@ impl UnixWorld {
         }
     }
 
-    /// Returns inline capture buffers to reuse heap capacity across turns (capped at 64 KiB).
+    /// Returns inline capture buffers to reuse heap capacity across turns (capped at 256 KiB).
     pub fn restore_agent_capture_bufs(&mut self, mut out_buf: Vec<u8>, mut err_buf: Vec<u8>) {
         out_buf.clear();
         err_buf.clear();
@@ -444,5 +468,30 @@ mod tests {
         let bogus = NulFreeBytes::new(b"/nonexistent_osh_cwd_epoch_check").expect("nfb");
         assert!(world.chdir(&bogus).is_err());
         assert_eq!(world.cwd_epoch(), e0.wrapping_add(1));
+    }
+
+    #[test]
+    fn nested_inproc_stdout_capture_does_not_spill_agent_capture() {
+        let mut world = UnixWorld::new();
+        world.begin_agent_capture(None, None);
+        assert_eq!(world.write_fd(Fd::STDOUT, b"outer:").expect("outer"), 6);
+
+        assert!(world.begin_inproc_stdout_capture());
+        assert_eq!(world.write_fd(Fd::STDOUT, b"inner1:").expect("in1"), 7);
+        assert!(world.begin_inproc_stdout_capture());
+        assert_eq!(world.write_fd(Fd::STDOUT, b"leaf").expect("leaf"), 4);
+        assert_eq!(world.finish_inproc_stdout_capture(), b"leaf");
+        assert_eq!(world.write_fd(Fd::STDOUT, b"tail").expect("tail"), 4);
+        // Stderr still routes to outer agent capture while stdout is captured in-process.
+        assert_eq!(world.write_fd(Fd::STDERR, b"warn").expect("warn"), 4);
+        assert_eq!(world.finish_inproc_stdout_capture(), b"inner1:tail");
+
+        assert_eq!(world.write_fd(Fd::STDOUT, b"after").expect("after"), 5);
+        let outcome = world.finish_agent_capture();
+        assert!(!outcome.spilled);
+        assert!(!outcome.stdio_dirty);
+        assert!(outcome.lazy_caps.is_none());
+        assert_eq!(outcome.out_buf, b"outer:after");
+        assert_eq!(outcome.err_buf, b"warn");
     }
 }
