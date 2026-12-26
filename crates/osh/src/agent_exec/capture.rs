@@ -344,4 +344,59 @@ mod tests {
 
         let _ = world.close_fd(fd);
     }
+
+    #[test]
+    fn inline_truncation_covers_modes_and_invalid_utf8() {
+        let payload = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+        let full_v = truncate_in_memory(payload.to_vec(), 256, TruncateMode::Middle);
+        assert!(!full_v.truncated);
+        assert_eq!(full_v.text.as_bytes(), payload);
+
+        let head_v = truncate_in_memory(payload.to_vec(), 10, TruncateMode::Head);
+        assert!(head_v.truncated);
+        assert_eq!(head_v.text, "abcdefghij");
+
+        let tail_v = truncate_in_memory(payload.to_vec(), 10, TruncateMode::Tail);
+        assert!(tail_v.truncated);
+        assert_eq!(tail_v.text, "0123456789");
+
+        let mid_v = truncate_in_memory(payload.to_vec(), 50, TruncateMode::Middle);
+        assert!(mid_v.truncated);
+        assert!(mid_v.text.len() <= 50 && mid_v.text.contains("... [truncated "));
+
+        let tiny_v = truncate_in_memory(payload.to_vec(), 8, TruncateMode::Middle);
+        assert!(tiny_v.truncated);
+        assert_eq!(tiny_v.text, "abcdefgh");
+
+        let full_s = truncate_in_memory_slice(payload, 256, TruncateMode::Head);
+        assert!(!full_s.truncated);
+        assert_eq!(full_s.text.as_bytes(), payload);
+
+        let head_s = truncate_in_memory_slice(payload, 6, TruncateMode::Head);
+        assert!(head_s.truncated);
+        assert_eq!(head_s.text, "abcdef");
+
+        let tail_s = truncate_in_memory_slice(payload, 6, TruncateMode::Tail);
+        assert!(tail_s.truncated);
+        assert_eq!(tail_s.text, "456789");
+
+        let mid_s = truncate_in_memory_slice(payload, 50, TruncateMode::Middle);
+        assert!(mid_s.truncated);
+        assert!(mid_s.text.len() <= 50 && mid_s.text.contains("... [truncated "));
+
+        let tiny_s = truncate_in_memory_slice(payload, 8, TruncateMode::Middle);
+        assert!(tiny_s.truncated);
+        assert_eq!(tiny_s.text, "abcdefgh");
+
+        let bad = vec![0xff, b'a', b'b'];
+        assert_eq!(
+            truncate_in_memory(bad.clone(), 10, TruncateMode::Head).text,
+            "\u{fffd}ab"
+        );
+        assert_eq!(
+            truncate_in_memory_slice(&bad, 10, TruncateMode::Head).text,
+            "\u{fffd}ab"
+        );
+    }
 }

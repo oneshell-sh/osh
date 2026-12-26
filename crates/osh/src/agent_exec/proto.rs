@@ -154,3 +154,63 @@ fn fast_hash64(bytes: &[u8]) -> u64 {
     }
     hash
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osh_sys::SeekWhence;
+
+    #[test]
+    fn proto_line_reader_handles_crlf_chunks_and_eof() {
+        let mut world = UnixWorld::new();
+        let fd = world.create_anon_capture_fd().expect("anon fd");
+        let long_line = "x".repeat(READ_CHUNK + 128);
+        let payload = format!("one\ntwo\r\n{long_line}\nlast");
+        super::super::write_all_raw(&mut world, fd, payload.as_bytes()).expect("write");
+        world.seek_fd(fd, 0, SeekWhence::Start).expect("seek");
+
+        let mut reader = ProtoLineReader::new(fd);
+        assert_eq!(reader.read_line(&mut world), Some(b"one".as_slice()));
+        assert_eq!(reader.read_line(&mut world), Some(b"two".as_slice()));
+        assert_eq!(reader.read_line(&mut world), Some(long_line.as_bytes()));
+        assert_eq!(reader.read_line(&mut world), Some(b"last".as_slice()));
+        assert_eq!(reader.read_line(&mut world), None);
+
+        let _ = world.close_fd(fd);
+    }
+
+    #[test]
+    fn static_policy_cache_covers_build_hits_misses_and_syntax_error() {
+        let permissive = ExecPolicy::default();
+        assert!(build_static_policy(&permissive).is_none());
+
+        let policy = ExecPolicy {
+            no_write_redir: true,
+            deny_cmds: vec!["rm".into()],
+            ..ExecPolicy::default()
+        };
+        let sp = build_static_policy(&policy).expect("static policy");
+        let mut cache = StaticPolicyCache::new();
+
+        assert!(
+            cache
+                .check("echo ok", DialectId::Bash, "bash", &sp)
+                .is_none()
+        );
+        assert!(
+            cache
+                .check("echo ok", DialectId::Bash, "bash", &sp)
+                .is_none()
+        );
+
+        let d1 = cache.check("rm -rf /tmp/x", DialectId::Bash, "bash", &sp);
+        let d2 = cache.check("rm -rf /tmp/x", DialectId::Bash, "bash", &sp);
+        assert!(d1.is_some() && d1 == d2);
+
+        assert!(
+            cache
+                .check("if true; then echo", DialectId::Bash, "bash", &sp)
+                .is_none()
+        );
+    }
+}

@@ -641,4 +641,25 @@ mod tests {
             assert!(parse_json(bad).is_err(), "expected error for {bad:?}");
         }
     }
+
+    #[test]
+    fn writer_reuse_and_chunked_escape_roundtrip() {
+        let mut w = JsonWriter::with_capacity(64);
+        let raw = format!(
+            "{}line1\n{}line2\t\"quoted\"\\end",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        w.write_str(&raw);
+        w.push_newline();
+        assert!(w.as_bytes().ends_with(b"\n"));
+        let line = std::str::from_utf8(w.as_bytes()).expect("utf8").trim_end();
+        let parsed = parse_json(line).expect("roundtrip escaped string");
+        assert_eq!(parsed.as_str(), Some(raw.as_str()));
+
+        w.clear();
+        assert!(w.as_bytes().is_empty());
+        w.write_str("plain_ascii_chunk");
+        assert_eq!(w.as_bytes(), b"\"plain_ascii_chunk\"");
+    }
 }
