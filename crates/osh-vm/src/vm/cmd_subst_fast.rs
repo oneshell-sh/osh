@@ -45,9 +45,6 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
-    if ctx.state.core.exec_policy.is_some() {
-        return Ok(None);
-    }
     let traced = crate::vm::xtrace::is_xtrace_active(ctx.state);
     if let Some((
         Stmt::Pipeline {
@@ -105,17 +102,29 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // Fast Path C: pure read-only builtins captured in-process without fork().
-    if simple.assigns.is_empty()
-        && parsed_redirs.stdin_open.is_none()
-        && let Some(out) = try_exec_pure_builtin_subst(ctx, &argv, &parsed_redirs)?
-    {
-        return Ok(Some(out));
+    if simple.assigns.is_empty() && parsed_redirs.stdin_open.is_none() {
+        if let Some(pol) = ctx.state.core.exec_policy.as_deref()
+            && !redirs_allowed_by_policy(pol, &parsed_redirs)
+        {
+            return Ok(None);
+        }
+        if let Some(out) = try_exec_pure_builtin_subst(ctx, &argv, &parsed_redirs)? {
+            return Ok(Some(out));
+        }
     }
 
     // Fast Path B: direct `posix_spawn` for pure external commands.
     let Some((program, c_argv)) = resolve_external_stage(ctx, &argv) else {
         return Ok(None);
     };
+    if let Some(pol) = ctx.state.core.exec_policy.as_deref()
+        && (pol
+            .check_external_resolved(program.as_bytes(), argv[0].as_bytes())
+            .is_err()
+            || !redirs_allowed_by_policy(pol, &parsed_redirs))
+    {
+        return Ok(None);
+    }
     // Expand inline env assignments BEFORE opening any pipe so errors (e.g. `nounset`) never leak FDs.
     let base_envp = ctx
         .state
@@ -220,6 +229,30 @@ fn build_custom_envp<W: OsWorld, B: BuiltinDispatcher<W>>(
 struct FastRedirs {
     stdin_open: Option<(NulFreeBytes, OpenFlags)>,
     stderr_actions: Vec<FdAction>,
+}
+
+fn redirs_allowed_by_policy(pol: &osh_state::ExecPolicy, redirs: &FastRedirs) -> bool {
+    if pol.no_network
+        && let Some((ref path, _)) = redirs.stdin_open
+        && osh_state::ExecPolicy::is_network_path(path.as_bytes())
+    {
+        return false;
+    }
+    let check_write = pol.no_write_redir || !pol.allow_write_dirs.is_empty();
+    if check_write || pol.no_network {
+        for action in &redirs.stderr_actions {
+            if let FdAction::Open { path, .. } = action {
+                let raw = path.as_bytes();
+                if pol.no_network && osh_state::ExecPolicy::is_network_path(raw) {
+                    return false;
+                }
+                if check_write && raw != b"/dev/null" {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn expand_pure_path<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -431,6 +464,12 @@ fn try_read_file_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(nfb) = expand_pure_path(ctx, unit, *target)? else {
         return Ok(None);
     };
+    if let Some(pol) = ctx.state.core.exec_policy.as_deref()
+        && pol.no_network
+        && osh_state::ExecPolicy::is_network_path(nfb.as_bytes())
+    {
+        return Ok(None);
+    }
     let Ok(fd) = ctx.world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
         return Ok(None);
     };
