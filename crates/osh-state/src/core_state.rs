@@ -130,6 +130,9 @@ pub struct CoreState {
     pub active_trap_fns: Vec<Symbol>,
     pub exec_policy: Option<Arc<ExecPolicy>>,
     pub last_policy_denied: Option<String>,
+    pub deadline_ns: Option<i64>,
+    pub timed_out: bool,
+    pub audit_spawned: Option<Vec<String>>,
 }
 
 impl Default for CoreState {
@@ -201,6 +204,18 @@ impl CoreState {
             active_trap_fns: Vec::new(),
             exec_policy: None,
             last_policy_denied: None,
+            deadline_ns: None,
+            timed_out: false,
+            audit_spawned: None,
+        }
+    }
+
+    /// Records a resolved external executable path into `audit_spawned` (capped at 256 entries).
+    pub fn record_spawned(&mut self, program: &str) {
+        if let Some(ref mut list) = self.audit_spawned
+            && list.len() < 256
+        {
+            list.push(program.to_owned());
         }
     }
 

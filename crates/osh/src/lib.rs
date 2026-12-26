@@ -32,8 +32,8 @@ mod zle_host;
 
 pub use agent_cli::{AgentCommand, AgentInput, parse_agent_args, run_agent_command};
 pub use agent_exec::{
-    AgentSessionConfig, DEFAULT_MAX_OUTPUT, ExecOutcome, build_agent_session, exec_in_session,
-    run_agent_server, run_exec_cli,
+    AgentSessionConfig, DEFAULT_MAX_OUTPUT, ExecOutcome, TruncateMode, build_agent_session,
+    exec_in_session, run_agent_server, run_exec_cli,
 };
 pub use agent_inspect::{
     InspectCommand, InspectFeatures, InspectPolicyResult, InspectRedir, InspectReport,

@@ -22,10 +22,9 @@ use crate::vm::inproc::{
     BuiltinEffect, MAX_INPROC_BUILTIN_ARG_BYTES, classify_builtin, resolve_builtin,
     with_subshell_guard,
 };
-use crate::vm::pipeline::{
-    read_all_fd, strip_trailing_newlines, unwrap_isolated_status, wait_for_exit_status,
-};
+use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, unwrap_isolated_status};
 use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture_posix_spawn};
+use crate::vm::traps::{deadline_spawn_pgid, read_all_fd_deadline, wait_pid_deadline};
 
 pub(super) use crate::vm::purity::{cmd_subst_needs_alias_reparse, word_is_pure_in_subshell};
 
@@ -155,13 +154,29 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     fd_actions.push(FdAction::Close(rfd));
     fd_actions.push(FdAction::Close(wfd));
 
-    let spec = build_external_spawn_spec(ctx.state, program, c_argv, Vec::new(), fd_actions, None);
+    let spawn_pgid = deadline_spawn_pgid(ctx.state, None);
+    let own_pgrp = spawn_pgid == Some(osh_core::Pgid(0));
+    let spec = build_external_spawn_spec(
+        ctx.state,
+        program,
+        c_argv,
+        Vec::new(),
+        fd_actions,
+        spawn_pgid,
+    );
+    ctx.state
+        .core
+        .record_spawned(&String::from_utf8_lossy(spec.program.as_bytes()));
     match ctx.world.spawn_external_with_envp(&spec, envp_slice) {
         Ok(pid) => {
             let _ = ctx.world.close_fd(wfd);
-            let raw = read_all_fd(ctx.world, rfd);
+            let raw = if own_pgrp {
+                read_all_fd_deadline(ctx.world, ctx.state, rfd, Some((pid, true)))
+            } else {
+                read_all_fd(ctx.world, rfd)
+            };
             let _ = ctx.world.close_fd(rfd);
-            ctx.state.core.last_status = wait_for_exit_status(ctx.world, pid);
+            ctx.state.core.last_status = wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp);
             Ok(Some(strip_trailing_newlines(raw)))
         }
         Err(_) => {

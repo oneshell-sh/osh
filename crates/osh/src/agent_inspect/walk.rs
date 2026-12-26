@@ -38,15 +38,19 @@ impl Inspector {
                 let mut assigns = Vec::with_capacity(cmd.assigns.len());
                 for a in &cmd.assigns {
                     assigns.push(assign_var_name(interner, a));
-                    self.walk_assignment_words(unit, interner, a, in_subshell, in_cmd_subst);
                 }
                 let mut argv = Vec::with_capacity(cmd.args.len());
                 for &wid in &cmd.args {
-                    self.walk_word(unit, interner, wid, in_subshell, in_cmd_subst);
                     argv.push(static_word(unit, wid));
                 }
                 if !argv.is_empty() || !assigns.is_empty() {
                     self.record_command(argv, assigns, in_subshell, in_cmd_subst);
+                }
+                for a in &cmd.assigns {
+                    self.walk_assignment_words(unit, interner, a, in_subshell, in_cmd_subst);
+                }
+                for &wid in &cmd.args {
+                    self.walk_word(unit, interner, wid, in_subshell, in_cmd_subst);
                 }
                 self.walk_redirs(unit, interner, &cmd.redirs, in_subshell, in_cmd_subst);
             }
@@ -54,21 +58,32 @@ impl Inspector {
                 let mut assigns = Vec::with_capacity(decl.assigns.len());
                 for a in &decl.assigns {
                     assigns.push(assign_var_name(interner, a));
+                }
+                let mut argv = Vec::with_capacity(decl.header.len() + decl.operands.len());
+                for &wid in &decl.header {
+                    argv.push(static_word(unit, wid));
+                }
+                for op in &decl.operands {
+                    match op {
+                        DeclOperand::Word(wid) => argv.push(static_word(unit, *wid)),
+                        DeclOperand::Array(a) => assigns.push(assign_var_name(interner, a)),
+                    }
+                }
+                if !argv.is_empty() || !assigns.is_empty() {
+                    self.record_command(argv, assigns, in_subshell, in_cmd_subst);
+                }
+                for a in &decl.assigns {
                     self.walk_assignment_words(unit, interner, a, in_subshell, in_cmd_subst);
                 }
-                let mut argv = Vec::new();
                 for &wid in &decl.header {
                     self.walk_word(unit, interner, wid, in_subshell, in_cmd_subst);
-                    argv.push(static_word(unit, wid));
                 }
                 for op in &decl.operands {
                     match op {
                         DeclOperand::Word(wid) => {
                             self.walk_word(unit, interner, *wid, in_subshell, in_cmd_subst);
-                            argv.push(static_word(unit, *wid));
                         }
                         DeclOperand::Array(a) => {
-                            assigns.push(assign_var_name(interner, a));
                             self.walk_assignment_words(
                                 unit,
                                 interner,
@@ -78,9 +93,6 @@ impl Inspector {
                             );
                         }
                     }
-                }
-                if !argv.is_empty() || !assigns.is_empty() {
-                    self.record_command(argv, assigns, in_subshell, in_cmd_subst);
                 }
                 self.walk_redirs(unit, interner, &decl.redirs, in_subshell, in_cmd_subst);
             }

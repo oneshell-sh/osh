@@ -271,6 +271,18 @@ fn evaluate_static_policy(
                 );
             }
         }
+    } else if !policy.allow_write_dirs.is_empty() {
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/".to_owned());
+        for r in &walker.redirs {
+            if is_write_redir_op(r.op)
+                && let Some(target) = r.target.as_deref()
+                && let Some(reason) = policy.check_write_redir_resolved(&cwd, target)
+            {
+                push_unique(&mut violations, reason);
+            }
+        }
     }
 
     if policy.no_network {
@@ -288,10 +300,7 @@ fn evaluate_static_policy(
                 } else if head == "zmodload" {
                     for arg in cmd.argv[1..].iter().flatten() {
                         if ExecPolicy::is_network_module(arg.as_bytes()) {
-                            push_unique(
-                                &mut violations,
-                                format!("network access denied: module {arg}"),
-                            );
+                            push_unique(&mut violations, format!("network module denied: {arg}"));
                         }
                     }
                 }
@@ -387,6 +396,7 @@ mod tests {
             no_network: true,
             deny_cmds: vec![SmallBytes::from("rm")],
             allow_cmds: Vec::new(),
+            allow_write_dirs: Vec::new(),
         };
         let src = b"fn() { :; }; fn; echo hi > /dev/tcp/127.0.0.1/80; rm foo; ls";
         let report = inspect_source(src, DialectId::Bash, "bash", &policy);
@@ -419,7 +429,7 @@ mod tests {
                 .policy
                 .violations
                 .iter()
-                .any(|v| v.contains("external command denied: ls"))
+                .any(|v| v.contains("external commands disabled: ls"))
         );
         assert!(!report.policy.violations.iter().any(|v| v.contains("fn")));
     }

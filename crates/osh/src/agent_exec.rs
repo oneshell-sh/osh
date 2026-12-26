@@ -1,17 +1,19 @@
 //! Sandboxed execution engine (`osh exec`) and persistent NDJSON server (`osh agent`).
 
+mod capture;
 mod server;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ExecPolicy, Value};
-use osh_sys::{FdIo, FsOps, OpenFlags, SeekWhence, UnixWorld, visit_os_environ};
+use osh_state::{ExecPolicy, Value, monotonic_to_ns};
+use osh_sys::{FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, visit_os_environ};
 
+pub use self::capture::TruncateMode;
+use self::capture::{open_anon_capture_fd, open_stdin_source, read_captured_fd, reset_capture_fd};
 pub use self::server::run_agent_server;
 use crate::agent_inspect::inspect_source;
 use crate::agent_json::JsonWriter;
@@ -21,7 +23,6 @@ use crate::session::ShellSession;
 pub const DEFAULT_MAX_OUTPUT: usize = 1024 * 1024;
 
 const HIGH_FD_MIN: i32 = 10;
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Session configuration shared by `osh exec` and `osh agent`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +31,11 @@ pub struct AgentSessionConfig {
     pub dialect_label: String,
     pub cwd: Option<String>,
     pub max_output: usize,
+    pub timeout_ms: u64,
+    pub truncate: TruncateMode,
     pub jit_enabled: bool,
+    pub clear_env: bool,
+    pub env_overrides: Vec<(SmallBytes, SmallBytes)>,
     pub policy: ExecPolicy,
 }
 
@@ -42,6 +47,8 @@ pub struct ExecOutcome {
     pub exit_requested: bool,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub cwd_before: String,
@@ -49,6 +56,8 @@ pub struct ExecOutcome {
     pub env_changed: BTreeMap<String, String>,
     pub env_unset: Vec<String>,
     pub duration_ms: u64,
+    pub timed_out: bool,
+    pub spawned: Vec<String>,
     pub policy_denied: Option<String>,
     pub error: Option<String>,
 }
@@ -68,6 +77,10 @@ impl ExecOutcome {
         w.write_str(&self.stdout);
         w.raw(",\"stderr\":");
         w.write_str(&self.stderr);
+        w.raw(",\"stdout_bytes\":");
+        w.write_u64(self.stdout_bytes);
+        w.raw(",\"stderr_bytes\":");
+        w.write_u64(self.stderr_bytes);
         w.raw(",\"stdout_truncated\":");
         w.write_bool(self.stdout_truncated);
         w.raw(",\"stderr_truncated\":");
@@ -82,6 +95,10 @@ impl ExecOutcome {
         w.write_str_array(&self.env_unset);
         w.raw(",\"duration_ms\":");
         w.write_u64(self.duration_ms);
+        w.raw(",\"timed_out\":");
+        w.write_bool(self.timed_out);
+        w.raw(",\"spawned\":");
+        w.write_str_array(&self.spawned);
         w.raw(",\"policy_denied\":");
         w.write_opt_str(self.policy_denied.as_deref());
         w.raw(",\"error\":");
@@ -99,13 +116,31 @@ impl ExecOutcome {
     }
 }
 
-pub(super) fn capture_process_env() -> Vec<(SmallBytes, SmallBytes)> {
+pub(super) struct TurnOptions<'a> {
+    pub(super) stdin: Option<&'a str>,
+    pub(super) max_output: usize,
+    pub(super) timeout_ms: u64,
+    pub(super) truncate: TruncateMode,
+    pub(super) reuse_fds: Option<(Fd, Fd, Fd)>,
+    pub(super) env_cache: Option<&'a mut (Option<u64>, BTreeMap<String, String>)>,
+}
+
+pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, SmallBytes)> {
     let mut pairs = Vec::new();
-    visit_os_environ(|k, v| {
-        if !k.is_empty() {
-            pairs.push((SmallBytes::from_slice(k), SmallBytes::from_slice(v)));
+    if !cfg.clear_env {
+        visit_os_environ(|k, v| {
+            if !k.is_empty() {
+                pairs.push((SmallBytes::from_slice(k), SmallBytes::from_slice(v)));
+            }
+        });
+    }
+    for (key, val) in &cfg.env_overrides {
+        if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = val.clone();
+        } else {
+            pairs.push((key.clone(), val.clone()));
         }
-    });
+    }
     pairs
 }
 
@@ -196,83 +231,11 @@ fn diff_env(
     (changed, unset)
 }
 
-fn lift_high_cloexec(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
-    let min_fd = Fd::new(HIGH_FD_MIN).map_err(|_| "invalid high fd".to_owned())?;
-    if fd.as_raw() >= HIGH_FD_MIN {
-        let _ = world.set_cloexec(fd, true);
-        return Ok(fd);
-    }
-    let lifted = world
-        .dup_high_cloexec(fd, min_fd)
-        .map_err(|e| format!("dup_high_cloexec failed: {}", e.reason()))?;
-    let _ = world.close_fd(fd);
-    Ok(lifted)
-}
-
 pub(super) fn dup_saved_fd(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
     let min_fd = Fd::new(HIGH_FD_MIN).map_err(|_| "invalid high fd".to_owned())?;
     world
         .dup_high_cloexec(fd, min_fd)
         .map_err(|e| format!("failed to save fd {}: {}", fd.as_raw(), e.reason()))
-}
-
-fn open_anon_temp(world: &mut UnixWorld) -> Result<Fd, String> {
-    let base = std::env::var_os("TMPDIR")
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-    let pid = std::process::id();
-    let flags = OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        trunc: false,
-        append: false,
-        excl: true,
-        cloexec: true,
-        nonblock: false,
-    };
-    for _ in 0..64 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = base.join(format!("osh-agent-{pid}-{nanos}-{seq}"));
-        let path_str = path.to_string_lossy();
-        let Ok(nfb) = NulFreeBytes::new(path_str.as_bytes()) else {
-            return Err("TMPDIR contains NUL byte".to_owned());
-        };
-        match world.open_fd(&nfb, flags, 0o600) {
-            Ok(raw_fd) => {
-                let _ = world.unlink_path(&nfb);
-                return lift_high_cloexec(world, raw_fd);
-            }
-            Err(e) if e.to_io_error().kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "failed to create capture temp file: {}",
-                    e.reason()
-                ));
-            }
-        }
-    }
-    Err("failed to allocate unique capture temp file".to_owned())
-}
-
-fn open_stdin_source(world: &mut UnixWorld, data: &str) -> Result<Fd, String> {
-    if data.is_empty() {
-        let nfb = NulFreeBytes::new(b"/dev/null").map_err(|_| "invalid path".to_owned())?;
-        let raw = world
-            .open_fd(&nfb, OpenFlags::READ_ONLY, 0)
-            .map_err(|e| format!("failed to open /dev/null: {}", e.reason()))?;
-        return lift_high_cloexec(world, raw);
-    }
-    let fd = open_anon_temp(world)?;
-    write_all_raw(world, fd, data.as_bytes())?;
-    world
-        .seek_fd(fd, 0, SeekWhence::Start)
-        .map_err(|e| format!("failed to rewind stdin buffer: {}", e.reason()))?;
-    Ok(fd)
 }
 
 pub(super) fn write_all_raw(world: &mut UnixWorld, fd: Fd, mut bytes: &[u8]) -> Result<(), String> {
@@ -285,27 +248,6 @@ pub(super) fn write_all_raw(world: &mut UnixWorld, fd: Fd, mut bytes: &[u8]) -> 
         }
     }
     Ok(())
-}
-
-fn read_captured_fd(world: &mut UnixWorld, fd: Fd, max_output: usize) -> (String, bool) {
-    let _ = world.seek_fd(fd, 0, SeekWhence::Start);
-    let limit = max_output.saturating_add(1);
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    while out.len() < limit {
-        let want = (limit - out.len()).min(buf.len());
-        match world.read_fd(fd, &mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if e.is_interrupted() => continue,
-            Err(_) => break,
-        }
-    }
-    let truncated = out.len() > max_output;
-    if truncated {
-        out.truncate(max_output);
-    }
-    (String::from_utf8_lossy(&out).into_owned(), truncated)
 }
 
 fn close_fds(world: &mut UnixWorld, fds: &[Fd]) {
@@ -327,6 +269,8 @@ fn outcome_error(
         exit_requested: false,
         stdout: String::new(),
         stderr: String::new(),
+        stdout_bytes: 0,
+        stderr_bytes: 0,
         stdout_truncated: false,
         stderr_truncated: false,
         cwd_before: cwd_before.clone(),
@@ -334,12 +278,30 @@ fn outcome_error(
         env_changed: BTreeMap::new(),
         env_unset: Vec::new(),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out: false,
+        spawned: Vec::new(),
         policy_denied,
         error: Some(error),
     }
 }
 
-/// Executes `command` inside `session` with deadlock-free temp-file stdout/stderr capture.
+const SIG_ALRM: Signal = match Signal::from_name(b"ALRM") {
+    Some(s) => s,
+    None => Signal(14),
+};
+
+fn disarm_alarm(session: &mut ShellSession<UnixWorld>) -> bool {
+    let mask = SignalSet::from_raw(1u64 << (SIG_ALRM.0 as u32));
+    session.world.set_alarm_ms(0);
+    let _ = session.world.take_pending_signals_masked(mask);
+    let _ = session
+        .world
+        .set_signal_disposition(SIG_ALRM, SigDisp::Default);
+    session.state.core.deadline_ns = None;
+    std::mem::replace(&mut session.state.core.timed_out, false)
+}
+
+/// Executes `command` inside `session` with deadlock-free stdout/stderr capture.
 pub fn exec_in_session(
     session: &mut ShellSession<UnixWorld>,
     command: &str,
@@ -347,6 +309,29 @@ pub fn exec_in_session(
     policy: &ExecPolicy,
     stdin_override: Option<&str>,
     max_output: usize,
+) -> ExecOutcome {
+    exec_turn_in_session(
+        session,
+        command,
+        dialect_label,
+        policy,
+        TurnOptions {
+            stdin: stdin_override,
+            max_output,
+            timeout_ms: 0,
+            truncate: TruncateMode::Head,
+            reuse_fds: None,
+            env_cache: None,
+        },
+    )
+}
+
+pub(super) fn exec_turn_in_session(
+    session: &mut ShellSession<UnixWorld>,
+    command: &str,
+    dialect_label: &str,
+    policy: &ExecPolicy,
+    opts: TurnOptions<'_>,
 ) -> ExecOutcome {
     let started = Instant::now();
     let cwd_before = current_cwd(&session.world);
@@ -357,6 +342,7 @@ pub fn exec_in_session(
         no_network: policy.no_network,
         allow_cmds: Vec::new(),
         deny_cmds: policy.deny_cmds.clone(),
+        allow_write_dirs: Vec::new(),
     };
     if static_policy.is_active() {
         let report = inspect_source(
@@ -373,40 +359,69 @@ pub fn exec_in_session(
         }
     }
 
-    let env_before = snapshot_exported_env(session);
+    let before_epoch = session.state.core.scopes.export_epoch();
+    let mut env_cache = opts.env_cache;
+    let env_before = match env_cache.as_mut() {
+        Some((cached_epoch, cached_map)) if *cached_epoch == Some(before_epoch) => {
+            std::mem::take(cached_map)
+        }
+        Some((cached_epoch, cached_map)) => {
+            let snap = snapshot_exported_env(session);
+            *cached_epoch = Some(before_epoch);
+            cached_map.clear();
+            snap
+        }
+        None => snapshot_exported_env(session),
+    };
+
     session.state.core.last_policy_denied = None;
+    session.state.core.audit_spawned = Some(Vec::new());
+    session.state.core.timed_out = false;
     session.exit_requested = false;
+
+    let reused = opts.reuse_fds.is_some();
+    let devnull_fd = opts.reuse_fds.map(|(_, _, dn)| dn);
 
     struct CaptureFds {
         saved_out: Fd,
         saved_err: Fd,
         cap_out: Fd,
         cap_err: Fd,
-        stdin_pair: Option<(Fd, Fd)>,
+        stdin_pair: Option<(Fd, Fd, bool)>,
     }
 
     let setup = (|| -> Result<CaptureFds, String> {
         let saved_out = dup_saved_fd(&mut session.world, Fd::STDOUT)?;
         let saved_err = dup_saved_fd(&mut session.world, Fd::STDERR)
             .inspect_err(|_| close_fds(&mut session.world, &[saved_out]))?;
-        let cap_out = open_anon_temp(&mut session.world)
-            .inspect_err(|_| close_fds(&mut session.world, &[saved_out, saved_err]))?;
-        let cap_err = open_anon_temp(&mut session.world)
-            .inspect_err(|_| close_fds(&mut session.world, &[saved_out, saved_err, cap_out]))?;
-        let stdin_pair = if let Some(data) = stdin_override {
+        let (cap_out, cap_err) = if let Some((co, ce, _)) = opts.reuse_fds {
+            reset_capture_fd(&mut session.world, co);
+            reset_capture_fd(&mut session.world, ce);
+            (co, ce)
+        } else {
+            let co = open_anon_capture_fd(&mut session.world)
+                .inspect_err(|_| close_fds(&mut session.world, &[saved_out, saved_err]))?;
+            let ce = open_anon_capture_fd(&mut session.world)
+                .inspect_err(|_| close_fds(&mut session.world, &[saved_out, saved_err, co]))?;
+            (co, ce)
+        };
+        let stdin_pair = if let Some(data) = opts.stdin {
             let saved_in = dup_saved_fd(&mut session.world, Fd::STDIN).inspect_err(|_| {
-                close_fds(
-                    &mut session.world,
-                    &[saved_out, saved_err, cap_out, cap_err],
-                );
+                let mut to_close = vec![saved_out, saved_err];
+                if !reused {
+                    to_close.extend([cap_out, cap_err]);
+                }
+                close_fds(&mut session.world, &to_close);
             })?;
-            let cap_in = open_stdin_source(&mut session.world, data).inspect_err(|_| {
-                close_fds(
-                    &mut session.world,
-                    &[saved_out, saved_err, cap_out, cap_err, saved_in],
-                );
-            })?;
-            Some((saved_in, cap_in))
+            let (cap_in, close_in) = open_stdin_source(&mut session.world, data, devnull_fd)
+                .inspect_err(|_| {
+                    let mut to_close = vec![saved_out, saved_err, saved_in];
+                    if !reused {
+                        to_close.extend([cap_out, cap_err]);
+                    }
+                    close_fds(&mut session.world, &to_close);
+                })?;
+            Some((saved_in, cap_in, close_in))
         } else {
             None
         };
@@ -427,54 +442,107 @@ pub fn exec_in_session(
         stdin_pair,
     } = match setup {
         Ok(fds) => fds,
-        Err(msg) => return outcome_error(started, cwd_before, 1, None, msg),
+        Err(msg) => {
+            session.state.core.audit_spawned = None;
+            if let Some((cached_epoch, cached_map)) = env_cache {
+                *cached_epoch = Some(before_epoch);
+                *cached_map = env_before;
+            }
+            return outcome_error(started, cwd_before, 1, None, msg);
+        }
     };
 
     let _ = session.world.dup2(cap_out, Fd::STDOUT);
     let _ = session.world.dup2(cap_err, Fd::STDERR);
-    if let Some((_, cap_in)) = stdin_pair {
+    if let Some((_, cap_in, _)) = stdin_pair {
         let _ = session.world.dup2(cap_in, Fd::STDIN);
     }
 
+    if opts.timeout_ms > 0 {
+        let now_ns = i64::try_from(monotonic_to_ns(session.world.monotonic_now())).unwrap_or(0);
+        let delta_ns = i64::try_from(opts.timeout_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+        session.state.core.deadline_ns = Some(now_ns.saturating_add(delta_ns));
+        let _ = session
+            .world
+            .set_signal_disposition(SIG_ALRM, SigDisp::Catch);
+        session.world.set_alarm_ms(opts.timeout_ms);
+    }
+
     let _ = session.eval_command_string(command.as_bytes());
+    let timed_out = disarm_alarm(session);
     let exit_requested = session.exit_requested;
     session.exit_requested = false;
-    let exit_code = session.state.core.last_status.code();
+    let spawned = session.state.core.audit_spawned.take().unwrap_or_default();
+    let exit_code = if timed_out {
+        124
+    } else {
+        session.state.core.last_status.code()
+    };
 
     let _ = session.world.dup2(saved_out, Fd::STDOUT);
     let _ = session.world.dup2(saved_err, Fd::STDERR);
     close_fds(&mut session.world, &[saved_out, saved_err]);
-    if let Some((saved_in, cap_in)) = stdin_pair {
+    if let Some((saved_in, cap_in, close_in)) = stdin_pair {
         let _ = session.world.dup2(saved_in, Fd::STDIN);
-        close_fds(&mut session.world, &[saved_in, cap_in]);
+        let _ = session.world.close_fd(saved_in);
+        if close_in {
+            let _ = session.world.close_fd(cap_in);
+        }
     }
 
-    let (stdout, stdout_truncated) = read_captured_fd(&mut session.world, cap_out, max_output);
-    let (stderr, stderr_truncated) = read_captured_fd(&mut session.world, cap_err, max_output);
-    close_fds(&mut session.world, &[cap_out, cap_err]);
+    let out_cap = read_captured_fd(&mut session.world, cap_out, opts.max_output, opts.truncate);
+    let err_cap = read_captured_fd(&mut session.world, cap_err, opts.max_output, opts.truncate);
+    if !reused {
+        close_fds(&mut session.world, &[cap_out, cap_err]);
+    }
 
     let cwd = current_cwd(&session.world);
-    let env_after = snapshot_exported_env(session);
-    let (env_changed, env_unset) = diff_env(&env_before, &env_after);
+    let after_epoch = session.state.core.scopes.export_epoch();
+    let (env_changed, env_unset) = if after_epoch == before_epoch {
+        if let Some((cached_epoch, cached_map)) = env_cache {
+            *cached_epoch = Some(before_epoch);
+            *cached_map = env_before;
+        }
+        (BTreeMap::new(), Vec::new())
+    } else {
+        let env_after = snapshot_exported_env(session);
+        let diff = diff_env(&env_before, &env_after);
+        if let Some((cached_epoch, cached_map)) = env_cache {
+            *cached_epoch = Some(after_epoch);
+            *cached_map = env_after;
+        }
+        diff
+    };
+
     let policy_denied = session.state.core.last_policy_denied.take();
-    let error = policy_denied
-        .as_ref()
-        .map(|reason| format!("policy denied: {reason}"));
-    let ok = policy_denied.is_none();
+    let (ok, error) = if timed_out {
+        (
+            false,
+            Some(format!("command timed out after {}ms", opts.timeout_ms)),
+        )
+    } else if let Some(ref reason) = policy_denied {
+        (false, Some(format!("policy denied: {reason}")))
+    } else {
+        (true, None)
+    };
 
     ExecOutcome {
         ok,
         exit_code,
         exit_requested,
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
+        stdout: out_cap.text,
+        stderr: err_cap.text,
+        stdout_bytes: out_cap.total_bytes,
+        stderr_bytes: err_cap.total_bytes,
+        stdout_truncated: out_cap.truncated,
+        stderr_truncated: err_cap.truncated,
         cwd_before,
         cwd,
         env_changed,
         env_unset,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out,
+        spawned,
         policy_denied,
         error,
     }
@@ -483,7 +551,7 @@ pub fn exec_in_session(
 /// Runs the one-shot `osh exec` command and returns the process exit code.
 #[must_use]
 pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
-    let env_pairs = capture_process_env();
+    let env_pairs = capture_initial_env(cfg);
     let (mut session, _) = match build_agent_session(cfg, &env_pairs, None) {
         Ok(pair) => pair,
         Err(msg) => {
@@ -493,13 +561,19 @@ pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
             return 2;
         }
     };
-    let outcome = exec_in_session(
+    let outcome = exec_turn_in_session(
         &mut session,
         command,
         &cfg.dialect_label,
         &cfg.policy,
-        None,
-        cfg.max_output,
+        TurnOptions {
+            stdin: None,
+            max_output: cfg.max_output,
+            timeout_ms: cfg.timeout_ms,
+            truncate: cfg.truncate,
+            reuse_fds: None,
+            env_cache: None,
+        },
     );
     let mut line = outcome.to_exec_json(&cfg.dialect_label);
     line.push('\n');
