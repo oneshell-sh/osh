@@ -314,10 +314,16 @@ fn drain_bg_pipes(
             Err(e) if e.is_interrupted() => continue,
             Err(_) => break,
         };
-        if out.pipe_fd.is_some_and(|fd| ready.iter().any(|r| r.fd == fd)) {
+        if out
+            .pipe_fd
+            .is_some_and(|fd| ready.iter().any(|r| r.fd == fd))
+        {
             out.drain_once(world, &mut buf);
         }
-        if err.pipe_fd.is_some_and(|fd| ready.iter().any(|r| r.fd == fd)) {
+        if err
+            .pipe_fd
+            .is_some_and(|fd| ready.iter().any(|r| r.fd == fd))
+        {
             err.drain_once(world, &mut buf);
         }
     }
@@ -446,12 +452,20 @@ fn run_bg_supervised(
             outcome.write_json(&mut w, None);
             let _ = write_all_raw(&mut st.session.world, meta_w, w.as_bytes());
             let _ = st.session.world.close_fd(meta_w);
-            st.session.world.exit_subshell(ExitStatus(outcome.exit_code));
+            st.session
+                .world
+                .exit_subshell(ExitStatus(outcome.exit_code));
         }
         Ok(ForkOutcome::Parent { child }) => {
             close_fds(&mut st.session.world, &[out_w, err_w, meta_w]);
-            let out_file = open_job_output_file(&mut st.session.world, &dir.join(format!("job-{job_id}.out")));
-            let err_file = open_job_output_file(&mut st.session.world, &dir.join(format!("job-{job_id}.err")));
+            let out_file = open_job_output_file(
+                &mut st.session.world,
+                &dir.join(format!("job-{job_id}.out")),
+            );
+            let err_file = open_job_output_file(
+                &mut st.session.world,
+                &dir.join(format!("job-{job_id}.err")),
+            );
             let (out_trunc, err_trunc) = drain_bg_pipes(
                 &mut st.session.world,
                 out_r,
@@ -487,15 +501,17 @@ pub(super) fn execute_bg_command(
 ) -> i32 {
     let started = Instant::now();
     if redirect_stdio {
-        let Some(out_fd) =
-            open_job_output_file(&mut st.session.world, &dir.join(format!("job-{job_id}.out")))
-        else {
+        let Some(out_fd) = open_job_output_file(
+            &mut st.session.world,
+            &dir.join(format!("job-{job_id}.out")),
+        ) else {
             write_bg_error_status(dir, job_id, 0);
             return 1;
         };
-        let Some(err_fd) =
-            open_job_output_file(&mut st.session.world, &dir.join(format!("job-{job_id}.err")))
-        else {
+        let Some(err_fd) = open_job_output_file(
+            &mut st.session.world,
+            &dir.join(format!("job-{job_id}.err")),
+        ) else {
             let _ = st.session.world.close_fd(out_fd);
             write_bg_error_status(dir, job_id, 0);
             return 1;

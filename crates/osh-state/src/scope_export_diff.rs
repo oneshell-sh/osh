@@ -197,7 +197,8 @@ impl ScopeStack {
             );
             match &frame.slots[slot_idx] {
                 ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
-                    return format_exported_value(slot).map_or(ExportSnap::Absent, ExportSnap::Scalar);
+                    return format_exported_value(slot)
+                        .map_or(ExportSnap::Absent, ExportSnap::Scalar);
                 }
                 ScopeCell::Slot(slot) if is_bash_fn && slot.value.is_none() => {}
                 ScopeCell::Nameref {
@@ -467,15 +468,13 @@ mod tests {
 
         // 2. Retargeting an exported nameref reports the new target.
         sh.core.scopes.begin_export_diff();
-        sh.core
-            .scopes
-            .update_nameref_cell(
-                0,
-                sym_r,
-                Some((sym_t2, Some(SmallBytes::from("0")))),
-                VarFlags::empty(),
-                VarFlags::empty(),
-            );
+        sh.core.scopes.update_nameref_cell(
+            0,
+            sym_r,
+            Some((sym_t2, Some(SmallBytes::from("0")))),
+            VarFlags::empty(),
+            VarFlags::empty(),
+        );
         let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
         assert_eq!(changed.get("NR").map(String::as_str), Some("TGT2[0]"));
         assert!(unset.is_empty());

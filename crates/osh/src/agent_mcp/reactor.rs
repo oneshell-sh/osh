@@ -610,7 +610,9 @@ impl<'a> Reactor<'a> {
 
 impl<'a> Reactor<'a> {
     fn run(mut self) -> i32 {
-        while !self.is_worker_child && !self.write_failed && (!self.eof_seen || self.has_pending_work())
+        while !self.is_worker_child
+            && !self.write_failed
+            && (!self.eof_seen || self.has_pending_work())
         {
             let now = Instant::now();
             let timeout_ms = self.next_poll_timeout_ms(now);
