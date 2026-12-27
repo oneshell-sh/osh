@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, SmallBytes};
+use osh_core::{Fd, NulFreeBytes, Pgid, Pid, SmallBytes};
 use osh_state::{ExecPolicy, ShellState};
 use osh_sys::{
     FdIo, ForkOutcome, FsOps, ProcessOps, SigDisp, SignalOps, SignalSet, TtyOps, UnixWorld,
@@ -44,6 +44,12 @@ impl SlotWorker {
     }
 }
 
+/// Result of [`spawn_slot_worker`], returning cleanly in both parent and child processes.
+pub(super) enum SpawnOutcome {
+    Parent(SlotWorker),
+    ChildExited(i32),
+}
+
 /// Forks a resident worker for `slot`, isolating FDs and placing it in its own process group.
 pub(super) fn spawn_slot_worker(
     world: &mut UnixWorld,
@@ -52,7 +58,7 @@ pub(super) fn spawn_slot_worker(
     env_pairs: &[(SmallBytes, SmallBytes)],
     initial_cwd: &str,
     fds_to_close_in_child: &[Fd],
-) -> Result<SlotWorker, String> {
+) -> Result<SpawnOutcome, String> {
     let (req_r, req_w) = world
         .pipe_cloexec()
         .map_err(|e| format!("failed to create worker req pipe: {}", e.reason()))?;
@@ -73,19 +79,20 @@ pub(super) fn spawn_slot_worker(
             let _ = world.close_fd(req_w);
             let _ = world.close_fd(resp_r);
             let _ = world.setpgid(Pid(0), Pgid(0));
-            worker_main(world, slot, cfg, env_pairs, initial_cwd, req_r, resp_w);
+            let code = worker_main(world, slot, cfg, env_pairs, initial_cwd, req_r, resp_w);
+            Ok(SpawnOutcome::ChildExited(code))
         }
         Ok(ForkOutcome::Parent { child }) => {
             let _ = world.close_fd(req_r);
             let _ = world.close_fd(resp_w);
             let _ = world.setpgid(child, Pgid(child.0));
             let _ = world.set_nonblock(resp_r, true);
-            Ok(SlotWorker {
+            Ok(SpawnOutcome::Parent(SlotWorker {
                 pid: child,
                 req_w,
                 resp_r,
                 resp_reader: RespReader::new(),
-            })
+            }))
         }
         Err(e) => {
             let _ = world.close_fd(req_r);
@@ -120,6 +127,12 @@ fn lift_high(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
     Ok(high)
 }
 
+fn close_worker_fds(world: &mut UnixWorld, fds: &[Fd]) {
+    for &fd in fds {
+        let _ = world.close_fd(fd);
+    }
+}
+
 fn worker_main(
     parent_world: &mut UnixWorld,
     slot: ShellSlot,
@@ -128,21 +141,26 @@ fn worker_main(
     initial_cwd: &str,
     raw_req_r: Fd,
     raw_resp_w: Fd,
-) -> ! {
+) -> i32 {
     let Ok(req_r) = lift_high(parent_world, raw_req_r) else {
-        parent_world.exit_subshell(ExitStatus(1));
+        close_worker_fds(parent_world, &[raw_req_r, raw_resp_w]);
+        return 1;
     };
     let Ok(resp_w) = lift_high(parent_world, raw_resp_w) else {
-        parent_world.exit_subshell(ExitStatus(1));
+        close_worker_fds(parent_world, &[req_r, raw_resp_w]);
+        return 1;
     };
     let Ok(cap_out) = open_anon_capture_fd(parent_world) else {
-        parent_world.exit_subshell(ExitStatus(1));
+        close_worker_fds(parent_world, &[req_r, resp_w]);
+        return 1;
     };
     let Ok(cap_err) = open_anon_capture_fd(parent_world) else {
-        parent_world.exit_subshell(ExitStatus(1));
+        close_worker_fds(parent_world, &[req_r, resp_w, cap_out]);
+        return 1;
     };
     let Ok(devnull) = open_devnull_high(parent_world) else {
-        parent_world.exit_subshell(ExitStatus(1));
+        close_worker_fds(parent_world, &[req_r, resp_w, cap_out, cap_err]);
+        return 1;
     };
     let _ = parent_world.dup2(devnull, Fd::STDIN);
     let _ = parent_world.dup2(cap_out, Fd::STDOUT);
@@ -158,7 +176,10 @@ fn worker_main(
         Some(initial_cwd),
     ) {
         Ok(pair) => pair,
-        Err(_) => parent_world.exit_subshell(ExitStatus(1)),
+        Err(_) => {
+            close_worker_fds(parent_world, &[req_r, resp_w, cap_out, cap_err, devnull]);
+            return 1;
+        }
     };
     for fd in [req_r, resp_w, cap_out, cap_err, devnull] {
         session.state.core.private_fds.reserve_target(fd);
@@ -197,7 +218,11 @@ fn worker_main(
             break;
         }
     }
-    st.session.world.exit_subshell(ExitStatus::SUCCESS);
+    close_worker_fds(
+        &mut st.session.world,
+        &[st.req_r, st.resp_w, st.cap_out, st.cap_err, st.devnull],
+    );
+    0
 }
 
 pub(super) fn dispatch_worker_req(

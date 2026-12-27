@@ -32,7 +32,8 @@ This document tracks what shipped in `0.1.3`, what comes next, and what is out o
 
 ## Next milestones
 
-1. **Interactive ZLE and completion ergonomics.** Keep expanding real-world dogfooding coverage for prompts, plugins, completion widgets, and interactive startup latency.
+1. **Upcoming `0.1.4` (`osh mcp` hardening and docs).** Native non-blocking multi-shell `osh mcp` reactor (`bash`, `zsh`, `sh`, `dash`), `--max-job-output` disk quota (`16 MiB` default), graceful worker EOF exit, `middle` default truncation, startup `readlink` deduplication, exported nameref `export_diff` parity, and updated user/skill docs.
+2. **Interactive ZLE and completion ergonomics.** Keep expanding real-world dogfooding coverage for prompts, plugins, completion widgets, and interactive startup latency.
 
 ### Upstream Zsh 5.9.3 baseline policy
 

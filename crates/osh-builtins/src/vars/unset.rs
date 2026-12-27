@@ -291,7 +291,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
 
 /// Resolves nameref chain for `unset 'n[0]'` -> `unset 'v[0]'`.
 pub(super) fn resolve_unset_array_sym(state: &ShellState, sym: Symbol) -> Symbol {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_arrays_nameref {
         return sym;
     }
     let mut cur = sym;
@@ -583,7 +583,7 @@ pub(super) fn handle_bash_dynamic_unset<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Option<bool> {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return None;
     }
     if matches!(

@@ -8,7 +8,7 @@ OneShell (`osh`) exposes a single host command for AI coding agents and automati
 - **4 lazily forked resident workers**: Independent OS worker processes for `bash`, `zsh`, `sh`, and `dash`, spawned lazily on first stateful tool call (`exec`, `snapshot`, `restore`, `state`, background `exec`). Workers run in isolated process groups communicating over binary IPC pipes.
 - **Fault isolation & clean shutdown**: A crashed worker fails only its in-flight request (`"shell worker terminated unexpectedly"`) and respawns lazily on the next call without affecting the reactor or other shell slots. On stdin EOF, the reactor drains queued and in-flight requests, kills/reaps running background jobs, removes its private `0700` temp dir, and closes/reaps all workers.
 - **Cancellation & progress**: `notifications/cancelled` removes queued requests or delivers `SIGUSR2` to the in-flight worker (with a 500 ms `SIGKILL` grace fallback), suppressing the JSON-RPC response and preserving worker `ShellState`. Requests carrying `params._meta.progressToken` emit `notifications/progress` every 250 ms plus a final tick before completion.
-- **Detached background jobs**: `exec(..., background: true)` double-forks a detached process group inheriting the slot's live `ShellState`, streams stdout/stderr to `$TMPDIR/osh-mcp-<pid>/job-<id>.{out,err}`, and atomically writes exit metadata to `job-<id>.status`.
+- **Detached background jobs**: `exec(..., background: true)` double-forks a detached process group inheriting the slot's live `ShellState`, streams stdout/stderr to `$TMPDIR/osh-mcp-<pid>/job-<id>.{out,err}`, and atomically writes exit metadata to `job-<id>.status`. When `--max-job-output` is non-zero (default `16 MiB`), a supervisor in the same process group enforces the per-stream disk quota while draining excess pipe bytes and records `stdout_truncated`/`stderr_truncated` in `job-<id>.status`.
 
 ## Security boundary
 
@@ -26,7 +26,8 @@ Flags (all accept `--flag value` and `--flag=value`):
 
 - `--cwd <dir>` — Initial working directory
 - `--max-output <bytes>` — Default per-stream capture limit (default: `1048576`)
-- `--truncate <head|tail|middle>` — Default truncation mode (default: `head`)
+- `--max-job-output <bytes>` — Per-stream background job output disk quota (default: `16777216`, `0` = unlimited)
+- `--truncate <head|tail|middle>` — Default truncation mode (default: `middle`)
 - `--timeout-ms <ms>` — Default wall-clock timeout in ms (default: `0`, disabled)
 - `--no-jit` — Disable Tier-2 JIT compilation
 - `--clear-env`, `--env KEY=VAL` — Clean environment with optional overrides
@@ -47,7 +48,7 @@ Responses emit clean MCP-native `structuredContent` objects mirrored verbatim in
 | `state` | — | `shell`, `include_env` | Current shell, cwd, exit code, exported env count, functions, aliases, optional env |
 | `snapshots` | — | `shell` | List saved snapshot names (sorted); returns `[]` without spawning unused slots |
 | `reset` | — | `shell` | Reset one shell slot, or all active slots when `shell` is omitted |
-| `job` | `action` | `job_id`, `stdout_offset`, `stderr_offset`, `max_bytes`, `wait_ms` | List, inspect status, read incremental output, or kill detached background jobs |
+| `job` | `action` | `job_id`, `stdout_offset`, `stderr_offset`, `max_bytes`, `wait_ms` | List, inspect status (with `stdout_truncated`/`stderr_truncated`), read incremental output, or kill detached background jobs |
 
 ## Benchmarks
 

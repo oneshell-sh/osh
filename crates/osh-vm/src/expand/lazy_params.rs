@@ -138,7 +138,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Zsh && !need_meta {
+    if ctx.state.core.options.dialect == DialectId::Bash && !need_meta {
         let bash_opt_name: Option<&[u8]> = match ctx.state.core.interner.try_resolve(sym) {
             Some(b"BASHOPTS") => Some(b"BASHOPTS"),
             Some(b"SHELLOPTS") => Some(b"SHELLOPTS"),
@@ -191,7 +191,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             && !is_locally_shadowed(ctx.state, sym);
         let (mut flags, justify_width, tied_peer_some) =
             (slot.flags, slot.justify_width, slot.tied_peer.is_some());
-        if ctx.state.core.options.dialect != DialectId::Zsh {
+        if !ctx.state.core.options.dialect.caps().zsh_ext {
             // The text was converted when it was stored.
             flags.remove(CaseMap::CAPITAL_FLAGS);
         }
@@ -248,7 +248,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let name = ctx.state.core.interner.resolve_small(sym).clone();
     let name_bytes = name.as_bytes();
-    if ctx.state.core.options.dialect != DialectId::Zsh {
+    if !ctx.state.core.options.dialect.caps().zsh_ext {
         let val = resolve_bash_param(ctx, name_bytes);
         return Ok(ResolvedTarget::plain(val, Some(sym)));
     }

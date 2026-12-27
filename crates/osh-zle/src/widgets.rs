@@ -227,7 +227,7 @@ impl ZleEditor {
                 }
             }
             // Zsh stops at the start of the next word, Bash at the end of the current one.
-            b"forward-word" if state.core.options.dialect != osh_core::DialectId::Bash => {
+            b"forward-word" if !state.core.options.dialect.caps().bash_ext => {
                 self.buffer.move_to_next_word(&wordchars);
             }
             b"forward-word" | b"emacs-forward-word" => self.buffer.move_forward_word(&wordchars),

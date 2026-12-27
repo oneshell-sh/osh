@@ -213,20 +213,43 @@ pub fn resolve_shell_program_path_with_host(
     cwd: Option<&[u8]>,
     path_env: Option<&[u8]>,
 ) -> SmallBytes {
-    let candidate = raw_argv0.strip_prefix(b"-").unwrap_or(raw_argv0);
     let current_exe = std::env::current_exe().ok();
     #[cfg(unix)]
     let expected_id = current_exe
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok())
         .map(|m| file_dev_ino(&m));
+    #[cfg(not(unix))]
+    let expected_id: Option<(u64, u64)> = None;
+    resolve_shell_program_path_inner(
+        raw_argv0,
+        host_argv0,
+        cwd,
+        path_env,
+        current_exe.as_deref(),
+        expected_id,
+    )
+}
+
+fn resolve_shell_program_path_inner(
+    raw_argv0: &[u8],
+    host_argv0: Option<&[u8]>,
+    cwd: Option<&[u8]>,
+    path_env: Option<&[u8]>,
+    current_exe: Option<&Path>,
+    expected_id: Option<(u64, u64)>,
+) -> SmallBytes {
+    let candidate = raw_argv0.strip_prefix(b"-").unwrap_or(raw_argv0);
 
     let accept_candidate = |raw_abs: &[u8], require_exec: bool| -> Option<SmallBytes> {
         let raw_path = path_from_bytes(raw_abs)?;
         #[cfg(unix)]
         let ok = matches_running_exe(raw_path, require_exec, expected_id);
         #[cfg(not(unix))]
-        let ok = matches_running_exe(raw_path, require_exec);
+        let ok = {
+            let _ = expected_id;
+            matches_running_exe(raw_path, require_exec)
+        };
         if !ok {
             return None;
         }
@@ -286,7 +309,7 @@ pub fn resolve_shell_program_path_with_host(
 
     // Case C: check `<shims_dir>/<clean_basename>` when dispatched via multicall host.
     if let Some(host) = host_argv0
-        && let Ok(shims_dir) = resolve_shims_dir(host)
+        && let Ok(shims_dir) = resolve_shims_dir_inner(host, current_exe, expected_id)
     {
         let (clean, _) = argv0_basename(raw_argv0);
         if !clean.is_empty() {
@@ -305,7 +328,7 @@ pub fn resolve_shell_program_path_with_host(
     }
 
     // Case D: fallback to `current_exe()`.
-    let exe = current_exe.unwrap_or_default();
+    let exe = current_exe.unwrap_or_else(|| Path::new(""));
     SmallBytes::from_slice(exe.as_os_str().as_encoded_bytes())
 }
 
@@ -323,8 +346,34 @@ pub fn resolve_shims_dir(raw_argv0: &[u8]) -> Result<PathBuf, CliError> {
     if let Some(override_dir) = std::env::var_os("OSH_SHIMS_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(override_dir));
     }
+    let current_exe = std::env::current_exe().ok();
+    #[cfg(unix)]
+    let expected_id = current_exe
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| file_dev_ino(&m));
+    #[cfg(not(unix))]
+    let expected_id: Option<(u64, u64)> = None;
+    resolve_shims_dir_inner(raw_argv0, current_exe.as_deref(), expected_id)
+}
+
+fn resolve_shims_dir_inner(
+    raw_argv0: &[u8],
+    current_exe: Option<&Path>,
+    expected_id: Option<(u64, u64)>,
+) -> Result<PathBuf, CliError> {
+    if let Some(override_dir) = std::env::var_os("OSH_SHIMS_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(override_dir));
+    }
     let env_path = std::env::var_os("PATH").map(|p| p.into_encoded_bytes());
-    let osh_bytes = resolve_shell_program_path(raw_argv0, None, env_path.as_deref());
+    let osh_bytes = resolve_shell_program_path_inner(
+        raw_argv0,
+        None,
+        None,
+        env_path.as_deref(),
+        current_exe,
+        expected_id,
+    );
     if let Some(osh_path) = path_from_bytes(osh_bytes.as_bytes())
         && let Some(parent) = osh_path.parent()
         && parent.file_name() == Some(std::ffi::OsStr::new("bin"))
@@ -497,7 +546,7 @@ pub(crate) fn init_session_params<W: OsWorld>(
     verified_pwd: Option<&[u8]>,
 ) {
     state.init_defaults();
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         let state_path = state
             .core
             .interner

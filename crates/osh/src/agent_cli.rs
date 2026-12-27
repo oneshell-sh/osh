@@ -5,7 +5,9 @@ mod help;
 use osh_core::{DialectId, SmallBytes};
 use osh_state::ExecPolicy;
 
-use crate::agent_exec::{AgentSessionConfig, DEFAULT_MAX_OUTPUT, TruncateMode};
+use crate::agent_exec::{
+    AgentSessionConfig, DEFAULT_MAX_JOB_OUTPUT, DEFAULT_MAX_OUTPUT, TruncateMode,
+};
 use crate::agent_mcp::{run_mcp_server, run_mcp_server_and_exit};
 use crate::cli::CliError;
 
@@ -91,8 +93,9 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
     };
     let mut cwd: Option<String> = None;
     let mut max_output = DEFAULT_MAX_OUTPUT;
+    let mut max_job_output = DEFAULT_MAX_JOB_OUTPUT;
     let mut timeout_ms = 0u64;
-    let mut truncate = TruncateMode::Head;
+    let mut truncate = TruncateMode::Middle;
     let mut jit_enabled = true;
     let mut clear_env = false;
     let mut env_overrides: Vec<(SmallBytes, SmallBytes)> = Vec::new();
@@ -120,6 +123,10 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
             max_output = raw
                 .parse::<usize>()
                 .map_err(|_| cli_err(format!("--max-output: invalid byte count '{raw}'")))?;
+        } else if let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--max-job-output")? {
+            max_job_output = raw
+                .parse::<usize>()
+                .map_err(|_| cli_err(format!("--max-job-output: invalid byte count '{raw}'")))?;
         } else if let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--timeout-ms")? {
             timeout_ms = raw
                 .parse::<u64>()
@@ -153,6 +160,7 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
             shell,
             cwd,
             max_output,
+            max_job_output,
             timeout_ms,
             truncate,
             jit_enabled,
@@ -215,6 +223,8 @@ mod tests {
             McpCommand::Serve { session } => {
                 assert_eq!(session.shell, "bash");
                 assert_eq!(session.dialect, DialectId::Bash);
+                assert_eq!(session.max_job_output, DEFAULT_MAX_JOB_OUTPUT);
+                assert_eq!(session.truncate, TruncateMode::Middle);
             }
             McpCommand::Help(_) => panic!("expected serve"),
         }
@@ -225,6 +235,7 @@ mod tests {
             "zsh",
             "--cwd=/tmp",
             "--max-output=256",
+            "--max-job-output=1024",
             "--timeout-ms=500",
             "--truncate=tail",
             "--no-jit",
@@ -246,6 +257,7 @@ mod tests {
                 assert_eq!(session.dialect, DialectId::Zsh);
                 assert_eq!(session.cwd.as_deref(), Some("/tmp"));
                 assert_eq!(session.max_output, 256);
+                assert_eq!(session.max_job_output, 1024);
                 assert_eq!(session.timeout_ms, 500);
                 assert_eq!(session.truncate, TruncateMode::Tail);
                 assert!(!session.jit_enabled);
@@ -296,6 +308,10 @@ mod tests {
             &["osh", "mcp", "--max-output=nope"],
             &["osh", "mcp", "--max-output="],
             &["osh", "mcp", "--max-output"],
+            &["osh", "mcp", "--max-job-output=-1"],
+            &["osh", "mcp", "--max-job-output=nope"],
+            &["osh", "mcp", "--max-job-output="],
+            &["osh", "mcp", "--max-job-output"],
             &["osh", "mcp", "--timeout-ms=-1"],
             &["osh", "mcp", "--timeout-ms=nope"],
             &["osh", "mcp", "--truncate=bogus"],

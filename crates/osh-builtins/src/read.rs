@@ -613,7 +613,7 @@ fn check_bash_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.core.options.dialect != DialectId::Bash
+    if !state.core.options.dialect.caps().bash_ext
         || !target.contains(&b'[')
         || (state.get_bash_shopt("assoc_expand_once") == Some(true)
             && arg_idx.is_some_and(|idx| state.is_bash_unquoted_array_ref(idx)))
@@ -680,7 +680,9 @@ fn valid_bash_subscript_syntax(target: &[u8], open_idx: usize) -> bool {
 
 /// Reports that the input could not be read. Zsh only returns the status.
 fn read_failed<W: OsWorld>(state: &ShellState, world: &mut W, fd: Fd, err: SysError) -> ExitStatus {
-    if state.core.options.dialect != DialectId::Zsh && !err.is_bad_fd() {
+    if state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
+        && !err.is_bad_fd()
+    {
         let text = format!("{}: read error: {}", fd.as_raw(), err.reason());
         write_builtin_stderr(state, world, "read", &text);
     }

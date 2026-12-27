@@ -1,6 +1,6 @@
 //! Zsh/POSIX `alias` and `unalias` builtins (`-L`, `-m`, `-g`, `-s`, `-r`, `-a`, `--`).
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
 use osh_pattern::{Pattern, PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
@@ -33,7 +33,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         return builtin_bash_alias(args, state, world);
     }
     let mut scope = AliasScope::Default;
@@ -315,7 +315,7 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         return builtin_bash_unalias(args, state, world);
     }
     let mut all = false;

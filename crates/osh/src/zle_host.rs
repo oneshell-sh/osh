@@ -368,7 +368,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     }
 
     fn on_prompt_rendered(&mut self, state: &mut ShellState, world: &mut W) {
-        if state.core.options.dialect != DialectId::Bash {
+        if !state.core.options.dialect.caps().bash_ext {
             state.session.histfile.ensure_started_if_interactive(
                 &state.core,
                 &mut state.session.history,

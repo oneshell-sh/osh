@@ -9,13 +9,49 @@ use crate::number_format::{format_var_float, format_var_int};
 use crate::scope::{ScopeCell, ScopeFrame, ScopeKind, ScopeStack, VarSlot};
 use crate::value::{Value, VarFlags};
 
+/// Visible exported representation of a symbol captured at first touch in a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExportSnap {
+    Absent,
+    Scalar(SmallBytes),
+    Nameref {
+        target: Symbol,
+        subscript: Option<SmallBytes>,
+    },
+}
+
+impl ExportSnap {
+    fn format(&self, interner: &Interner) -> Option<SmallBytes> {
+        match self {
+            Self::Absent => None,
+            Self::Scalar(val) => Some(val.clone()),
+            Self::Nameref { target, subscript } => {
+                let target_bytes = interner.try_resolve(*target)?;
+                let mut buf = Vec::with_capacity(
+                    target_bytes.len() + subscript.as_ref().map_or(0, |s| s.len() + 2),
+                );
+                buf.extend_from_slice(target_bytes);
+                if let Some(sub) = subscript {
+                    buf.push(b'[');
+                    buf.extend_from_slice(sub.as_bytes());
+                    buf.push(b']');
+                }
+                if let Some(nul) = buf.iter().position(|&b| b == 0) {
+                    buf.truncate(nul);
+                }
+                Some(SmallBytes::from_slice(&buf))
+            }
+        }
+    }
+}
+
 /// Tracks the pre-turn visible value of each variable symbol touched while active.
 ///
 /// Cloning always yields an inactive empty log so shell state snapshots never capture an
 /// in-flight diff map.
 #[derive(Debug, Default)]
 pub(crate) struct ExportDiffLog {
-    map: Option<FxHashMap<Symbol, Option<SmallBytes>>>,
+    map: Option<FxHashMap<Symbol, ExportSnap>>,
 }
 
 impl Clone for ExportDiffLog {
@@ -67,7 +103,7 @@ impl ScopeStack {
         if log.contains_key(&sym) {
             return;
         }
-        let prev = self.visible_exported_value(sym);
+        let prev = self.visible_exported_snap(sym);
         if let Some(ref mut log) = self.export_diff.map {
             log.insert(sym, prev);
         }
@@ -126,12 +162,17 @@ impl ScopeStack {
             {
                 continue;
             }
-            let cur = self.visible_exported_value(sym);
+            let cur = self.visible_exported_snap(sym);
             if cur == prev {
                 continue;
             }
+            let prev_val = prev.format(interner);
+            let cur_val = cur.format(interner);
+            if cur_val == prev_val {
+                continue;
+            }
             let key = String::from_utf8_lossy(key_bytes).into_owned();
-            match cur {
+            match cur_val {
                 Some(val) => {
                     changed.insert(key, String::from_utf8_lossy(val.as_bytes()).into_owned());
                 }
@@ -142,9 +183,7 @@ impl ScopeStack {
         (changed, unset)
     }
 
-    /// Computes the currently visible exported value for `sym`, matching `export_env_pairs`.
-    #[must_use]
-    pub fn visible_exported_value(&self, sym: Symbol) -> Option<SmallBytes> {
+    fn visible_exported_snap(&self, sym: Symbol) -> ExportSnap {
         for frame in self.frames.iter().rev() {
             let Some(slot_idx) = frame.find_slot(sym) else {
                 continue;
@@ -158,23 +197,37 @@ impl ScopeStack {
             );
             match &frame.slots[slot_idx] {
                 ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
-                    return format_exported_value(slot);
+                    return format_exported_value(slot)
+                        .map_or(ExportSnap::Absent, ExportSnap::Scalar);
                 }
                 ScopeCell::Slot(slot) if is_bash_fn && slot.value.is_none() => {}
                 ScopeCell::Nameref {
-                    target: Some(_),
+                    target: Some(target),
+                    subscript,
                     flags,
                     ..
                 } if flags.contains(VarFlags::EXPORT) => {
-                    return None;
+                    return ExportSnap::Nameref {
+                        target: *target,
+                        subscript: subscript.clone(),
+                    };
                 }
                 ScopeCell::Slot(_) | ScopeCell::UnsetShadow { .. } | ScopeCell::Nameref { .. } => {
-                    return None;
+                    return ExportSnap::Absent;
                 }
                 ScopeCell::Tombstone => {}
             }
         }
-        None
+        ExportSnap::Absent
+    }
+
+    /// Computes the currently visible exported value for `sym`, matching `export_env_pairs`.
+    #[must_use]
+    pub fn visible_exported_value(&self, sym: Symbol) -> Option<SmallBytes> {
+        match self.visible_exported_snap(sym) {
+            ExportSnap::Scalar(val) => Some(val),
+            ExportSnap::Absent | ExportSnap::Nameref { .. } => None,
+        }
     }
 }
 
@@ -394,5 +447,110 @@ mod tests {
         let (changed, unset) = zsh.core.scopes.finish_export_diff(&zsh.core.interner);
         assert_eq!(changed.get("NULX").map(String::as_str), Some("ab"));
         assert!(unset.is_empty());
+    }
+
+    #[test]
+    fn export_diff_tracks_exported_nameref_and_target_mutations() {
+        let mut sh = ShellState::new(DialectId::Bash, false);
+        let opts = sh.core.options;
+        let sym_r = sh.intern_str("NR");
+        let sym_t1 = sh.intern_str("TGT1");
+        let sym_t2 = sh.intern_str("TGT2");
+
+        // 1. Declaring an exported nameref reports it in `changed`.
+        sh.core.scopes.begin_export_diff();
+        sh.core
+            .scopes
+            .declare_nameref_sub(sym_r, sym_t1, None, VarFlags::EXPORT);
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert_eq!(changed.get("NR").map(String::as_str), Some("TGT1"));
+        assert!(unset.is_empty());
+
+        // 2. Retargeting an exported nameref reports the new target.
+        sh.core.scopes.begin_export_diff();
+        sh.core.scopes.update_nameref_cell(
+            0,
+            sym_r,
+            Some((sym_t2, Some(SmallBytes::from("0")))),
+            VarFlags::empty(),
+            VarFlags::empty(),
+        );
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert_eq!(changed.get("NR").map(String::as_str), Some("TGT2[0]"));
+        assert!(unset.is_empty());
+
+        // 3. Removing EXPORT flag from a nameref reports it in `unset`.
+        sh.core.scopes.begin_export_diff();
+        sh.core
+            .scopes
+            .update_nameref_cell(0, sym_r, None, VarFlags::empty(), VarFlags::EXPORT);
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert!(changed.is_empty());
+        assert_eq!(unset, vec!["NR".to_owned()]);
+
+        // 4. Re-exporting a nameref and then unsetting it via `unset_nameref_self`.
+        sh.core.scopes.begin_export_diff();
+        sh.core
+            .scopes
+            .update_nameref_cell(0, sym_r, None, VarFlags::EXPORT, VarFlags::empty());
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert_eq!(changed.get("NR").map(String::as_str), Some("TGT2[0]"));
+        assert!(unset.is_empty());
+
+        sh.core.scopes.begin_export_diff();
+        assert!(sh.core.scopes.unset_nameref_self(sym_r).unwrap());
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert!(changed.is_empty());
+        assert_eq!(unset, vec!["NR".to_owned()]);
+
+        // 5. Assigning/unsetting through a plain nameref updates an exported target.
+        sh.core
+            .scopes
+            .set_var(
+                sym_t1,
+                Value::Scalar("init".into()),
+                AssignScope::Export,
+                &opts,
+            )
+            .unwrap();
+        sh.core
+            .scopes
+            .declare_nameref_sub(sym_r, sym_t1, None, VarFlags::empty());
+
+        sh.core.scopes.begin_export_diff();
+        sh.core
+            .scopes
+            .set_var(
+                sym_r,
+                Value::Scalar("via-ref".into()),
+                AssignScope::Default,
+                &opts,
+            )
+            .unwrap();
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert_eq!(changed.get("TGT1").map(String::as_str), Some("via-ref"));
+        assert!(!changed.contains_key("NR"));
+        assert!(unset.is_empty());
+
+        sh.core.scopes.begin_export_diff();
+        assert!(sh.core.scopes.unset_var_bash(sym_r, true).unwrap());
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert!(changed.is_empty());
+        assert_eq!(unset, vec!["TGT1".to_owned()]);
+
+        // 6. Declaring +n converts an exported nameref to a plain exported scalar cleanly.
+        sh.core
+            .scopes
+            .declare_nameref_sub(sym_r, sym_t1, None, VarFlags::EXPORT);
+        sh.core.scopes.begin_export_diff();
+        sh.core.scopes.remove_nameref_attr(
+            0,
+            sym_r,
+            Some(SmallBytes::from("TGT1")),
+            VarFlags::empty(),
+            VarFlags::empty(),
+        );
+        let (changed, unset) = sh.core.scopes.finish_export_diff(&sh.core.interner);
+        assert!(changed.is_empty() && unset.is_empty());
     }
 }

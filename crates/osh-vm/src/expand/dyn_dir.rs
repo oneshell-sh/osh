@@ -204,7 +204,7 @@ pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         || !first.glob_eligible
         || !first.bytes.as_bytes().starts_with(b"=")
         || !field.iter().all(|s| !s.quoted)
-        || ctx.state.core.options.dialect != DialectId::Zsh
+        || !ctx.state.core.options.dialect.caps().zsh_ext
         || !ctx.state.core.options.get(osh_core::OptId::Equals)
     {
         return Ok(());
@@ -307,7 +307,7 @@ pub(crate) fn try_apply_bash_assign_arg_tildes<W: OsWorld, B: BuiltinDispatcher<
     ctx: &ExecCtx<'_, W, B>,
     field: &mut Vec<Segment>,
 ) {
-    if ctx.state.core.options.dialect != DialectId::Bash || ctx.state.core.options.posix_mode() {
+    if !ctx.state.core.options.dialect.caps().bash_ext || ctx.state.core.options.posix_mode() {
         return;
     }
     let mut lhs = Vec::new();

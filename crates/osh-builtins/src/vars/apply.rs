@@ -334,7 +334,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             && opts.remove_flags.is_empty()
             && opts.global_flag.is_none()
             && !typeset_silent
-            && state.core.options.dialect != osh_core::DialectId::Bash
+            && !state.core.options.dialect.caps().bash_ext
             && matches!(cmd_name, "typeset" | "declare" | "local")
             && let Some(slot) = existing_in_target
         {
@@ -503,7 +503,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 world,
             )
             .map_err(|err| match err {
-                VmError::Arith(msg) if state.core.options.dialect != DialectId::Zsh => {
+                VmError::Arith(msg)
+                    if state.core.options.dialect.caps().diag_style
+                        == osh_core::DiagStyle::PosixBash =>
+                {
                     VmError::Arith(format!("{cmd_name}: {msg}"))
                 }
                 err => err,

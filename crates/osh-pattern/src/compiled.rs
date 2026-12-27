@@ -17,7 +17,7 @@ pub use parser::parse_numeric_range;
 
 use normalize::extract_linear;
 
-use osh_core::{DialectId, SmallBytes, SyntaxOptions};
+use osh_core::{SmallBytes, SyntaxOptions};
 use osh_hir::ExtGlobKind;
 
 /// Compilation options controlling dialect-specific glob syntax and case sensitivity.
@@ -66,7 +66,7 @@ impl PatternOpts {
         Self {
             extended_glob: syntax.extended_glob,
             ksh_glob: syntax.ksh_glob,
-            sh_glob: syntax.sh_glob || syntax.dialect != DialectId::Zsh,
+            sh_glob: syntax.sh_glob || !syntax.dialect.caps().zsh_ext,
             nocase,
         }
     }

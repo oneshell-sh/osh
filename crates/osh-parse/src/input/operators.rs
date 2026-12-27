@@ -1,6 +1,6 @@
 //! Reads operators, redirections and here-document bodies.
 
-use osh_core::{AliasMode, DialectId, Fd, SmallBytes, Span};
+use osh_core::{AliasMode, Fd, SmallBytes, Span};
 
 use super::{Mark, ShellInput};
 use crate::context::PendingHereDoc;
@@ -26,7 +26,7 @@ impl<'view> ShellInput<'_, 'view, '_> {
 
     /// Returns `false` for a POSIX shell, which has none of the extensions.
     pub(super) fn has_extensions(&self) -> bool {
-        self.is_zsh() || self.view.options.dialect != DialectId::Posix
+        self.is_zsh() || !self.view.options.dialect.caps().strict_posix
     }
 
     /// Returns the text of the alias `name`, unless it is being read.

@@ -90,7 +90,7 @@ impl ShellState {
     /// The text in front of an error message, as the current dialect writes it.
     #[must_use]
     pub fn diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
-        if self.core.options.dialect != DialectId::Zsh {
+        if self.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash {
             return self.sh_diag_prefix(builtin);
         }
         let ctx = self.zsh_diag_context();

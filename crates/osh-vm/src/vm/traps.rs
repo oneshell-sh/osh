@@ -547,7 +547,7 @@ fn poll_signal_traps_inner<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
         let runs = if sig == Signal::CHLD {
             let jobs = reap_completed_bg_jobs(ctx.state, ctx.world);
             // Bash runs the trap for foreground children as well as completed background jobs.
-            if ctx.state.core.options.dialect != DialectId::Zsh {
+            if !ctx.state.core.options.dialect.caps().zsh_ext {
                 if fg_child_exited {
                     jobs + 1
                 } else {

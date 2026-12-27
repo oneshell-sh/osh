@@ -113,7 +113,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn compile_execignore<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> Vec<osh_pattern::Pattern> {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return Vec::new();
     }
     let Some(val) = ctx

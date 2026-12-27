@@ -22,7 +22,7 @@ impl CaseMap {
     /// The conversion that `flags` ask for. In Zsh, `-l` wins over `-u`.
     #[must_use]
     pub fn of(flags: VarFlags, dialect: DialectId) -> Option<Self> {
-        if flags.contains(Self::CAPITAL_FLAGS) && dialect != DialectId::Zsh {
+        if flags.contains(Self::CAPITAL_FLAGS) && dialect.caps().bash_declare_ext {
             Some(Self::Capital)
         } else if flags.contains(VarFlags::LOWERCASE) {
             Some(Self::Lower)

@@ -48,7 +48,8 @@ pub(super) fn try_assign_uninit_bash_nameref<W: OsWorld, B: BuiltinDispatcher<W>
     sym: Symbol,
     scope: AssignScope,
 ) -> Result<Option<AssignOutcome>, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Bash || scope == AssignScope::EnvPrefix {
+    if !ctx.state.core.options.dialect.caps().bash_arrays_nameref || scope == AssignScope::EnvPrefix
+    {
         return Ok(None);
     }
     let Some((nr_fi, _, None, None, nr_flags)) = ctx.state.core.scopes.lookup_nameref_cell(sym)

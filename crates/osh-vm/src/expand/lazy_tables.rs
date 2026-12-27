@@ -557,7 +557,7 @@ pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
         }
         return SmallBytes::from(flags);
     }
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         return state.bash_flag_letters();
     }
     let table: [(char, bool); 15] = [
@@ -707,7 +707,7 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
         SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(shell_pid(ctx).0.to_string())),
         SpecialParam::LastBgPid => match ctx.state.core.last_bg_pid {
             Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
-            None if ctx.state.core.options.dialect != DialectId::Zsh
+            None if !ctx.state.core.options.dialect.caps().zsh_ext
                 || ctx.state.core.options.emulation == osh_state::EmulationMode::Sh =>
             {
                 ParamVal::Unset

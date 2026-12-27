@@ -19,7 +19,7 @@ pub(in crate::expand) fn param_label(
     param: &ParamExpand,
 ) -> Option<String> {
     let mut name = match &param.target {
-        ParamTarget::Indirect(inner) if state.core.options.dialect != DialectId::Zsh => {
+        ParamTarget::Indirect(inner) if state.core.options.dialect.caps().bash_ext => {
             let sym = match inner.target {
                 ParamTarget::Named(sym) => Some(sym),
                 _ => None,
@@ -46,7 +46,7 @@ pub(in crate::expand) fn param_label(
         target => {
             let sym = match target {
                 ParamTarget::Named(named) => {
-                    if state.core.options.dialect != DialectId::Zsh {
+                    if !state.core.options.dialect.caps().zsh_ext {
                         Some(*named)
                     } else {
                         sym.or(Some(*named))

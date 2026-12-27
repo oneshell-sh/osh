@@ -44,7 +44,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
     }
 
-    if ctx.state.core.options.dialect != DialectId::Zsh {
+    if !ctx.state.core.options.dialect.caps().zsh_ext {
         return match (resolve_bash_param(ctx, name), key) {
             (ParamVal::Unset, _) => false,
             (ParamVal::Array(elements), Some(key)) => {

@@ -1,7 +1,7 @@
 //! Scalar pattern subscript matching (`$str[(i)pat]`, `[(I)pat]`, `[(r)pat]`, `[(R)pat]`),
 //! pattern-bounded range slices (`$str[(r)p1,(R)p2]`), and index/slice helpers.
 
-use osh_core::{ArrayBase, DialectId, SmallBytes};
+use osh_core::{ArrayBase, SmallBytes};
 use osh_hir::{HirUnit, Subscript, WordId, WordPart, ZshGlobQualifier};
 use osh_pattern::{PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_cached};
 use osh_sys::OsWorld;
@@ -532,7 +532,7 @@ pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_source: Option<&[u8]>,
     expanded: SmallBytes,
 ) -> SmallBytes {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return expanded;
     }
     let unquoted_tilde = if let Some(src) = raw_source {

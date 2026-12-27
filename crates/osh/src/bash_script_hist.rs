@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 
@@ -13,7 +13,7 @@ pub(crate) fn sync_bash_history_toggle<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return;
     }
     let now_on = state.get_bash_option("history") == Some(true);
@@ -48,7 +48,7 @@ pub(crate) fn skip_bash_ws_and_comments<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) -> usize {
-    if state.core.options.dialect != DialectId::Bash || remaining.is_empty() {
+    if !state.core.options.dialect.caps().bash_ext || remaining.is_empty() {
         return 0;
     }
     let mut offset = 0usize;
@@ -91,7 +91,7 @@ pub(crate) fn maybe_expand_bash_next_line<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> BashHistExpStep {
-    if state.core.options.dialect != DialectId::Bash
+    if !state.core.options.dialect.caps().bash_ext
         || state.get_bash_option("histexpand") != Some(true)
         || remaining.is_empty()
     {
@@ -232,8 +232,7 @@ pub(crate) fn record_bash_unit_source<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) {
-    if state.core.options.dialect != DialectId::Bash
-        || state.get_bash_option("history") != Some(true)
+    if !state.core.options.dialect.caps().bash_ext || state.get_bash_option("history") != Some(true)
     {
         return;
     }

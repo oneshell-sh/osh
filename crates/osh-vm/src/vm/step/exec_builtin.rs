@@ -21,7 +21,7 @@ use crate::vm::pipeline::FgJobControl;
 use crate::vm::traps::{deadline_spawn_pgid, wait_pid_deadline};
 
 fn allow_command_exec(state: &osh_state::ShellState) -> bool {
-    state.core.options.dialect != DialectId::Zsh
+    !state.core.options.dialect.caps().zsh_ext
         || state.core.options.get(osh_core::OptId::PosixBuiltins)
 }
 
@@ -204,7 +204,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     };
 
-    if ctx.state.core.options.dialect != DialectId::Zsh {
+    if !ctx.state.core.options.dialect.caps().zsh_ext {
         crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
     }
 
@@ -455,7 +455,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
         return if execfail {
             Ok(Some(status))
         } else {
-            if ctx.state.core.options.dialect != DialectId::Posix {
+            if !ctx.state.core.options.dialect.caps().strict_posix {
                 ctx.state.core.suppress_exit_trap = true;
             }
             Err(VmError::Exit(status))
@@ -510,7 +510,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
         if can_exec_replace {
             if ctx.state.core.interactive
                 && ctx.state.core.subshell_depth == 0
-                && ctx.state.core.options.dialect != DialectId::Bash
+                && !ctx.state.core.options.dialect.caps().bash_ext
             {
                 ctx.state.session.histfile.on_exit(
                     &ctx.state.core,
@@ -598,7 +598,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     if exec_spawn_failed && execfail {
         Ok(Some(status))
     } else {
-        if ctx.state.core.options.dialect != DialectId::Posix {
+        if !ctx.state.core.options.dialect.caps().strict_posix {
             ctx.state.core.suppress_exit_trap = true;
         }
         Err(VmError::Exit(status))

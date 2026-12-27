@@ -27,6 +27,9 @@ use crate::session::ShellSession;
 /// Default per-stream capture ceiling (1 MiB).
 pub const DEFAULT_MAX_OUTPUT: usize = 1024 * 1024;
 
+/// Default per-stream background job output disk quota (16 MiB; `0` = unlimited).
+pub const DEFAULT_MAX_JOB_OUTPUT: usize = 16 * 1024 * 1024;
+
 const HIGH_FD_MIN: i32 = 10;
 
 /// Session configuration shared by [`build_agent_session`] and `osh mcp`.
@@ -36,6 +39,7 @@ pub struct AgentSessionConfig {
     pub shell: String,
     pub cwd: Option<String>,
     pub max_output: usize,
+    pub max_job_output: usize,
     pub timeout_ms: u64,
     pub truncate: TruncateMode,
     pub jit_enabled: bool,

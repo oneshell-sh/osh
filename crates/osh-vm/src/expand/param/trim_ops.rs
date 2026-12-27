@@ -374,7 +374,7 @@ fn expand_bash_replace_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     lit: &[u8],
 ) -> Option<Vec<u8>> {
-    if ctx.state.core.options.dialect != osh_core::DialectId::Bash || !lit.starts_with(b"~") {
+    if !ctx.state.core.options.dialect.caps().bash_ext || !lit.starts_with(b"~") {
         return None;
     }
     if lit.iter().position(|&b| b == b'/').unwrap_or(lit.len()) == 1 {

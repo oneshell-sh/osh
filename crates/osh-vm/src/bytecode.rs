@@ -385,9 +385,7 @@ impl Compiler<'_> {
             }
         };
         Some(match self.func_line_base {
-            Some(base) if self.unit.dialect != osh_core::DialectId::Bash => {
-                file_line.saturating_sub(base)
-            }
+            Some(base) if !self.unit.dialect.caps().bash_ext => file_line.saturating_sub(base),
             _ if self.line_shift > 0 => file_line.saturating_sub(self.line_shift).max(1),
             _ => file_line,
         })

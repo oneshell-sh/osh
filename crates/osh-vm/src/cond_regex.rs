@@ -21,7 +21,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
     let rematch_pcre = ctx.state.core.options.rematch_uses_pcre();
     if !rematch_pcre
-        && ctx.state.core.options.dialect != DialectId::Bash
+        && !ctx.state.core.options.dialect.caps().bash_ext
         && pat_str.contains("[:ascii:]")
     {
         crate::vm::diag::write_diag_stderr(

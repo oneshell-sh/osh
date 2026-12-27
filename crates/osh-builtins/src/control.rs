@@ -506,7 +506,7 @@ fn run_source<W: OsWorld>(
             ExitStatus::FAILURE
         });
     };
-    let is_dir_source = state.core.options.dialect != DialectId::Zsh
+    let is_dir_source = !state.core.options.dialect.caps().zsh_ext
         && NulFreeBytes::new(resolved.as_bytes())
             .ok()
             .and_then(|p| world.stat(&p).ok())
@@ -618,7 +618,7 @@ fn resolve_source_path<W: OsWorld>(
         }
         return None;
     }
-    let use_path = state.core.options.dialect != DialectId::Bash
+    let use_path = !state.core.options.dialect.caps().bash_ext
         || state.get_bash_shopt("sourcepath").unwrap_or(true);
     if cwd_first && use_path && is_file(file) {
         return Some(SmallBytes::from_slice(file));
@@ -636,7 +636,7 @@ fn resolve_source_path<W: OsWorld>(
             }
         }
     }
-    let cwd_fallback = state.core.options.dialect != DialectId::Bash || !is_posix;
+    let cwd_fallback = !state.core.options.dialect.caps().bash_ext || !is_posix;
     (!cwd_first && cwd_fallback && is_file(file)).then(|| SmallBytes::from_slice(file))
 }
 

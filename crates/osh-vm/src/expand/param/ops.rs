@@ -65,7 +65,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     word: WordId,
     param: &ParamExpand,
 ) -> Result<ParamVal, VmError> {
-    if place.sym.is_none() && ctx.state.core.options.dialect != DialectId::Zsh {
+    if place.sym.is_none() && !ctx.state.core.options.dialect.caps().zsh_ext {
         let label = match &param.target {
             osh_hir::ParamTarget::Positional(n) => format!("${n}"),
             osh_hir::ParamTarget::Special(sp) => format!(
@@ -204,7 +204,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(ParamVal::Scalar(fallback));
         }
         store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
-        if ctx.state.core.options.dialect != DialectId::Zsh {
+        if !ctx.state.core.options.dialect.caps().zsh_ext {
             return Ok(resolve_named(ctx, sym)?.val);
         }
     }
@@ -513,7 +513,7 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(false);
     }
     let is_unset = matches!(val, ParamVal::Unset);
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return Ok(is_unset);
     }
     let is_at_nameref = matches!(param.target, osh_hir::ParamTarget::Named(named) if ctx

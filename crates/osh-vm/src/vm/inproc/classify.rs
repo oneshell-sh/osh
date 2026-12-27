@@ -342,7 +342,7 @@ fn estimate_alias_map_bytes(map: &FxHashMap<Symbol, SmallBytes>, interner: &Inte
 }
 
 fn classify_zsh_alias(state: &ShellState, args: &[SmallBytes]) -> BuiltinEffect {
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         return BuiltinEffect::Impure;
     }
     let mut scope = AliasListScope::Default;

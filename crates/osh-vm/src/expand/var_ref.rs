@@ -72,7 +72,7 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
     outer: &ParamExpand,
     inner: &ParamExpand,
 ) -> Result<Followed, VmError> {
-    let is_bash = ctx.state.core.options.dialect != DialectId::Zsh;
+    let is_bash = !ctx.state.core.options.dialect.caps().zsh_ext;
     // `${!ref}` on a nameref is the name it refers to.
     if let (ParamTarget::Named(sym), None) = (&inner.target, &inner.subscript)
         && let Some(name) = try_eval_bash_nameref_name(ctx, *sym)

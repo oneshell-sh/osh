@@ -189,7 +189,7 @@ fn active_bash_fn_name(state: &ShellState) -> Option<String> {
 
 /// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.
 pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool)> {
-    if state.core.options.dialect != DialectId::Zsh
+    if !state.core.options.dialect.caps().zsh_ext
         || !state
             .core
             .eval_context
@@ -241,7 +241,7 @@ pub(super) fn report_sh_error<W: OsWorld>(
         }
         _ => ExitStatus::FAILURE,
     };
-    let message = if state.core.options.dialect != DialectId::Zsh
+    let message = if state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
         && let VmError::Runtime(ref msg) = err
         && msg == "unterminated '$(...)' command substitution"
     {
@@ -267,7 +267,7 @@ pub(crate) fn write_redir_error<W: OsWorld>(
     redirs: &[RedirId],
     err: &VmError,
 ) {
-    if state.core.options.dialect != DialectId::Zsh
+    if state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
         && let VmError::Runtime(msg) = err
         && msg == "unterminated '$(...)' command substitution"
     {

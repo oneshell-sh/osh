@@ -204,7 +204,7 @@ pub(super) fn split_fields_by_ifs(
     dialect: DialectId,
     out: &mut Vec<Vec<Segment>>,
 ) {
-    if dialect != DialectId::Bash || ifs.is_empty() || fields.len() <= 1 {
+    if !dialect.caps().bash_ext || ifs.is_empty() || fields.len() <= 1 {
         for field in fields {
             split_field_by_ifs(field, ifs, out);
         }
@@ -611,7 +611,7 @@ fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     field: &[Segment],
 ) -> Option<Vec<Segment>> {
     // Only Zsh runs tilde expansion after parameter expansion; Bash/POSIX expand tildes earlier.
-    if ctx.state.core.options.dialect != DialectId::Zsh
+    if !ctx.state.core.options.dialect.caps().zsh_ext
         || ctx.state.core.options.get(osh_core::OptId::ShFileExpansion)
     {
         return None;

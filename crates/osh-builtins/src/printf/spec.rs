@@ -28,14 +28,14 @@ impl FmtSpec {
     /// Reads a width or precision given as an argument. Zsh does not complain about it.
     fn take_int(&mut self, raw: Option<&[u8]>, state: &ShellState) -> i64 {
         let read = eval_int_arg(raw, false, state);
-        if state.core.options.dialect != DialectId::Zsh {
+        if state.core.options.dialect.caps().posix_bash_printf {
             self.error = self.error.take().or(read.error);
         }
         read.value
     }
 
     fn note_range_err(&mut self, state: &ShellState) {
-        if state.core.options.dialect != DialectId::Zsh {
+        if state.core.options.dialect.caps().posix_bash_printf {
             self.error = self
                 .error
                 .take()
@@ -213,7 +213,7 @@ pub(super) fn parse_spec(
         }
     }
 
-    if i < fmt.len() && fmt[i] == b'(' && state.core.options.dialect != DialectId::Zsh {
+    if i < fmt.len() && fmt[i] == b'(' && state.core.options.dialect.caps().posix_bash_printf {
         let mut depth = 1usize;
         let open = i + 1;
         let mut j = open;
@@ -358,7 +358,7 @@ fn format_printf_math_err(raw: &[u8]) -> String {
 
 /// Evaluates the argument of an integer conversion, which is `unsigned` for `%u` and the like.
 pub(super) fn eval_int_arg(raw: Option<&[u8]>, unsigned: bool, state: &ShellState) -> Read<i64> {
-    if state.core.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect.caps().posix_bash_printf {
         return read_int(raw, unsigned);
     }
     let raw = raw.unwrap_or(b"");
@@ -371,7 +371,7 @@ pub(super) fn eval_int_arg(raw: Option<&[u8]>, unsigned: bool, state: &ShellStat
 
 /// Evaluates the argument of a floating-point conversion.
 pub(super) fn eval_float_arg(raw: Option<&[u8]>, state: &ShellState) -> Read<f64> {
-    if state.core.options.dialect != DialectId::Zsh {
+    if state.core.options.dialect.caps().posix_bash_printf {
         return read_float(raw);
     }
     let raw = raw.unwrap_or(b"");

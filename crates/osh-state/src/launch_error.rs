@@ -72,7 +72,7 @@ impl LaunchError {
         error: SysError,
     ) -> Self {
         if error.is_permission_denied()
-            && dialect != DialectId::Zsh
+            && dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
             && world.stat(program).is_ok_and(|meta| meta.is_dir)
         {
             return Self::System(SysError::IS_A_DIRECTORY);

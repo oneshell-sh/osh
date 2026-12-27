@@ -389,7 +389,7 @@ impl ShellVm {
                     Err(_) => {}
                 }
             }
-            if state.core.options.dialect != osh_core::DialectId::Zsh {
+            if !state.core.options.dialect.caps().zsh_ext {
                 // The call fails on its own, after the command in the function.
                 state.core.zerr_already_fired = false;
                 state.record_single_pipestatus();
@@ -597,7 +597,7 @@ pub(crate) fn save_zsh_getopts_for_call(
     state: &mut ShellState,
     dialect: osh_core::DialectId,
 ) -> Option<crate::vm::SavedZshGetopts> {
-    if dialect != osh_core::DialectId::Zsh {
+    if !dialect.caps().zsh_ext {
         return None;
     }
     let optind_sym = vm.lookup_optind_sym(&state.core.interner);

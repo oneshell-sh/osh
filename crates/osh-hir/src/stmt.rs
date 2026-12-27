@@ -155,7 +155,7 @@ impl HirUnit {
     /// tell. Zsh reads it afterwards.
     #[must_use]
     pub fn reads_assign_target_first(&self) -> bool {
-        self.dialect != DialectId::Zsh
+        !self.dialect.caps().zsh_ext
     }
 
     /// Returns `true` if `a[i] op= value` evaluates `value` before `i`.
@@ -163,7 +163,7 @@ impl HirUnit {
     /// Bash evaluates the subscript of a plain assignment when it stores the element.
     #[must_use]
     pub fn reads_value_before_subscript(&self, op: ArithAssignOp) -> bool {
-        op == ArithAssignOp::Assign && self.dialect != DialectId::Zsh
+        op == ArithAssignOp::Assign && !self.dialect.caps().zsh_ext
     }
 
     /// Looks up `id` for Tier-2, seeing through [`Self::expanded_ariths`].

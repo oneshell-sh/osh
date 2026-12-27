@@ -25,7 +25,7 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> Option<ParamVal> {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_arrays_nameref {
         return None;
     }
     let (target, mut sub, _) = ctx.state.core.scopes.lookup_nameref_direct(sym)?;
@@ -488,7 +488,7 @@ pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return crate::expand::expand_word_scalar(ctx, unit, word_id);
     }
     let Some((word, _)) = unit.word(word_id) else {
@@ -603,7 +603,7 @@ pub(crate) fn expand_bash_trim_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return expand_word_pattern(ctx, unit, word_id);
     }
     let Some((word, _)) = unit.word(word_id) else {
@@ -647,7 +647,10 @@ pub(crate) fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
         osh_hir::ParamOp::Slice { offset, length } => {
             let mut eval = |id| match crate::arith::eval_arith(ctx, unit, id) {
                 Ok(val) => Ok(val.to_int()),
-                Err(VmError::Arith(msg)) if ctx.state.core.options.dialect != DialectId::Zsh => {
+                Err(VmError::Arith(msg))
+                    if ctx.state.core.options.dialect.caps().diag_style
+                        == osh_core::DiagStyle::PosixBash =>
+                {
                     let label =
                         crate::expand::param::label::param_label(ctx.state, unit, None, param)
                             .unwrap_or_default();

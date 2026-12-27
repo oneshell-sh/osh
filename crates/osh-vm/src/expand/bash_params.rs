@@ -66,9 +66,7 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             });
         }
         b"SECONDS" => return scalar(ctx.state.elapsed_seconds_f64() as i64),
-        _ if ctx.state.core.options.dialect != DialectId::Bash
-            || !name.iter().all(is_name_byte) =>
-        {
+        _ if !ctx.state.core.options.dialect.caps().bash_ext || !name.iter().all(is_name_byte) => {
             return ParamVal::Unset;
         }
         _ => {}

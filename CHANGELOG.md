@@ -4,6 +4,23 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+Target release: `0.1.4`.
+
+### Added
+- Native non-blocking multi-shell MCP server (`osh mcp`) with four lazily forked resident shell slots (`bash`, `zsh`, `sh`, `dash`), `inspect`, `exec`, `snapshot`, `restore`, `state`, `snapshots`, `reset`, and `job`, plus `initialize.instructions`, `notifications/cancelled`, and `notifications/progress`.
+- Per-stream background job disk quota flag `--max-job-output <bytes>` (default `16777216` / `16 MiB`, `0` = unlimited) backed by an in-group pipe supervisor that drains excess output without writing to disk, exposing `stdout_truncated` and `stderr_truncated` on `job(action="status"|"output")`.
+
+### Changed
+- Changed the default `osh mcp` `--truncate` mode from `head` to `middle` so large outputs keep both opening errors and closing summaries.
+- Resident MCP shell workers now return cleanly through `main()` on stdin EOF (with a 500 ms `wait_pid(WNOHANG)` grace period before `SIGKILL` escalation) instead of calling `_exit`, ensuring `Drop` and coverage `atexit` handlers run.
+- Documented `osh mcp` in `README.md`, `docs/agent.md`, and `skills/osh/SKILL.md`.
+
+### Performance
+- Eliminated a duplicate `readlink("/proc/self/exe")` and `stat` on cold startup in `invocation.rs` by forwarding resolved `current_exe` metadata into `resolve_shims_dir_inner`.
+
+### Fixed
+- Fixed incremental `export_diff` tracking in `osh-state` for exported namerefs (declaration, retargeting, `export -n`, `unset -n`, and `declare +n`).
+
 ## [0.1.3] - 2026-12-26
 
 ### Added

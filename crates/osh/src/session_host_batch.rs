@@ -190,7 +190,7 @@ impl SessionHost {
         origin: ParseOrigin,
     ) -> Result<ExitStatus, VmError> {
         // Only Zsh parses the whole text before it runs the first command.
-        if state.core.options.dialect != DialectId::Zsh {
+        if !state.core.options.dialect.caps().zsh_ext {
             return self.eval_incremental_with_origin(
                 state,
                 world,

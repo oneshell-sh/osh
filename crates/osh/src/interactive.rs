@@ -28,7 +28,7 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     pub(crate) fn run_bash_prompt_commands(&mut self) -> Option<ExitStatus> {
-        if self.state.core.options.dialect != DialectId::Bash {
+        if !self.state.core.options.dialect.caps().bash_ext {
             return None;
         }
         let commands = collect_bash_prompt_commands(&self.state);

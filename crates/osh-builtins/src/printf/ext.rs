@@ -379,7 +379,7 @@ pub(super) fn check_printf_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    if state.core.options.dialect != DialectId::Bash
+    if !state.core.options.dialect.caps().bash_ext
         || !target.contains(&b'[')
         || (state.get_bash_shopt("assoc_expand_once") == Some(true)
             && !state.core.scopes.bash_unquoted_array_refs.is_empty())

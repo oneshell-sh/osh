@@ -608,7 +608,7 @@ impl ShellVm {
                 };
                 state.core.eval_context.push(SmallBytes::from(base));
             }
-            state.core.trap_run.names_command |= state.core.options.dialect != DialectId::Zsh
+            state.core.trap_run.names_command |= state.core.options.dialect.caps().bash_ext
                 && state.core.interner.lookup(b"BASH_COMMAND").is_some();
             let mut cur_chunk = Arc::clone(&root_chunk);
             let in_eval_no_lineno = state
@@ -684,7 +684,7 @@ impl ShellVm {
                     self.tail_exit_eligible && unwind::is_tail_exit_op(op, &frames, state);
                 let mut op_res =
                     self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
-                if state.core.options.dialect != osh_core::DialectId::Zsh {
+                if state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash {
                     op_res = op_res.map_err(|err| diag::report_sh_error(err, state, world));
                 }
                 self.in_tail_exec = false;

@@ -47,7 +47,7 @@ pub fn format_parse_diag(
     origin: ParseOrigin,
 ) -> String {
     let raw = format_diag_for_dialect(ctx.dialect, diag);
-    if ctx.dialect != DialectId::Zsh {
+    if ctx.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash {
         return raw;
     }
     let use_end = origin != ParseOrigin::Eval
@@ -100,7 +100,7 @@ fn prefix_diag_lines(raw: &str, prefix: &str) -> String {
 }
 
 fn format_diag_for_dialect(dialect: DialectId, diag: &Diagnostic) -> String {
-    if dialect != DialectId::Zsh {
+    if dialect.caps().diag_style == osh_core::DiagStyle::PosixBash {
         return diag.to_string();
     }
     zsh_unclosed_message(diag).unwrap_or_else(|| diag.message.clone())

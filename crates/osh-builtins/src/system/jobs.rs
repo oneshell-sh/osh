@@ -84,7 +84,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
                 continue;
             }
         }
-        if pids_only && state.core.options.dialect != DialectId::Zsh {
+        if pids_only && !state.core.options.dialect.caps().zsh_ext {
             out.extend_from_slice(format!("{}\n", entry.pgid.0).as_bytes());
             continue;
         }

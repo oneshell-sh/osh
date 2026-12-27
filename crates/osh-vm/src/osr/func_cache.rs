@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use osh_core::{DialectId, ExitStatus, NulPolicy, SmallBytes, Symbol};
+use osh_core::{ExitStatus, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_jit::osr::array_access::array_slot_allows_osr;
 use osh_jit::osr::inline_args::unquoted_args_allow_osr;
@@ -43,7 +43,7 @@ pub(crate) struct EntryGuardCache {
 
 fn collect_bash_local_syms(state: &ShellState, layout: &SlotLayout) -> SmallVec<[Symbol; 4]> {
     let mut syms = SmallVec::new();
-    if state.core.options.dialect != DialectId::Bash || !layout.footprint.has_local_decl {
+    if !state.core.options.dialect.caps().bash_ext || !layout.footprint.has_local_decl {
         return syms;
     }
     for var in &layout.footprint.int_vars {
