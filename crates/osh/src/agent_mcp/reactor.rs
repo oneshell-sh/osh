@@ -3,13 +3,15 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use osh_core::{Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
+use osh_core::{Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 use osh_sys::{
     FdIo, FsOps, KillTarget, ProcessOps, SignalOps, TtyOps, UnixWorld, WaitOpts, WaitStatus,
 };
 
+use super::audit::{append_audit_bg, preflight_audit_log};
 use super::jobs::JobManager;
 use super::request::{IdValue, OwnedId, ProgressToken};
+use super::response_cap::wrap_tool_result_capped;
 use super::wire::{RESP_BG_SPAWNED, RESP_CANCELLED, RESP_RESULT, WorkerReq, encode_req};
 use super::worker::{SlotWorker, SpawnOutcome, spawn_slot_worker};
 use crate::agent_exec::runtime::{
@@ -33,6 +35,7 @@ pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const CANCEL_KILL_GRACE: Duration = Duration::from_millis(500);
 const WORKER_EOF_GRACE: Duration = Duration::from_millis(500);
 pub(super) const READ_CHUNK: usize = 32 * 1024;
+const MAX_SLOT_QUEUE: usize = 256;
 
 pub(super) struct ProtoFds {
     pub(super) proto_in: Fd,
@@ -75,7 +78,7 @@ impl ProtoFds {
 pub(super) enum ReqKind {
     Normal,
     BgSpawn { job_id: u64 },
-    ResetAllBarrier,
+    ResetAllBarrier { barrier_id: u64 },
     SyncFence,
 }
 
@@ -106,6 +109,7 @@ pub(super) struct SlotState {
 }
 
 pub(super) struct ResetAllBarrier {
+    pub(super) barrier_id: u64,
     pub(super) id: OwnedId,
     pub(super) remaining: usize,
     pub(super) failed: Option<(ShellSlot, String)>,
@@ -120,7 +124,8 @@ pub(super) struct Reactor<'a> {
     pub(super) world: UnixWorld,
     pub(super) slots: [SlotState; SLOT_COUNT],
     pub(super) jobs: JobManager,
-    pub(super) reset_barrier: Option<ResetAllBarrier>,
+    pub(super) reset_barriers: VecDeque<ResetAllBarrier>,
+    pub(super) next_barrier_id: u64,
     pub(super) eof_seen: bool,
     pub(super) write_failed: bool,
     pub(super) is_worker_child: bool,
@@ -190,6 +195,9 @@ impl<'a> Reactor<'a> {
                 .map_err(|e| startup_err(&format!("cannot enter cwd '{dir}': {}", e.reason())))?;
         }
         let initial_cwd = current_cwd(&world);
+        if let Some(ref log_path) = cfg.audit_log {
+            preflight_audit_log(&mut world, log_path);
+        }
         let fds = ProtoFds::open(&mut world).map_err(|m| startup_err(&m))?;
         Ok(Self {
             cfg,
@@ -200,7 +208,8 @@ impl<'a> Reactor<'a> {
             world,
             slots: std::array::from_fn(|_| SlotState::default()),
             jobs: JobManager::new(),
-            reset_barrier: None,
+            reset_barriers: VecDeque::new(),
+            next_barrier_id: 1,
             eof_seen: false,
             write_failed: false,
             is_worker_child: false,
@@ -229,13 +238,26 @@ impl<'a> Reactor<'a> {
         ok
     }
 
-    pub(super) fn emit_tool_result(&mut self, id: &OwnedId, payload: &[u8], is_error: bool) {
-        wrap_tool_result(&mut self.out_buf, id, payload, is_error);
+    pub(super) fn emit_tool_result(
+        &mut self,
+        id: &OwnedId,
+        payload: &[u8],
+        is_error: bool,
+    ) -> usize {
+        wrap_tool_result_capped(
+            &mut self.out_buf,
+            id,
+            payload,
+            is_error,
+            self.cfg.max_response_bytes,
+        );
+        let emitted = self.out_buf.as_bytes().len() + 1;
         let _ = self.flush_out_buf();
+        emitted
     }
 
     fn has_pending_work(&self) -> bool {
-        self.reset_barrier.is_some()
+        !self.reset_barriers.is_empty()
             || self.jobs.has_waiters()
             || self
                 .slots
@@ -355,13 +377,20 @@ impl<'a> Reactor<'a> {
                     if pending.kind == ReqKind::SyncFence {
                         return;
                     }
-                    if pending.kind == ReqKind::ResetAllBarrier {
-                        self.finish_reset_barrier_one(slot, Some(msg));
+                    if let ReqKind::ResetAllBarrier { barrier_id } = pending.kind {
+                        self.finish_reset_barrier_one(barrier_id, slot, Some(msg));
                         return;
                     }
                     write_tool_error(&mut self.payload_buf, slot.as_str(), &msg);
                     let bytes = self.payload_buf.as_bytes().to_vec();
-                    self.emit_tool_result(&pending.id, &bytes, true);
+                    let emitted = self.emit_tool_result(&pending.id, &bytes, true);
+                    self.audit_exec_result(
+                        slot,
+                        pending.command_for_job.as_deref(),
+                        &bytes,
+                        true,
+                        emitted,
+                    );
                     self.dispatch_slot(slot);
                     return;
                 }
@@ -375,8 +404,9 @@ impl<'a> Reactor<'a> {
         };
         if write_all_raw(&mut self.world, req_w, &frame).is_err() {
             self.close_and_reap_worker(slot, false);
-            if pending.kind == ReqKind::ResetAllBarrier {
+            if let ReqKind::ResetAllBarrier { barrier_id } = pending.kind {
                 self.finish_reset_barrier_one(
+                    barrier_id,
                     slot,
                     Some("shell worker terminated unexpectedly".to_owned()),
                 );
@@ -387,7 +417,14 @@ impl<'a> Reactor<'a> {
                     "shell worker terminated unexpectedly",
                 );
                 let bytes = self.payload_buf.as_bytes().to_vec();
-                self.emit_tool_result(&pending.id, &bytes, true);
+                let emitted = self.emit_tool_result(&pending.id, &bytes, true);
+                self.audit_exec_result(
+                    slot,
+                    pending.command_for_job.as_deref(),
+                    &bytes,
+                    true,
+                    emitted,
+                );
             }
             self.dispatch_slot(slot);
             return;
@@ -411,6 +448,20 @@ impl<'a> Reactor<'a> {
     }
 
     pub(super) fn enqueue(&mut self, slot: ShellSlot, pending: PendingReq) {
+        let bypass_cap = matches!(
+            pending.kind,
+            ReqKind::SyncFence | ReqKind::ResetAllBarrier { .. }
+        );
+        if !bypass_cap && self.slots[slot.index()].queue.len() >= MAX_SLOT_QUEUE {
+            write_tool_error(
+                &mut self.payload_buf,
+                slot.as_str(),
+                "slot queue full (max 256 pending requests)",
+            );
+            let bytes = self.payload_buf.as_bytes().to_vec();
+            let _ = self.emit_tool_result(&pending.id, &bytes, true);
+            return;
+        }
         self.slots[slot.index()].queue.push_back(pending);
         self.dispatch_slot(slot);
     }
@@ -426,39 +477,6 @@ impl<'a> Reactor<'a> {
             progress_token: None,
             command_for_job: None,
         });
-    }
-
-    fn finish_reset_barrier_one(&mut self, slot: ShellSlot, err: Option<String>) {
-        let Some(mut barrier) = self.reset_barrier.take() else {
-            return;
-        };
-        if let Some(msg) = err
-            && barrier.failed.is_none()
-        {
-            barrier.failed = Some((slot, msg));
-        }
-        barrier.remaining = barrier.remaining.saturating_sub(1);
-        if barrier.remaining > 0 {
-            self.reset_barrier = Some(barrier);
-            return;
-        }
-        match barrier.failed {
-            Some((fail_slot, msg)) => {
-                write_tool_error(&mut self.payload_buf, fail_slot.as_str(), &msg);
-                let bytes = self.payload_buf.as_bytes().to_vec();
-                self.emit_tool_result(&barrier.id, &bytes, true);
-            }
-            None => {
-                self.payload_buf.clear();
-                self.payload_buf.raw("{\"ok\":true,\"shell\":");
-                self.payload_buf.write_str(self.default_slot.as_str());
-                self.payload_buf.raw(",\"cwd\":");
-                self.payload_buf.write_str(&self.initial_cwd);
-                self.payload_buf.raw("}");
-                let bytes = self.payload_buf.as_bytes().to_vec();
-                self.emit_tool_result(&barrier.id, &bytes, false);
-            }
-        }
     }
 
     pub(super) fn handle_cancel(&mut self, target: &OwnedId) {
@@ -510,19 +528,35 @@ impl<'a> Reactor<'a> {
                     if inf.kind == ReqKind::SyncFence {
                         continue;
                     }
-                    if inf.kind == ReqKind::ResetAllBarrier {
+                    if let ReqKind::ResetAllBarrier { barrier_id } = inf.kind {
                         let err = if resp.is_error {
                             Some("reset failed".to_owned())
                         } else {
                             None
                         };
-                        self.finish_reset_barrier_one(slot, err);
+                        self.finish_reset_barrier_one(barrier_id, slot, err);
                         continue;
                     }
                     if resp.kind == RESP_CANCELLED {
                         continue;
                     }
                     if inf.cancel_sent {
+                        if matches!(
+                            (resp.kind, inf.kind),
+                            (RESP_BG_SPAWNED, ReqKind::BgSpawn { .. })
+                        ) && resp.payload.len() == 4
+                        {
+                            let pid = i32::from_le_bytes([
+                                resp.payload[0],
+                                resp.payload[1],
+                                resp.payload[2],
+                                resp.payload[3],
+                            ]);
+                            if pid > 0 {
+                                let _ = self.world.send_signal(KillTarget::Pgid(Pgid(pid)), SIG_KILL);
+                                let _ = self.world.send_signal(KillTarget::Pid(Pid(pid)), SIG_KILL);
+                            }
+                        }
                         self.enqueue_fence_front(slot);
                         continue;
                     }
@@ -543,7 +577,7 @@ impl<'a> Reactor<'a> {
                                 resp.payload[3],
                             ]);
                             let cmd = inf.command_for_job.unwrap_or_default();
-                            self.jobs.register(job_id, slot, cmd, pid);
+                            self.jobs.register(job_id, slot, cmd.clone(), pid);
                             self.payload_buf.clear();
                             self.payload_buf.raw("{\"ok\":true,\"job_id\":");
                             self.payload_buf.write_u64(job_id);
@@ -555,10 +589,30 @@ impl<'a> Reactor<'a> {
                             self.payload_buf.write_i64(i64::from(pid));
                             self.payload_buf.raw(",\"status\":\"running\"}");
                             let bytes = self.payload_buf.as_bytes().to_vec();
-                            self.emit_tool_result(&inf.id, &bytes, false);
+                            let emitted = self.emit_tool_result(&inf.id, &bytes, false);
+                            if let Some(ref log_path) = self.cfg.audit_log {
+                                append_audit_bg(
+                                    &mut self.world,
+                                    log_path,
+                                    slot.as_str(),
+                                    true,
+                                    job_id,
+                                    pid,
+                                    &cmd,
+                                    emitted,
+                                );
+                            }
                         }
                         (RESP_RESULT, _) => {
-                            self.emit_tool_result(&inf.id, &resp.payload, resp.is_error);
+                            let emitted =
+                                self.emit_tool_result(&inf.id, &resp.payload, resp.is_error);
+                            self.audit_exec_result(
+                                slot,
+                                inf.command_for_job.as_deref(),
+                                &resp.payload,
+                                resp.is_error,
+                                emitted,
+                            );
                         }
                         _ => {
                             write_tool_error(
@@ -589,8 +643,9 @@ impl<'a> Reactor<'a> {
     fn handle_worker_crash(&mut self, slot: ShellSlot) {
         self.close_and_reap_worker(slot, false);
         if let Some(inf) = self.slots[slot.index()].in_flight.take() {
-            if inf.kind == ReqKind::ResetAllBarrier {
+            if let ReqKind::ResetAllBarrier { barrier_id } = inf.kind {
                 self.finish_reset_barrier_one(
+                    barrier_id,
                     slot,
                     Some("shell worker terminated unexpectedly".to_owned()),
                 );
@@ -601,7 +656,14 @@ impl<'a> Reactor<'a> {
                     "shell worker terminated unexpectedly",
                 );
                 let bytes = self.payload_buf.as_bytes().to_vec();
-                self.emit_tool_result(&inf.id, &bytes, true);
+                let emitted = self.emit_tool_result(&inf.id, &bytes, true);
+                self.audit_exec_result(
+                    slot,
+                    inf.command_for_job.as_deref(),
+                    &bytes,
+                    true,
+                    emitted,
+                );
             }
         }
         self.dispatch_slot(slot);

@@ -9,6 +9,7 @@ use osh_state::{HistoryEntry, HistoryStore, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::VmError;
 
+use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
 use crate::usage::report_usage;
@@ -327,6 +328,9 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
                         &format!("{}: restricted", String::from_utf8_lossy(path.as_bytes())),
                     );
                     return Ok(ExitStatus::FAILURE);
+                }
+                if let Err(st) = check_write_path(state, world, "history", path.as_bytes()) {
+                    return Ok(st);
                 }
                 let (slice, append) = if m == b'a' {
                     let cur = state.bash_hist_cursor().min(total);

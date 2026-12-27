@@ -6,6 +6,7 @@ use osh_state::{HistoryEntry, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
+use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
 use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr};
@@ -241,10 +242,13 @@ fn load_history_file<W: OsWorld>(
 fn save_history_file<W: OsWorld>(
     path: &[u8],
     append: bool,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if let Err(st) = check_write_path(state, world, "fc", path) {
+        return Ok(st);
+    }
     let Ok(nfb) = NulFreeBytes::new(path) else {
         write_builtin_stderr(state, world, "fc", "invalid history file path");
         return Ok(ExitStatus::FAILURE);

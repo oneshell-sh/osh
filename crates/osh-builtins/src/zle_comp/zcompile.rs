@@ -6,6 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_builtin_stderr};
 
@@ -42,6 +43,9 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let zwc_path = ensure_zwc_ext(first.as_bytes());
+    if let Err(st) = check_write_path(state, world, "zcompile", zwc_path.as_bytes()) {
+        return Ok(st);
+    }
     if compile_funcs || compile_autoloads {
         let Some((src, members)) =
             collect_zcompile_funcs(state, world, &rest[1..], compile_funcs, compile_autoloads)

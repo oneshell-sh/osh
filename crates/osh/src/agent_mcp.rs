@@ -1,10 +1,13 @@
 //! Native built-in multi-shell MCP stdio JSON-RPC 2.0 server (`osh mcp`).
 
+mod audit;
 mod jobs;
 mod reactor;
 mod reactor_dispatch;
+mod reactor_reset;
 mod request;
 mod request_validate;
+mod response_cap;
 mod schema;
 mod wire;
 mod worker;

@@ -10,6 +10,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_builtin_stderr, write_shell_stderr};
 
@@ -96,6 +97,9 @@ pub(crate) fn builtin_ztie<W: OsWorld>(
     }
 
     let abs_path = absolutize(world, file_arg.as_bytes());
+    if !read_only && let Err(st) = check_write_path(state, world, "ztie", abs_path.as_bytes()) {
+        return Ok(st);
+    }
     let Ok(nfb) = NulFreeBytes::new(abs_path.as_bytes().to_vec()) else {
         write_builtin_stderr(state, world, "ztie", "database path contains NUL byte");
         return Ok(ExitStatus::FAILURE);

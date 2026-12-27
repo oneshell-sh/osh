@@ -8,6 +8,7 @@ use osh_state::{PrivateFdKind, ShellState, Value};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
+use crate::exec_policy_fs::{check_network_path, check_write_path};
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
@@ -96,6 +97,15 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
         write_builtin_stderr(state, world, "sysopen", "missing file path");
         return Ok(ExitStatus::FAILURE);
     };
+    let is_write = flags.write || flags.create || flags.trunc || flags.append;
+    let pol_res = if is_write {
+        check_write_path(state, world, "sysopen", file.as_bytes())
+    } else {
+        check_network_path(state, world, "sysopen", file.as_bytes())
+    };
+    if let Err(st) = pol_res {
+        return Ok(st);
+    }
     let Ok(nfb) = NulFreeBytes::new(file.as_bytes()) else {
         write_builtin_stderr(state, world, "sysopen", "invalid file path");
         return Ok(ExitStatus::FAILURE);
@@ -463,6 +473,9 @@ fn zsystem_flock<W: OsWorld>(
         write_builtin_stderr(state, world, "zsystem", "flock: missing file path");
         return Ok(ExitStatus::FAILURE);
     };
+    if !read_only && let Err(st) = check_write_path(state, world, "zsystem", path.as_bytes()) {
+        return Ok(st);
+    }
     let Ok(nfb) = NulFreeBytes::new(path.as_bytes()) else {
         write_builtin_stderr(state, world, "zsystem", "flock: invalid file path");
         return Ok(ExitStatus::FAILURE);
