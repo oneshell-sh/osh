@@ -12,6 +12,33 @@ pub(crate) const SIGINT: Signal = Signal::INT;
 /// POSIX `SIGWINCH` signal number across Linux/macOS targets.
 pub(crate) const SIGWINCH: Signal = Signal::WINCH;
 
+/// Returns `true` when `SIGINT` is currently pending in `world`.
+pub(crate) fn has_pending_sigint<W: OsWorld>(world: &W) -> bool {
+    (world
+        .pending_signals_atomic()
+        .load(std::sync::atomic::Ordering::Relaxed)
+        & (1u64 << (SIGINT.0 as u32)))
+        != 0
+}
+
+/// Consumes an untrapped pending `SIGINT` (or `state.core.sigint_abort`) after prompt expansion.
+pub(crate) fn take_prompt_sigint_abort<W: OsWorld>(
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+) -> bool {
+    let untrapped = matches!(
+        state.core.traps.get(osh_state::TrapTrigger::Signal(SIGINT)),
+        None | Some(osh_state::TrapAction::Default)
+    );
+    if !state.core.sigint_abort && !(untrapped && has_pending_sigint(world)) {
+        return false;
+    }
+    let _ = world.take_pending_signals_masked(SignalSet::from_raw(1u64 << (SIGINT.0 as u32)));
+    state.core.sigint_abort = false;
+    state.core.last_status = osh_core::ExitStatus::from_signal(SIGINT);
+    true
+}
+
 /// Signals actively consumed by ZLE (`SIGINT` and `SIGWINCH`); all other pending
 /// signals remain queued for the shell VM trap dispatcher.
 pub(crate) const ZLE_SIGNAL_MASK: SignalSet =

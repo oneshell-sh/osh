@@ -175,6 +175,9 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
                 .host
                 .expand_text(state, world, SmallBytes::from_slice(spec));
             state.core.last_status = saved_status;
+            if state.core.sigint_abort {
+                return SmallBytes::empty();
+            }
             if let Ok(expanded) = subst {
                 return vm_expand_prompt(expanded.as_bytes(), state, world);
             }

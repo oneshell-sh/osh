@@ -75,6 +75,7 @@ impl<W: OsWorld> ShellSession<W> {
         let mut editor = ZleEditor::new();
 
         loop {
+            self.state.core.sigint_abort = false;
             osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             if !is_bash {
                 self.state.session.histfile.on_pre_prompt(

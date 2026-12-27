@@ -176,16 +176,21 @@ impl ZleEditor {
         // 1. Run `zle-line-init` user hook if registered.
         self.invoke_lifecycle_widget(b"zle-line-init", state, world, host);
 
-        // 2. Enter raw terminal mode under a strict RAII restore guard.
+        // 2. Expand primary and right prompts while cooked-mode ISIG is still active so Ctrl-C
+        //    cancels `prompt_subst` command substitutions via a real kernel SIGINT.
+        self.expand_primary_prompts(state, world, host);
+        if crate::input::take_prompt_sigint_abort(state, world) {
+            self.renderer.finish_line(world, out_fd, b"^C\r\n");
+            return ReadLineResult::Interrupted;
+        }
+
+        // 3. Enter raw terminal mode under a strict RAII restore guard.
         let mut raw_guard = RawModeGuard::enter(world, Fd::STDIN, self.observer.0.clone());
         if raw_guard.world().isatty(out_fd)
             && let Some((start, end)) = crate::fd_watch::resolve_bracketed_paste_seqs(state)
         {
             raw_guard.enable_bracketed_paste(out_fd, start.as_bytes(), end);
         }
-
-        // 3. Expand primary prompt and right prompt.
-        self.expand_primary_prompts(state, raw_guard.world_mut(), host);
 
         // Run initial `zle-line-pre-redraw` hook and paint initial prompt.
         self.invoke_lifecycle_widget(b"zle-line-pre-redraw", state, raw_guard.world_mut(), host);
@@ -636,6 +641,7 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) {
+        state.core.sigint_abort = false;
         if state.core.options.dialect == osh_core::DialectId::Bash {
             let prompt_spec = read_scalar_bytes(state, "PS1").unwrap_or_default();
             self.prompt_expanded = host.expand_prompt(state, world, prompt_spec.as_bytes());
@@ -646,6 +652,11 @@ impl ZleEditor {
             .or_else(|| read_scalar_bytes(state, "PS1"))
             .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PROMPT_SPEC));
         self.prompt_expanded = host.expand_prompt(state, world, prompt_spec.as_bytes());
+
+        if state.core.sigint_abort || crate::input::has_pending_sigint(world) {
+            self.rprompt_expanded = SmallBytes::empty();
+            return;
+        }
 
         let rprompt_spec = read_scalar_bytes(state, "RPROMPT")
             .or_else(|| read_scalar_bytes(state, "RPS1"))

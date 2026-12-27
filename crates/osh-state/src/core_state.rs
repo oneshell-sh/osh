@@ -134,6 +134,7 @@ pub struct CoreState {
     pub timed_out: bool,
     pub cancel_sig: Option<u8>,
     pub cancelled: bool,
+    pub sigint_abort: bool,
     pub audit_spawned: Option<Vec<String>>,
 }
 
@@ -210,6 +211,7 @@ impl CoreState {
             timed_out: false,
             cancel_sig: None,
             cancelled: false,
+            sigint_abort: false,
             audit_spawned: None,
         }
     }
