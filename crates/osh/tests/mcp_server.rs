@@ -19,7 +19,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("osh-mcp-e2e-{tag}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    std::fs::canonicalize(&dir).expect("canonicalize temp dir")
 }
 
 fn run_osh(args: &[&str]) -> (i32, String, String) {
