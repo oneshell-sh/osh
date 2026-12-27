@@ -11,9 +11,21 @@ use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
 use crate::vm::ShellVm;
 
-/// Returns `true` when the active host deadline has expired, latching `timed_out` and status 124.
+/// Returns `true` when the active host deadline or cancellation signal has fired,
+/// latching `timed_out` (124) or `cancelled` (130) accordingly.
 pub(crate) fn check_deadline_expired<W: OsWorld>(state: &mut ShellState, world: &W) -> bool {
-    if state.core.timed_out {
+    if state.core.timed_out || state.core.cancelled {
+        return true;
+    }
+    if let Some(sig) = state.core.cancel_sig
+        && (world
+            .pending_signals_atomic()
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & (1u64 << u32::from(sig)))
+            != 0
+    {
+        state.core.cancelled = true;
+        state.core.last_status = ExitStatus(130);
         return true;
     }
     let Some(deadline_ns) = state.core.deadline_ns else {
@@ -29,18 +41,22 @@ pub(crate) fn check_deadline_expired<W: OsWorld>(state: &mut ShellState, world: 
     false
 }
 
-/// Returns `Some(Pgid(0))` when a deadline is active and no interactive foreground job exists.
+/// Returns the exit status for the latched host abort reason (`130` cancelled, `124` timed out).
+#[inline]
+pub(crate) const fn host_abort_status(state: &ShellState) -> ExitStatus {
+    if state.core.cancelled {
+        ExitStatus(130)
+    } else {
+        ExitStatus(124)
+    }
+}
+
+/// Returns `Some(Pgid(0))` when a host abort hook is active and no interactive foreground job exists.
 pub(crate) fn deadline_spawn_pgid(
     state: &ShellState,
     fg: Option<osh_core::Pgid>,
 ) -> Option<osh_core::Pgid> {
-    fg.or_else(|| {
-        state
-            .core
-            .deadline_ns
-            .is_some()
-            .then_some(osh_core::Pgid(0))
-    })
+    fg.or_else(|| state.core.has_host_abort().then_some(osh_core::Pgid(0)))
 }
 
 fn kill_deadline_child<W: OsWorld>(world: &mut W, pid: osh_core::Pid, own_pgrp: bool) {
@@ -50,14 +66,14 @@ fn kill_deadline_child<W: OsWorld>(world: &mut W, pid: osh_core::Pid, own_pgrp: 
     let _ = world.send_signal(osh_sys::KillTarget::Pid(pid), Signal(9));
 }
 
-/// Waits for `pid`, killing it (and its process group if `own_pgrp`) when `deadline_ns` expires.
+/// Waits for `pid`, killing it (and its process group if `own_pgrp`) when a host abort fires.
 pub(crate) fn wait_pid_deadline<W: OsWorld>(
     world: &mut W,
     state: &mut ShellState,
     pid: osh_core::Pid,
     own_pgrp: bool,
 ) -> ExitStatus {
-    if state.core.deadline_ns.is_none() {
+    if !state.core.has_host_abort() {
         return crate::vm::pipeline::wait_for_exit_status(world, pid);
     }
     let opts = osh_sys::WaitOpts {
@@ -75,7 +91,7 @@ pub(crate) fn wait_pid_deadline<W: OsWorld>(
                 if check_deadline_expired(state, world) {
                     kill_deadline_child(world, pid, own_pgrp);
                     let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
-                    return ExitStatus(124);
+                    return host_abort_status(state);
                 }
             }
             Err(_) => return ExitStatus::FAILURE,

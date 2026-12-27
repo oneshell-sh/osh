@@ -17,13 +17,34 @@ EXPECTED_TOOLS: dict[str, dict[str, Any]] = {
     "inspect": {"required": ["command"], "props": {"command", "shell"}},
     "exec": {
         "required": ["command"],
-        "props": {"command", "shell", "stdin", "max_output", "timeout_ms", "truncate", "cwd", "env"},
+        "props": {
+            "command",
+            "shell",
+            "stdin",
+            "max_output",
+            "timeout_ms",
+            "truncate",
+            "cwd",
+            "env",
+            "background",
+        },
     },
     "snapshot": {"required": ["name"], "props": {"name", "shell"}},
     "restore": {"required": ["name"], "props": {"name", "shell"}},
     "state": {"required": [], "props": {"include_env", "shell"}},
     "snapshots": {"required": [], "props": {"shell"}},
     "reset": {"required": [], "props": {"shell"}},
+    "job": {
+        "required": ["action"],
+        "props": {
+            "action",
+            "job_id",
+            "stdout_offset",
+            "stderr_offset",
+            "max_bytes",
+            "wait_ms",
+        },
+    },
 }
 
 
@@ -219,6 +240,8 @@ def test_handshake_and_tools_list(bin_path: str) -> None:
             assert isinstance(props, dict) and set(props.keys()) == spec["props"], (name, schema)
 
         for name in EXPECTED_TOOLS:
+            if name == "job":
+                continue
             assert by_name[name]["inputSchema"]["properties"]["shell"]["enum"] == [
                 "zsh",
                 "bash",
@@ -660,22 +683,187 @@ def test_clean_eof_shutdown(bin_path: str) -> None:
     client = McpClient(bin_path)
     try:
         client.initialize()
+        ins = assert_tool_result(
+            client.call_tool("inspect", {"command": "echo static"}),
+            expect_error=False,
+        )
+        assert ins["ok"] is True, ins
+        children_after_inspect = exact_child_pids(client.proc.pid)
+        assert children_after_inspect == [], f"expected zero workers after inspect, got {children_after_inspect}"
+
         res = assert_tool_result(
             client.call_tool("exec", {"command": "echo spawned"}),
             expect_error=False,
         )
         assert res["stdout"] == "spawned\n", res
 
-        children = exact_child_pids(client.proc.pid)
-        assert children == [], f"expected zero child processes under native osh mcp PID {client.proc.pid}, got {children}"
+        children_after_exec = exact_child_pids(client.proc.pid)
+        assert len(children_after_exec) == 1, f"expected 1 worker child after exec, got {children_after_exec}"
+
+        bg = assert_tool_result(
+            client.call_tool("exec", {"command": "sleep 30", "background": True}),
+            expect_error=False,
+        )
+        bg_pid = bg["pid"]
+        assert is_pid_alive(bg_pid), f"expected bg job {bg_pid} running"
 
         rc = client.close(timeout=5.0)
         assert rc == 0, f"expected clean exit code 0 on EOF, got {rc}"
+
+        for _ in range(40):
+            if not is_pid_alive(bg_pid) and all(not is_pid_alive(c) for c in children_after_exec):
+                break
+            time.sleep(0.025)
+        for c in children_after_exec:
+            assert not is_pid_alive(c), f"worker pid {c} leaked after EOF"
+        assert not is_pid_alive(bg_pid), f"bg job pid {bg_pid} leaked after EOF"
     finally:
         if client.proc.poll() is None:
             client.proc.kill()
             client.proc.wait()
     print("PASS test_clean_eof_shutdown")
+
+
+def test_reactor_concurrency_cancel_progress_crash_and_jobs(bin_path: str) -> None:
+    with McpClient(bin_path) as client:
+        client.initialize()
+
+        # Non-blocking control plane + multi-shell out-of-order execution.
+        client.send_raw(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1001,
+            "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"shell": "bash", "command": "sleep 0.6; echo slow"}},
+        }))
+        t0 = time.monotonic()
+        client.send_raw(json.dumps({"jsonrpc": "2.0", "id": 1002, "method": "ping", "params": {}}))
+        client.send_raw(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1003,
+            "method": "tools/call",
+            "params": {"name": "inspect", "arguments": {"command": "echo fast"}},
+        }))
+        client.send_raw(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1004,
+            "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"shell": "zsh", "command": "echo zsh-ok"}},
+        }))
+        order: list[int] = []
+        for _ in range(4):
+            msg = client.read_json()
+            rid = msg["id"]
+            if rid in (1002, 1003, 1004):
+                assert time.monotonic() - t0 < 0.45, f"blocked behind bash sleep: id={rid}"
+            order.append(rid)
+        assert order[-1] == 1001 and set(order[:3]) == {1002, 1003, 1004}, order
+
+        # progress notifications.
+        client.send_raw(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1010,
+            "method": "tools/call",
+            "params": {
+                "name": "exec",
+                "arguments": {"command": "sleep 0.35; echo p"},
+                "_meta": {"progressToken": "tok-prog"},
+            },
+        }))
+        prog_ticks = 0
+        while True:
+            msg = client.read_json()
+            if msg.get("method") == "notifications/progress":
+                assert msg["params"]["progressToken"] == "tok-prog"
+                prog_ticks += 1
+                continue
+            assert msg["id"] == 1010
+            break
+        assert prog_ticks >= 1, f"expected progress ticks, got {prog_ticks}"
+
+        # cancellation preserves slot state and emits no response.
+        assert_tool_result(
+            client.call_tool("exec", {"command": "export KEEP_VAR=still_here"}),
+            expect_error=False,
+        )
+        client.send_raw(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1020,
+            "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"command": "sleep 30"}},
+        }))
+        time.sleep(0.08)
+        client.notify("notifications/cancelled", {"requestId": 1020})
+        client.send_raw(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1021,
+            "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"command": "echo $KEEP_VAR"}},
+        }))
+        follow = client.read_json()
+        assert follow.get("id") == 1021, f"cancelled request leaked response: {follow}"
+        assert assert_tool_result(follow["result"], expect_error=False)["stdout"] == "still_here\n"
+
+        # Worker crash fault isolation + respawn.
+        assert_tool_result(
+            client.call_tool("exec", {"shell": "zsh", "command": "export ZKEEP=ok"}),
+            expect_error=False,
+        )
+        crash_res = assert_tool_result(
+            client.call_tool("exec", {"shell": "bash", "command": "kill -9 $$"}),
+            expect_error=True,
+        )
+        assert crash_res.get("error") == "shell worker terminated unexpectedly", crash_res
+        z_ok = assert_tool_result(
+            client.call_tool("exec", {"shell": "zsh", "command": "echo $ZKEEP"}),
+            expect_error=False,
+        )
+        assert z_ok["stdout"] == "ok\n", z_ok
+        b_ok = assert_tool_result(
+            client.call_tool("exec", {"shell": "bash", "command": "echo back"}),
+            expect_error=False,
+        )
+        assert b_ok["stdout"] == "back\n", b_ok
+
+        # Detached background job inheriting live slot state.
+        assert_tool_result(
+            client.call_tool("exec", {"command": "export BG_TAG=inherited"}),
+            expect_error=False,
+        )
+        bg = assert_tool_result(
+            client.call_tool(
+                "exec",
+                {"command": "echo $BG_TAG; sleep 0.15; echo end", "background": True},
+            ),
+            expect_error=False,
+        )
+        jid = bg["job_id"]
+        assert bg["status"] == "running", bg
+        st = assert_tool_result(
+            client.call_tool("job", {"action": "status", "job_id": jid, "wait_ms": 2000}),
+            expect_error=False,
+        )
+        assert st["status"] == "exited" and st["exit_code"] == 0, st
+        out = assert_tool_result(
+            client.call_tool("job", {"action": "output", "job_id": jid, "stdout_offset": 0}),
+            expect_error=False,
+        )
+        assert out["stdout"] == "inherited\nend\n", out
+        lst = assert_tool_result(client.call_tool("job", {"action": "list"}), expect_error=False)
+        assert any(j["job_id"] == jid for j in lst["jobs"]), lst
+
+        # Unknown job_id returns isError: true.
+        unk = assert_tool_result(
+            client.call_tool("job", {"action": "status", "job_id": 99999}),
+            expect_error=True,
+        )
+        assert "unknown job_id" in unk.get("error", ""), unk
+
+        # Invalid job(list) args return -32602.
+        bad_list = client.request_raw(
+            1030, "tools/call", {"name": "job", "arguments": {"action": "list", "job_id": 1}}
+        )
+        assert bad_list.get("error", {}).get("code") == -32602, bad_list
+    print("PASS test_reactor_concurrency_cancel_progress_crash_and_jobs")
 
 
 def run_all(bin_path: str) -> None:
@@ -685,6 +873,7 @@ def run_all(bin_path: str) -> None:
     test_snapshot_restore_state_reset(bin_path)
     test_multi_shell_isolation(bin_path)
     test_protocol_and_boundary_errors(bin_path)
+    test_reactor_concurrency_cancel_progress_crash_and_jobs(bin_path)
     test_clean_eof_shutdown(bin_path)
     print(f"ALL PASS test_osh_mcp: {bin_path}")
 

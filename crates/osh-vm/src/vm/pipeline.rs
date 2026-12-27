@@ -211,7 +211,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     let run_last_in_parent = ctx.state.core.options.lastpipe();
     let fork_count = if run_last_in_parent { n - 1 } else { n };
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
-    let own_pgrp = fg.is_none() && ctx.state.core.deadline_ns.is_some();
+    let own_pgrp = fg.is_none() && ctx.state.core.has_host_abort();
     let mut child_pids: Vec<Pid> = Vec::with_capacity(fork_count);
 
     for i in 0..fork_count {
@@ -387,7 +387,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(err);
     }
     let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
-    let own_pgrp = fg.is_none() && ctx.state.core.deadline_ns.is_some();
+    let own_pgrp = fg.is_none() && ctx.state.core.has_host_abort();
     let st = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.vm.allow_exec_replace = true;
@@ -550,7 +550,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     reparse_src: Option<&[u8]>,
 ) -> Result<Vec<u8>, VmError> {
     let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
-    let own_pgrp = ctx.state.core.deadline_ns.is_some();
+    let own_pgrp = ctx.state.core.has_host_abort();
     let (raw, st) = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.vm.allow_exec_replace = true;

@@ -4,11 +4,11 @@ OneShell (`osh`) exposes a single host command for AI coding agents and automati
 
 ## Architecture
 
-- **4-slot lazy multi-shell runtime**: Independent persistent sessions for `bash`, `zsh`, `sh`, and `dash`. The default slot (positional shell argument, defaulting to `bash`) initializes eagerly at startup; the remaining three initialize lazily on first stateful tool use (`exec`, `snapshot`, `restore`, `state`).
-- **Pure static `inspect`**: AST/HIR inspection and static policy checks do not initialize or switch any shell slot.
-- **Uninitialized `snapshots`**: Returns `{"ok":true,"shell":"<target>","snapshots":[]}` without creating the slot.
-- **Per-slot isolation**: Each initialized slot owns its own `ShellSession` (variables, exported env, functions, aliases, options, last exit code), `cwd`, and named snapshots (max 16 per slot).
-- **Zero-overhead fast paths**: Same-slot turns skip `chdir`; cross-slot switches sync `cwd` only when it differs; protocol descriptors (`0`, `1`, `2`) are duplicated onto high `FD_CLOEXEC` slots at startup.
+- **Non-blocking `poll` control-plane reactor**: Reads JSON-RPC 2.0 over non-blocking stdio, handles `initialize`, `ping`, `tools/list`, static `inspect`, unspawned `snapshots`/`reset`, `job` management, `notifications/cancelled`, and `notifications/progress` without ever blocking on shell execution.
+- **4 lazily forked resident workers**: Independent OS worker processes for `bash`, `zsh`, `sh`, and `dash`, spawned lazily on first stateful tool call (`exec`, `snapshot`, `restore`, `state`, background `exec`). Workers run in isolated process groups communicating over binary IPC pipes.
+- **Fault isolation & clean shutdown**: A crashed worker fails only its in-flight request (`"shell worker terminated unexpectedly"`) and respawns lazily on the next call without affecting the reactor or other shell slots. On stdin EOF, the reactor drains queued and in-flight requests, kills/reaps running background jobs, removes its private `0700` temp dir, and closes/reaps all workers.
+- **Cancellation & progress**: `notifications/cancelled` removes queued requests or delivers `SIGUSR2` to the in-flight worker (with a 500 ms `SIGKILL` grace fallback), suppressing the JSON-RPC response and preserving worker `ShellState`. Requests carrying `params._meta.progressToken` emit `notifications/progress` every 250 ms plus a final tick before completion.
+- **Detached background jobs**: `exec(..., background: true)` double-forks a detached process group inheriting the slot's live `ShellState`, streams stdout/stderr to `$TMPDIR/osh-mcp-<pid>/job-<id>.{out,err}`, and atomically writes exit metadata to `job-<id>.status`.
 
 ## Security boundary
 
@@ -34,57 +34,20 @@ Flags (all accept `--flag value` and `--flag=value`):
 - `--allow-cmd <name>`, `--deny-cmd <name>` (repeatable)
 - `--allow-write-dir <dir>` (repeatable; resolves ancestors and symlinks)
 
-MCP client config:
-
-```json
-{
-  "mcpServers": {
-    "oneshell": {
-      "command": "osh",
-      "args": [
-        "mcp",
-        "--cwd", "/path/to/workspace",
-        "--allow-write-dir", "/path/to/workspace"
-      ]
-    }
-  }
-}
-```
-
 ## Tools
 
-Every tool accepts an optional `"shell"` (`"zsh" | "bash" | "sh" | "dash"`) targeting its shell slot (defaulting to the server default). Responses emit clean MCP-native `structuredContent` objects mirrored verbatim in `content[0].text`.
+Responses emit clean MCP-native `structuredContent` objects mirrored verbatim in `content[0].text`. All tools except `job` accept an optional `"shell"` (`"zsh" | "bash" | "sh" | "dash"`).
 
 | Tool | Required | Optional | Purpose |
 | --- | --- | --- | --- |
-| `inspect` | `command` | `shell` | Static parse and policy check (`isError: true` on syntax error or policy denial) |
-| `exec` | `command` | `shell`, `stdin`, `max_output`, `timeout_ms`, `truncate`, `cwd`, `env` | Execute in persistent shell session; per-turn `cwd`/`env` restore after the turn |
+| `inspect` | `command` | `shell` | Static parse and policy check in reactor (never spawns a worker) |
+| `exec` | `command` | `shell`, `stdin`, `max_output`, `timeout_ms`, `truncate`, `cwd`, `env`, `background` | Execute in persistent shell worker or launch detached background job |
 | `snapshot` | `name` | `shell` | Save named in-memory checkpoint (max 16 per slot) |
 | `restore` | `name` | `shell` | Restore named checkpoint and cwd |
 | `state` | — | `shell`, `include_env` | Current shell, cwd, exit code, exported env count, functions, aliases, optional env |
-| `snapshots` | — | `shell` | List saved snapshot names (sorted) |
+| `snapshots` | — | `shell` | List saved snapshot names (sorted); returns `[]` without spawning unused slots |
 | `reset` | — | `shell` | Reset one shell slot, or all active slots when `shell` is omitted |
-
-### Standardized `policy_denied` messages
-
-- `external commands disabled: <name>`
-- `command denied: <name>`
-- `command not allowed: <name>`
-- `write redirection denied: <path>`
-- `write outside allowed dirs: <path>`
-- `network access denied: <target>`
-- `network module denied: <mod>`
-
-## Benchmarks
-
-Measured with `scripts/bench_mcp_vs_bash.py` on Linux x86_64 (`taskset -c 0`, `--rounds 7 --turns 200`, median per-op):
-
-| Workload | Rust (`osh mcp`) | Blood (`osh mcp`) | `/usr/bin/bash -c` | Speedup vs bash |
-| --- | ---: | ---: | ---: | ---: |
-| `mcp exec echo hi` (x200) | 14.6 µs | 14.1 µs | 682.4 µs | **48.4x** |
-| `mcp exec 4KB echo` (x200) | 33.6 µs | 43.7 µs | 720.0 µs | **21.4x** |
-| `mcp snap+mut+restore` (x200) | 42.2 µs | 44.9 µs | — | ratio 1.06x |
-| `mcp inspect+exec` (x200) | 32.5 µs | 32.7 µs | — | ratio 1.01x |
+| `job` | `action` | `job_id`, `stdout_offset`, `stderr_offset`, `max_bytes`, `wait_ms` | List, inspect status, read incremental output, or kill detached background jobs |
 
 ## Verification
 

@@ -1,84 +1,14 @@
-//! Descriptor isolation and per-turn environment/CWD helpers for [`super::runtime::AgentRuntime`].
+//! Per-turn environment/CWD helpers and sorted symbol listing for `osh mcp` workers.
 
-use osh_core::{Fd, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_state::{Value, VarFlags, VarSlot};
-use osh_sys::{FdIo, FsOps, UnixWorld};
+use osh_sys::{FsOps, UnixWorld};
 
-use super::capture::{open_anon_capture_fd, open_devnull_high};
-use super::dup_saved_fd;
 use super::runtime::EnvOverride;
 use crate::session::ShellSession;
 
-/// High `FD_CLOEXEC` descriptors isolating protocol I/O from shell commands and child processes.
-pub(super) struct PersistentFds {
-    pub(super) proto_in: Fd,
-    pub(super) proto_out: Fd,
-    proto_err: Fd,
-    pub(super) cap_out: Fd,
-    pub(super) cap_err: Fd,
-    pub(super) devnull: Fd,
-}
-
-impl PersistentFds {
-    pub(super) fn open(world: &mut UnixWorld) -> Result<Self, String> {
-        let proto_in = dup_saved_fd(world, Fd::STDIN)?;
-        let proto_out = dup_saved_fd(world, Fd::STDOUT).inspect_err(|_| {
-            let _ = world.close_fd(proto_in);
-        })?;
-        let proto_err = dup_saved_fd(world, Fd::STDERR).inspect_err(|_| {
-            let _ = world.close_fd(proto_in);
-            let _ = world.close_fd(proto_out);
-        })?;
-        let cap_out = open_anon_capture_fd(world).inspect_err(|_| {
-            let _ = world.close_fd(proto_in);
-            let _ = world.close_fd(proto_out);
-            let _ = world.close_fd(proto_err);
-        })?;
-        let cap_err = open_anon_capture_fd(world).inspect_err(|_| {
-            let _ = world.close_fd(proto_in);
-            let _ = world.close_fd(proto_out);
-            let _ = world.close_fd(proto_err);
-            let _ = world.close_fd(cap_out);
-        })?;
-        let devnull = open_devnull_high(world).inspect_err(|_| {
-            let _ = world.close_fd(proto_in);
-            let _ = world.close_fd(proto_out);
-            let _ = world.close_fd(proto_err);
-            let _ = world.close_fd(cap_out);
-            let _ = world.close_fd(cap_err);
-        })?;
-        Ok(Self {
-            proto_in,
-            proto_out,
-            proto_err,
-            cap_out,
-            cap_err,
-            devnull,
-        })
-    }
-
-    pub(super) fn bind_stdio(&self, world: &mut UnixWorld) {
-        let _ = world.dup2(self.devnull, Fd::STDIN);
-        let _ = world.dup2(self.cap_out, Fd::STDOUT);
-        let _ = world.dup2(self.cap_err, Fd::STDERR);
-    }
-
-    pub(super) fn close(self, world: &mut UnixWorld) {
-        for fd in [
-            self.cap_out,
-            self.cap_err,
-            self.devnull,
-            self.proto_in,
-            self.proto_out,
-            self.proto_err,
-        ] {
-            let _ = world.close_fd(fd);
-        }
-    }
-}
-
-pub(super) fn sorted_function_names(session: &ShellSession<UnixWorld>) -> Vec<String> {
+pub(crate) fn sorted_function_names(session: &ShellSession<UnixWorld>) -> Vec<String> {
     let mut names: Vec<String> = session
         .state
         .core
@@ -98,7 +28,7 @@ pub(super) fn sorted_function_names(session: &ShellSession<UnixWorld>) -> Vec<St
     names
 }
 
-pub(super) fn sorted_alias_names(session: &ShellSession<UnixWorld>) -> Vec<String> {
+pub(crate) fn sorted_alias_names(session: &ShellSession<UnixWorld>) -> Vec<String> {
     let aliases = &session.state.core.aliases;
     let mut names: Vec<String> = aliases
         .normal
@@ -119,7 +49,7 @@ pub(super) fn sorted_alias_names(session: &ShellSession<UnixWorld>) -> Vec<Strin
     names
 }
 
-pub(super) fn apply_temp_env(
+pub(crate) fn apply_temp_env(
     session: &mut ShellSession<UnixWorld>,
     overrides: &[EnvOverride<'_>],
 ) -> Result<Vec<(Symbol, Option<VarSlot>)>, String> {
@@ -143,7 +73,7 @@ pub(super) fn apply_temp_env(
     Ok(saved)
 }
 
-pub(super) fn restore_temp_env(
+pub(crate) fn restore_temp_env(
     session: &mut ShellSession<UnixWorld>,
     saved: Vec<(Symbol, Option<VarSlot>)>,
 ) {
@@ -163,7 +93,7 @@ pub(super) fn restore_temp_env(
     }
 }
 
-pub(super) fn set_shell_pwd(session: &mut ShellSession<UnixWorld>, dir: &str) {
+pub(crate) fn set_shell_pwd(session: &mut ShellSession<UnixWorld>, dir: &str) {
     let sym = session.state.intern(b"PWD");
     let opts = session.state.core.options;
     let _ = session.state.core.scopes.set_var(
@@ -174,7 +104,7 @@ pub(super) fn set_shell_pwd(session: &mut ShellSession<UnixWorld>, dir: &str) {
     );
 }
 
-pub(super) fn restore_saved_cwd(
+pub(crate) fn restore_saved_cwd(
     session: &mut ShellSession<UnixWorld>,
     prev: &str,
     cwd_cache: &mut (u64, String),

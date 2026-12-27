@@ -3,7 +3,7 @@
 mod capture;
 pub(crate) mod proto;
 pub(crate) mod runtime;
-mod runtime_env;
+pub(crate) mod runtime_env;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,9 +16,9 @@ use osh_sys::{FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, v
 
 pub use self::capture::TruncateMode;
 use self::capture::{
-    TurnStream, open_stdin_source, read_captured_fd, reset_capture_fd, truncate_in_memory,
-    truncate_turn_stream,
+    TurnStream, read_captured_fd, reset_capture_fd, truncate_in_memory, truncate_turn_stream,
 };
+pub(crate) use self::capture::{open_anon_capture_fd, open_devnull_high, open_stdin_source};
 use self::proto::{StaticPolicyCache, build_static_policy};
 use crate::agent_inspect::inspect_source;
 use crate::agent_json::JsonWriter;
@@ -111,19 +111,20 @@ impl ExecOutcome {
     }
 }
 
-pub(super) struct TurnOptions<'a> {
-    pub(super) stdin: Option<&'a str>,
-    pub(super) max_output: usize,
-    pub(super) timeout_ms: u64,
-    pub(super) truncate: TruncateMode,
-    pub(super) persistent_stdio: bool,
-    pub(super) reuse_fds: Option<(Fd, Fd, Fd)>,
-    pub(super) cached_cwd: Option<&'a mut (u64, String)>,
-    pub(super) static_policy: Option<&'a ExecPolicy>,
-    pub(super) static_policy_cache: Option<&'a mut StaticPolicyCache>,
+pub(crate) struct TurnOptions<'a> {
+    pub(crate) stdin: Option<&'a str>,
+    pub(crate) max_output: usize,
+    pub(crate) timeout_ms: u64,
+    pub(crate) truncate: TruncateMode,
+    pub(crate) persistent_stdio: bool,
+    pub(crate) reuse_fds: Option<(Fd, Fd, Fd)>,
+    pub(crate) cached_cwd: Option<&'a mut (u64, String)>,
+    pub(crate) static_policy: Option<&'a ExecPolicy>,
+    pub(crate) static_policy_cache: Option<&'a mut StaticPolicyCache>,
+    pub(crate) cancel_sig: Option<u8>,
 }
 
-pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, SmallBytes)> {
+pub(crate) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, SmallBytes)> {
     let mut pairs = Vec::new();
     if !cfg.clear_env {
         visit_os_environ(|k, v| {
@@ -164,7 +165,7 @@ fn configure_agent_session(
     session.state.core.exec_policy = cfg.policy.is_active().then(|| Arc::new(cfg.policy.clone()));
 }
 
-pub(super) fn build_slot_session(
+pub(crate) fn build_slot_session(
     cfg: &AgentSessionConfig,
     dialect: DialectId,
     shell: &str,
@@ -209,7 +210,7 @@ pub fn build_agent_session(
     )
 }
 
-pub(super) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) -> String {
+pub(crate) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) -> String {
     let epoch = world.cwd_epoch();
     if let Some(c) = cache {
         if c.0 == epoch && !c.1.is_empty() {
@@ -223,14 +224,14 @@ pub(super) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) 
     current_cwd(world)
 }
 
-pub(super) fn current_cwd(world: &UnixWorld) -> String {
+pub(crate) fn current_cwd(world: &UnixWorld) -> String {
     world
         .getcwd()
         .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
         .unwrap_or_default()
 }
 
-pub(super) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeMap<String, String> {
+pub(crate) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeMap<String, String> {
     let raw = session
         .state
         .core
@@ -254,14 +255,14 @@ pub(super) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeM
     map
 }
 
-pub(super) fn dup_saved_fd(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
+pub(crate) fn dup_saved_fd(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
     let min_fd = Fd::new(HIGH_FD_MIN).map_err(|_| "invalid high fd".to_owned())?;
     world
         .dup_high_cloexec(fd, min_fd)
         .map_err(|e| format!("failed to save fd {}: {}", fd.as_raw(), e.reason()))
 }
 
-pub(super) fn write_all_raw(world: &mut UnixWorld, fd: Fd, mut bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_all_raw(world: &mut UnixWorld, fd: Fd, mut bytes: &[u8]) -> Result<(), String> {
     while !bytes.is_empty() {
         match world.write_fd(fd, bytes) {
             Ok(0) => return Err("short write to descriptor".to_owned()),
@@ -279,29 +280,30 @@ fn close_fds(world: &mut UnixWorld, fds: &[Fd]) {
     }
 }
 
-pub(super) struct RawExecOutcome {
-    pub(super) ok: bool,
-    pub(super) exit_code: i32,
-    pub(super) exit_requested: bool,
-    pub(super) out_buf: Vec<u8>,
-    pub(super) err_buf: Vec<u8>,
+pub(crate) struct RawExecOutcome {
+    pub(crate) ok: bool,
+    pub(crate) exit_code: i32,
+    pub(crate) exit_requested: bool,
+    pub(crate) out_buf: Vec<u8>,
+    pub(crate) err_buf: Vec<u8>,
     stdout: TurnStream,
     stderr: TurnStream,
-    pub(super) cwd_before: String,
-    pub(super) cwd: String,
-    pub(super) env_changed: BTreeMap<String, String>,
-    pub(super) env_unset: Vec<String>,
-    pub(super) duration_ms: u64,
-    pub(super) timed_out: bool,
-    pub(super) spawned: Vec<String>,
-    pub(super) policy_denied: Option<String>,
-    pub(super) error: Option<String>,
+    pub(crate) cwd_before: String,
+    pub(crate) cwd: String,
+    pub(crate) env_changed: BTreeMap<String, String>,
+    pub(crate) env_unset: Vec<String>,
+    pub(crate) duration_ms: u64,
+    pub(crate) timed_out: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) spawned: Vec<String>,
+    pub(crate) policy_denied: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 impl RawExecOutcome {
     /// Writes the common outcome fields directly from inline capture buffers without
     /// allocating intermediate stdout/stderr `String`s.
-    pub(super) fn write_fields(&self, w: &mut JsonWriter, shell: &str) {
+    pub(crate) fn write_fields(&self, w: &mut JsonWriter, shell: &str) {
         w.raw("\"shell\":");
         w.write_str(shell);
         w.raw(",\"ok\":");
@@ -399,6 +401,7 @@ fn outcome_error_raw(
         env_unset: Vec::new(),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         timed_out: false,
+        cancelled: false,
         spawned: Vec::new(),
         policy_denied,
         error: Some(error),
@@ -408,6 +411,11 @@ fn outcome_error_raw(
 const SIG_ALRM: Signal = match Signal::from_name(b"ALRM") {
     Some(s) => s,
     None => Signal(14),
+};
+
+pub(crate) const SIG_USR2: Signal = match Signal::from_name(b"USR2") {
+    Some(s) => s,
+    None => Signal(12),
 };
 
 fn disarm_alarm(session: &mut ShellSession<UnixWorld>) -> bool {
@@ -445,12 +453,13 @@ pub fn exec_in_session(
             cached_cwd: None,
             static_policy: None,
             static_policy_cache: None,
+            cancel_sig: None,
         },
     )
     .into_exec_outcome()
 }
 
-pub(super) fn exec_turn_raw(
+pub(crate) fn exec_turn_raw(
     session: &mut ShellSession<UnixWorld>,
     command: &str,
     shell: &str,
@@ -519,8 +528,16 @@ pub(super) fn exec_turn_raw(
     session.state.core.last_policy_denied = None;
     session.state.core.audit_spawned = Some(Vec::new());
     session.state.core.timed_out = false;
+    session.state.core.cancelled = false;
+    session.state.core.cancel_sig = opts.cancel_sig;
     session.exit_requested = false;
     session.state.core.scopes.begin_export_diff();
+
+    if let Some(sig_num) = opts.cancel_sig {
+        let _ = session
+            .world
+            .set_signal_disposition(Signal(i32::from(sig_num)), SigDisp::Catch);
+    }
 
     if opts.persistent_stdio
         && let Some((co, ce, _)) = opts.reuse_fds
@@ -541,15 +558,35 @@ pub(super) fn exec_turn_raw(
     }
 
     let _ = session.eval_command_string(command.as_bytes());
-    let timed_out = if opts.timeout_ms > 0 {
+    let timed_out_raw = if opts.timeout_ms > 0 {
         disarm_alarm(session)
     } else {
         std::mem::replace(&mut session.state.core.timed_out, false)
     };
+    let cancelled = if let Some(sig_num) = opts.cancel_sig {
+        let mask = SignalSet::from_raw(1u64 << u32::from(sig_num));
+        let pending = (session
+            .world
+            .pending_signals_atomic()
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & mask.as_raw())
+            != 0;
+        let was_cancelled = std::mem::replace(&mut session.state.core.cancelled, false) || pending;
+        session.state.core.cancel_sig = None;
+        if was_cancelled {
+            let _ = session.world.take_pending_signals_masked(mask);
+        }
+        was_cancelled
+    } else {
+        std::mem::replace(&mut session.state.core.cancelled, false)
+    };
+    let timed_out = timed_out_raw && !cancelled;
     let exit_requested = session.exit_requested;
     session.exit_requested = false;
     let spawned = session.state.core.audit_spawned.take().unwrap_or_default();
-    let exit_code = if timed_out {
+    let exit_code = if cancelled {
+        130
+    } else if timed_out {
         124
     } else {
         session.state.core.last_status.code()
@@ -627,7 +664,9 @@ pub(super) fn exec_turn_raw(
 
     let cwd = resolve_cwd(&session.world, cached_cwd);
     let policy_denied = session.state.core.last_policy_denied.take();
-    let (ok, error) = if timed_out {
+    let (ok, error) = if cancelled {
+        (false, Some("cancelled".to_owned()))
+    } else if timed_out {
         (
             false,
             Some(format!("command timed out after {}ms", opts.timeout_ms)),
@@ -652,6 +691,7 @@ pub(super) fn exec_turn_raw(
         env_unset,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         timed_out,
+        cancelled,
         spawned,
         policy_denied,
         error,

@@ -122,16 +122,30 @@ impl McpDriver {
         self.send_raw(&format!(r#"{{"jsonrpc":"2.0","method":"{method}"}}"#));
     }
 
-    fn request(&mut self, method: &str, params_json: &str) -> JsonValue {
+    fn read_next_json(&mut self) -> JsonValue {
+        let mut resp = String::new();
+        let n = self.reader.read_line(&mut resp).expect("read");
+        assert!(n > 0, "unexpected EOF reading MCP output");
+        parse_json(resp.trim()).unwrap_or_else(|e| panic!("bad JSON {e}: {resp:?}"))
+    }
+
+    fn send_request_async(&mut self, method: &str, params_json: &str) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let line =
             format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params_json}}}"#);
         self.send_raw(&line);
-        let mut resp = String::new();
-        let n = self.reader.read_line(&mut resp).expect("read");
-        assert!(n > 0, "unexpected EOF on method={method}");
-        let v = parse_json(resp.trim()).unwrap_or_else(|e| panic!("bad JSON {e}: {resp:?}"));
+        id
+    }
+
+    fn send_call_async(&mut self, name: &str, args_json: &str) -> i64 {
+        let params = format!(r#"{{"name":"{name}","arguments":{args_json}}}"#);
+        self.send_request_async("tools/call", &params)
+    }
+
+    fn request(&mut self, method: &str, params_json: &str) -> JsonValue {
+        let id = self.send_request_async(method, params_json);
+        let v = self.read_next_json();
         assert_eq!(v.get("id").and_then(JsonValue::as_i64), Some(id));
         v
     }
@@ -492,6 +506,238 @@ fn timeouts_abort_loop_cmdsubst_and_grandchild() {
             "orphan grandchild pid {pid} still alive"
         );
     }
+
+    assert_eq!(drv.close(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn exact_child_pids(parent_pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(end) = stat.rfind(')') {
+            let mut fields = stat[end + 2..].split_whitespace();
+            let _state = fields.next();
+            if let Some(ppid_str) = fields.next()
+                && ppid_str.parse::<u32>().ok() == Some(parent_pid)
+            {
+                children.push(pid);
+            }
+        }
+    }
+    children
+}
+
+#[test]
+fn reactor_non_blocking_concurrency_cancel_progress_crash_and_bg_jobs() {
+    // 1. Lazy spawn + control-plane non-blocking + multi-shell out-of-order concurrency.
+    let mut drv = McpDriver::spawn(&[]);
+    let (err, _) = drv.call_raw("inspect", r#"{"command":"echo hi"}"#);
+    assert!(!err);
+    assert!(
+        exact_child_pids(drv.child.id()).is_empty(),
+        "inspect must not spawn a worker"
+    );
+
+    let slow_id = drv.send_call_async(
+        "exec",
+        r#"{"shell":"bash","command":"sleep 0.6; echo slow"}"#,
+    );
+    let t0 = Instant::now();
+    let ping_id = drv.send_request_async("ping", "{}");
+    let insp_id = drv.send_call_async("inspect", r#"{"command":"echo fast"}"#);
+    let fast_zsh_id = drv.send_call_async("exec", r#"{"shell":"zsh","command":"echo zsh-fast"}"#);
+
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let msg = drv.read_next_json();
+        let id = msg.get("id").and_then(JsonValue::as_i64).expect("id");
+        if id == ping_id || id == insp_id || id == fast_zsh_id {
+            assert!(
+                t0.elapsed() < Duration::from_millis(450),
+                "control-plane or zsh blocked behind bash sleep: id={id} elapsed={:?}",
+                t0.elapsed()
+            );
+        }
+        seen.push(id);
+    }
+    assert_eq!(seen[3], slow_id, "bash slow should finish last: {seen:?}");
+    assert!(seen[..3].contains(&ping_id));
+    assert!(seen[..3].contains(&insp_id));
+    assert!(seen[..3].contains(&fast_zsh_id));
+
+    // 2. notifications/progress ticks and notifications/cancelled preserving state + no orphan.
+    let dir = temp_dir("cancel");
+    let pid_file = dir.join("sleep.pid");
+    let pid_s = pid_file.to_str().expect("utf8");
+    let (err, _) = drv.call_raw("exec", r#"{"command":"export KEEP=alive"}"#);
+    assert!(!err);
+
+    let prog_id = drv.send_request_async(
+        "tools/call",
+        r#"{"name":"exec","arguments":{"command":"sleep 0.35; echo done"},"_meta":{"progressToken":"p1"}}"#,
+    );
+    let mut progress_count = 0usize;
+    loop {
+        let msg = drv.read_next_json();
+        if msg.get("method").and_then(JsonValue::as_str) == Some("notifications/progress") {
+            let p = msg.get("params").expect("params");
+            assert_eq!(
+                p.get("progressToken").and_then(JsonValue::as_str),
+                Some("p1")
+            );
+            progress_count += 1;
+            continue;
+        }
+        assert_eq!(msg.get("id").and_then(JsonValue::as_i64), Some(prog_id));
+        break;
+    }
+    assert!(progress_count >= 1, "expected progress notifications");
+
+    let cancel_cmd = format!("sh -c 'sleep 30 & echo $! > {pid_s}; wait'");
+    let cancel_id = drv.send_call_async(
+        "exec",
+        &format!(r#"{{"command":{}}}"#, json_escape(&cancel_cmd)),
+    );
+    for _ in 0..40 {
+        if pid_file.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    drv.send_raw(&format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{cancel_id}}}}}"#
+    ));
+    let follow_id = drv.send_call_async("exec", r#"{"command":"echo $KEEP"}"#);
+    let follow = drv.read_next_json();
+    assert_eq!(
+        follow.get("id").and_then(JsonValue::as_i64),
+        Some(follow_id),
+        "cancelled request must emit no response, got {follow:?}"
+    );
+    assert_eq!(
+        follow
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("stdout"))
+            .and_then(JsonValue::as_str),
+        Some("alive\n")
+    );
+    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = raw.trim().parse::<u32>()
+    {
+        for _ in 0..20 {
+            if !pid_is_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!pid_is_alive(pid), "orphan pid {pid} survived cancel");
+    }
+
+    // 3. Background job inheriting live slot state + incremental output + wait_ms + kill.
+    let (err, _) = drv.call_raw("exec", r#"{"command":"export BG_VAR=inherited"}"#);
+    assert!(!err);
+    let (err, bg) = drv.call_raw(
+        "exec",
+        r#"{"command":"echo $BG_VAR; sleep 0.2; echo later","background":true}"#,
+    );
+    assert!(!err);
+    let job_id = bg
+        .get("job_id")
+        .and_then(JsonValue::as_u64)
+        .expect("job_id");
+    assert_eq!(
+        bg.get("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+
+    let (err, list) = drv.call_raw("job", r#"{"action":"list"}"#);
+    assert!(!err && list.get("jobs").is_some());
+
+    let (err, out1) = drv.call_raw(
+        "job",
+        &format!(r#"{{"action":"output","job_id":{job_id},"stdout_offset":0,"wait_ms":1000}}"#),
+    );
+    assert!(!err);
+    let off1 = out1
+        .get("stdout_offset")
+        .and_then(JsonValue::as_u64)
+        .expect("off1");
+    let mut combined = out1
+        .get("stdout")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let (err, st) = drv.call_raw(
+        "job",
+        &format!(r#"{{"action":"status","job_id":{job_id},"wait_ms":2000}}"#),
+    );
+    assert!(!err && st.get("status").and_then(JsonValue::as_str) == Some("exited"));
+    assert_eq!(st.get("exit_code").and_then(JsonValue::as_i64), Some(0));
+    let (err, out2) = drv.call_raw(
+        "job",
+        &format!(r#"{{"action":"output","job_id":{job_id},"stdout_offset":{off1}}}"#),
+    );
+    assert!(!err);
+    combined.push_str(out2.get("stdout").and_then(JsonValue::as_str).unwrap_or(""));
+    assert_eq!(combined, "inherited\nlater\n");
+
+    let (err, bg2) = drv.call_raw("exec", r#"{"command":"sleep 30","background":true}"#);
+    assert!(!err);
+    let job2 = bg2.get("job_id").and_then(JsonValue::as_u64).expect("job2");
+    let job2_pid = bg2.get("pid").and_then(JsonValue::as_u64).expect("pid") as u32;
+    let (err, killed) = drv.call_raw("job", &format!(r#"{{"action":"kill","job_id":{job2}}}"#));
+    assert!(!err && killed.get("status").and_then(JsonValue::as_str) == Some("killed"));
+    for _ in 0..20 {
+        if !pid_is_alive(job2_pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !pid_is_alive(job2_pid),
+        "killed bg job {job2_pid} still alive"
+    );
+
+    // 4. Worker crash fault isolation & respawn without affecting other slots.
+    let (err, _) = drv.call_raw("exec", r#"{"shell":"zsh","command":"export ZSAFE=yes"}"#);
+    assert!(!err);
+    let crash_id = drv.send_call_async("exec", r#"{"shell":"bash","command":"kill -9 $$"}"#);
+    let crash_resp = drv.read_next_json();
+    assert_eq!(
+        crash_resp.get("id").and_then(JsonValue::as_i64),
+        Some(crash_id)
+    );
+    let crash_res = crash_resp.get("result").expect("result");
+    assert_eq!(
+        crash_res.get("isError").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        crash_res
+            .get("structuredContent")
+            .and_then(|s| s.get("error"))
+            .and_then(JsonValue::as_str),
+        Some("shell worker terminated unexpectedly")
+    );
+    // zsh unaffected; bash respawns cleanly.
+    let (err, z) = drv.call_raw("exec", r#"{"shell":"zsh","command":"echo $ZSAFE"}"#);
+    assert!(!err && z.get("stdout").and_then(JsonValue::as_str) == Some("yes\n"));
+    let (err, b) = drv.call_raw("exec", r#"{"shell":"bash","command":"echo respawned"}"#);
+    assert!(!err && b.get("stdout").and_then(JsonValue::as_str) == Some("respawned\n"));
 
     assert_eq!(drv.close(), 0);
     let _ = std::fs::remove_dir_all(&dir);

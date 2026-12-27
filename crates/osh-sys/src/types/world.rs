@@ -53,6 +53,11 @@ pub trait FdIo {
         let _ = fd;
         Ok(false)
     }
+    /// Sets or clears the `O_NONBLOCK` flag on `fd`, returning the previous setting.
+    fn set_nonblock(&mut self, fd: Fd, nonblock: bool) -> Result<bool, SysError> {
+        let _ = (fd, nonblock);
+        Ok(false)
+    }
     /// Reads up to `buf.len()` bytes from `fd`. Returns `0` on EOF.
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
     /// Maps `len` bytes of open read-only descriptor `fd` via `MAP_PRIVATE | PROT_READ`.

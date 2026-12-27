@@ -88,6 +88,7 @@ impl MockWorld {
             FdSlot {
                 desc_id,
                 cloexec: true,
+                nonblock: false,
             },
         );
         Ok(fd)
@@ -118,6 +119,7 @@ impl MockWorld {
             FdSlot {
                 desc_id,
                 cloexec: true,
+                nonblock: flags.nonblock,
             },
         );
         Ok(fd)
