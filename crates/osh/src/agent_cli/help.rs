@@ -24,7 +24,7 @@ Options:
   -h, --help                     Show this help message and exit
 
 Tools:
-  inspect, exec, snapshot, restore, state, snapshots, reset
+  inspect, exec, snapshot, restore, state, snapshots, reset, job
 
 Exit codes:
   0   Clean shutdown on EOF or broken pipe

@@ -219,6 +219,8 @@ def test_handshake_and_tools_list(bin_path: str) -> None:
         assert init.get("protocolVersion") in ("2025-03-26", "2024-11-05"), init
         assert "tools" in init.get("capabilities", {}), init
         assert init.get("serverInfo", {}).get("name") == "osh-mcp", init
+        instr = init.get("instructions")
+        assert isinstance(instr, str) and "job" in instr and "snapshot" in instr, init
 
         # `notifications/initialized` must emit no response; `ping` must be the next message.
         pong = client.request("ping")
