@@ -39,8 +39,8 @@ pub enum RunMode {
     Cache(crate::manage::CacheAction),
     /// Inspect, safely set, or revert the user's login shell.
     LoginShell(crate::login_shell::LoginShellAction),
-    /// Host-only agent inspection, execution, or persistent NDJSON session.
-    Agent(crate::agent_cli::AgentCommand),
+    /// Native built-in MCP stdio JSON-RPC 2.0 server (`osh mcp`).
+    Mcp(crate::agent_cli::McpCommand),
 }
 
 /// Shell option parsed from CLI flags, preserving encounter order.
@@ -139,7 +139,7 @@ impl ParserState {
                 | RunMode::InstallShims(_)
                 | RunMode::Doctor
                 | RunMode::Cache(_)
-                | RunMode::Agent(_)
+                | RunMode::Mcp(_)
         );
         CliConfig {
             mode,
@@ -353,9 +353,9 @@ fn parse_host_dispatch(
                 crate::login_shell::parse_login_shell_args(raw_args)?,
             )));
         }
-        b"inspect" | b"exec" | b"agent" => {
-            return Ok(HostDispatch::Command(RunMode::Agent(
-                crate::agent_cli::parse_agent_args(raw_args)?,
+        b"mcp" => {
+            return Ok(HostDispatch::Command(RunMode::Mcp(
+                crate::agent_cli::parse_mcp_args(raw_args)?,
             )));
         }
         b"install-shims" | b"--install-shims" => {
@@ -709,9 +709,7 @@ pub const fn help_text() -> &'static str {
        doctor                 Check install, shims, cache, and terminal setup\n\
        login-shell [cmd]      Safely inspect, set, or revert login shell\n\
        cache [status|clear]   Inspect or clear bytecode cache\n\
-       inspect [opts]         Statically inspect shell source as JSON\n\
-       exec [opts]            Execute shell source with JSON result capture\n\
-       agent [opts]           Run persistent NDJSON agent shell session\n\
+       mcp [shell] [opts]     Run persistent MCP stdio JSON-RPC 2.0 server\n\
        version                Show version\n\
        help                   Show this help\n"
 }

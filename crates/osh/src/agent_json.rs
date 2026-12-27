@@ -174,6 +174,24 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Validates and skips one RFC 8259 JSON value with zero heap allocation.
+    pub(crate) fn skip_value(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err("unexpected EOF".to_owned());
+        };
+        match b {
+            b'n' => self.expect_lit(b"null"),
+            b't' => self.expect_lit(b"true"),
+            b'f' => self.expect_lit(b"false"),
+            b'"' => self.skip_string(),
+            b'[' => self.skip_container(b'[', b']', false),
+            b'{' => self.skip_container(b'{', b'}', true),
+            b'-' | b'0'..=b'9' => self.scan_number().map(|_| ()),
+            _ => Err(format!("unexpected byte '{}' at {}", b as char, self.pos)),
+        }
+    }
+
     fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
         if self.bytes[self.pos..].starts_with(lit) {
             self.pos += lit.len();
@@ -206,7 +224,7 @@ impl<'a> JsonParser<'a> {
         let mut out = String::with_capacity(i - start + 16);
         out.push_str(&self.input[start..i]);
         self.pos = i + 1;
-        self.parse_escape(&mut out)?;
+        self.parse_escape(Some(&mut out))?;
         let mut chunk_start = self.pos;
         loop {
             let j = scan::find_json_escape_utf8(bytes, chunk_start);
@@ -223,25 +241,47 @@ impl<'a> JsonParser<'a> {
             }
             out.push_str(&self.input[chunk_start..j]);
             self.pos = j + 1;
-            self.parse_escape(&mut out)?;
+            self.parse_escape(Some(&mut out))?;
             chunk_start = self.pos;
         }
     }
 
-    fn parse_escape(&mut self, out: &mut String) -> Result<(), String> {
+    fn skip_string(&mut self) -> Result<(), String> {
+        self.expect_byte(b'"')?;
+        let bytes = self.bytes;
+        let mut chunk_start = self.pos;
+        loop {
+            let j = scan::find_json_escape_utf8(bytes, chunk_start);
+            let Some(&cb) = bytes.get(j) else {
+                return Err("unterminated string".to_owned());
+            };
+            if cb == b'"' {
+                self.pos = j + 1;
+                return Ok(());
+            }
+            if cb < 0x20 {
+                return Err(format!("unescaped control character at byte {j}"));
+            }
+            self.pos = j + 1;
+            self.parse_escape(None)?;
+            chunk_start = self.pos;
+        }
+    }
+
+    fn parse_escape(&mut self, out: Option<&mut String>) -> Result<(), String> {
         let Some(esc) = self.peek() else {
             return Err("unterminated escape sequence".to_owned());
         };
         self.pos += 1;
-        match esc {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{0008}'),
-            b'f' => out.push('\u{000c}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
+        let ch = match esc {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{0008}',
+            b'f' => '\u{000c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
             b'u' => {
                 let code = self.parse_hex4()?;
                 if (0xD800..=0xDBFF).contains(&code) {
@@ -255,18 +295,18 @@ impl<'a> JsonParser<'a> {
                     }
                     let combined =
                         0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-                    let ch = char::from_u32(combined)
-                        .ok_or_else(|| "invalid unicode scalar".to_owned())?;
-                    out.push(ch);
+                    char::from_u32(combined).ok_or_else(|| "invalid unicode scalar".to_owned())?
                 } else if (0xDC00..=0xDFFF).contains(&code) {
                     return Err(format!("unexpected low surrogate at byte {}", self.pos));
                 } else {
-                    let ch = char::from_u32(u32::from(code))
-                        .ok_or_else(|| "invalid unicode scalar".to_owned())?;
-                    out.push(ch);
+                    char::from_u32(u32::from(code))
+                        .ok_or_else(|| "invalid unicode scalar".to_owned())?
                 }
             }
             _ => return Err(format!("invalid escape '\\{}'", esc as char)),
+        };
+        if let Some(buf) = out {
+            buf.push(ch);
         }
         Ok(())
     }
@@ -322,8 +362,7 @@ impl<'a> JsonParser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             self.expect_byte(b':')?;
-            let val = self.parse_value()?;
-            map.insert(key, val);
+            map.insert(key, self.parse_value()?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -349,7 +388,42 @@ impl<'a> JsonParser<'a> {
         self.depth -= 1;
     }
 
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
+    fn skip_container(&mut self, open: u8, close: u8, is_object: bool) -> Result<(), String> {
+        self.enter_nested()?;
+        self.expect_byte(open)?;
+        self.skip_ws();
+        if self.peek() == Some(close) {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            if is_object {
+                self.skip_ws();
+                self.skip_string()?;
+                self.skip_ws();
+                self.expect_byte(b':')?;
+            }
+            self.skip_value()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b) if b == close => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '{}' at byte {}",
+                        close as char, self.pos
+                    ));
+                }
+            }
+        }
+    }
+
+    fn scan_number(&mut self) -> Result<(&'a str, bool), String> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -390,7 +464,11 @@ impl<'a> JsonParser<'a> {
                 return Err(format!("missing exponent digits at byte {start}"));
             }
         }
-        let text = &self.input[start..self.pos];
+        Ok((&self.input[start..self.pos], is_float))
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let (text, is_float) = self.scan_number()?;
         if !is_float && let Ok(n) = text.parse::<i64>() {
             return Ok(JsonValue::Int(n));
         }
@@ -490,6 +568,12 @@ impl JsonWriter {
         scan::write_utf8_escaped(&mut self.out, s.as_bytes());
     }
 
+    /// Writes already-validated UTF-8 bytes as an escaped JSON string literal.
+    #[inline]
+    pub fn write_utf8_bytes_str(&mut self, bytes: &[u8]) {
+        scan::write_utf8_escaped(&mut self.out, bytes);
+    }
+
     /// Writes arbitrary bytes as an escaped JSON string with lossy UTF-8 replacement.
     #[inline]
     pub fn write_bytes_lossy_str(&mut self, bytes: &[u8]) {
@@ -569,116 +653,4 @@ impl JsonWriter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_and_escapes() {
-        let input = r#"{"id":42,"ok":true,"empty":null,"arr":[1,-2.5,"a\nb\t\"\\\u0001\uD83D\uDE00"],"nested":{"k":"v"}}"#;
-        let val = parse_json(input).expect("valid json");
-        assert_eq!(val.get("id").and_then(JsonValue::as_i64), Some(42));
-        assert_eq!(val.get("ok").and_then(JsonValue::as_bool), Some(true));
-        let s = val
-            .get("arr")
-            .and_then(|v| match v {
-                JsonValue::Array(a) => a.get(2).and_then(JsonValue::as_str),
-                _ => None,
-            })
-            .expect("string element");
-        assert_eq!(s, "a\nb\t\"\\\u{0001}\u{1F600}");
-
-        let mut w = JsonWriter::new();
-        w.write_value(&val);
-        let reparsed = parse_json(&w.finish()).expect("roundtrip json");
-        assert_eq!(val, reparsed);
-    }
-
-    #[test]
-    fn rejects_invalid_inputs() {
-        for bad in [
-            "",
-            "{",
-            "{\"a\":1,}",
-            "01",
-            "1.",
-            "1e",
-            "\"raw\nnewline\"",
-            "true false",
-            "\"\\uD800\"",
-        ] {
-            assert!(parse_json(bad).is_err(), "expected error for {bad:?}");
-        }
-        let deep = "[".repeat(MAX_JSON_DEPTH + 1) + &"]".repeat(MAX_JSON_DEPTH + 1);
-        assert!(parse_json(&deep).is_err());
-    }
-
-    #[test]
-    fn handles_non_finite_float_and_control_escapes() {
-        let mut w = JsonWriter::new();
-        w.write_value(&JsonValue::Float(f64::NAN));
-        assert_eq!(w.finish(), "null");
-        let mut w2 = JsonWriter::new();
-        w2.write_value(&JsonValue::Float(f64::INFINITY));
-        assert_eq!(w2.finish(), "null");
-        let mut w3 = JsonWriter::new();
-        w3.write_str("\u{0008}\u{000c}\n\r\t\"\\/\u{001f}");
-        assert_eq!(w3.finish(), r#""\b\f\n\r\t\"\\/\u001f""#);
-        let parsed = parse_json(r#""\b\f\/""#).expect("valid escapes");
-        assert_eq!(parsed.as_str(), Some("\u{0008}\u{000c}/"));
-    }
-
-    #[test]
-    fn rejects_more_malformed_tokens() {
-        for bad in [
-            "{\"a\":1 \"b\":2}",
-            "{1:2}",
-            "[1 2]",
-            "[1,]",
-            "tru",
-            "fals",
-            "nul",
-            "\"\\x\"",
-            "\"\\u12\"",
-            "\"\\uD800x\"",
-            "\"\\uD800\\u0041\"",
-            "\"unterminated",
-            "-",
-            "1e+",
-        ] {
-            assert!(parse_json(bad).is_err(), "expected error for {bad:?}");
-        }
-    }
-
-    #[test]
-    fn writer_reuse_and_chunked_escape_roundtrip() {
-        let mut w = JsonWriter::with_capacity(64);
-        let raw = format!(
-            "{}line1\n{}line2\t\"quoted\"\\end",
-            "a".repeat(40),
-            "b".repeat(40)
-        );
-        w.write_str(&raw);
-        w.push_newline();
-        assert!(w.as_bytes().ends_with(b"\n"));
-        let line = std::str::from_utf8(w.as_bytes()).expect("utf8").trim_end();
-        let parsed = parse_json(line).expect("roundtrip escaped string");
-        assert_eq!(parsed.as_str(), Some(raw.as_str()));
-
-        w.clear();
-        assert!(w.as_bytes().is_empty());
-        w.write_str("plain_ascii_chunk");
-        assert_eq!(w.as_bytes(), b"\"plain_ascii_chunk\"");
-    }
-
-    #[test]
-    fn parse_string_cow_borrows_unescaped_and_owns_escaped() {
-        let mut p1 = JsonParser::new(r#""plain_borrowed_value""#);
-        let c1 = p1.parse_string_cow().expect("borrowed");
-        assert!(matches!(c1, Cow::Borrowed("plain_borrowed_value")));
-
-        let mut p2 = JsonParser::new(r#""has\nescape\"end""#);
-        let c2 = p2.parse_string_cow().expect("owned");
-        assert!(matches!(c2, Cow::Owned(_)));
-        assert_eq!(c2.as_ref(), "has\nescape\"end");
-    }
-}
+mod tests;

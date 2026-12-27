@@ -1,4 +1,4 @@
-//! Static HIR inspection and policy preflight (`osh inspect`).
+//! Static HIR inspection and policy preflight for `osh mcp`.
 
 mod walk;
 
@@ -56,10 +56,10 @@ pub struct InspectPolicyResult {
     pub violations: Vec<String>,
 }
 
-/// Full report returned by [`inspect_source`] and serialized for `osh inspect`.
+/// Full report returned by [`inspect_source`] and serialized for `osh mcp` `inspect`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectReport {
-    pub dialect: String,
+    pub shell: String,
     pub ok: bool,
     pub commands: Vec<InspectCommand>,
     pub redirs: Vec<InspectRedir>,
@@ -71,8 +71,8 @@ pub struct InspectReport {
 impl InspectReport {
     /// Serializes the report fields (without enclosing braces) into `w`.
     pub fn write_fields(&self, w: &mut JsonWriter) {
-        w.raw("\"dialect\":");
-        w.write_str(&self.dialect);
+        w.raw("\"shell\":");
+        w.write_str(&self.shell);
         w.raw(",\"commands\":[");
         for (i, cmd) in self.commands.iter().enumerate() {
             if i > 0 {
@@ -142,18 +142,6 @@ impl InspectReport {
         w.raw("},\"error\":");
         w.write_opt_str(self.error.as_deref());
     }
-
-    /// Serializes the standalone `osh.inspect.v1` JSON object.
-    #[must_use]
-    pub fn to_json(&self) -> String {
-        let mut w = JsonWriter::new();
-        w.raw("{\"schema\":\"osh.inspect.v1\",\"engine\":\"osh-rust\",\"ok\":");
-        w.write_bool(self.ok);
-        w.raw(",");
-        self.write_fields(&mut w);
-        w.raw("}");
-        w.finish()
-    }
 }
 
 /// Parses `source` under `dialect` without executing it and checks static `policy`.
@@ -161,7 +149,7 @@ impl InspectReport {
 pub fn inspect_source(
     source: &[u8],
     dialect: DialectId,
-    dialect_label: &str,
+    shell: &str,
     policy: &ExecPolicy,
 ) -> InspectReport {
     let mut state = ShellState::new(dialect, false);
@@ -192,7 +180,7 @@ pub fn inspect_source(
     let violations = evaluate_static_policy(dialect, &walker, policy);
     let ok = parse_error.is_none();
     InspectReport {
-        dialect: dialect_label.to_owned(),
+        shell: shell.to_owned(),
         ok,
         commands: walker.commands,
         redirs: walker.redirs,
@@ -443,10 +431,16 @@ mod tests {
             &ExecPolicy::default(),
         );
         assert!(!report.ok);
-        assert_eq!(report.dialect, "sh");
+        assert_eq!(report.shell, "sh");
         assert!(report.error.is_some());
-        let json = report.to_json();
-        assert!(json.contains("\"schema\":\"osh.inspect.v1\""));
+        let mut w = JsonWriter::new();
+        w.raw("{\"ok\":");
+        w.write_bool(report.ok);
+        w.raw(",");
+        report.write_fields(&mut w);
+        w.raw("}");
+        let json = w.finish();
+        assert!(json.contains("\"shell\":\"sh\""));
         assert!(json.contains("\"ok\":false"));
     }
 }

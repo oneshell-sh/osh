@@ -129,13 +129,13 @@ pub(super) fn truncate_turn_stream(
     }
 }
 
-pub(super) fn open_anon_capture_fd(world: &mut UnixWorld) -> Result<Fd, String> {
+pub(crate) fn open_anon_capture_fd(world: &mut UnixWorld) -> Result<Fd, String> {
     world
         .create_anon_capture_fd()
         .map_err(|e| format!("failed to create capture fd: {}", e.reason()))
 }
 
-pub(super) fn open_devnull_high(world: &mut UnixWorld) -> Result<Fd, String> {
+pub(crate) fn open_devnull_high(world: &mut UnixWorld) -> Result<Fd, String> {
     let nfb = NulFreeBytes::new(b"/dev/null").map_err(|_| "invalid path".to_owned())?;
     let raw = world
         .open_fd(&nfb, OpenFlags::READ_ONLY, 0)
@@ -157,7 +157,7 @@ pub(super) fn reset_capture_fd(world: &mut UnixWorld, fd: Fd) {
     let _ = world.seek_fd(fd, 0, SeekWhence::Start);
 }
 
-pub(super) fn open_stdin_source(
+pub(crate) fn open_stdin_source(
     world: &mut UnixWorld,
     data: &str,
     cached_devnull: Option<Fd>,

@@ -306,6 +306,10 @@ impl FdIo for UnixWorld {
         Ok(())
     }
 
+    fn set_nonblock(&mut self, fd: Fd, nonblock: bool) -> Result<bool, SysError> {
+        world_traits::set_nonblock_fd(fd, nonblock)
+    }
+
     fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
         loop {
             // SAFETY: `fcntl(F_GETFD)` operates only on an integer FD number.

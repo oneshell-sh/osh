@@ -460,7 +460,7 @@ fn dispatch_mode(
         | RunMode::Doctor
         | RunMode::LoginShell(_)
         | RunMode::Cache(_)
-        | RunMode::Agent(_) => ExitStatus::SUCCESS,
+        | RunMode::Mcp(_) => ExitStatus::SUCCESS,
     }
 }
 

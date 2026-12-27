@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end benchmark comparing `osh_mcp_server.py` (Rust & Blood) against `/usr/bin/bash -c`."""
+"""End-to-end benchmark comparing native `osh mcp` (Rust & Blood) against `/usr/bin/bash -c`."""
 
 from __future__ import annotations
 
@@ -10,10 +10,8 @@ import statistics
 import subprocess
 import sys
 import time
-from pathlib import Path
 from typing import Any, Callable
 
-MCP_SERVER_PATH = Path(__file__).resolve().parent / "osh_mcp_server.py"
 BASH_BIN = "/usr/bin/bash"
 
 
@@ -31,7 +29,7 @@ def bench_mcp_turns(
     check_fn: Callable[[dict[str, Any]], None],
 ) -> float:
     proc = subprocess.Popen(
-        [sys.executable, str(MCP_SERVER_PATH), "--bin", bin_path, "--dialect", "bash"],
+        [bin_path, "mcp"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

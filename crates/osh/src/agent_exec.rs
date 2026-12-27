@@ -1,9 +1,9 @@
-//! Sandboxed execution engine (`osh exec`) and persistent NDJSON server (`osh agent`).
+//! Sandboxed execution engine backing the persistent MCP server (`osh mcp`).
 
 mod capture;
-mod proto;
-mod request;
-mod server;
+pub(crate) mod proto;
+pub(crate) mod runtime;
+pub(crate) mod runtime_env;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,18 +12,14 @@ use std::time::Instant;
 use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ExecPolicy, Value, monotonic_to_ns};
-use osh_sys::{
-    FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, os_environ_count,
-    visit_os_environ,
-};
+use osh_sys::{FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, visit_os_environ};
 
 pub use self::capture::TruncateMode;
 use self::capture::{
-    TurnStream, open_stdin_source, read_captured_fd, reset_capture_fd, truncate_in_memory,
-    truncate_turn_stream,
+    TurnStream, read_captured_fd, reset_capture_fd, truncate_in_memory, truncate_turn_stream,
 };
+pub(crate) use self::capture::{open_anon_capture_fd, open_devnull_high, open_stdin_source};
 use self::proto::{StaticPolicyCache, build_static_policy};
-pub use self::server::{run_agent_server, run_agent_server_and_exit};
 use crate::agent_inspect::inspect_source;
 use crate::agent_json::JsonWriter;
 use crate::session::ShellSession;
@@ -33,11 +29,11 @@ pub const DEFAULT_MAX_OUTPUT: usize = 1024 * 1024;
 
 const HIGH_FD_MIN: i32 = 10;
 
-/// Session configuration shared by `osh exec` and `osh agent`.
+/// Session configuration shared by [`build_agent_session`] and `osh mcp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSessionConfig {
     pub dialect: DialectId,
-    pub dialect_label: String,
+    pub shell: String,
     pub cwd: Option<String>,
     pub max_output: usize,
     pub timeout_ms: u64,
@@ -73,9 +69,9 @@ pub struct ExecOutcome {
 
 impl ExecOutcome {
     /// Writes the common outcome fields (without enclosing braces) into `w`.
-    pub fn write_fields(&self, w: &mut JsonWriter, dialect: &str) {
-        w.raw("\"dialect\":");
-        w.write_str(dialect);
+    pub fn write_fields(&self, w: &mut JsonWriter, shell: &str) {
+        w.raw("\"shell\":");
+        w.write_str(shell);
         w.raw(",\"ok\":");
         w.write_bool(self.ok);
         w.raw(",\"exit_code\":");
@@ -113,31 +109,22 @@ impl ExecOutcome {
         w.raw(",\"error\":");
         w.write_opt_str(self.error.as_deref());
     }
-
-    /// Serializes a standalone `osh.exec.v1` JSON line.
-    #[must_use]
-    pub fn to_exec_json(&self, dialect: &str) -> String {
-        let mut w = JsonWriter::new();
-        w.raw("{\"schema\":\"osh.exec.v1\",\"engine\":\"osh-rust\",");
-        self.write_fields(&mut w, dialect);
-        w.raw("}");
-        w.finish()
-    }
 }
 
-pub(super) struct TurnOptions<'a> {
-    pub(super) stdin: Option<&'a str>,
-    pub(super) max_output: usize,
-    pub(super) timeout_ms: u64,
-    pub(super) truncate: TruncateMode,
-    pub(super) persistent_stdio: bool,
-    pub(super) reuse_fds: Option<(Fd, Fd, Fd)>,
-    pub(super) cached_cwd: Option<&'a mut (u64, String)>,
-    pub(super) static_policy: Option<&'a ExecPolicy>,
-    pub(super) static_policy_cache: Option<&'a mut StaticPolicyCache>,
+pub(crate) struct TurnOptions<'a> {
+    pub(crate) stdin: Option<&'a str>,
+    pub(crate) max_output: usize,
+    pub(crate) timeout_ms: u64,
+    pub(crate) truncate: TruncateMode,
+    pub(crate) persistent_stdio: bool,
+    pub(crate) reuse_fds: Option<(Fd, Fd, Fd)>,
+    pub(crate) cached_cwd: Option<&'a mut (u64, String)>,
+    pub(crate) static_policy: Option<&'a ExecPolicy>,
+    pub(crate) static_policy_cache: Option<&'a mut StaticPolicyCache>,
+    pub(crate) cancel_sig: Option<u8>,
 }
 
-pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, SmallBytes)> {
+pub(crate) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, SmallBytes)> {
     let mut pairs = Vec::new();
     if !cfg.clear_env {
         visit_os_environ(|k, v| {
@@ -156,50 +143,17 @@ pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, 
     pairs
 }
 
-/// Builds a clean, non-interactive, no-RC [`ShellSession`] streaming the OS environment
-/// directly into the global scope frame when `cfg.clear_env` is `false`.
-pub(super) fn build_agent_session_from_os_env(
-    cfg: &AgentSessionConfig,
-) -> Result<(ShellSession<UnixWorld>, String), String> {
-    if cfg.clear_env {
-        return build_agent_session(cfg, &cfg.env_overrides, None);
-    }
-    let mut world = UnixWorld::new();
-    if let Some(dir) = cfg.cwd.as_deref() {
-        let nfb =
-            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
-        world
-            .chdir(&nfb)
-            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
-    }
-    let resolved_cwd = current_cwd(&world);
-    let mut session = ShellSession::new_fast(world, cfg.dialect, false);
-    let expected = os_environ_count() + cfg.env_overrides.len();
-    session.state.import_env_bulk(expected, |insert| {
-        visit_os_environ(|k, v| {
-            if !k.is_empty() {
-                insert(k, v);
-            }
-        });
-        for (key, val) in &cfg.env_overrides {
-            insert(key.as_bytes(), val.as_bytes());
-        }
-    });
-    session.init_params_with_pwd(Some(resolved_cwd.as_bytes()));
-    configure_agent_session(&mut session, cfg, &resolved_cwd);
-    Ok((session, resolved_cwd))
-}
-
 fn configure_agent_session(
     session: &mut ShellSession<UnixWorld>,
     cfg: &AgentSessionConfig,
+    shell: &str,
     resolved_cwd: &str,
 ) {
     session.vm.allow_exec_replace = false;
     session.set_jit_enabled(cfg.jit_enabled && !crate::invocation::env_disables_jit());
     session.set_disk_cache_enabled(false);
-    session.set_raw_argv0(SmallBytes::from(cfg.dialect_label.as_str()));
-    session.set_invocation_args(SmallBytes::from(cfg.dialect_label.as_str()), Vec::new());
+    session.set_raw_argv0(SmallBytes::from(shell));
+    session.set_invocation_args(SmallBytes::from(shell), Vec::new());
     let pwd_sym = session.state.intern(b"PWD");
     let opts = session.state.core.options;
     let _ = session.state.core.scopes.set_var(
@@ -209,6 +163,31 @@ fn configure_agent_session(
         &opts,
     );
     session.state.core.exec_policy = cfg.policy.is_active().then(|| Arc::new(cfg.policy.clone()));
+}
+
+pub(crate) fn build_slot_session(
+    cfg: &AgentSessionConfig,
+    dialect: DialectId,
+    shell: &str,
+    env_pairs: &[(SmallBytes, SmallBytes)],
+    chdir_to: Option<&str>,
+    known_cwd: Option<&str>,
+) -> Result<(ShellSession<UnixWorld>, String), String> {
+    let mut world = UnixWorld::new();
+    if let Some(dir) = chdir_to {
+        let nfb =
+            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
+        world
+            .chdir(&nfb)
+            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
+    }
+    let resolved_cwd = match known_cwd {
+        Some(cwd) => cwd.to_owned(),
+        None => current_cwd(&world),
+    };
+    let mut session = ShellSession::from_env_pairs(world, dialect, false, env_pairs);
+    configure_agent_session(&mut session, cfg, shell, &resolved_cwd);
+    Ok((session, resolved_cwd))
 }
 
 /// Builds a clean, non-interactive, no-RC [`ShellSession`] configured for host execution.
@@ -221,21 +200,17 @@ pub fn build_agent_session(
     env_pairs: &[(SmallBytes, SmallBytes)],
     initial_cwd: Option<&str>,
 ) -> Result<(ShellSession<UnixWorld>, String), String> {
-    let mut world = UnixWorld::new();
-    if let Some(dir) = initial_cwd.or(cfg.cwd.as_deref()) {
-        let nfb =
-            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
-        world
-            .chdir(&nfb)
-            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
-    }
-    let resolved_cwd = current_cwd(&world);
-    let mut session = ShellSession::from_env_pairs(world, cfg.dialect, false, env_pairs);
-    configure_agent_session(&mut session, cfg, &resolved_cwd);
-    Ok((session, resolved_cwd))
+    build_slot_session(
+        cfg,
+        cfg.dialect,
+        &cfg.shell,
+        env_pairs,
+        initial_cwd.or(cfg.cwd.as_deref()),
+        None,
+    )
 }
 
-pub(super) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) -> String {
+pub(crate) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) -> String {
     let epoch = world.cwd_epoch();
     if let Some(c) = cache {
         if c.0 == epoch && !c.1.is_empty() {
@@ -249,14 +224,14 @@ pub(super) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) 
     current_cwd(world)
 }
 
-pub(super) fn current_cwd(world: &UnixWorld) -> String {
+pub(crate) fn current_cwd(world: &UnixWorld) -> String {
     world
         .getcwd()
         .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
         .unwrap_or_default()
 }
 
-pub(super) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeMap<String, String> {
+pub(crate) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeMap<String, String> {
     let raw = session
         .state
         .core
@@ -280,14 +255,14 @@ pub(super) fn snapshot_exported_env(session: &ShellSession<UnixWorld>) -> BTreeM
     map
 }
 
-pub(super) fn dup_saved_fd(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
+pub(crate) fn dup_saved_fd(world: &mut UnixWorld, fd: Fd) -> Result<Fd, String> {
     let min_fd = Fd::new(HIGH_FD_MIN).map_err(|_| "invalid high fd".to_owned())?;
     world
         .dup_high_cloexec(fd, min_fd)
         .map_err(|e| format!("failed to save fd {}: {}", fd.as_raw(), e.reason()))
 }
 
-pub(super) fn write_all_raw(world: &mut UnixWorld, fd: Fd, mut bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_all_raw(world: &mut UnixWorld, fd: Fd, mut bytes: &[u8]) -> Result<(), String> {
     while !bytes.is_empty() {
         match world.write_fd(fd, bytes) {
             Ok(0) => return Err("short write to descriptor".to_owned()),
@@ -305,31 +280,32 @@ fn close_fds(world: &mut UnixWorld, fds: &[Fd]) {
     }
 }
 
-pub(super) struct RawExecOutcome {
-    pub(super) ok: bool,
-    pub(super) exit_code: i32,
-    pub(super) exit_requested: bool,
-    pub(super) out_buf: Vec<u8>,
-    pub(super) err_buf: Vec<u8>,
+pub(crate) struct RawExecOutcome {
+    pub(crate) ok: bool,
+    pub(crate) exit_code: i32,
+    pub(crate) exit_requested: bool,
+    pub(crate) out_buf: Vec<u8>,
+    pub(crate) err_buf: Vec<u8>,
     stdout: TurnStream,
     stderr: TurnStream,
-    pub(super) cwd_before: String,
-    pub(super) cwd: String,
-    pub(super) env_changed: BTreeMap<String, String>,
-    pub(super) env_unset: Vec<String>,
-    pub(super) duration_ms: u64,
-    pub(super) timed_out: bool,
-    pub(super) spawned: Vec<String>,
-    pub(super) policy_denied: Option<String>,
-    pub(super) error: Option<String>,
+    pub(crate) cwd_before: String,
+    pub(crate) cwd: String,
+    pub(crate) env_changed: BTreeMap<String, String>,
+    pub(crate) env_unset: Vec<String>,
+    pub(crate) duration_ms: u64,
+    pub(crate) timed_out: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) spawned: Vec<String>,
+    pub(crate) policy_denied: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 impl RawExecOutcome {
     /// Writes the common outcome fields directly from inline capture buffers without
     /// allocating intermediate stdout/stderr `String`s.
-    pub(super) fn write_fields(&self, w: &mut JsonWriter, dialect: &str) {
-        w.raw("\"dialect\":");
-        w.write_str(dialect);
+    pub(crate) fn write_fields(&self, w: &mut JsonWriter, shell: &str) {
+        w.raw("\"shell\":");
+        w.write_str(shell);
         w.raw(",\"ok\":");
         w.write_bool(self.ok);
         w.raw(",\"exit_code\":");
@@ -425,6 +401,7 @@ fn outcome_error_raw(
         env_unset: Vec::new(),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         timed_out: false,
+        cancelled: false,
         spawned: Vec::new(),
         policy_denied,
         error: Some(error),
@@ -434,6 +411,11 @@ fn outcome_error_raw(
 const SIG_ALRM: Signal = match Signal::from_name(b"ALRM") {
     Some(s) => s,
     None => Signal(14),
+};
+
+pub(crate) const SIG_USR2: Signal = match Signal::from_name(b"USR2") {
+    Some(s) => s,
+    None => Signal(12),
 };
 
 fn disarm_alarm(session: &mut ShellSession<UnixWorld>) -> bool {
@@ -451,7 +433,7 @@ fn disarm_alarm(session: &mut ShellSession<UnixWorld>) -> bool {
 pub fn exec_in_session(
     session: &mut ShellSession<UnixWorld>,
     command: &str,
-    dialect_label: &str,
+    shell: &str,
     policy: &ExecPolicy,
     stdin_override: Option<&str>,
     max_output: usize,
@@ -459,7 +441,7 @@ pub fn exec_in_session(
     exec_turn_raw(
         session,
         command,
-        dialect_label,
+        shell,
         policy,
         TurnOptions {
             stdin: stdin_override,
@@ -471,15 +453,16 @@ pub fn exec_in_session(
             cached_cwd: None,
             static_policy: None,
             static_policy_cache: None,
+            cancel_sig: None,
         },
     )
     .into_exec_outcome()
 }
 
-pub(super) fn exec_turn_raw(
+pub(crate) fn exec_turn_raw(
     session: &mut ShellSession<UnixWorld>,
     command: &str,
-    dialect_label: &str,
+    shell: &str,
     policy: &ExecPolicy,
     opts: TurnOptions<'_>,
 ) -> RawExecOutcome {
@@ -498,9 +481,9 @@ pub(super) fn exec_turn_raw(
     if let Some(sp) = static_policy {
         let dialect = session.state.core.options.dialect;
         let denied = match opts.static_policy_cache {
-            Some(cache) => cache.check(command, dialect, dialect_label, sp),
+            Some(cache) => cache.check(command, dialect, shell, sp),
             None => {
-                let report = inspect_source(command.as_bytes(), dialect, dialect_label, sp);
+                let report = inspect_source(command.as_bytes(), dialect, shell, sp);
                 if report.ok {
                     report.policy.violations.into_iter().next()
                 } else {
@@ -545,8 +528,16 @@ pub(super) fn exec_turn_raw(
     session.state.core.last_policy_denied = None;
     session.state.core.audit_spawned = Some(Vec::new());
     session.state.core.timed_out = false;
+    session.state.core.cancelled = false;
+    session.state.core.cancel_sig = opts.cancel_sig;
     session.exit_requested = false;
     session.state.core.scopes.begin_export_diff();
+
+    if let Some(sig_num) = opts.cancel_sig {
+        let _ = session
+            .world
+            .set_signal_disposition(Signal(i32::from(sig_num)), SigDisp::Catch);
+    }
 
     if opts.persistent_stdio
         && let Some((co, ce, _)) = opts.reuse_fds
@@ -567,15 +558,35 @@ pub(super) fn exec_turn_raw(
     }
 
     let _ = session.eval_command_string(command.as_bytes());
-    let timed_out = if opts.timeout_ms > 0 {
+    let timed_out_raw = if opts.timeout_ms > 0 {
         disarm_alarm(session)
     } else {
         std::mem::replace(&mut session.state.core.timed_out, false)
     };
+    let cancelled = if let Some(sig_num) = opts.cancel_sig {
+        let mask = SignalSet::from_raw(1u64 << u32::from(sig_num));
+        let pending = (session
+            .world
+            .pending_signals_atomic()
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & mask.as_raw())
+            != 0;
+        let was_cancelled = std::mem::replace(&mut session.state.core.cancelled, false) || pending;
+        session.state.core.cancel_sig = None;
+        if was_cancelled {
+            let _ = session.world.take_pending_signals_masked(mask);
+        }
+        was_cancelled
+    } else {
+        std::mem::replace(&mut session.state.core.cancelled, false)
+    };
+    let timed_out = timed_out_raw && !cancelled;
     let exit_requested = session.exit_requested;
     session.exit_requested = false;
     let spawned = session.state.core.audit_spawned.take().unwrap_or_default();
-    let exit_code = if timed_out {
+    let exit_code = if cancelled {
+        130
+    } else if timed_out {
         124
     } else {
         session.state.core.last_status.code()
@@ -653,7 +664,9 @@ pub(super) fn exec_turn_raw(
 
     let cwd = resolve_cwd(&session.world, cached_cwd);
     let policy_denied = session.state.core.last_policy_denied.take();
-    let (ok, error) = if timed_out {
+    let (ok, error) = if cancelled {
+        (false, Some("cancelled".to_owned()))
+    } else if timed_out {
         (
             false,
             Some(format!("command timed out after {}ms", opts.timeout_ms)),
@@ -678,60 +691,9 @@ pub(super) fn exec_turn_raw(
         env_unset,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         timed_out,
+        cancelled,
         spawned,
         policy_denied,
         error,
     }
-}
-
-fn run_exec_cli_inner(cfg: &AgentSessionConfig, command: &str, fast_exit: bool) -> i32 {
-    let (mut session, initial_cwd) = match build_agent_session_from_os_env(cfg) {
-        Ok(pair) => pair,
-        Err(msg) => {
-            let mut world = UnixWorld::new();
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_raw(&mut world, Fd::STDERR, line.as_bytes());
-            return 2;
-        }
-    };
-    let mut cwd_cache = (session.world.cwd_epoch(), initial_cwd);
-    let outcome = exec_turn_raw(
-        &mut session,
-        command,
-        &cfg.dialect_label,
-        &cfg.policy,
-        TurnOptions {
-            stdin: None,
-            max_output: cfg.max_output,
-            timeout_ms: cfg.timeout_ms,
-            truncate: cfg.truncate,
-            persistent_stdio: false,
-            reuse_fds: None,
-            cached_cwd: Some(&mut cwd_cache),
-            static_policy: None,
-            static_policy_cache: None,
-        },
-    );
-    let mut writer = JsonWriter::with_capacity(outcome.out_buf.len() + 256);
-    writer.raw("{\"schema\":\"osh.exec.v1\",\"engine\":\"osh-rust\",");
-    outcome.write_fields(&mut writer, &cfg.dialect_label);
-    writer.raw("}\n");
-    let _ = write_all_raw(&mut session.world, Fd::STDOUT, writer.as_bytes());
-    if fast_exit {
-        std::mem::forget(session);
-        std::process::exit(0);
-    }
-    0
-}
-
-/// Runs the one-shot `osh exec` command and returns the process exit code.
-#[must_use]
-pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
-    run_exec_cli_inner(cfg, command, false)
-}
-
-/// Runs the one-shot `osh exec` command and exits immediately without recursive teardown.
-pub fn run_exec_cli_and_exit(cfg: &AgentSessionConfig, command: &str) -> ! {
-    let code = run_exec_cli_inner(cfg, command, true);
-    std::process::exit(code);
 }

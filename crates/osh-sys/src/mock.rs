@@ -64,6 +64,7 @@ struct DescEntry {
 struct FdSlot {
     desc_id: usize,
     cloexec: bool,
+    nonblock: bool,
 }
 
 /// 100% safe, in-memory [`crate::OsWorld`] double with virtual files, pipes, FD table,
@@ -156,6 +157,7 @@ impl MockWorld {
                 FdSlot {
                     desc_id,
                     cloexec: false,
+                    nonblock: false,
                 },
             );
         }
@@ -259,6 +261,7 @@ impl FdIo for MockWorld {
             FdSlot {
                 desc_id: read_desc,
                 cloexec: true,
+                nonblock: false,
             },
         );
         self.fds.insert(
@@ -266,6 +269,7 @@ impl FdIo for MockWorld {
             FdSlot {
                 desc_id: write_desc,
                 cloexec: true,
+                nonblock: false,
             },
         );
         Ok((rfd, wfd))
@@ -282,6 +286,7 @@ impl FdIo for MockWorld {
             FdSlot {
                 desc_id: slot.desc_id,
                 cloexec: true,
+                nonblock: false,
             },
         );
         Ok(target)
@@ -308,6 +313,7 @@ impl FdIo for MockWorld {
             FdSlot {
                 desc_id,
                 cloexec: flags.cloexec,
+                nonblock: flags.nonblock,
             },
         );
         Ok(fd)
@@ -347,6 +353,7 @@ impl FdIo for MockWorld {
             FdSlot {
                 desc_id: from_slot.desc_id,
                 cloexec: false,
+                nonblock: from_slot.nonblock,
             },
         );
         Ok(())
@@ -371,6 +378,15 @@ impl FdIo for MockWorld {
         };
         slot.cloexec = cloexec;
         Ok(())
+    }
+
+    fn set_nonblock(&mut self, fd: Fd, nonblock: bool) -> Result<bool, SysError> {
+        let Some(slot) = self.fds.get_mut(&fd) else {
+            return Err(SysError::new(libc::EBADF, "fcntl(F_SETFL)"));
+        };
+        let prev = slot.nonblock;
+        slot.nonblock = nonblock;
+        Ok(prev)
     }
 
     fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {

@@ -86,7 +86,7 @@ pub(super) fn reap_children<W: OsWorld, B: BuiltinDispatcher<W>>(
             SmallBytes::from(osh_hir::format_zsh_stmt(unit, stmt_id, &st.core.interner))
         }),
         None => {
-            let own_pgrp = ctx.state.core.deadline_ns.is_some();
+            let own_pgrp = ctx.state.core.has_host_abort();
             children
                 .into_iter()
                 .map(|entry| match entry {
@@ -127,7 +127,7 @@ pub(super) fn try_exec_pipeline_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     pipe_stderr: &[bool],
     pipes: &[(Fd, Fd)],
 ) -> Result<Option<Vec<ExitStatus>>, VmError> {
-    if ctx.state.core.deadline_ns.is_some()
+    if ctx.state.core.has_host_abort()
         || !can_run_pipeline_fast(ctx, stages.len(), pipes)
         || ctx.state.core.options.get(OptId::Restricted)
     {
@@ -172,7 +172,7 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
     pipe_stderr: &[bool],
 ) -> Result<Option<SmallBytes>, VmError> {
     let n = stages.len();
-    if ctx.state.core.deadline_ns.is_some()
+    if ctx.state.core.has_host_abort()
         || n < 2
         || ctx.state.core.options.get(OptId::Xtrace)
         || ctx.state.core.traps.get(TrapTrigger::Debug).is_some()

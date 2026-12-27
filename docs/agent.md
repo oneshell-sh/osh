@@ -1,204 +1,75 @@
-# OneShell agent runtime (`inspect`, `exec`, `agent`)
+# OneShell MCP Server (`osh mcp`)
 
-OneShell (`osh`) exposes three multicall host commands for AI coding agents, test runners, and CI orchestration. Standard dialect applets (`zsh`, `bash`, `rbash`, `sh`, `dash`, `ksh`) are unchanged.
+OneShell (`osh`) exposes a single host command for AI coding agents and automation: **`osh mcp`**, a native built-in multi-shell MCP stdio server speaking line-delimited JSON-RPC 2.0. Standard shell applets (`zsh`, `bash`, `rbash`, `sh`, `dash`, `ksh`) remain pure upstream-flag interfaces.
 
-Both the Rust edition (`osh`) and the Blood edition (`osh-blood`) implement the same wire schemas (`osh.inspect.v1`, `osh.exec.v1`, `osh.agent.v1`).
+## Architecture
+
+- **Non-blocking `poll` control-plane reactor**: Reads JSON-RPC 2.0 over non-blocking stdio, handles `initialize`, `ping`, `tools/list`, static `inspect`, unspawned `snapshots`/`reset`, `job` management, `notifications/cancelled`, and `notifications/progress` without ever blocking on shell execution.
+- **4 lazily forked resident workers**: Independent OS worker processes for `bash`, `zsh`, `sh`, and `dash`, spawned lazily on first stateful tool call (`exec`, `snapshot`, `restore`, `state`, background `exec`). Workers run in isolated process groups communicating over binary IPC pipes.
+- **Fault isolation & clean shutdown**: A crashed worker fails only its in-flight request (`"shell worker terminated unexpectedly"`) and respawns lazily on the next call without affecting the reactor or other shell slots. On stdin EOF, the reactor drains queued and in-flight requests, kills/reaps running background jobs, removes its private `0700` temp dir, and closes/reaps all workers.
+- **Cancellation & progress**: `notifications/cancelled` removes queued requests or delivers `SIGUSR2` to the in-flight worker (with a 500 ms `SIGKILL` grace fallback), suppressing the JSON-RPC response and preserving worker `ShellState`. Requests carrying `params._meta.progressToken` emit `notifications/progress` every 250 ms plus a final tick before completion.
+- **Detached background jobs**: `exec(..., background: true)` double-forks a detached process group inheriting the slot's live `ShellState`, streams stdout/stderr to `$TMPDIR/osh-mcp-<pid>/job-<id>.{out,err}`, and atomically writes exit metadata to `job-<id>.status`.
 
 ## Security boundary
 
 `ExecPolicy` guards shell-level external command dispatch, redirections, write directories, and network pseudo-devices (`/dev/tcp/`, `/dev/udp/`, `zsh/net/*`, `zsh/zftp`). It does **not** sandbox an already-allowed native binary after `execve`. Use a container, microVM, or OS sandbox when running untrusted native executables.
 
-## Commands
-
-### `osh inspect`
-
-Parses a script with the native dialect frontend without executing it and emits one JSON line (`osh.inspect.v1`):
+## Invocation
 
 ```sh
-osh inspect --dialect bash --no-write-redir -c 'echo $(ls -la) > out.txt'
+osh mcp [zsh|bash|sh|dash] [OPTIONS]
 ```
 
-Exit codes: `0` when parsing succeeds and policy allows the script; `1` on syntax error or static policy violation (valid JSON is still written to stdout); `2` on invalid CLI arguments or unreadable `--file`.
+All four shells (`bash`, `zsh`, `sh`, `dash`) are always available per tool call via the `"shell"` argument regardless of the startup default. Passing `--dialect` exits with code `2`.
 
-### `osh exec`
+Flags (all accept `--flag value` and `--flag=value`):
 
-Runs one command string or file in a clean, non-interactive, no-RC session with deadlock-free stdout/stderr capture (`memfd_create` on Linux, unlinked temp file fallback elsewhere) and emits one JSON line (`osh.exec.v1`):
-
-```sh
-osh exec --dialect bash \
-  --cwd /path/to/workspace \
-  --allow-write-dir /path/to/workspace \
-  --timeout-ms 5000 \
-  --max-output 65536 \
-  --truncate middle \
-  -c 'echo out; echo err >&2'
-```
-
-Key flags (all accept `--flag value` and `--flag=value`):
-
-- `--dialect <zsh|bash|sh|dash>` (default `bash`)
-- `--cwd <dir>`
-- `--max-output <bytes>` (default `1048576`)
-- `--truncate <head|tail|middle>` (default `head`)
-- `--timeout-ms <ms>` (default `0`, disabled; kills child process group on expiry and returns `timed_out: true`, `exit_code: 124`)
-- `--no-jit`
+- `--cwd <dir>` — Initial working directory
+- `--max-output <bytes>` — Default per-stream capture limit (default: `1048576`)
+- `--truncate <head|tail|middle>` — Default truncation mode (default: `head`)
+- `--timeout-ms <ms>` — Default wall-clock timeout in ms (default: `0`, disabled)
+- `--no-jit` — Disable Tier-2 JIT compilation
+- `--clear-env`, `--env KEY=VAL` — Clean environment with optional overrides
 - `--no-external`, `--no-write-redir`, `--no-network`
 - `--allow-cmd <name>`, `--deny-cmd <name>` (repeatable)
-- `--allow-write-dir <dir>` (repeatable; resolves existing ancestors and dangling symlinks up to 40 hops)
-- `--clear-env`, `--env KEY=VAL` (repeatable)
+- `--allow-write-dir <dir>` (repeatable; resolves ancestors and symlinks)
 
-Exit code is `0` whenever a valid JSON response is emitted (`2` on CLI usage error or unreadable `--cwd`/`--file`).
+## Tools
 
-### `osh agent`
-
-Runs a persistent stateful NDJSON session over stdin/stdout (`osh.agent.v1`). Protocol descriptors (`0`, `1`, `2`) are duplicated onto high `FD_CLOEXEC` slots (`>= 10`) at startup so child processes cannot corrupt the protocol stream. Capture descriptors and `/dev/null` are reused across turns via `ftruncate(0)` and `lseek(0)`. Environment diffs skip full table scans whenever `ScopeStack::export_epoch` is unchanged.
-
-Supported `op` values:
-
-| Op | Request fields | Purpose |
-| --- | --- | --- |
-| `hello` / `ping` | `id` | Returns engine, version, dialect, cwd, pid, and `capabilities` |
-| `inspect` | `id`, `command`, optional `dialect` | Static HIR inspection and policy check |
-| `exec` | `id`, `command`, optional `stdin`, `max_output`, `timeout_ms`, `truncate`, `cwd`, `env` | Execute in persistent state; per-turn `cwd` and `env` restore after the turn; `exit N` sets `exit_requested: true` without ending the server |
-| `state` | `id`, optional `include_env` | Current dialect, cwd, exit code, exported env count, functions, aliases, optional env map |
-| `snapshot` | `id`, `name` | Save named in-memory checkpoint (max 16) |
-| `restore` | `id`, `name` | Restore saved state and cwd |
-| `snapshots` | `id` | List saved snapshot names (sorted) |
-| `reset` | `id` | Reset session state, cwd, and snapshots to startup defaults |
-| `close` | `id` | Acknowledge and exit `0` |
-
-## Wire fields
-
-`osh.exec.v1` and `osh.agent.v1` `exec` responses include:
-
-- `ok`, `exit_code`, `exit_requested`, `timed_out`
-- `stdout`, `stderr`, `stdout_bytes`, `stderr_bytes`, `stdout_truncated`, `stderr_truncated`
-- `cwd_before`, `cwd`, `env_changed`, `env_unset` (excludes shell-internal `_`)
-- `spawned` (resolved external paths, capped at 256 per turn)
-- `duration_ms`, `policy_denied`, `error`
-
-Standardized `policy_denied` messages:
-
-- `external commands disabled: <name>`
-- `command denied: <name>`
-- `command not allowed: <name>`
-- `write redirection denied: <path>`
-- `write outside allowed dirs: <path>`
-- `network access denied: <target>`
-- `network module denied: <mod>`
-
-## Python client
-
-Use the zero-dependency client in [`scripts/osh_agent_client.py`](../scripts/osh_agent_client.py):
-
-```python
-from osh_agent_client import OshAgent
-
-with OshAgent("osh", dialect="bash", cwd="/tmp/work", allow_write_dirs=["/tmp/work"]) as sh:
-    sh.snapshot("base")
-    res = sh.exec("export FOO=1; echo ok")
-    sh.restore("base")
-```
-
-Run `python3 scripts/osh_agent_client.py --selftest --bin osh` to verify an installed binary.
-
-## MCP server
-
-[`scripts/osh_mcp_server.py`](../scripts/osh_mcp_server.py) wraps `OshAgent` in a zero-dependency MCP server using line-delimited JSON-RPC 2.0 over `stdin`/`stdout`. It lazily starts one persistent `osh agent` session on the first `tools/call` and closes it cleanly on EOF.
-
-CLI flags (matching `osh agent`):
-
-- `--bin <path>` (default `osh`)
-- `--dialect <zsh|bash|sh|dash>` (default `bash`)
-- `--cwd <dir>`
-- `--max-output <bytes>` (`>= 0`)
-- `--timeout-ms <ms>` (`>= 0`)
-- `--truncate <head|tail|middle>`
-- `--no-jit`, `--no-external`, `--no-write-redir`, `--no-network`
-- `--allow-cmd <name>`, `--deny-cmd <name>`, `--allow-write-dir <dir>` (repeatable)
-- `--clear-env`, `--env KEY=VAL` (repeatable)
-
-Exposed MCP tools:
+Responses emit clean MCP-native `structuredContent` objects mirrored verbatim in `content[0].text`. All tools except `job` accept an optional `"shell"` (`"zsh" | "bash" | "sh" | "dash"`).
 
 | Tool | Required | Optional | Purpose |
 | --- | --- | --- | --- |
-| `inspect` | `command` | `dialect` (`zsh\|bash\|sh\|dash`) | Static parse and policy check (`isError: true` if syntax fails or `policy.allowed` is false) |
-| `exec` | `command` | `stdin`, `max_output`, `timeout_ms`, `truncate`, `cwd`, `env` | Execute in persistent session; per-turn `cwd`/`env` restore after the turn |
-| `snapshot` | `name` | — | Save named in-memory checkpoint |
-| `restore` | `name` | — | Restore named checkpoint and cwd |
-| `state` | — | `include_env` | Current dialect, cwd, exit code, exported env count, functions, aliases |
-| `snapshots` | — | — | List saved snapshot names |
-| `reset` | — | — | Reset session state, cwd, and snapshots |
+| `inspect` | `command` | `shell` | Static parse and policy check in reactor (never spawns a worker) |
+| `exec` | `command` | `shell`, `stdin`, `max_output`, `timeout_ms`, `truncate`, `cwd`, `env`, `background` | Execute in persistent shell worker or launch detached background job |
+| `snapshot` | `name` | `shell` | Save named in-memory checkpoint (max 16 per slot) |
+| `restore` | `name` | `shell` | Restore named checkpoint and cwd |
+| `state` | — | `shell`, `include_env` | Current shell, cwd, exit code, exported env count, functions, aliases, optional env |
+| `snapshots` | — | `shell` | List saved snapshot names (sorted); returns `[]` without spawning unused slots |
+| `reset` | — | `shell` | Reset one shell slot, or all active slots when `shell` is omitted |
+| `job` | `action` | `job_id`, `stdout_offset`, `stderr_offset`, `max_bytes`, `wait_ms` | List, inspect status, read incremental output, or kill detached background jobs |
 
-Example stdio invocation and MCP client config:
+## Benchmarks
 
-```sh
-python3 scripts/osh_mcp_server.py --bin osh --dialect bash --cwd /path/to/workspace --allow-write-dir /path/to/workspace
-```
+Measured with `scripts/bench_mcp_vs_bash.py` on Linux x86_64 (`taskset -c 0`, `--rounds 7 --turns 200`, median per-op):
 
-```json
-{
-  "mcpServers": {
-    "oneshell": {
-      "command": "python3",
-      "args": [
-        "/path/to/osh/scripts/osh_mcp_server.py",
-        "--bin", "osh",
-        "--dialect", "bash",
-        "--cwd", "/path/to/workspace",
-        "--allow-write-dir", "/path/to/workspace"
-      ]
-    }
-  }
-}
-```
+| Workload | Rust (`osh mcp`) | Blood (`osh mcp`) | `/usr/bin/bash -c` | Speedup vs bash |
+| --- | ---: | ---: | ---: | ---: |
+| `mcp exec echo hi` (x200) | 25.5 µs | 24.2 µs | 770.7 µs | **31.9x** |
+| `mcp exec 4KB echo` (x200) | 45.7 µs | 56.6 µs | 763.7 µs | **16.7x** |
+| `mcp snap+mut+restore` (x200) | 72.5 µs | 73.9 µs | — | ratio 1.02x |
+| `mcp inspect+exec` (x200) | 46.1 µs | 46.1 µs | — | ratio 1.00x |
 
-Verify the MCP server against any `osh` binary with:
+## Verification
 
 ```sh
-python3 scripts/test_osh_mcp.py --bin osh
+osh mcp --help
+python3 scripts/test_osh_mcp.py --bin target/release/osh
 ```
 
 ## Rust embedding API
 
 ```rust
-use osh::agent_exec::{AgentSessionConfig, TruncateMode, TurnOptions, build_agent_session, exec_turn_in_session};
-use osh_core::DialectId;
-use osh_state::ExecPolicy;
+use osh::agent_exec::{AgentSessionConfig, TruncateMode, build_agent_session, exec_in_session};
+use osh::agent_mcp::{run_mcp_server, run_mcp_server_and_exit};
 ```
-
-Run `osh inspect --help`, `osh exec --help`, or `osh agent --help` for concise CLI usage.
-
-## Benchmarks (R2 verified)
-
-Measured on Linux x86_64 (`--rounds 7`, median).
-
-### `bench-agent.py` (end-to-end IPC, 7-round median)
-
-| Workload | Rust (`osh`) | Blood (`osh-blood`) | Baseline comparison |
-| --- | --- | --- | --- |
-| `agent echo hi` (clean env) | 12.0 µs | 10.9 µs | — |
-| `agent echo hi` (100 env) | 10.7 µs | 10.7 µs | — |
-| `agent exec 4KB payload` | 33.0 µs | 38.7 µs | — |
-| `agent inspect nested` | 17.0 µs | 16.0 µs | — |
-| `agent snap+export+restore` (100 env) | 34.9 µs | 36.6 µs | — |
-| 50x cold spawn `osh exec` | 814 µs/call | 581 µs/call | `/usr/bin/bash`: 1,005 µs, `/usr/bin/zsh`: 973 µs |
-| 200k arithmetic loop | 0.40–0.68 ms | 0.29 ms | Bash 5.3: 192–203 ms |
-
-### Pure server CPU (`file -> /dev/null`)
-
-| Workload | Rust (`osh`) | Blood (`osh-blood`) |
-| --- | --- | --- |
-| `:` | 0.95 µs | 1.12 µs |
-| `echo hi` | 1.10 µs | 1.24 µs |
-| `$(echo sub)` | 2.80 µs | 1.92 µs |
-| `64KB ping` JSON | 41.6 µs | 99.1 µs |
-| `64KB stdout` | 29.6 µs | 51.1 µs |
-| `64KB assign` | 87.3 µs | 240.9 µs |
-| `64KB inspect` | 75.7 µs | 133.1 µs |
-| `300KB spill` | 251.9 µs | 219.8 µs |
-
-### Syscalls per turn (`strace -c`, 200x `echo hi`)
-
-- Rust (`osh`): **1.56** syscalls/turn
-- Blood (`osh-blood`): **1.41** syscalls/turn

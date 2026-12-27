@@ -14,6 +14,40 @@ use crate::types::{
     TtyOps,
 };
 
+pub(super) fn set_nonblock_fd(fd: Fd, nonblock: bool) -> Result<bool, SysError> {
+    let cur = loop {
+        // SAFETY: `fcntl(F_GETFL)` operates only on an integer FD number.
+        let rc = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFL) };
+        if rc >= 0 {
+            break rc;
+        }
+        let err = SysError::last_os_error("fcntl(F_GETFL)");
+        if !err.is_interrupted() {
+            return Err(err);
+        }
+    };
+    let was_nonblock = (cur & libc::O_NONBLOCK) != 0;
+    let next = if nonblock {
+        cur | libc::O_NONBLOCK
+    } else {
+        cur & !libc::O_NONBLOCK
+    };
+    if next != cur {
+        loop {
+            // SAFETY: `fd` is a valid open descriptor and `next` is a valid status flag bitmask.
+            let rc = unsafe { libc::fcntl(fd.as_raw(), libc::F_SETFL, next) };
+            if rc >= 0 {
+                break;
+            }
+            let err = SysError::last_os_error("fcntl(F_SETFL)");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        }
+    }
+    Ok(was_nonblock)
+}
+
 impl FsOps for UnixWorld {
     fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
         let mut cap = GETCWD_INIT_CAP;

@@ -132,6 +132,8 @@ pub struct CoreState {
     pub last_policy_denied: Option<String>,
     pub deadline_ns: Option<i64>,
     pub timed_out: bool,
+    pub cancel_sig: Option<u8>,
+    pub cancelled: bool,
     pub audit_spawned: Option<Vec<String>>,
 }
 
@@ -206,8 +208,16 @@ impl CoreState {
             last_policy_denied: None,
             deadline_ns: None,
             timed_out: false,
+            cancel_sig: None,
+            cancelled: false,
             audit_spawned: None,
         }
+    }
+
+    /// Returns `true` when either a host deadline or cancellation signal is armed.
+    #[must_use]
+    pub const fn has_host_abort(&self) -> bool {
+        self.deadline_ns.is_some() || self.cancel_sig.is_some()
     }
 
     /// Records a resolved external executable path into `audit_spawned` (capped at 256 entries).
