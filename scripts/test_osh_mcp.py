@@ -348,6 +348,38 @@ def test_exec_features_and_policy(bin_path: str) -> None:
             )
             assert r_after["stdout"] == f"{td_path}:unset\n", r_after
 
+            # Bare default truncate mode is "middle".
+            r_default_trunc = assert_tool_result(
+                client.call_tool(
+                    "exec",
+                    {
+                        "command": "printf '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'",
+                        "max_output": 50,
+                    },
+                ),
+                expect_error=False,
+            )
+            assert r_default_trunc["stdout_truncated"] is True, r_default_trunc
+            assert r_default_trunc["stdout_bytes"] == 72, r_default_trunc
+            assert len(r_default_trunc["stdout"]) <= 50, r_default_trunc
+            assert "... [truncated " in r_default_trunc["stdout"], r_default_trunc
+
+            # max_output + truncate="head".
+            r_head = assert_tool_result(
+                client.call_tool(
+                    "exec",
+                    {
+                        "command": "printf '0123456789abcdef'",
+                        "max_output": 6,
+                        "truncate": "head",
+                    },
+                ),
+                expect_error=False,
+            )
+            assert r_head["stdout"] == "012345", r_head
+            assert r_head["stdout_bytes"] == 16, r_head
+            assert r_head["stdout_truncated"] is True, r_head
+
             # max_output + truncate="tail".
             r_trunc = assert_tool_result(
                 client.call_tool(
@@ -542,6 +574,7 @@ def test_protocol_and_boundary_errors(bin_path: str) -> None:
     # Invalid CLI startup flags and unreadable --cwd must exit 2.
     bad_cli_cases = [
         ["--max-output", "-1"],
+        ["--max-job-output", "-1"],
         ["--timeout-ms", "-1"],
         ["--env", "INVALID_NO_EQUALS"],
         ["--env", "=emptykey"],
@@ -868,6 +901,49 @@ def test_reactor_concurrency_cancel_progress_crash_and_jobs(bin_path: str) -> No
     print("PASS test_reactor_concurrency_cancel_progress_crash_and_jobs")
 
 
+def test_bg_job_disk_quota(bin_path: str) -> None:
+    with McpClient(bin_path, "--max-job-output", "1024") as client:
+        client.initialize()
+        # >8 KiB stdout capped at 1024 bytes with stdout_truncated=True and exit_code=0.
+        big_cmd = "i=0; while [ $i -lt 1024 ]; do printf '0123456789\\n'; i=$((i+1)); done"
+        bg = assert_tool_result(
+            client.call_tool("exec", {"command": big_cmd, "background": True}),
+            expect_error=False,
+        )
+        jid = bg["job_id"]
+        st = assert_tool_result(
+            client.call_tool("job", {"action": "status", "job_id": jid, "wait_ms": 5000}),
+            expect_error=False,
+        )
+        assert st["status"] == "exited" and st["exit_code"] == 0, st
+        assert st["stdout_bytes"] <= 1024, st
+        assert st["stdout_truncated"] is True, st
+        assert st["stderr_truncated"] is False, st
+        out = assert_tool_result(
+            client.call_tool("job", {"action": "output", "job_id": jid, "stdout_offset": 0}),
+            expect_error=False,
+        )
+        assert len(out["stdout"]) == 1024, out
+        assert out["stdout_bytes"] == 1024, out
+        assert out["stdout_truncated"] is True, out
+        assert out["stderr_truncated"] is False, out
+
+        # Small output stays untruncated.
+        bg_small = assert_tool_result(
+            client.call_tool("exec", {"command": "printf 'small'", "background": True}),
+            expect_error=False,
+        )
+        st_small = assert_tool_result(
+            client.call_tool("job", {"action": "status", "job_id": bg_small["job_id"], "wait_ms": 2000}),
+            expect_error=False,
+        )
+        assert st_small["status"] == "exited" and st_small["exit_code"] == 0, st_small
+        assert st_small["stdout_bytes"] == 5, st_small
+        assert st_small["stdout_truncated"] is False, st_small
+        assert st_small["stderr_truncated"] is False, st_small
+    print("PASS test_bg_job_disk_quota")
+
+
 def run_all(bin_path: str) -> None:
     test_handshake_and_tools_list(bin_path)
     test_inspect(bin_path)
@@ -876,6 +952,7 @@ def run_all(bin_path: str) -> None:
     test_multi_shell_isolation(bin_path)
     test_protocol_and_boundary_errors(bin_path)
     test_reactor_concurrency_cancel_progress_crash_and_jobs(bin_path)
+    test_bg_job_disk_quota(bin_path)
     test_clean_eof_shutdown(bin_path)
     print(f"ALL PASS test_osh_mcp: {bin_path}")
 

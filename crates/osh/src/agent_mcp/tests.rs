@@ -166,7 +166,7 @@ fn job_manager_lifecycle_waiters_and_cleanup() {
     fs::write(dir.join(format!("job-{id}.out")), b"hello\n").expect("write out");
     fs::write(
         dir.join(format!("job-{id}.status")),
-        br#"{"exit_code":0,"timed_out":false,"policy_denied":null,"duration_ms":3}"#,
+        br#"{"exit_code":0,"timed_out":false,"stdout_truncated":true,"stderr_truncated":false,"policy_denied":null,"duration_ms":3}"#,
     )
     .expect("write status");
 
@@ -181,6 +181,14 @@ fn job_manager_lifecycle_waiters_and_cleanup() {
     assert_eq!(
         out_val.get("stdout_offset").and_then(JsonValue::as_u64),
         Some(6)
+    );
+    assert_eq!(
+        out_val.get("stdout_truncated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        out_val.get("stderr_truncated").and_then(JsonValue::as_bool),
+        Some(false)
     );
     assert_eq!(
         out_val.get("status").and_then(JsonValue::as_str),

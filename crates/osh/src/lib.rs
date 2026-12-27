@@ -33,8 +33,8 @@ mod zle_host;
 
 pub use agent_cli::{McpCommand, parse_mcp_args, run_mcp_command, run_mcp_command_and_exit};
 pub use agent_exec::{
-    AgentSessionConfig, DEFAULT_MAX_OUTPUT, ExecOutcome, TruncateMode, build_agent_session,
-    exec_in_session,
+    AgentSessionConfig, DEFAULT_MAX_JOB_OUTPUT, DEFAULT_MAX_OUTPUT, ExecOutcome, TruncateMode,
+    build_agent_session, exec_in_session,
 };
 pub use agent_inspect::{
     InspectCommand, InspectFeatures, InspectPolicyResult, InspectRedir, InspectReport,

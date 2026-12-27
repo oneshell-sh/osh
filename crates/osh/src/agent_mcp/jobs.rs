@@ -55,6 +55,8 @@ pub(super) struct JobEntry {
     pub(super) status: JobStatus,
     pub(super) exit_code: Option<i32>,
     pub(super) timed_out: bool,
+    pub(super) stdout_truncated: bool,
+    pub(super) stderr_truncated: bool,
     pub(super) policy_denied: Option<String>,
     pub(super) duration_ms: Option<u64>,
 }
@@ -160,6 +162,8 @@ impl JobManager {
             status: JobStatus::Running,
             exit_code: None,
             timed_out: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
             policy_denied: None,
             duration_ms: None,
         };
@@ -182,6 +186,14 @@ impl JobManager {
             .and_then(|n| i32::try_from(n).ok());
         entry.timed_out = val
             .get("timed_out")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        entry.stdout_truncated = val
+            .get("stdout_truncated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        entry.stderr_truncated = val
+            .get("stderr_truncated")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
         entry.policy_denied = val
@@ -268,6 +280,10 @@ impl JobManager {
         w.write_u64(out_bytes);
         w.raw(",\"stderr_bytes\":");
         w.write_u64(err_bytes);
+        w.raw(",\"stdout_truncated\":");
+        w.write_bool(entry.stdout_truncated);
+        w.raw(",\"stderr_truncated\":");
+        w.write_bool(entry.stderr_truncated);
         w.raw(",\"exit_code\":");
         Self::write_opt_i32(w, entry.exit_code);
         w.raw(",\"timed_out\":");
@@ -309,6 +325,10 @@ impl JobManager {
         w.write_u64(total_out);
         w.raw(",\"stderr_bytes\":");
         w.write_u64(total_err);
+        w.raw(",\"stdout_truncated\":");
+        w.write_bool(entry.stdout_truncated);
+        w.raw(",\"stderr_truncated\":");
+        w.write_bool(entry.stderr_truncated);
         w.raw(",\"exit_code\":");
         Self::write_opt_i32(w, entry.exit_code);
         w.raw(",\"timed_out\":");

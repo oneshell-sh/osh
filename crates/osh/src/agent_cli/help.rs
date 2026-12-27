@@ -10,8 +10,9 @@ positional shell sets the default slot when a call omits \"shell\" (default: bas
 Options:
   --cwd <dir>                    Initial working directory
   --max-output <bytes>           Default per-stream capture limit (default: 1048576)
+  --max-job-output <bytes>       Per-stream background job output limit (default: 16777216, 0=unlimited)
   --timeout-ms <ms>              Default wall-clock timeout in ms (default: 0)
-  --truncate <head|tail|middle>  Default truncation mode (default: head)
+  --truncate <head|tail|middle>  Default truncation mode (default: middle)
   --no-jit                       Disable Tier-2 JIT compilation
   --clear-env                    Start with empty environment (plus --env & PWD)
   --env KEY=VAL                  Set/override exported variable (repeatable)

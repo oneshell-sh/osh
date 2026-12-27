@@ -210,7 +210,7 @@ impl<'a> Reactor<'a> {
                         .any(|s| s.in_flight.is_some() || !s.queue.is_empty());
                     if !any_busy {
                         for slot in ShellSlot::ALL {
-                            self.close_and_reap_worker(slot, false);
+                            self.close_and_reap_worker(slot, true);
                         }
                         self.payload_buf.clear();
                         self.payload_buf.raw("{\"ok\":true,\"shell\":");
@@ -254,6 +254,9 @@ impl<'a> Reactor<'a> {
                                         command_for_job: None,
                                     },
                                 );
+                                if self.is_worker_child {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -502,6 +505,9 @@ impl<'a> Reactor<'a> {
             let line = self.in_buf[..nl].to_vec();
             self.in_buf.drain(..=nl);
             self.handle_line(&line);
+            if self.is_worker_child {
+                return;
+            }
         }
         if self.eof_seen && !self.in_buf.is_empty() {
             let tail = std::mem::take(&mut self.in_buf);

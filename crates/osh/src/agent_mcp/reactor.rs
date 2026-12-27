@@ -4,12 +4,14 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use osh_core::{Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
-use osh_sys::{FdIo, FsOps, KillTarget, ProcessOps, SignalOps, TtyOps, UnixWorld, WaitOpts};
+use osh_sys::{
+    FdIo, FsOps, KillTarget, ProcessOps, SignalOps, TtyOps, UnixWorld, WaitOpts, WaitStatus,
+};
 
 use super::jobs::JobManager;
 use super::request::{IdValue, OwnedId, ProgressToken};
 use super::wire::{RESP_BG_SPAWNED, RESP_CANCELLED, RESP_RESULT, WorkerReq, encode_req};
-use super::worker::{SlotWorker, spawn_slot_worker};
+use super::worker::{SlotWorker, SpawnOutcome, spawn_slot_worker};
 use crate::agent_exec::runtime::{
     SLOT_COUNT, ShellSlot, WRITER_INIT_CAP, WRITER_MAX_CAP, startup_err, write_tool_error,
 };
@@ -29,6 +31,7 @@ const SIG_TERM: Signal = match Signal::from_name(b"TERM") {
 
 pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const CANCEL_KILL_GRACE: Duration = Duration::from_millis(500);
+const WORKER_EOF_GRACE: Duration = Duration::from_millis(500);
 pub(super) const READ_CHUNK: usize = 32 * 1024;
 
 pub(super) struct ProtoFds {
@@ -120,6 +123,8 @@ pub(super) struct Reactor<'a> {
     pub(super) reset_barrier: Option<ResetAllBarrier>,
     pub(super) eof_seen: bool,
     pub(super) write_failed: bool,
+    pub(super) is_worker_child: bool,
+    pub(super) child_exit_code: i32,
     pub(super) in_buf: Vec<u8>,
     pub(super) payload_buf: JsonWriter,
     pub(super) out_buf: JsonWriter,
@@ -198,6 +203,8 @@ impl<'a> Reactor<'a> {
             reset_barrier: None,
             eof_seen: false,
             write_failed: false,
+            is_worker_child: false,
+            child_exit_code: 0,
             in_buf: Vec::with_capacity(READ_CHUNK),
             payload_buf: JsonWriter::with_capacity(WRITER_INIT_CAP),
             out_buf: JsonWriter::with_capacity(WRITER_INIT_CAP),
@@ -278,28 +285,45 @@ impl<'a> Reactor<'a> {
         list
     }
 
-    pub(super) fn close_and_reap_worker(&mut self, slot: ShellSlot, kill_first: bool) {
+    pub(super) fn close_and_reap_worker(&mut self, slot: ShellSlot, graceful: bool) {
         let Some(w) = self.slots[slot.index()].worker.take() else {
             return;
         };
         let _ = self.world.close_fd(w.req_w);
         let _ = self.world.close_fd(w.resp_r);
-        if kill_first {
-            let _ = self
-                .world
-                .send_signal(KillTarget::Pgid(Pgid(w.pid.0)), SIG_TERM);
-            let _ = self
-                .world
-                .send_signal(KillTarget::Pgid(Pgid(w.pid.0)), SIG_KILL);
-            let _ = self.world.send_signal(KillTarget::Pid(w.pid), SIG_KILL);
+        let nohang = WaitOpts {
+            nohang: true,
+            untraced: false,
+        };
+        let blocking = WaitOpts {
+            nohang: false,
+            untraced: false,
+        };
+        if graceful {
+            let deadline = Instant::now() + WORKER_EOF_GRACE;
+            let mut sleep_ms = 1u64;
+            loop {
+                match self.world.wait_pid(w.pid, nohang) {
+                    Ok(WaitStatus::Running) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                        sleep_ms = (sleep_ms * 2).min(5);
+                    }
+                    Err(e) if e.is_interrupted() => continue,
+                    _ => return,
+                }
+            }
         }
-        let _ = self.world.wait_pid(
-            w.pid,
-            WaitOpts {
-                nohang: false,
-                untraced: false,
-            },
-        );
+        let _ = self
+            .world
+            .send_signal(KillTarget::Pgid(Pgid(w.pid.0)), SIG_TERM);
+        let _ = self
+            .world
+            .send_signal(KillTarget::Pgid(Pgid(w.pid.0)), SIG_KILL);
+        let _ = self.world.send_signal(KillTarget::Pid(w.pid), SIG_KILL);
+        let _ = self.world.wait_pid(w.pid, blocking);
     }
 
     fn dispatch_slot(&mut self, slot: ShellSlot) {
@@ -321,7 +345,12 @@ impl<'a> Reactor<'a> {
                 &self.initial_cwd,
                 &close_fds,
             ) {
-                Ok(worker) => self.slots[idx].worker = Some(worker),
+                Ok(SpawnOutcome::Parent(worker)) => self.slots[idx].worker = Some(worker),
+                Ok(SpawnOutcome::ChildExited(code)) => {
+                    self.is_worker_child = true;
+                    self.child_exit_code = code;
+                    return;
+                }
                 Err(msg) => {
                     if pending.kind == ReqKind::SyncFence {
                         return;
@@ -345,7 +374,7 @@ impl<'a> Reactor<'a> {
             None => return,
         };
         if write_all_raw(&mut self.world, req_w, &frame).is_err() {
-            self.close_and_reap_worker(slot, true);
+            self.close_and_reap_worker(slot, false);
             if pending.kind == ReqKind::ResetAllBarrier {
                 self.finish_reset_barrier_one(
                     slot,
@@ -581,7 +610,8 @@ impl<'a> Reactor<'a> {
 
 impl<'a> Reactor<'a> {
     fn run(mut self) -> i32 {
-        while !self.write_failed && (!self.eof_seen || self.has_pending_work()) {
+        while !self.is_worker_child && !self.write_failed && (!self.eof_seen || self.has_pending_work())
+        {
             let now = Instant::now();
             let timeout_ms = self.next_poll_timeout_ms(now);
             let mut poll_fds = Vec::with_capacity(1 + SLOT_COUNT);
@@ -608,18 +638,27 @@ impl<'a> Reactor<'a> {
             let proto_in_fd = self.fds.proto_in;
             if !self.eof_seen && ready.iter().any(|r| r.fd == proto_in_fd) {
                 self.drain_proto_in();
+                if self.is_worker_child {
+                    return self.child_exit_code;
+                }
             }
             for (slot, resp_fd) in slot_fd_map {
                 if ready.iter().any(|r| r.fd == resp_fd) {
                     self.handle_worker_resp(slot);
+                    if self.is_worker_child {
+                        return self.child_exit_code;
+                    }
                 }
             }
             self.tick_timers(Instant::now());
         }
 
+        if self.is_worker_child {
+            return self.child_exit_code;
+        }
         self.jobs.shutdown(&mut self.world);
         for slot in ShellSlot::ALL {
-            self.close_and_reap_worker(slot, false);
+            self.close_and_reap_worker(slot, true);
         }
         self.fds.close(&mut self.world);
         0
