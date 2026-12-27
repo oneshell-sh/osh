@@ -1,9 +1,9 @@
-//! Sandboxed execution engine (`osh exec`) and persistent NDJSON server (`osh agent`).
+//! Sandboxed execution engine backing the persistent MCP server (`osh mcp`).
 
 mod capture;
-mod proto;
-mod request;
-mod server;
+pub(crate) mod proto;
+pub(crate) mod runtime;
+mod runtime_env;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,10 +12,7 @@ use std::time::Instant;
 use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ExecPolicy, Value, monotonic_to_ns};
-use osh_sys::{
-    FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, os_environ_count,
-    visit_os_environ,
-};
+use osh_sys::{FdIo, FsOps, HostInfo, SigDisp, SignalOps, SignalSet, UnixWorld, visit_os_environ};
 
 pub use self::capture::TruncateMode;
 use self::capture::{
@@ -23,7 +20,6 @@ use self::capture::{
     truncate_turn_stream,
 };
 use self::proto::{StaticPolicyCache, build_static_policy};
-pub use self::server::{run_agent_server, run_agent_server_and_exit};
 use crate::agent_inspect::inspect_source;
 use crate::agent_json::JsonWriter;
 use crate::session::ShellSession;
@@ -33,11 +29,11 @@ pub const DEFAULT_MAX_OUTPUT: usize = 1024 * 1024;
 
 const HIGH_FD_MIN: i32 = 10;
 
-/// Session configuration shared by `osh exec` and `osh agent`.
+/// Session configuration shared by [`build_agent_session`] and `osh mcp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSessionConfig {
     pub dialect: DialectId,
-    pub dialect_label: String,
+    pub shell: String,
     pub cwd: Option<String>,
     pub max_output: usize,
     pub timeout_ms: u64,
@@ -73,9 +69,9 @@ pub struct ExecOutcome {
 
 impl ExecOutcome {
     /// Writes the common outcome fields (without enclosing braces) into `w`.
-    pub fn write_fields(&self, w: &mut JsonWriter, dialect: &str) {
-        w.raw("\"dialect\":");
-        w.write_str(dialect);
+    pub fn write_fields(&self, w: &mut JsonWriter, shell: &str) {
+        w.raw("\"shell\":");
+        w.write_str(shell);
         w.raw(",\"ok\":");
         w.write_bool(self.ok);
         w.raw(",\"exit_code\":");
@@ -113,16 +109,6 @@ impl ExecOutcome {
         w.raw(",\"error\":");
         w.write_opt_str(self.error.as_deref());
     }
-
-    /// Serializes a standalone `osh.exec.v1` JSON line.
-    #[must_use]
-    pub fn to_exec_json(&self, dialect: &str) -> String {
-        let mut w = JsonWriter::new();
-        w.raw("{\"schema\":\"osh.exec.v1\",\"engine\":\"osh-rust\",");
-        self.write_fields(&mut w, dialect);
-        w.raw("}");
-        w.finish()
-    }
 }
 
 pub(super) struct TurnOptions<'a> {
@@ -156,50 +142,17 @@ pub(super) fn capture_initial_env(cfg: &AgentSessionConfig) -> Vec<(SmallBytes, 
     pairs
 }
 
-/// Builds a clean, non-interactive, no-RC [`ShellSession`] streaming the OS environment
-/// directly into the global scope frame when `cfg.clear_env` is `false`.
-pub(super) fn build_agent_session_from_os_env(
-    cfg: &AgentSessionConfig,
-) -> Result<(ShellSession<UnixWorld>, String), String> {
-    if cfg.clear_env {
-        return build_agent_session(cfg, &cfg.env_overrides, None);
-    }
-    let mut world = UnixWorld::new();
-    if let Some(dir) = cfg.cwd.as_deref() {
-        let nfb =
-            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
-        world
-            .chdir(&nfb)
-            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
-    }
-    let resolved_cwd = current_cwd(&world);
-    let mut session = ShellSession::new_fast(world, cfg.dialect, false);
-    let expected = os_environ_count() + cfg.env_overrides.len();
-    session.state.import_env_bulk(expected, |insert| {
-        visit_os_environ(|k, v| {
-            if !k.is_empty() {
-                insert(k, v);
-            }
-        });
-        for (key, val) in &cfg.env_overrides {
-            insert(key.as_bytes(), val.as_bytes());
-        }
-    });
-    session.init_params_with_pwd(Some(resolved_cwd.as_bytes()));
-    configure_agent_session(&mut session, cfg, &resolved_cwd);
-    Ok((session, resolved_cwd))
-}
-
 fn configure_agent_session(
     session: &mut ShellSession<UnixWorld>,
     cfg: &AgentSessionConfig,
+    shell: &str,
     resolved_cwd: &str,
 ) {
     session.vm.allow_exec_replace = false;
     session.set_jit_enabled(cfg.jit_enabled && !crate::invocation::env_disables_jit());
     session.set_disk_cache_enabled(false);
-    session.set_raw_argv0(SmallBytes::from(cfg.dialect_label.as_str()));
-    session.set_invocation_args(SmallBytes::from(cfg.dialect_label.as_str()), Vec::new());
+    session.set_raw_argv0(SmallBytes::from(shell));
+    session.set_invocation_args(SmallBytes::from(shell), Vec::new());
     let pwd_sym = session.state.intern(b"PWD");
     let opts = session.state.core.options;
     let _ = session.state.core.scopes.set_var(
@@ -209,6 +162,31 @@ fn configure_agent_session(
         &opts,
     );
     session.state.core.exec_policy = cfg.policy.is_active().then(|| Arc::new(cfg.policy.clone()));
+}
+
+pub(super) fn build_slot_session(
+    cfg: &AgentSessionConfig,
+    dialect: DialectId,
+    shell: &str,
+    env_pairs: &[(SmallBytes, SmallBytes)],
+    chdir_to: Option<&str>,
+    known_cwd: Option<&str>,
+) -> Result<(ShellSession<UnixWorld>, String), String> {
+    let mut world = UnixWorld::new();
+    if let Some(dir) = chdir_to {
+        let nfb =
+            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
+        world
+            .chdir(&nfb)
+            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
+    }
+    let resolved_cwd = match known_cwd {
+        Some(cwd) => cwd.to_owned(),
+        None => current_cwd(&world),
+    };
+    let mut session = ShellSession::from_env_pairs(world, dialect, false, env_pairs);
+    configure_agent_session(&mut session, cfg, shell, &resolved_cwd);
+    Ok((session, resolved_cwd))
 }
 
 /// Builds a clean, non-interactive, no-RC [`ShellSession`] configured for host execution.
@@ -221,18 +199,14 @@ pub fn build_agent_session(
     env_pairs: &[(SmallBytes, SmallBytes)],
     initial_cwd: Option<&str>,
 ) -> Result<(ShellSession<UnixWorld>, String), String> {
-    let mut world = UnixWorld::new();
-    if let Some(dir) = initial_cwd.or(cfg.cwd.as_deref()) {
-        let nfb =
-            NulFreeBytes::new(dir.as_bytes()).map_err(|_| "cwd contains NUL byte".to_owned())?;
-        world
-            .chdir(&nfb)
-            .map_err(|e| format!("cannot enter cwd '{dir}': {}", e.reason()))?;
-    }
-    let resolved_cwd = current_cwd(&world);
-    let mut session = ShellSession::from_env_pairs(world, cfg.dialect, false, env_pairs);
-    configure_agent_session(&mut session, cfg, &resolved_cwd);
-    Ok((session, resolved_cwd))
+    build_slot_session(
+        cfg,
+        cfg.dialect,
+        &cfg.shell,
+        env_pairs,
+        initial_cwd.or(cfg.cwd.as_deref()),
+        None,
+    )
 }
 
 pub(super) fn resolve_cwd(world: &UnixWorld, cache: Option<&mut (u64, String)>) -> String {
@@ -327,9 +301,9 @@ pub(super) struct RawExecOutcome {
 impl RawExecOutcome {
     /// Writes the common outcome fields directly from inline capture buffers without
     /// allocating intermediate stdout/stderr `String`s.
-    pub(super) fn write_fields(&self, w: &mut JsonWriter, dialect: &str) {
-        w.raw("\"dialect\":");
-        w.write_str(dialect);
+    pub(super) fn write_fields(&self, w: &mut JsonWriter, shell: &str) {
+        w.raw("\"shell\":");
+        w.write_str(shell);
         w.raw(",\"ok\":");
         w.write_bool(self.ok);
         w.raw(",\"exit_code\":");
@@ -451,7 +425,7 @@ fn disarm_alarm(session: &mut ShellSession<UnixWorld>) -> bool {
 pub fn exec_in_session(
     session: &mut ShellSession<UnixWorld>,
     command: &str,
-    dialect_label: &str,
+    shell: &str,
     policy: &ExecPolicy,
     stdin_override: Option<&str>,
     max_output: usize,
@@ -459,7 +433,7 @@ pub fn exec_in_session(
     exec_turn_raw(
         session,
         command,
-        dialect_label,
+        shell,
         policy,
         TurnOptions {
             stdin: stdin_override,
@@ -479,7 +453,7 @@ pub fn exec_in_session(
 pub(super) fn exec_turn_raw(
     session: &mut ShellSession<UnixWorld>,
     command: &str,
-    dialect_label: &str,
+    shell: &str,
     policy: &ExecPolicy,
     opts: TurnOptions<'_>,
 ) -> RawExecOutcome {
@@ -498,9 +472,9 @@ pub(super) fn exec_turn_raw(
     if let Some(sp) = static_policy {
         let dialect = session.state.core.options.dialect;
         let denied = match opts.static_policy_cache {
-            Some(cache) => cache.check(command, dialect, dialect_label, sp),
+            Some(cache) => cache.check(command, dialect, shell, sp),
             None => {
-                let report = inspect_source(command.as_bytes(), dialect, dialect_label, sp);
+                let report = inspect_source(command.as_bytes(), dialect, shell, sp);
                 if report.ok {
                     report.policy.violations.into_iter().next()
                 } else {
@@ -682,56 +656,4 @@ pub(super) fn exec_turn_raw(
         policy_denied,
         error,
     }
-}
-
-fn run_exec_cli_inner(cfg: &AgentSessionConfig, command: &str, fast_exit: bool) -> i32 {
-    let (mut session, initial_cwd) = match build_agent_session_from_os_env(cfg) {
-        Ok(pair) => pair,
-        Err(msg) => {
-            let mut world = UnixWorld::new();
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_raw(&mut world, Fd::STDERR, line.as_bytes());
-            return 2;
-        }
-    };
-    let mut cwd_cache = (session.world.cwd_epoch(), initial_cwd);
-    let outcome = exec_turn_raw(
-        &mut session,
-        command,
-        &cfg.dialect_label,
-        &cfg.policy,
-        TurnOptions {
-            stdin: None,
-            max_output: cfg.max_output,
-            timeout_ms: cfg.timeout_ms,
-            truncate: cfg.truncate,
-            persistent_stdio: false,
-            reuse_fds: None,
-            cached_cwd: Some(&mut cwd_cache),
-            static_policy: None,
-            static_policy_cache: None,
-        },
-    );
-    let mut writer = JsonWriter::with_capacity(outcome.out_buf.len() + 256);
-    writer.raw("{\"schema\":\"osh.exec.v1\",\"engine\":\"osh-rust\",");
-    outcome.write_fields(&mut writer, &cfg.dialect_label);
-    writer.raw("}\n");
-    let _ = write_all_raw(&mut session.world, Fd::STDOUT, writer.as_bytes());
-    if fast_exit {
-        std::mem::forget(session);
-        std::process::exit(0);
-    }
-    0
-}
-
-/// Runs the one-shot `osh exec` command and returns the process exit code.
-#[must_use]
-pub fn run_exec_cli(cfg: &AgentSessionConfig, command: &str) -> i32 {
-    run_exec_cli_inner(cfg, command, false)
-}
-
-/// Runs the one-shot `osh exec` command and exits immediately without recursive teardown.
-pub fn run_exec_cli_and_exit(cfg: &AgentSessionConfig, command: &str) -> ! {
-    let code = run_exec_cli_inner(cfg, command, true);
-    std::process::exit(code);
 }

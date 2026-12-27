@@ -11,14 +11,14 @@ const READ_CHUNK: usize = 32_768;
 const POLICY_CACHE_SLOTS: usize = 64;
 
 /// Buffered NDJSON line reader yielding borrowed slices without per-line `Vec` allocations.
-pub(super) struct ProtoLineReader {
+pub(crate) struct ProtoLineReader {
     fd: Fd,
     buf: Vec<u8>,
     pos: usize,
 }
 
 impl ProtoLineReader {
-    pub(super) fn new(fd: Fd) -> Self {
+    pub(crate) fn new(fd: Fd) -> Self {
         Self {
             fd,
             buf: Vec::with_capacity(READ_CHUNK),
@@ -70,7 +70,7 @@ impl ProtoLineReader {
         }
     }
 
-    pub(super) fn read_line(&mut self, world: &mut UnixWorld) -> Option<&[u8]> {
+    pub(crate) fn read_line(&mut self, world: &mut UnixWorld) -> Option<&[u8]> {
         let (start, end) = self.read_until_newline(world)?;
         let mut slice = &self.buf[start..end];
         if slice.last() == Some(&b'\r') {
@@ -104,7 +104,7 @@ impl StaticPolicyCache {
         &mut self,
         cmd: &str,
         dialect: DialectId,
-        dialect_label: &str,
+        shell: &str,
         static_policy: &ExecPolicy,
     ) -> Option<String> {
         let bytes = cmd.as_bytes();
@@ -117,7 +117,7 @@ impl StaticPolicyCache {
         {
             return entry.denied.clone();
         }
-        let report = inspect_source(bytes, dialect, dialect_label, static_policy);
+        let report = inspect_source(bytes, dialect, shell, static_policy);
         let denied = if report.ok {
             report.policy.violations.into_iter().next()
         } else {

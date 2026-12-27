@@ -1,0 +1,70 @@
+//! Static MCP protocol constants and pre-encoded `tools/list` schema for `osh mcp`.
+
+/// Supported MCP protocol versions in negotiation preference order.
+pub(super) const PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+
+/// Default MCP protocol version returned when the client requests an unsupported version.
+pub(super) const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// MCP `serverInfo.name` reported in `initialize`.
+pub(super) const SERVER_NAME: &str = "osh-mcp";
+
+/// Pre-encoded JSON payload for the `tools/list` response `result` object.
+pub(super) const TOOLS_LIST_RESULT_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Statically parse a shell command and evaluate ExecPolicy without executing it.","inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to inspect."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Shell parser to use (defaults to server default)."}},"required":["command"],"additionalProperties":false}},{"name":"exec","description":"Execute a shell command in a persistent stateful osh shell session.","inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."},"stdin":{"type":"string","description":"Optional standard input payload."},"max_output":{"type":"integer","minimum":0,"description":"Maximum captured bytes per stream."},"timeout_ms":{"type":"integer","minimum":0,"description":"Per-turn timeout in milliseconds (0 disables)."},"truncate":{"type":"string","enum":["head","tail","middle"],"description":"Truncation strategy when output exceeds max_output."},"cwd":{"type":"string","description":"Temporary working directory for this turn."},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Temporary environment variables for this turn."}},"required":["command"],"additionalProperties":false}},{"name":"snapshot","description":"Save a named in-memory checkpoint of shell state, variables, and cwd.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"Snapshot name."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":["name"],"additionalProperties":false}},{"name":"restore","description":"Restore shell state, variables, and cwd from a named snapshot.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1,"description":"Snapshot name."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":["name"],"additionalProperties":false}},{"name":"state","description":"Return current shell, cwd, last exit code, functions, aliases, and optional env.","inputSchema":{"type":"object","properties":{"include_env":{"type":"boolean","description":"Whether to include exported environment variables."},"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":[],"additionalProperties":false}},{"name":"snapshots","description":"List saved snapshot names in sorted order.","inputSchema":{"type":"object","properties":{"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session (defaults to server default)."}},"required":[],"additionalProperties":false}},{"name":"reset","description":"Reset a shell session (or all active shell sessions when shell is omitted) back to startup defaults.","inputSchema":{"type":"object","properties":{"shell":{"type":"string","enum":["zsh","bash","sh","dash"],"description":"Target shell session to reset (omitting resets all active shells)."}},"required":[],"additionalProperties":false}}]}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_json::{JsonValue, parse_json};
+
+    #[test]
+    fn tools_list_schema_is_valid_json_with_seven_strict_tools() {
+        let parsed = parse_json(TOOLS_LIST_RESULT_JSON).expect("valid TOOLS_LIST_RESULT_JSON");
+        let tools = match parsed.get("tools") {
+            Some(JsonValue::Array(items)) => items,
+            other => panic!("expected tools array, got {other:?}"),
+        };
+        assert_eq!(tools.len(), 7);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| {
+                t.get("name")
+                    .and_then(JsonValue::as_str)
+                    .expect("tool name")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "inspect",
+                "exec",
+                "snapshot",
+                "restore",
+                "state",
+                "snapshots",
+                "reset"
+            ]
+        );
+        for tool in tools {
+            let schema = tool.get("inputSchema").expect("inputSchema");
+            assert_eq!(
+                schema.get("type").and_then(JsonValue::as_str),
+                Some("object")
+            );
+            assert_eq!(
+                schema
+                    .get("additionalProperties")
+                    .and_then(JsonValue::as_bool),
+                Some(false)
+            );
+            assert!(
+                schema
+                    .get("properties")
+                    .and_then(|p| p.get("shell"))
+                    .is_some(),
+                "tool {:?} missing shell property",
+                tool.get("name")
+            );
+        }
+    }
+}

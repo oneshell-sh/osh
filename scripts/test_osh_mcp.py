@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box acceptance tests for `osh_mcp_server.py` (SPEC §4.1 & §4.2)."""
+"""Black-box acceptance tests for native `osh mcp` stdio JSON-RPC 2.0 server."""
 
 from __future__ import annotations
 
@@ -13,27 +13,25 @@ import time
 from pathlib import Path
 from typing import Any
 
-SERVER_SCRIPT = Path(__file__).resolve().parent / "osh_mcp_server.py"
-
 EXPECTED_TOOLS: dict[str, dict[str, Any]] = {
-    "inspect": {"required": ["command"], "props": {"command", "dialect"}},
+    "inspect": {"required": ["command"], "props": {"command", "shell"}},
     "exec": {
         "required": ["command"],
-        "props": {"command", "stdin", "max_output", "timeout_ms", "truncate", "cwd", "env"},
+        "props": {"command", "shell", "stdin", "max_output", "timeout_ms", "truncate", "cwd", "env"},
     },
-    "snapshot": {"required": ["name"], "props": {"name"}},
-    "restore": {"required": ["name"], "props": {"name"}},
-    "state": {"required": [], "props": {"include_env"}},
-    "snapshots": {"required": [], "props": set()},
-    "reset": {"required": [], "props": set()},
+    "snapshot": {"required": ["name"], "props": {"name", "shell"}},
+    "restore": {"required": ["name"], "props": {"name", "shell"}},
+    "state": {"required": [], "props": {"include_env", "shell"}},
+    "snapshots": {"required": [], "props": {"shell"}},
+    "reset": {"required": [], "props": {"shell"}},
 }
 
 
 class McpClient:
-    """Line-delimited JSON-RPC 2.0 test driver for `osh_mcp_server.py`."""
+    """Line-delimited JSON-RPC 2.0 test driver for native `osh mcp`."""
 
     def __init__(self, bin_path: str, *extra_args: str) -> None:
-        self.cmd = [sys.executable, str(SERVER_SCRIPT), "--bin", bin_path, *extra_args]
+        self.cmd = [bin_path, "mcp", *extra_args]
         self.proc = subprocess.Popen(
             self.cmd,
             stdin=subprocess.PIPE,
@@ -130,6 +128,8 @@ def assert_tool_result(
     assert content[0].get("type") == "text", res
     sc = res.get("structuredContent")
     assert isinstance(sc, dict), res
+    for forbidden in ("schema", "id", "op"):
+        assert forbidden not in sc, f"unexpected legacy key {forbidden!r} in {sc}"
     assert json.loads(content[0]["text"]) == sc, f"text/structuredContent mismatch: {res}"
     return sc
 
@@ -218,12 +218,17 @@ def test_handshake_and_tools_list(bin_path: str) -> None:
             props = schema.get("properties")
             assert isinstance(props, dict) and set(props.keys()) == spec["props"], (name, schema)
 
-        assert by_name["inspect"]["inputSchema"]["properties"]["dialect"]["enum"] == [
-            "zsh",
-            "bash",
-            "sh",
-            "dash",
-        ]
+        for name in EXPECTED_TOOLS:
+            assert by_name[name]["inputSchema"]["properties"]["shell"]["enum"] == [
+                "zsh",
+                "bash",
+                "sh",
+                "dash",
+            ], (name, by_name[name])
+        assert (
+            by_name["state"]["description"]
+            == "Return current shell, cwd, last exit code, functions, aliases, and optional env."
+        )
         assert by_name["exec"]["inputSchema"]["properties"]["truncate"]["enum"] == [
             "head",
             "tail",
@@ -261,7 +266,6 @@ def test_exec_features_and_policy(bin_path: str) -> None:
 
         with McpClient(
             bin_path,
-            "--dialect",
             "bash",
             "--cwd",
             str(td_path),
@@ -442,6 +446,7 @@ def test_protocol_and_boundary_errors(bin_path: str) -> None:
         invalid_tool_calls: list[tuple[str, dict[str, Any]]] = [
             ("unknown_tool", {"name": "unknown_tool", "arguments": {}}),
             ("unexpected_arg", {"name": "exec", "arguments": {"command": "echo ok", "extra": 1}}),
+            ("removed_dialect_arg", {"name": "inspect", "arguments": {"command": "echo ok", "dialect": "bash"}}),
             ("unexpected_arg_empty", {"name": "snapshots", "arguments": {"extra": 1}}),
             ("missing_command_exec", {"name": "exec", "arguments": {}}),
             ("missing_command_inspect", {"name": "inspect", "arguments": {}}),
@@ -457,27 +462,76 @@ def test_protocol_and_boundary_errors(bin_path: str) -> None:
             resp = client.request_raw(idx, "tools/call", params)
             assert resp.get("error", {}).get("code") == -32602, (label, resp)
 
-    # -32603 recovery when --bin points to a nonexistent binary.
-    with McpClient("/nonexistent/osh-binary-does-not-exist") as bad_client:
-        bad_client.initialize()
-        err_resp = bad_client.request_raw(1, "tools/call", {"name": "exec", "arguments": {"command": "echo hi"}})
-        assert err_resp.get("error", {}).get("code") == -32603, err_resp
-        # Server must remain alive and recover after failed OshAgent creation.
-        assert bad_client.request("ping") == {}
-        err_resp2 = bad_client.request_raw(2, "tools/call", {"name": "inspect", "arguments": {"command": "echo hi"}})
-        assert err_resp2.get("error", {}).get("code") == -32603, err_resp2
+        # Non-object top-level JSON -> -32600 Invalid Request, server stays alive.
+        client.send_raw("[1,2,3]")
+        non_obj = client.read_json()
+        assert non_obj.get("id") is None and non_obj.get("error", {}).get("code") == -32600, non_obj
 
-    # Invalid CLI startup flags must exit 2.
+        # Bad jsonrpc version -> -32600 Invalid Request, server stays alive.
+        client.send_raw('{"jsonrpc":"1.0","id":99,"method":"ping"}')
+        bad_ver = client.read_json()
+        assert bad_ver.get("id") == 99 and bad_ver.get("error", {}).get("code") == -32600, bad_ver
+
+        # Runtime errors (bad per-turn cwd, unknown snapshot restore) return isError: true and recover.
+        bad_cwd = assert_tool_result(
+            client.call_tool("exec", {"command": "echo hi", "cwd": "/nonexistent/osh-mcp-cwd"}),
+            expect_error=True,
+        )
+        assert bad_cwd.get("ok") is False, bad_cwd
+        bad_restore = assert_tool_result(
+            client.call_tool("restore", {"name": "no-such-snapshot"}),
+            expect_error=True,
+        )
+        assert bad_restore.get("ok") is False, bad_restore
+        assert client.request("ping") == {}
+
+    # Removed legacy host commands exit 2.
+    for removed in ("inspect", "exec", "agent"):
+        proc = subprocess.run(
+            [bin_path, removed],
+            input="",
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        assert proc.returncode == 2, (removed, proc.returncode, proc.stderr)
+
+    # `osh mcp --help` and `osh mcp bash --help` exit 0 with usage output.
+    for help_args in (["mcp", "--help"], ["mcp", "bash", "--help"]):
+        help_proc = subprocess.run(
+            [bin_path, *help_args],
+            input="",
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        assert help_proc.returncode == 0 and "usage: osh mcp" in help_proc.stdout.lower(), (
+            help_args,
+            help_proc.returncode,
+            help_proc.stdout,
+            help_proc.stderr,
+        )
+
+    # Invalid CLI startup flags and unreadable --cwd must exit 2.
     bad_cli_cases = [
         ["--max-output", "-1"],
         ["--timeout-ms", "-1"],
         ["--env", "INVALID_NO_EQUALS"],
         ["--env", "=emptykey"],
-        ["--dialect", "fish"],
+        ["--dialect", "bash"],
+        ["--dialect=bash"],
+        ["fish"],
+        ["bash", "zsh"],
+        ["--cwd", "/nonexistent/osh-mcp-startup-cwd"],
+        ["-c", "echo hi"],
+        ["--file", "/tmp/unused.sh"],
+        ["--unknown-flag"],
     ]
     for flags in bad_cli_cases:
         proc = subprocess.run(
-            [sys.executable, str(SERVER_SCRIPT), "--bin", bin_path, *flags],
+            [bin_path, "mcp", *flags],
             input="",
             text=True,
             stdout=subprocess.PIPE,
@@ -488,7 +542,7 @@ def test_protocol_and_boundary_errors(bin_path: str) -> None:
 
     # Invalid UTF-8 bytes on stdin must yield -32700 Parse error without crashing the server.
     raw_proc = subprocess.Popen(
-        [sys.executable, str(SERVER_SCRIPT), "--bin", bin_path],
+        [bin_path, "mcp"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -515,6 +569,93 @@ def test_protocol_and_boundary_errors(bin_path: str) -> None:
     print("PASS test_protocol_and_boundary_errors")
 
 
+def test_multi_shell_isolation(bin_path: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="osh-mcp-multi-") as td:
+        td_path = Path(td).resolve()
+        with McpClient(
+            bin_path,
+            "--cwd",
+            str(td_path),
+            "--clear-env",
+            "--env",
+            "PATH=/usr/bin:/bin",
+        ) as client:
+            client.initialize()
+
+            # Uninitialized slot snapshots returns [] cleanly.
+            empty_snaps = assert_tool_result(
+                client.call_tool("snapshots", {"shell": "dash"}),
+                expect_error=False,
+            )
+            assert empty_snaps == {"ok": True, "shell": "dash", "snapshots": []}, empty_snaps
+
+            assert_tool_result(
+                client.call_tool("exec", {"shell": "bash", "command": "export V=bash"}),
+                expect_error=False,
+            )
+            z_res = assert_tool_result(
+                client.call_tool(
+                    "exec",
+                    {"shell": "zsh", "command": 'export V=zsh; a=(one two); print -r -- "${a[1]}"'},
+                ),
+                expect_error=False,
+            )
+            assert z_res["stdout"] == "one\n", z_res
+            assert_tool_result(
+                client.call_tool("exec", {"shell": "sh", "command": "export V=sh"}),
+                expect_error=False,
+            )
+            assert_tool_result(
+                client.call_tool("exec", {"shell": "dash", "command": "export V=dash"}),
+                expect_error=False,
+            )
+
+            for shell in ("bash", "zsh", "sh", "dash"):
+                r = assert_tool_result(
+                    client.call_tool("exec", {"shell": shell, "command": "echo $V"}),
+                    expect_error=False,
+                )
+                assert r["shell"] == shell and r["stdout"] == f"{shell}\n", r
+
+            assert_tool_result(
+                client.call_tool("snapshot", {"shell": "zsh", "name": "z1"}),
+                expect_error=False,
+            )
+            b_snaps = assert_tool_result(
+                client.call_tool("snapshots", {"shell": "bash"}),
+                expect_error=False,
+            )
+            assert b_snaps["snapshots"] == [], b_snaps
+
+            # Single-shell reset affects only zsh.
+            rs_z = assert_tool_result(
+                client.call_tool("reset", {"shell": "zsh"}),
+                expect_error=False,
+            )
+            assert rs_z == {"ok": True, "shell": "zsh", "cwd": str(td_path)}, rs_z
+            z_after = assert_tool_result(
+                client.call_tool("exec", {"shell": "zsh", "command": "echo ${V:-unset}"}),
+                expect_error=False,
+            )
+            assert z_after["stdout"] == "unset\n", z_after
+            b_still = assert_tool_result(
+                client.call_tool("exec", {"shell": "bash", "command": "echo $V"}),
+                expect_error=False,
+            )
+            assert b_still["stdout"] == "bash\n", b_still
+
+            # Full reset({}) clears all shells.
+            rs_all = assert_tool_result(client.call_tool("reset", {}), expect_error=False)
+            assert rs_all == {"ok": True, "shell": "bash", "cwd": str(td_path)}, rs_all
+            for shell in ("bash", "sh", "dash"):
+                r = assert_tool_result(
+                    client.call_tool("exec", {"shell": shell, "command": "echo ${V:-unset}"}),
+                    expect_error=False,
+                )
+                assert r["stdout"] == "unset\n", (shell, r)
+    print("PASS test_multi_shell_isolation")
+
+
 def test_clean_eof_shutdown(bin_path: str) -> None:
     client = McpClient(bin_path)
     try:
@@ -526,19 +667,10 @@ def test_clean_eof_shutdown(bin_path: str) -> None:
         assert res["stdout"] == "spawned\n", res
 
         children = exact_child_pids(client.proc.pid)
-        assert len(children) >= 1, f"expected spawned osh agent child under PID {client.proc.pid}"
+        assert children == [], f"expected zero child processes under native osh mcp PID {client.proc.pid}, got {children}"
 
         rc = client.close(timeout=5.0)
         assert rc == 0, f"expected clean exit code 0 on EOF, got {rc}"
-
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            alive = [pid for pid in children if is_pid_alive(pid)]
-            if not alive:
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError(f"lingering child PID(s) after MCP EOF shutdown: {alive}")
     finally:
         if client.proc.poll() is None:
             client.proc.kill()
@@ -551,13 +683,14 @@ def run_all(bin_path: str) -> None:
     test_inspect(bin_path)
     test_exec_features_and_policy(bin_path)
     test_snapshot_restore_state_reset(bin_path)
+    test_multi_shell_isolation(bin_path)
     test_protocol_and_boundary_errors(bin_path)
     test_clean_eof_shutdown(bin_path)
     print(f"ALL PASS test_osh_mcp: {bin_path}")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Black-box acceptance tests for osh_mcp_server.py")
+    ap = argparse.ArgumentParser(description="Black-box acceptance tests for native osh mcp")
     ap.add_argument("--bin", default="osh", help="Path to osh binary (default: osh)")
     args = ap.parse_args()
     run_all(args.bin)
