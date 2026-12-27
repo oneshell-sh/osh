@@ -179,11 +179,7 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     match ctx.world.spawn_external_with_envp(&spec, envp_slice) {
         Ok(pid) => {
             let _ = ctx.world.close_fd(wfd);
-            let raw = if own_pgrp {
-                read_all_fd_deadline(ctx.world, ctx.state, rfd, Some((pid, true)))
-            } else {
-                read_all_fd(ctx.world, rfd)
-            };
+            let raw = read_all_fd_deadline(ctx.world, ctx.state, rfd, Some((pid, own_pgrp)));
             let _ = ctx.world.close_fd(rfd);
             ctx.state.core.last_status = wait_pid_deadline(ctx.world, ctx.state, pid, own_pgrp);
             Ok(Some(strip_trailing_newlines(raw)))

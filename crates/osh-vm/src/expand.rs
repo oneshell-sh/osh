@@ -621,6 +621,9 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
     qualifiers: &mut Vec<ZshGlobQualifier>,
 ) -> Result<WordFragment, VmError> {
+    if ctx.state.core.sigint_abort {
+        return Ok(WordFragment::Single(Vec::new()));
+    }
     match part {
         WordPart::Literal { bytes, quoted } => {
             let is_quoted = *quoted || in_double_quotes;

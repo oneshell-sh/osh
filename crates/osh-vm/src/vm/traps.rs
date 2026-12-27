@@ -59,6 +59,33 @@ pub(crate) fn deadline_spawn_pgid(
     fg.or_else(|| state.core.has_host_abort().then_some(osh_core::Pgid(0)))
 }
 
+fn is_sigint_untrapped(state: &ShellState) -> bool {
+    state.core.interactive
+        && matches!(
+            state.core.traps.get(TrapTrigger::Signal(Signal::INT)),
+            None | Some(TrapAction::Default)
+        )
+}
+
+fn has_untrapped_pending_sigint<W: OsWorld>(state: &ShellState, world: &W) -> bool {
+    is_sigint_untrapped(state)
+        && (world
+            .pending_signals_atomic()
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & (1u64 << (Signal::INT.0 as u32)))
+            != 0
+}
+
+fn signal_child_int<W: OsWorld>(world: &mut W, pid: osh_core::Pid, own_pgrp: bool) {
+    if own_pgrp {
+        let _ = world.send_signal(
+            osh_sys::KillTarget::Pgid(osh_core::Pgid(pid.0)),
+            Signal::INT,
+        );
+    }
+    let _ = world.send_signal(osh_sys::KillTarget::Pid(pid), Signal::INT);
+}
+
 fn kill_deadline_child<W: OsWorld>(world: &mut W, pid: osh_core::Pid, own_pgrp: bool) {
     if own_pgrp {
         let _ = world.send_signal(osh_sys::KillTarget::Pgid(osh_core::Pgid(pid.0)), Signal(9));
@@ -66,14 +93,15 @@ fn kill_deadline_child<W: OsWorld>(world: &mut W, pid: osh_core::Pid, own_pgrp: 
     let _ = world.send_signal(osh_sys::KillTarget::Pid(pid), Signal(9));
 }
 
-/// Waits for `pid`, killing it (and its process group if `own_pgrp`) when a host abort fires.
+/// Waits for `pid`, killing it (and its process group if `own_pgrp`) when a host abort fires,
+/// and latching `sigint_abort` on interactive untrapped `SIGINT` (without conflating explicit `exit 130`).
 pub(crate) fn wait_pid_deadline<W: OsWorld>(
     world: &mut W,
     state: &mut ShellState,
     pid: osh_core::Pid,
     own_pgrp: bool,
 ) -> ExitStatus {
-    if !state.core.has_host_abort() {
+    if !state.core.has_host_abort() && !is_sigint_untrapped(state) {
         return crate::vm::pipeline::wait_for_exit_status(world, pid);
     }
     let opts = osh_sys::WaitOpts {
@@ -82,8 +110,19 @@ pub(crate) fn wait_pid_deadline<W: OsWorld>(
     };
     loop {
         match world.wait_pid(pid, opts) {
-            Ok(osh_sys::WaitStatus::Exited(st)) => return st,
-            Ok(osh_sys::WaitStatus::Signaled(sig) | osh_sys::WaitStatus::Stopped(sig)) => {
+            Ok(osh_sys::WaitStatus::Exited(st)) => {
+                if st.code() == 130 && has_untrapped_pending_sigint(state, world) {
+                    state.core.sigint_abort = true;
+                }
+                return st;
+            }
+            Ok(osh_sys::WaitStatus::Signaled(sig)) => {
+                if sig == Signal::INT && is_sigint_untrapped(state) {
+                    state.core.sigint_abort = true;
+                }
+                return ExitStatus::from_signal(sig);
+            }
+            Ok(osh_sys::WaitStatus::Stopped(sig)) => {
                 return ExitStatus::from_signal(sig);
             }
             Ok(osh_sys::WaitStatus::Running) => return ExitStatus::SUCCESS,
@@ -93,13 +132,19 @@ pub(crate) fn wait_pid_deadline<W: OsWorld>(
                     let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
                     return host_abort_status(state);
                 }
+                if has_untrapped_pending_sigint(state, world) {
+                    state.core.sigint_abort = true;
+                    signal_child_int(world, pid, own_pgrp);
+                    let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
+                    return ExitStatus::from_signal(Signal::INT);
+                }
             }
             Err(_) => return ExitStatus::FAILURE,
         }
     }
 }
 
-/// Reads `fd` to EOF, stopping and killing `child` if `deadline_ns` expires on `EINTR`.
+/// Reads `fd` to EOF, stopping and killing `child` if `deadline_ns` expires or untrapped `SIGINT` arrives on `EINTR`.
 pub(crate) fn read_all_fd_deadline<W: OsWorld>(
     world: &mut W,
     state: &mut ShellState,
@@ -116,6 +161,13 @@ pub(crate) fn read_all_fd_deadline<W: OsWorld>(
                 if check_deadline_expired(state, world) {
                     if let Some((pid, own_pgrp)) = child {
                         kill_deadline_child(world, pid, own_pgrp);
+                    }
+                    break;
+                }
+                if has_untrapped_pending_sigint(state, world) {
+                    state.core.sigint_abort = true;
+                    if let Some((pid, own_pgrp)) = child {
+                        signal_child_int(world, pid, own_pgrp);
                     }
                     break;
                 }
