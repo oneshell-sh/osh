@@ -7,9 +7,6 @@ if [[ -n "${OSH_REPO:-}" ]]; then
 fi
 REPO="${OSH_REPO:-oneshell-sh/osh}"
 BLOOD_EDITION=0
-EXPLICIT_DEST=0
-EXPLICIT_SHIMS=0
-REPLACE_BLOOD=0
 VERSION="latest"
 DEST="${HOME}/.local/bin"
 WITH_SHIMS=1
@@ -29,11 +26,11 @@ SHA256 checksum, validates the staged binary, installs `osh` into <dir>
 (default: ~/.local/bin), and installs multicall shims (zsh, bash, rbash, sh,
 dash) via `osh --install-shims`.
 
-Use --blood to install the experimental Blood edition from oneshell-sh/osh-blood
-isolated into ~/.local/opt/osh-blood/bin with --no-shims by default (resolves
-the latest release including pre-releases; Linux x86-64/ARM64 and macOS Apple
-Silicon). Combine --blood with --dest <dir> --replace to explicitly overwrite an
-existing non-Blood `osh` binary (refused if it is your active login shell).
+Use --blood to install the Blood edition from oneshell-sh/osh-blood into <dir>
+(default: ~/.local/bin) with multicall shims (resolves the latest release
+including pre-releases; Linux x86-64/ARM64 and macOS Apple Silicon). Pass
+--dest <dir> and --no-shims for a side-by-side install. --replace is accepted
+as a backward-compatible no-op.
 Use --uninstall to remove `osh` and matching symlinks from the shims directory.
 Use --dry-run to inspect planned actions without network requests or writes.
 
@@ -273,30 +270,6 @@ preflight_install() {
             done
         fi
     fi
-
-    if [[ "$BLOOD_EDITION" -eq 1 ]]; then
-        local account_shell candidate existing_ver
-        account_shell="$(detect_account_login_shell)"
-        if [[ -n "$account_shell" ]]; then
-            candidate="$account_shell"
-        else
-            candidate="${SHELL:-}"
-        fi
-        if [[ -n "$candidate" ]] && is_osh_shell_path "$candidate" "$bin_dest" "$target_shims"; then
-            echo "install.sh: refusing to overwrite active login shell with experimental Blood alpha; omit --dest for isolated install or revert login shell first" >&2
-            exit 1
-        fi
-        if [[ -e "$bin_dest" && "$REPLACE_BLOOD" -eq 0 ]]; then
-            existing_ver="$("$bin_dest" --version 2>/dev/null || true)"
-            case "$existing_ver" in
-                *[Bb][Ll][Oo][Oo][Dd]*) ;;
-                *)
-                    echo "install.sh: ${bin_dest} already exists; omit --dest for isolated Blood install (~/.local/opt/osh-blood/bin) or pass --replace to overwrite" >&2
-                    exit 2
-                    ;;
-            esac
-        fi
-    fi
 }
 
 run_uninstall() {
@@ -387,25 +360,21 @@ parse_args() {
             --dest)
                 DEST="${2:-}"
                 [[ -n "$DEST" ]] || { echo "install.sh: --dest requires a directory" >&2; exit 2; }
-                EXPLICIT_DEST=1
                 shift 2
                 ;;
             --dest=*)
                 DEST="${1#*=}"
                 [[ -n "$DEST" ]] || { echo "install.sh: --dest requires a directory" >&2; exit 2; }
-                EXPLICIT_DEST=1
                 shift
                 ;;
             --shims-dir)
                 WITH_SHIMS=1
-                EXPLICIT_SHIMS=1
                 SHIMS_DIR="${2:-}"
                 [[ -n "$SHIMS_DIR" ]] || { echo "install.sh: --shims-dir requires a directory" >&2; exit 2; }
                 shift 2
                 ;;
             --shims-dir=*)
                 WITH_SHIMS=1
-                EXPLICIT_SHIMS=1
                 SHIMS_DIR="${1#*=}"
                 [[ -n "$SHIMS_DIR" ]] || { echo "install.sh: --shims-dir requires a directory" >&2; exit 2; }
                 shift
@@ -418,12 +387,11 @@ parse_args() {
                 shift
                 ;;
             --replace)
-                REPLACE_BLOOD=1
+                # Backward-compatible no-op; --blood now installs into --dest directly.
                 shift
                 ;;
             --no-shims)
                 WITH_SHIMS=0
-                EXPLICIT_SHIMS=1
                 SHIMS_DIR=""
                 shift
                 ;;
@@ -454,16 +422,6 @@ main() {
     if [[ "$UNINSTALL" -eq 1 ]]; then
         run_uninstall
         return 0
-    fi
-
-    if [[ "$BLOOD_EDITION" -eq 1 ]]; then
-        if [[ "$EXPLICIT_DEST" -eq 0 ]]; then
-            DEST="${HOME}/.local/opt/osh-blood/bin"
-        fi
-        if [[ "$EXPLICIT_SHIMS" -eq 0 ]]; then
-            WITH_SHIMS=0
-            SHIMS_DIR=""
-        fi
     fi
 
     local target tag asset base_url latest_url bin_src target_shims token=""
