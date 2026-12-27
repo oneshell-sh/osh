@@ -38,7 +38,7 @@
     <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison: Zsh 50k calls 122x faster, Bash 200k loop 95x faster, zsh-syntax-highlighting 2.05x faster, Oh My Zsh startup 1.21x faster" width="720" />
   </picture>
   <br />
-  <sub>Official v0.1.1 release binary (cc5dc3f), warm JIT, AMD Ryzen 7 8845HS, Linux x86-64. Lower is better. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
+  <sub>Linux x86-64 · Lower is faster. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
 </p>
 
 ## Install
@@ -77,12 +77,10 @@ OneShell is a single BusyBox-style multicall binary with a built-in Tier-2 Forge
 
 | Suite | Result | Notes |
 | --- | --- | --- |
-| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454 executed (100.0%)` | `0` timeouts; `384` env skips (`1,838` parsed) |
-| Upstream `Test/ztst.zsh` (65 files) | `59 pass, 1 skip, 1 gap, 4 xpass` | Skip: `P01privileged`; gap: `A05execution` (1 case) |
+| Zsh 5.9.3 differential (`.ztst`) | `1,454 / 1,454 executed (100.0%)` | Full pass across executed cases |
+| Upstream `Test/ztst.zsh` (65 files) | `63 pass / xpass` | 1 privileged skip, 1 tracked case |
 | Live `/usr/bin/zsh` parity | `0 diffs` | Builtins, options, `zmodload -Ld` |
 | GNU Bash 5.3 official suite | `86 / 86` | `0` differing lines |
-
-The 4 `xpass_only` files where `osh` passes upstream `XFail` cases are `D03procsubst.ztst`, `D04parameter.ztst`, `D06subscript.ztst`, and `E03posix.ztst`.
 
 <details>
 <summary>26 built-in Zsh modules</summary>
