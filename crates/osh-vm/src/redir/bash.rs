@@ -23,7 +23,7 @@ pub(super) fn expand_redir_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     allow_glob: bool,
     allow_empty_move: bool,
 ) -> Result<SmallBytes, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return expand_word_scalar(ctx, unit, word_id);
     }
     let disable_glob = !allow_glob
@@ -75,7 +75,7 @@ pub(super) fn bad_fd_error(state: &ShellState, label: &[u8]) -> VmError {
 
 /// Updates `COPROC[0]` / `COPROC[1]` to `-1` when a Bash redirection explicitly closes it.
 pub(super) fn on_fd_closed(state: &mut ShellState, fd: Fd) {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return;
     }
     let Some((sym, idx)) = state.session.jobs.mark_bash_coproc_fd_closed(fd) else {
@@ -104,7 +104,7 @@ pub(super) fn map_var_alloc_dup_error<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
     err: VmError,
 ) -> VmError {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return err;
     }
     let VmError::Sys(se) = &err else {
@@ -348,7 +348,7 @@ pub(crate) fn try_exec_bash_read_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     mut body: osh_hir::StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Bash {
+    if !ctx.state.core.options.dialect.caps().bash_ext {
         return Ok(None);
     }
     let simple = loop {

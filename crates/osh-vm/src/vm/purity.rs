@@ -1,7 +1,6 @@
 //! Static HIR purity and live-alias analysis shared by zero-fork command-substitution,
 //! pipeline, arithmetic, and conditional fast paths.
 
-use osh_core::DialectId;
 use osh_hir::{
     HirUnit, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript, WordId, WordPart,
     ZshModifier,
@@ -92,7 +91,7 @@ pub(crate) fn word_is_pure_in_subshell(
     if !word_is_pure_no_side_effect(unit, word_id) {
         return false;
     }
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return true;
     }
     let bashpid = state.core.interner.lookup(b"BASHPID");

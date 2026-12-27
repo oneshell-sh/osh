@@ -1,7 +1,7 @@
 //! Arithmetic lowering.
 
 use crate::mir::{CmpOp, MirTy, MirVal};
-use osh_core::{DialectId, Symbol};
+use osh_core::Symbol;
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, ParamExpand, ParamOp, ParamTarget,
     SpecialParam, WordId, WordPart,
@@ -245,7 +245,7 @@ impl LowerCtx<'_> {
             WordPart::Param(p) if p.subscript.is_some() => {
                 // An empty element leaves a hole in Bash expressions, so only dialects that
                 // evaluate the expansion as a value read it as `0`.
-                let empty_is_zero = self.unit.dialect != DialectId::Bash;
+                let empty_is_zero = !self.unit.dialect.caps().bash_ext;
                 self.lower_element_expansion(p, empty_is_zero, live)
             }
             WordPart::Param(p) => self.lower_arith_param(p, live),

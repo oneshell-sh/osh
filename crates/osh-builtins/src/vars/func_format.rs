@@ -1,6 +1,5 @@
 //! Function formatting (`functions`, `typeset -f`, `which`, `whence -f`, `declare -f`).
 
-use osh_core::DialectId;
 use osh_hir::bash_text::format_bash_function;
 use osh_hir::zsh_text::{format_zsh_func_body, format_zsh_stmt_with_indent};
 use osh_hir::{BlockScopeKind, Stmt};
@@ -101,7 +100,7 @@ pub(crate) fn format_function_entry(
 ) -> Result<(), osh_hir::CodecError> {
     let interner = std::sync::Arc::make_mut(&mut state.core.interner);
     let hir = entry.try_hir_with_interner(interner)?;
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         let text = format_bash_function(name, hir, entry.root, interner);
         if is_bash_assignment_func_name(name) && !text.starts_with(b"function ") {
             out.extend_from_slice(b"function ");

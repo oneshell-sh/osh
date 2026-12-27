@@ -30,7 +30,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     depth: u8,
 ) -> Result<ArithVal, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Zsh {
+    if !ctx.state.core.options.dialect.caps().zsh_ext {
         return crate::arith::str_eval::eval_sh_value(ctx, raw);
     }
     let trimmed = raw.trim_ascii();
@@ -273,7 +273,7 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     depth: u8,
 ) -> Result<Option<ArithVal>, VmError> {
-    if ctx.state.core.options.dialect != DialectId::Zsh {
+    if !ctx.state.core.options.dialect.caps().zsh_ext {
         let name = ctx.state.core.interner.resolve_small(sym).clone();
         return match resolve_bash_param(ctx, name.as_bytes()) {
             ParamVal::Scalar(text) => coerce_scalar_to_arith(ctx, text.as_bytes(), depth).map(Some),

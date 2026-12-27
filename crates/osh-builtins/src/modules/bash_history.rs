@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{HistoryEntry, HistoryStore, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
@@ -405,7 +405,7 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
 }
 
 pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return;
     }
     apply_bash_histsize(state);
@@ -425,7 +425,7 @@ pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: 
 }
 
 pub fn save_bash_histfile_on_exit<W: OsWorld>(state: &ShellState, world: &mut W) {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return;
     }
     let Some(path) = get_var_scalar(state, b"HISTFILE").filter(|v| !v.is_empty()) else {

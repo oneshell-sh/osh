@@ -25,7 +25,7 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
     name: &[u8],
     val: &Value,
 ) {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return;
     }
     if name == b"BASH_COMPAT" {

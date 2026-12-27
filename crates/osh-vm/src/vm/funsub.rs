@@ -39,7 +39,7 @@ pub(super) fn exec_function_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
     let dialect = ctx.state.core.options.dialect;
-    if dialect != DialectId::Bash {
+    if !dialect.caps().bash_ext {
         return ctx.exec_substatement_in_current_shell(unit, body);
     }
     let name = ctx

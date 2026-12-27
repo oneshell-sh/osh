@@ -91,8 +91,8 @@ pub(crate) fn builtin_echo<W: OsWorld>(
             out.push(b' ');
         }
         if interpret_escapes {
-            let allow_bare_octal = state.core.options.dialect != DialectId::Bash;
-            let unescape_quotes = state.core.options.dialect != DialectId::Bash;
+            let allow_bare_octal = !state.core.options.dialect.caps().bash_ext;
+            let unescape_quotes = !state.core.options.dialect.caps().bash_ext;
             if unescape_bytes_ex(
                 arg.as_bytes(),
                 &mut out,

@@ -22,6 +22,115 @@ pub enum DialectId {
     Bash,
 }
 
+/// Diagnostic formatting family shared by POSIX/Bash versus Zsh.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum DiagStyle {
+    PosixBash,
+    Zsh,
+}
+
+/// Exhaustive per-dialect capability and policy table.
+///
+/// This is the single source of truth mapping [`DialectId`] to concrete grammar,
+/// runtime, and diagnostic policies so production code avoids negated dialect checks.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "exhaustive per-dialect capability matrix replaces negated dialect checks"
+)]
+pub struct DialectCaps {
+    pub zsh_ext: bool,
+    pub bash_ext: bool,
+    pub strict_posix: bool,
+    pub bash_loadables: bool,
+    pub bash_shopt: bool,
+    pub bash_ignoreeof: bool,
+    pub bash_rematch: bool,
+    pub bash_keyword_opt: bool,
+    pub bash_declare_ext: bool,
+    pub bash_arrays_nameref: bool,
+    pub arrays: bool,
+    pub cond_cmd: bool,
+    pub diag_style: DiagStyle,
+    pub array_base: ArrayBase,
+    pub posix_bash_word_split: bool,
+    pub posix_bash_printf: bool,
+    pub posix_bash_compat: bool,
+}
+
+impl DialectId {
+    /// Returns the compile-time capability and policy record for this dialect.
+    #[must_use]
+    pub const fn caps(self) -> DialectCaps {
+        match self {
+            Self::Posix => DialectCaps {
+                zsh_ext: false,
+                bash_ext: false,
+                strict_posix: true,
+                bash_loadables: false,
+                bash_shopt: false,
+                bash_ignoreeof: false,
+                bash_rematch: false,
+                bash_keyword_opt: false,
+                bash_declare_ext: false,
+                bash_arrays_nameref: false,
+                arrays: false,
+                cond_cmd: false,
+                diag_style: DiagStyle::PosixBash,
+                array_base: ArrayBase::ZeroBased,
+                posix_bash_word_split: true,
+                posix_bash_printf: true,
+                posix_bash_compat: true,
+            },
+            Self::Bash => DialectCaps {
+                zsh_ext: false,
+                bash_ext: true,
+                strict_posix: false,
+                bash_loadables: true,
+                bash_shopt: true,
+                bash_ignoreeof: true,
+                bash_rematch: true,
+                bash_keyword_opt: true,
+                bash_declare_ext: true,
+                bash_arrays_nameref: true,
+                arrays: true,
+                cond_cmd: true,
+                diag_style: DiagStyle::PosixBash,
+                array_base: ArrayBase::ZeroBased,
+                posix_bash_word_split: true,
+                posix_bash_printf: true,
+                posix_bash_compat: true,
+            },
+            Self::Zsh => DialectCaps {
+                zsh_ext: true,
+                bash_ext: false,
+                strict_posix: false,
+                bash_loadables: false,
+                bash_shopt: false,
+                bash_ignoreeof: false,
+                bash_rematch: false,
+                bash_keyword_opt: false,
+                bash_declare_ext: false,
+                bash_arrays_nameref: false,
+                arrays: true,
+                cond_cmd: true,
+                diag_style: DiagStyle::Zsh,
+                array_base: ArrayBase::OneBased,
+                posix_bash_word_split: false,
+                posix_bash_printf: false,
+                posix_bash_compat: false,
+            },
+        }
+    }
+
+    /// Returns `true` only when `BASH_FUNC_*%%` exported-function import is permitted
+    /// (Bash dialect with `set -o posix` disabled).
+    #[must_use]
+    pub const fn allows_bash_exported_funcs(self, posix_mode: bool) -> bool {
+        self.caps().bash_ext && !posix_mode
+    }
+}
+
 /// Lex-time alias expansion behavior.
 #[derive(
     Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,

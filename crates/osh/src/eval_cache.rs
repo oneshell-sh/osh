@@ -227,7 +227,7 @@ pub(crate) fn resume_after_discard(
     result: Result<ExitStatus, VmError>,
 ) -> Result<ExitStatus, VmError> {
     match result {
-        Err(VmError::Aborted(status)) if state.core.options.dialect != DialectId::Zsh => {
+        Err(VmError::Aborted(status)) if state.core.options.dialect.caps().posix_bash_compat => {
             if state.core.subshell_depth > 0 {
                 Err(VmError::Exit(status))
             } else {

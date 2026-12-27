@@ -3,7 +3,7 @@
 use crate::scan::{Scanner, is_meta, is_valid_ident};
 use crate::token::{Token, TokenKind};
 use crate::{Diagnostic, Mark, ShellInput, SourceCursor, SyntaxView};
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 
 use crate::bash::word::SCAN;
 
@@ -20,7 +20,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     }
 
     pub(crate) fn is_bash(&self) -> bool {
-        self.input.view.options.dialect != DialectId::Posix
+        self.input.view.options.dialect.caps().bash_ext
     }
 
     /// Reads the next token in command or argument position.

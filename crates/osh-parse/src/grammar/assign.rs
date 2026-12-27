@@ -1,6 +1,6 @@
 //! Parses assignments and array literals.
 
-use osh_core::{DialectId, SmallBytes, Span};
+use osh_core::{SmallBytes, Span};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit, WordExpr, WordId,
     WordPart,
@@ -126,7 +126,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     fn split_assignment<'t>(&mut self, raw: &'t [u8]) -> Option<AssignText<'t>> {
         let text = Scanner::split_assignment(Self::Syntax::SCAN, raw)?;
         let ctx = self.word_ctx();
-        let has_arrays = ctx.view.options.dialect != DialectId::Posix;
+        let has_arrays = ctx.view.options.dialect.caps().arrays;
         let is_name =
             !text.name.is_empty() && Self::Syntax::name_end(text.name, 0, &ctx) == text.name.len();
         let is_positional = Self::Syntax::ZSH && text.name.iter().all(u8::is_ascii_digit);
@@ -141,7 +141,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     fn is_array_ahead(&mut self) -> bool {
         debug_assert!(!self.has_peeked(), "the token after the word has been read");
         let has_arrays =
-            Self::Syntax::ZSH || self.word_ctx().view.options.dialect != DialectId::Posix;
+            Self::Syntax::ZSH || self.word_ctx().view.options.dialect.caps().arrays;
         if !has_arrays || self.input().peek_raw() != Some(b'(') {
             return false;
         }

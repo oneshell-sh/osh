@@ -213,7 +213,7 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     world: &mut W,
     pid: Pid,
 ) {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return;
     }
     let Some((name_sym, pid_sym, rfd, wfd)) = state.session.jobs.take_bash_coproc_by_pid(pid)

@@ -227,15 +227,15 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (b"continue", control::builtin_continue),
-    (b"declare", vars::builtin_declare),
-    (b"dirs", system::builtin_dirs),
+    (b"declare", vars::builtin_declare, DialectMask::BASH_AND_ZSH),
+    (b"dirs", system::builtin_dirs, DialectMask::BASH_AND_ZSH),
     (b"disable", modules::builtin_disable, DialectMask::ZSH_ONLY),
-    (b"disown", modules::builtin_disown),
+    (b"disown", modules::builtin_disown, DialectMask::BASH_AND_ZSH),
     (b"echo", io::builtin_echo),
     (b"echotc", modules::builtin_echotc, DialectMask::ZSH_ONLY),
     (b"echoti", modules::builtin_echoti, DialectMask::ZSH_ONLY),
     (b"emulate", vars::builtin_emulate, DialectMask::ZSH_ONLY),
-    (b"enable", modules::builtin_enable),
+    (b"enable", modules::builtin_enable, DialectMask::BASH_AND_ZSH),
     (b"eval", control::builtin_eval),
     (b"example", zmodload::builtin_example, DialectMask::ZSH_ONLY),
     (b"exec", system::builtin_exec),
@@ -258,11 +258,15 @@ define_builtins![
         crate::bash_help::builtin_help,
         DialectMask::BASH_ONLY
     ),
-    (b"history", modules::builtin_history),
+    (
+        b"history",
+        modules::builtin_history,
+        DialectMask::BASH_AND_ZSH
+    ),
     (b"integer", vars::builtin_integer, DialectMask::ZSH_ONLY),
     (b"jobs", system::builtin_jobs),
     (b"kill", system::builtin_kill),
-    (b"let", control::builtin_let),
+    (b"let", control::builtin_let, DialectMask::BASH_AND_ZSH),
     (b"limit", modules::builtin_limit, DialectMask::ZSH_ONLY),
     (b"ln", modules::builtin_zf_ln, DialectMask::ZSH_ONLY),
     (b"local", vars::builtin_local),
@@ -295,11 +299,11 @@ define_builtins![
         modules::builtin_pcre_study,
         DialectMask::ZSH_ONLY
     ),
-    (b"popd", system::builtin_popd),
+    (b"popd", system::builtin_popd, DialectMask::BASH_AND_ZSH),
     (b"print", io::builtin_print, DialectMask::ZSH_ONLY),
     (b"printf", io::builtin_printf),
     (b"private", private::builtin_private, DialectMask::ZSH_ONLY),
-    (b"pushd", system::builtin_pushd),
+    (b"pushd", system::builtin_pushd, DialectMask::BASH_AND_ZSH),
     (b"pushln", io::builtin_pushln, DialectMask::ZSH_ONLY),
     (b"pwd", system::builtin_pwd),
     (b"r", modules::builtin_r, DialectMask::ZSH_ONLY),
@@ -315,7 +319,7 @@ define_builtins![
     (b"setopt", vars::builtin_setopt, DialectMask::ZSH_ONLY),
     (b"shift", vars::builtin_shift),
     (b"shopt", bash::builtin_shopt, DialectMask::BASH_ONLY),
-    (b"source", control::builtin_source),
+    (b"source", control::builtin_source, DialectMask::BASH_AND_ZSH),
     (b"stat", modules::builtin_zstat, DialectMask::ZSH_ONLY),
     (
         b"strftime",
@@ -347,7 +351,7 @@ define_builtins![
     (b"true", control::builtin_true),
     (b"ttyctl", modules::builtin_ttyctl, DialectMask::ZSH_ONLY),
     (b"type", system::builtin_type),
-    (b"typeset", vars::builtin_typeset),
+    (b"typeset", vars::builtin_typeset, DialectMask::BASH_AND_ZSH),
     (b"ulimit", modules::builtin_ulimit),
     (b"umask", system::builtin_umask),
     (b"unalias", control::builtin_unalias),
@@ -556,8 +560,8 @@ impl<W: OsWorld> BuiltinDispatcher<W> for BuiltinRegistry {
     }
 
     #[inline]
-    fn is_special_builtin(&self, name: &[u8], _dialect: DialectId) -> bool {
-        SPECIAL_BUILTINS.binary_search(&name).is_ok()
+    fn is_special_builtin(&self, name: &[u8], dialect: DialectId) -> bool {
+        is_builtin_for_dialect(name, dialect) && SPECIAL_BUILTINS.binary_search(&name).is_ok()
     }
 
     #[inline]

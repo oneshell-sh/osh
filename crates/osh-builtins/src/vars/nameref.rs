@@ -18,7 +18,7 @@ pub(super) fn report_invalid_ident<W: OsWorld>(
     name_b: &[u8],
 ) {
     let text = String::from_utf8_lossy(shown_bytes);
-    let message = if state.core.options.dialect != osh_core::DialectId::Zsh
+    let message = if state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
         || name_b.first().is_some_and(u8::is_ascii_digit)
     {
         state.message(osh_state::Message::NotIdentifier { text: &text })

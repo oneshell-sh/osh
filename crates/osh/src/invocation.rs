@@ -546,7 +546,7 @@ pub(crate) fn init_session_params<W: OsWorld>(
     verified_pwd: Option<&[u8]>,
 ) {
     state.init_defaults();
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         let state_path = state
             .core
             .interner

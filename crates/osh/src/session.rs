@@ -631,7 +631,7 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn write_runtime_error(&mut self, msg: &str) {
-        if self.state.core.options.dialect != DialectId::Zsh {
+        if self.state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash {
             write_session_stderr(&mut self.world, msg);
             return;
         }

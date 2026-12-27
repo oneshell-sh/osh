@@ -408,13 +408,13 @@ impl SessionHost {
                 };
 
             if let Some((pos, count)) = cursor.take_comsub_unterminated_heredoc()
-                && state.core.options.dialect != DialectId::Zsh
+                && state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
             {
                 let msg = format_comsub_heredoc_warning(diag_context(state), source, pos, count);
                 write_stderr_all(world, &msg);
             }
             if let Some(open) = cursor.take_open_heredoc()
-                && state.core.options.dialect != DialectId::Zsh
+                && state.core.options.dialect.caps().diag_style == osh_core::DiagStyle::PosixBash
             {
                 saw_open_heredoc = true;
                 let msg = format_open_heredoc_warning(diag_context(state), source, &open);
@@ -428,7 +428,10 @@ impl SessionHost {
                     u
                 }
                 Ok(None) => break,
-                Err(diag) if state.core.options.dialect != DialectId::Zsh => {
+                Err(diag)
+                    if state.core.options.dialect.caps().diag_style
+                        == osh_core::DiagStyle::PosixBash =>
+                {
                     let msg = format_sh_syntax_error(diag_context(state), source, &diag, origin);
                     if !diag.discards_line
                         && origin == ParseOrigin::Eval

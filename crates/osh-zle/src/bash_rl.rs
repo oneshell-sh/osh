@@ -1,6 +1,6 @@
 //! Bash GNU Readline (`bind -x`, macros, and multi-byte bindings) dispatch for [`ZleEditor`].
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 
@@ -190,7 +190,7 @@ fn has_decoded_prefix(
 }
 
 fn active_bash_rl(state: &ShellState) -> Option<&osh_state::zle_state::BashReadlineState> {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return None;
     }
     state.zle_ref().and_then(|z| z.bash_rl.as_deref())
@@ -350,6 +350,7 @@ impl ZleEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use osh_core::DialectId;
     use crate::{ReadLineResult, ZleEditor, ZleHost};
     use osh_core::Fd;
     use osh_sys::MockWorld;

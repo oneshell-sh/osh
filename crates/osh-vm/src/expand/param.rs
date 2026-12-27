@@ -374,8 +374,8 @@ impl ParamEval<'_> {
         }
 
         if known.is_none()
-            && !(ctx.state.core.options.dialect == DialectId::Bash
-                && matches!(param.op, ParamOp::Length))
+            && (!ctx.state.core.options.dialect.caps().bash_ext
+                || !matches!(param.op, ParamOp::Length))
             && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
         {
             return Ok(ParamEvalFull::plain(fast_val));

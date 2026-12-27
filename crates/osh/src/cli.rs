@@ -647,7 +647,7 @@ fn parse_short_cluster(
                 st.cli_opts.push(CliOption::Short(other, enable));
             }
             other
-                if st.dialect != DialectId::Bash
+                if !st.dialect.caps().bash_ext
                     && osh_state::zsh_options::resolve_short_option(other, st.sh_letters)
                         .is_some() =>
             {

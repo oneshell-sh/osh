@@ -114,7 +114,10 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let message = match msg {
                 Some(w) => expand_word_scalar(ctx, unit, *w)?,
-                None if *colon_null && ctx.state.core.options.dialect != DialectId::Zsh => {
+                None if *colon_null
+                    && ctx.state.core.options.dialect.caps().diag_style
+                        == osh_core::DiagStyle::PosixBash =>
+                {
                     SmallBytes::from("parameter null or not set")
                 }
                 None => SmallBytes::from("parameter not set"),

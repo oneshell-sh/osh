@@ -58,7 +58,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         .filter(|&n| n >= 1)
         .map_or(1, |n| n as usize);
 
-    let posix_builtins = state.core.options.dialect != DialectId::Zsh
+    let posix_builtins = state.core.options.dialect.caps().posix_bash_compat
         || state.core.options.get(osh_core::OptId::PosixBuiltins);
     let opterr_enabled = get_var_scalar(state, b"OPTERR").is_none_or(|s| s.as_bytes() != b"0");
     let policy = state.core.options;

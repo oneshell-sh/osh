@@ -321,7 +321,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
     val: &Value,
 ) -> bool {
     let is_euid = name == b"EUID";
-    if state.core.options.dialect != DialectId::Zsh || (name != b"UID" && !is_euid) {
+    if !state.core.options.dialect.caps().zsh_ext || (name != b"UID" && !is_euid) {
         return true;
     }
     let scalar = val.to_scalar_bytes(b' ');
@@ -526,7 +526,7 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     val: &mut Value,
 ) {
     if name != b"IFS"
-        || state.core.options.dialect != DialectId::Zsh
+        || !state.core.options.dialect.caps().zsh_ext
         || !state.core.options.get(osh_core::OptId::Multibyte)
     {
         return;
@@ -557,7 +557,7 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
 /// NUL byte, keep at most the first 4 whitespace-separated fields, and strip from the first
 /// `,` onward inside a 4th `memo=...` field.
 pub(super) fn normalize_region_highlight_if_zle(state: &mut ShellState, sym: Symbol) {
-    if state.core.options.dialect != DialectId::Zsh || !state.zle_ref().is_some_and(|z| z.active) {
+    if !state.core.options.dialect.caps().zsh_ext || !state.zle_ref().is_some_and(|z| z.active) {
         return;
     }
     state.sync_zle_line_var(sym);

@@ -171,7 +171,7 @@ pub(crate) fn is_inproc_pure_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             if sc.args.is_empty() {
                 return sc.redirs.is_empty()
-                    || state.core.options.dialect != osh_core::DialectId::Zsh
+                    || !state.core.options.dialect.caps().zsh_ext
                     || state.core.options.sh_nullcmd();
             }
             if !sc.args.iter().all(|&w| pure_w(w)) {

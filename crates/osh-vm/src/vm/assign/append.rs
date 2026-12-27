@@ -442,7 +442,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
             out.extend(Arc::unwrap_or_clone(b));
             Ok((Value::AssocArray(Arc::new(out)), false))
         }
-        (Value::AssocArray(a), other) if ctx.state.core.options.dialect != DialectId::Zsh => {
+        (Value::AssocArray(a), other) if !ctx.state.core.options.dialect.caps().zsh_ext => {
             let mut out = (**a).clone();
             let mut first = other.to_scalar_bytes(b' ');
             if let Some(old) = out.remove(b"0".as_slice()) {

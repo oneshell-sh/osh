@@ -68,7 +68,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_eligible: false,
         }]));
     }
-    let reverse_neg = ctx.state.core.options.dialect != osh_core::DialectId::Bash;
+    let reverse_neg = !ctx.state.core.options.dialect.caps().bash_ext;
     // Zsh only drops the braces of a sequence of numbers whose step is zero.
     if let BraceExpr::IntSeq {
         start,

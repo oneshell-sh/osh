@@ -19,7 +19,7 @@ impl Compiler<'_> {
         has_lines: bool,
         func_id: Option<u64>,
     ) {
-        if !has_lines || func_id.is_some() || self.unit.dialect != osh_core::DialectId::Bash {
+        if !has_lines || func_id.is_some() || !self.unit.dialect.caps().bash_ext {
             return;
         }
         let end_off = find_enclosing_subshell_close(self.unit, root);

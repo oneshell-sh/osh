@@ -131,7 +131,7 @@ fn write_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
 
 /// The descriptor in `BASH_XTRACEFD`, where Bash writes the trace.
 fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return None;
     }
     let sym = state.core.interner.lookup(b"BASH_XTRACEFD")?;
@@ -353,7 +353,7 @@ pub(crate) fn maybe_enter_cmdstack(
     let target = match op {
         Op::ExecSimple(id) | Op::ExecDecl(id) => {
             if !is_xtrace_active(state)
-                && (state.core.options.dialect != DialectId::Zsh
+                && (!state.core.options.dialect.caps().zsh_ext
                     || !stmt_might_expand_prompt(unit, id))
             {
                 return None;

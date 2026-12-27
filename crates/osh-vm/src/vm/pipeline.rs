@@ -96,7 +96,7 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state.core.last_status = final_st;
     if let Some(stopwatch) = stopwatch
-        && (ctx.state.core.options.dialect != DialectId::Zsh
+        && (!ctx.state.core.options.dialect.caps().zsh_ext
             || stages.len() > 1
             || is_zsh_job(ctx, unit, time_stmt))
     {

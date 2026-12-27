@@ -56,7 +56,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
 
     let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 
-    if (describe_short || describe_long) && state.core.options.dialect != DialectId::Zsh {
+    if (describe_short || describe_long) && !state.core.options.dialect.caps().zsh_ext {
         return describe_commands(rest, describe_long, path_override, state, world);
     }
     if describe_short || describe_long {
@@ -70,7 +70,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
     }
 
     let cmd = rest[0].as_bytes();
-    if (state.core.options.dialect != DialectId::Zsh
+    if (state.core.options.dialect.caps().posix_bash_compat
         || state.core.options.get(osh_core::OptId::PosixBuiltins))
         && is_builtin_for_world(cmd, state.core.options.dialect, world)
     {
@@ -302,7 +302,7 @@ pub(crate) fn builtin_type<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect != DialectId::Zsh {
+    if !state.core.options.dialect.caps().zsh_ext {
         return builtin_bash_type(args, state, world);
     }
     run_whence(args, true, false, false, state, world)

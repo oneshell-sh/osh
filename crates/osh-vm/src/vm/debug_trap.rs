@@ -249,7 +249,7 @@ impl ShellVm {
         world: &mut W,
         host: &mut dyn EvalHost<W>,
     ) -> Result<(), VmError> {
-        if state.core.options.dialect != DialectId::Zsh
+        if !state.core.options.dialect.caps().zsh_ext
             || !has_debug_trap(state)
             || state.core.options.get(OptId::DebugBeforeCmd)
         {

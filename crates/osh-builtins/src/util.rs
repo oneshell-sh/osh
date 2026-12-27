@@ -358,7 +358,7 @@ pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallByt
 }
 
 pub(crate) fn compile_execignore(state: &ShellState) -> Vec<osh_pattern::Pattern> {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return Vec::new();
     }
     let Some(val) = get_var_scalar(state, b"EXECIGNORE") else {

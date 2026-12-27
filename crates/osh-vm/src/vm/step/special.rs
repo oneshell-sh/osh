@@ -255,7 +255,7 @@ fn poll_select_signal_traps<W: OsWorld>(
     for sig in pending {
         let runs = if sig == osh_core::Signal::CHLD {
             let jobs = osh_state::reap_completed_bg_jobs(state, world);
-            if state.core.options.dialect != DialectId::Zsh {
+            if !state.core.options.dialect.caps().zsh_ext {
                 jobs.max(1)
             } else {
                 jobs
@@ -370,7 +370,7 @@ pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
     unit: &HirUnit,
     stmt: StmtId,
 ) -> Result<(), VmError> {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return Ok(());
     }
     let (var, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {

@@ -451,7 +451,7 @@ fn format_arg<W: OsWorld>(
         }
         b'b' => {
             let mut expanded = Vec::with_capacity(raw.len());
-            let allow_bare_octal = state.core.options.dialect != DialectId::Zsh;
+            let allow_bare_octal = state.core.options.dialect.caps().posix_bash_printf;
             let lc_ctype = ext::effective_locale_var(state, b"LC_CTYPE");
             let (stop, missing_hex) = unescape_bytes_ex(
                 raw,
@@ -474,7 +474,7 @@ fn format_arg<W: OsWorld>(
             let utf8 = crate::util::is_utf8_locale(state);
             if spec.conv == b'Q'
                 && spec.prec_overflow
-                && state.core.options.dialect != DialectId::Zsh
+                && state.core.options.dialect.caps().posix_bash_printf
             {
                 write_builtin_stderr(
                     state,
@@ -658,7 +658,7 @@ fn format_arg<W: OsWorld>(
                 // Remaining cases in this arm are b'g' | b'G'.
                 _ => format_general(abs, prec, spec.conv == b'G'),
             };
-            if state.core.options.dialect != DialectId::Zsh {
+            if state.core.options.dialect.caps().posix_bash_printf {
                 ext::localize_decimal_point(state, &mut body);
             }
             let mut full = String::with_capacity(sign.len() + body.len());

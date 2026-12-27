@@ -12,7 +12,7 @@ mod param;
 use std::fmt;
 use std::marker::PhantomData;
 
-use osh_core::{DialectId, Interner, SmallBytes, Span};
+use osh_core::{Interner, SmallBytes, Span};
 use osh_hir::{
     ArithId, BraceExpr, GlobPart, HirUnit, ParamExpand, ProcSubstDir, Reworded, StmtId,
     TildePrefix, WordExpr, WordId, WordPart,
@@ -94,7 +94,7 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
 
     /// Returns `false` for a POSIX shell, which has none of the extensions.
     fn has_extensions(&self) -> bool {
-        S::ZSH || self.view.options.dialect != DialectId::Posix
+        S::ZSH || !self.view.options.dialect.caps().strict_posix
     }
 
     /// Adds a word to the unit, with its text `raw` if the source at `span` says something else.

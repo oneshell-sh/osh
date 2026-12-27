@@ -71,7 +71,7 @@ pub fn eval_file_binary<W: OsWorld>(
 ) -> Option<bool> {
     let newer = |a: &[u8], b: &[u8]| match (stat_path(world, a, true), stat_path(world, b, true)) {
         (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) > (b.mtime_sec, b.mtime_nsec),
-        (Some(_), None) => dialect != DialectId::Zsh,
+        (Some(_), None) => dialect.caps().posix_bash_compat,
         _ => false,
     };
     Some(match op {

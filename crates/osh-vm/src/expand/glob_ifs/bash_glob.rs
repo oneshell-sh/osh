@@ -270,7 +270,7 @@ fn compile_ignore_pat(pat: &[u8], pat_opts: PatternOpts, multibyte: bool) -> Pat
 }
 
 pub(super) fn has_glob_meta_field(state: &ShellState, field: &[Segment]) -> bool {
-    if state.core.options.dialect != DialectId::Bash {
+    if !state.core.options.dialect.caps().bash_ext {
         return has_glob_meta(state, &field_pattern(field));
     }
     let mut pat = Vec::new();

@@ -438,7 +438,7 @@ fn expand_parts_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     parts: &[WordPart],
 ) -> Result<SmallBytes, VmError> {
     let sep = param::slice_ops::first_ifs_sep(ctx);
-    let splice_sep = if ctx.state.core.options.dialect != DialectId::Zsh {
+    let splice_sep = if !ctx.state.core.options.dialect.caps().zsh_ext {
         b" "
     } else {
         sep.as_bytes()
@@ -640,7 +640,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                     glob_eligible: false,
                 }]));
             }
-            let is_bash_dq = ctx.state.core.options.dialect != DialectId::Zsh;
+            let is_bash_dq = !ctx.state.core.options.dialect.caps().zsh_ext;
             let mut sub_frags = Vec::with_capacity(inner.len());
             for sub in inner {
                 let mut frag = expand_part(ctx, unit, sub, true, qualifiers)?;

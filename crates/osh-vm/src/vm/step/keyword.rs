@@ -121,7 +121,7 @@ pub(crate) fn bash_assigns_outlive(
     dialect: DialectId,
     in_function: bool,
 ) -> bool {
-    if dialect != DialectId::Bash || argv.is_empty() {
+    if !dialect.caps().bash_ext || argv.is_empty() {
         return false;
     }
     let head = argv[0].as_bytes();

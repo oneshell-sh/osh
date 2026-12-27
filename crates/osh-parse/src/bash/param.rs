@@ -3,7 +3,7 @@
 use crate::Diagnostic;
 use crate::scan::{is_ident_cont, is_valid_ident};
 use crate::word::{bad_subst_param, is_param_start, parse_param_name, parse_param_op};
-use osh_core::{DialectId, SmallBytes, Span};
+use osh_core::{SmallBytes, Span};
 use osh_hir::{ArithId, ArithText, BashTransform, ParamExpand, ParamOp, ParamTarget, Subscript};
 
 use crate::bash::arith::{parse_arith_deferred, parse_arith_expr};
@@ -20,7 +20,7 @@ pub(crate) fn parse_braced_param(
 ) -> Result<ParamExpand, Diagnostic> {
     let mut param = parse_param_body(body, in_double, span, ctx)?;
     if let ParamOp::BadSubst(message) = &mut param.op {
-        let shown = if ctx.view.options.dialect != DialectId::Posix {
+        let shown = if ctx.view.options.dialect.caps().bash_ext {
             expand_ansi_c_in_bad_subst(body)
         } else {
             body.to_vec()
@@ -46,7 +46,7 @@ fn parse_param_body(
             ctx.interner,
         ));
     }
-    let is_bash = ctx.view.options.dialect != DialectId::Posix;
+    let is_bash = ctx.view.options.dialect.caps().bash_ext;
 
     // 1. Bash `${!prefix*}` and `${!prefix@}` variable-name prefix expansion.
     if is_bash && body.starts_with(b"!") && body.len() >= 3 {

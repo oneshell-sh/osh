@@ -418,7 +418,7 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
     world: &mut W,
     flow: crate::error::ControlFlow,
 ) -> Option<crate::error::ControlFlow> {
-    if state.core.options.dialect != osh_core::DialectId::Bash
+    if !state.core.options.dialect.caps().bash_ext
         || !matches!(
             flow,
             crate::error::ControlFlow::Break(_) | crate::error::ControlFlow::Continue(_)

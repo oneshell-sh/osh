@@ -393,7 +393,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let traced = !std::mem::take(&mut ctx.state.core.suppress_next_xtrace)
         && crate::vm::xtrace::is_xtrace_active(ctx.state);
     let assigns_first =
-        dialect != DialectId::Zsh && (!cmd.assigns.is_empty() || !kw_words.is_empty());
+        !dialect.caps().zsh_ext && (!cmd.assigns.is_empty() || !kw_words.is_empty());
     let keep_pushed = !outlive_assigns
         && kw_words.is_empty()
         && !traced

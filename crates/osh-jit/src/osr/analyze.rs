@@ -263,7 +263,7 @@ impl<'a> Analyzer<'a> {
     }
 
     pub(super) fn local_blocked_by_outer_readonly(&self, sym: Symbol) -> bool {
-        if self.state.core.options.dialect != DialectId::Bash {
+        if !self.state.core.options.dialect.caps().bash_ext {
             return false;
         }
         match self.state.core.scopes.try_get(sym) {

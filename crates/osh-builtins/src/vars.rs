@@ -163,7 +163,7 @@ fn run_typeset<W: OsWorld>(
             break;
         };
         let adding = !is_plus;
-        if state.core.options.dialect != DialectId::Zsh && !bash_options_of(cmd_name).contains(&c) {
+        if !state.core.options.dialect.caps().zsh_ext && !bash_options_of(cmd_name).contains(&c) {
             return Ok(fp.bad_option(state, world, cmd_name, c));
         }
         if state.core.options.dialect == DialectId::Bash
@@ -216,7 +216,7 @@ fn run_typeset<W: OsWorld>(
                     opts.int_base = Some(base as u8);
                 }
             }
-            b'F' if state.core.options.dialect != DialectId::Zsh => {
+            b'F' if !state.core.options.dialect.caps().zsh_ext => {
                 opts.functions = true;
                 opts.functions_names_only = true;
             }
@@ -390,7 +390,7 @@ fn run_typeset<W: OsWorld>(
         if cmd_name == "export" {
             return export_bash_functions(rest, opts.unexport, opts.print_mode, state, world);
         }
-        if state.core.options.dialect != DialectId::Zsh {
+        if !state.core.options.dialect.caps().zsh_ext {
             return list_bash_functions(cmd_name, rest, &opts, state, world);
         }
         return list_functions(
@@ -528,7 +528,7 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
                 && (cmd_name == "export"
                     || (state.core.options.dialect == DialectId::Bash && cmd_name == "readonly")
                     || (opts.add_flags.contains(VarFlags::EXPORT)
-                        && state.core.options.dialect != DialectId::Bash
+                        && !state.core.options.dialect.caps().bash_ext
                         && state.core.options.get(osh_core::OptId::GlobalExport))
                     || (cmd_name == "readonly"
                         && state.core.options.get(osh_core::OptId::PosixBuiltins)))

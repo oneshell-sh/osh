@@ -5,7 +5,7 @@ mod zsh_flags;
 use crate::Diagnostic;
 use osh_core::{SmallBytes, Span};
 use osh_hir::{
-    ArrayOp, ParamExpand, ParamOp, ParamTarget, Subscript, TrimSide, WordId, ZshModifier,
+    ArrayOp, ParamExpand, ParamOp, ParamTarget, TrimSide, WordId, ZshModifier,
 };
 use smallvec::SmallVec;
 
@@ -74,7 +74,6 @@ pub(crate) fn parse_braced_param_with_quote(
     let mut glob_override = None;
     let mut rc_expand_override = None;
     let mut prefix_len = false;
-    let mut prefix_bang = false;
 
     while pos < body.len() {
         match body[pos] {
@@ -113,15 +112,6 @@ pub(crate) fn parse_braced_param_with_quote(
                 prefix_len = true;
                 pos += 1;
             }
-            b'!' if !(ctx.view.options.sh_glob
-                && ctx.view.options.ignore_braces
-                && ctx.view.options.posix_strings)
-                && pos + 1 < body.len()
-                && is_param_start(body[pos + 1]) =>
-            {
-                prefix_bang = true;
-                pos += 1;
-            }
             _ => break,
         }
     }
@@ -150,8 +140,7 @@ pub(crate) fn parse_braced_param_with_quote(
         pos = end + 1;
     }
 
-    let keys = prefix_bang && matches!(subscript, Some(Subscript::At | Subscript::Star));
-    if indirect || (prefix_bang && !keys) {
+    if indirect {
         let mut inner = ParamExpand {
             subscript: subscript.take(),
             ..ParamExpand::of(target)
@@ -166,13 +155,7 @@ pub(crate) fn parse_braced_param_with_quote(
     }
 
     let mut modifiers: SmallVec<[ZshModifier; 2]> = SmallVec::new();
-    let mut op = if keys {
-        ParamOp::Keys {
-            splice: matches!(subscript, Some(Subscript::Star)),
-        }
-    } else {
-        ParamOp::None
-    };
+    let mut op = ParamOp::None;
 
     if pos < body.len() {
         let rest = &body[pos..];

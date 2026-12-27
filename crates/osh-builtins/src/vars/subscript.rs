@@ -404,7 +404,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     let val =
         host.eval_element_value(elem_flags, None, SmallBytes::from_slice(val), state, world)?;
     let Some((fi, si)) = existing_loc else {
-        if make_local && state.core.options.dialect != DialectId::Bash {
+        if make_local && !state.core.options.dialect.caps().bash_ext {
             write_builtin_stderr(
                 state,
                 world,
