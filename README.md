@@ -108,10 +108,30 @@ The 4 `xpass_only` files where `osh` passes upstream `XFail` cases are `D03procs
 
 </details>
 
+## Native MCP Server (`osh mcp`)
+
+`osh mcp` runs a persistent, non-blocking multi-shell MCP stdio JSON-RPC 2.0 server with four lazily forked, isolated worker slots (`bash`, `zsh`, `sh`, `dash`). Control-plane requests (`initialize`, `ping`, `tools/list`, static `inspect`, `job`, and `notifications/cancelled`) never block on shell execution, and detached background jobs enforce a per-stream disk quota (`--max-job-output`, default `16 MiB`).
+
+**Tools (8):** `inspect`, `exec` (with `background: true`), `snapshot`, `restore`, `state`, `snapshots`, `reset`, and `job` (`list`, `status`, `output`, `kill`).
+
+```json
+{
+  "mcpServers": {
+    "osh": {
+      "command": "osh",
+      "args": ["mcp", "--timeout-ms", "60000", "--max-output", "32768", "--truncate", "middle"]
+    }
+  }
+}
+```
+
+See [docs/agent.md](https://github.com/oneshell-sh/osh/blob/main/docs/agent.md) for all flags, security boundaries, and benchmarks.
+
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
+| [docs/agent.md](https://github.com/oneshell-sh/osh/blob/main/docs/agent.md) | Native multi-shell `osh mcp` server flags, tools, security boundaries, and benchmarks |
 | [docs/install.md](https://github.com/oneshell-sh/osh/blob/main/docs/install.md) | Installer flags, Homebrew, `cargo-binstall`, `PATH`, `chsh`, upgrades, and uninstall |
 | [CONTRIBUTING.md](https://github.com/oneshell-sh/osh/blob/main/CONTRIBUTING.md) | 11-crate workspace layout and full verification suite |
 | [docs/architecture.md](https://github.com/oneshell-sh/osh/blob/main/docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |

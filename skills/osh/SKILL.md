@@ -167,13 +167,14 @@ osh mcp --timeout-ms 60000 --max-output 32768 --truncate middle
 
 Recommended agent configuration:
 - `--timeout-ms 60000`: 60s default turn deadline (override per call with `timeout_ms`).
-- `--max-output 32768 --truncate middle`: 32 KiB per-stream context guard keeping header errors and tail summaries (override per call).
+- `--max-output 32768 --truncate middle`: 32 KiB per-stream context guard keeping header errors and tail summaries (`middle` is the default; override per call).
+- `--max-job-output 16777216`: 16 MiB default per-stream background job disk quota (`0` = unlimited); excess bytes are drained without writing to disk.
 - Optional sandbox flags: `--cwd <dir>`, `--allow-write-dir <dir>`, `--no-external`, `--no-write-redir`, `--no-network`, `--allow-cmd`/`--deny-cmd`.
 
 Tools (8 total):
 - `inspect`: statically parse a script and evaluate `ExecPolicy` without executing it (use before complex or risky commands).
 - `exec`: run in a persistent stateful shell slot (retaining `cwd`, vars, functions, aliases across turns) or pass `background: true` for detached execution.
-- `job`: `list`, `status`, `output` (incremental `stdout_offset`/`stderr_offset` + non-blocking `wait_ms`), and `kill` for background jobs.
+- `job`: `list`, `status`, `output` (incremental `stdout_offset`/`stderr_offset`, `stdout_truncated`/`stderr_truncated`, and non-blocking `wait_ms`), and `kill` for background jobs.
 - `snapshot` / `restore` / `snapshots`: save, roll back, and list named in-memory checkpoints (cwd, vars, functions, options).
 - `state` / `reset`: inspect current shell metadata (optional `include_env`) or reset one slot (or all active slots when `shell` is omitted).
 
