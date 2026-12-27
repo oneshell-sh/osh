@@ -16,15 +16,19 @@ import os, pty, select, signal, time, sys
 osh_bin = sys.argv[1]
 pid, master = pty.fork()
 if pid == 0:
-    os.execve(
-        osh_bin,
-        ["zsh", "-i", "--no-rcs"],
-        {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "TERM": "xterm-256color",
-            "HOME": "/tmp",
-        },
-    )
+    try:
+        os.execve(
+            osh_bin,
+            ["zsh", "-i", "--no-rcs"],
+            {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "TERM": "xterm-256color",
+                "HOME": "/tmp",
+            },
+        )
+    finally:
+        os._exit(127)
+signal.alarm(15)
 
 def read_until(needle, timeout=4.0):
     buf = bytearray()
@@ -106,17 +110,21 @@ with tempfile.TemporaryDirectory(prefix="osh-prompt-sigint-") as home:
 
     pid, master = pty.fork()
     if pid == 0:
-        os.chdir(home)
-        os.execve(
-            osh_bin,
-            ["zsh", "-i"],
-            {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "TERM": "xterm-256color",
-                "HOME": home,
-                "ZDOTDIR": home,
-            },
-        )
+        try:
+            os.chdir(home)
+            os.execve(
+                osh_bin,
+                ["zsh", "-i"],
+                {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "TERM": "xterm-256color",
+                    "HOME": home,
+                    "ZDOTDIR": home,
+                },
+            )
+        finally:
+            os._exit(127)
+    signal.alarm(15)
 
     def read_until(needle, timeout=4.0):
         buf = bytearray()
@@ -174,6 +182,10 @@ with tempfile.TemporaryDirectory(prefix="osh-prompt-sigint-") as home:
         assert pid == 0, "shell did not exit cleanly"
     finally:
         if pid:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
