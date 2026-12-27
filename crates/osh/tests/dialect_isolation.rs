@@ -37,11 +37,7 @@ fn groups_shellopts_bashopts_are_unset_and_mutable_in_dash_and_zsh() {
                 flag,
                 r#"printf '%s|%s|%s\n' "${GROUPS-UNSET}" "${SHELLOPTS-UNSET}" "${BASHOPTS-UNSET}""#,
             ],
-            &[
-                ("GROUPS", None),
-                ("SHELLOPTS", None),
-                ("BASHOPTS", None),
-            ],
+            &[("GROUPS", None), ("SHELLOPTS", None), ("BASHOPTS", None)],
         );
         assert!(
             unset_out.status.success(),
@@ -60,11 +56,7 @@ fn groups_shellopts_bashopts_are_unset_and_mutable_in_dash_and_zsh() {
                 flag,
                 r#"GROUPS=g; SHELLOPTS=s; BASHOPTS=b; printf '%s|%s|%s\n' "$GROUPS" "$SHELLOPTS" "$BASHOPTS""#,
             ],
-            &[
-                ("GROUPS", None),
-                ("SHELLOPTS", None),
-                ("BASHOPTS", None),
-            ],
+            &[("GROUPS", None), ("SHELLOPTS", None), ("BASHOPTS", None)],
         );
         assert!(
             mut_out.status.success(),
@@ -83,7 +75,11 @@ fn groups_shellopts_bashopts_are_unset_and_mutable_in_dash_and_zsh() {
 fn bash_loadables_path_is_absent_in_dash_and_zsh_but_seeded_in_bash() {
     for (dialect, flag) in [("dash", "-c"), ("zsh", "-fc")] {
         let out = run_osh(
-            &[dialect, flag, r#"printf '%s\n' "${BASH_LOADABLES_PATH-UNSET}""#],
+            &[
+                dialect,
+                flag,
+                r#"printf '%s\n' "${BASH_LOADABLES_PATH-UNSET}""#,
+            ],
             &[("BASH_LOADABLES_PATH", None)],
         );
         assert!(
@@ -118,7 +114,10 @@ fn bash_func_env_is_ignored_in_dash_and_zsh() {
 
     let bash_out = run_osh(&["bash", "-c", "isolated_fn"], &env_fn);
     assert!(bash_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&bash_out.stdout), "FROM_BASH_FUNC\n");
+    assert_eq!(
+        String::from_utf8_lossy(&bash_out.stdout),
+        "FROM_BASH_FUNC\n"
+    );
 
     for (dialect, flag) in [("dash", "-c"), ("zsh", "-fc")] {
         let out = run_osh(&[dialect, flag, "isolated_fn"], &env_fn);
@@ -335,7 +334,10 @@ fn no_negated_dialect_checks_in_prod_code() {
         .expect("crates parent dir");
 
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(crates_root).expect("read crates dir").flatten() {
+    for entry in std::fs::read_dir(crates_root)
+        .expect("read crates dir")
+        .flatten()
+    {
         let src_dir = entry.path().join("src");
         if src_dir.is_dir() {
             collect_src_rs(&src_dir, &mut files);

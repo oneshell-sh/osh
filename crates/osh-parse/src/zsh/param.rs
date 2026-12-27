@@ -4,9 +4,7 @@ mod zsh_flags;
 
 use crate::Diagnostic;
 use osh_core::{SmallBytes, Span};
-use osh_hir::{
-    ArrayOp, ParamExpand, ParamOp, ParamTarget, TrimSide, WordId, ZshModifier,
-};
+use osh_hir::{ArrayOp, ParamExpand, ParamOp, ParamTarget, TrimSide, WordId, ZshModifier};
 use smallvec::SmallVec;
 
 pub(crate) use flags::{parse_subscript, parse_subscript_word, parse_unbraced_modifiers};

@@ -230,12 +230,20 @@ define_builtins![
     (b"declare", vars::builtin_declare, DialectMask::BASH_AND_ZSH),
     (b"dirs", system::builtin_dirs, DialectMask::BASH_AND_ZSH),
     (b"disable", modules::builtin_disable, DialectMask::ZSH_ONLY),
-    (b"disown", modules::builtin_disown, DialectMask::BASH_AND_ZSH),
+    (
+        b"disown",
+        modules::builtin_disown,
+        DialectMask::BASH_AND_ZSH
+    ),
     (b"echo", io::builtin_echo),
     (b"echotc", modules::builtin_echotc, DialectMask::ZSH_ONLY),
     (b"echoti", modules::builtin_echoti, DialectMask::ZSH_ONLY),
     (b"emulate", vars::builtin_emulate, DialectMask::ZSH_ONLY),
-    (b"enable", modules::builtin_enable, DialectMask::BASH_AND_ZSH),
+    (
+        b"enable",
+        modules::builtin_enable,
+        DialectMask::BASH_AND_ZSH
+    ),
     (b"eval", control::builtin_eval),
     (b"example", zmodload::builtin_example, DialectMask::ZSH_ONLY),
     (b"exec", system::builtin_exec),
@@ -319,7 +327,11 @@ define_builtins![
     (b"setopt", vars::builtin_setopt, DialectMask::ZSH_ONLY),
     (b"shift", vars::builtin_shift),
     (b"shopt", bash::builtin_shopt, DialectMask::BASH_ONLY),
-    (b"source", control::builtin_source, DialectMask::BASH_AND_ZSH),
+    (
+        b"source",
+        control::builtin_source,
+        DialectMask::BASH_AND_ZSH
+    ),
     (b"stat", modules::builtin_zstat, DialectMask::ZSH_ONLY),
     (
         b"strftime",

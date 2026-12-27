@@ -48,8 +48,7 @@ pub(super) fn try_assign_uninit_bash_nameref<W: OsWorld, B: BuiltinDispatcher<W>
     sym: Symbol,
     scope: AssignScope,
 ) -> Result<Option<AssignOutcome>, VmError> {
-    if !ctx.state.core.options.dialect.caps().bash_arrays_nameref
-        || scope == AssignScope::EnvPrefix
+    if !ctx.state.core.options.dialect.caps().bash_arrays_nameref || scope == AssignScope::EnvPrefix
     {
         return Ok(None);
     }

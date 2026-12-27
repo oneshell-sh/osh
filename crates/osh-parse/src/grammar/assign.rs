@@ -140,8 +140,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
     /// Returns `true` if an array literal starts right after the word that was read last.
     fn is_array_ahead(&mut self) -> bool {
         debug_assert!(!self.has_peeked(), "the token after the word has been read");
-        let has_arrays =
-            Self::Syntax::ZSH || self.word_ctx().view.options.dialect.caps().arrays;
+        let has_arrays = Self::Syntax::ZSH || self.word_ctx().view.options.dialect.caps().arrays;
         if !has_arrays || self.input().peek_raw() != Some(b'(') {
             return false;
         }

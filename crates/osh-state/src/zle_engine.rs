@@ -122,8 +122,7 @@ impl ShellState {
     /// Keeps `$BUFFER`, `$LBUFFER`, `$RBUFFER`, and `$CURSOR` mutually consistent immediately
     /// after any one of them is written or unset while a ZLE widget is active.
     pub fn sync_zle_line_var(&mut self, sym: Symbol) {
-        if !self.core.options.dialect.caps().zsh_ext || !self.zle_ref().is_some_and(|z| z.active)
-        {
+        if !self.core.options.dialect.caps().zsh_ext || !self.zle_ref().is_some_and(|z| z.active) {
             return;
         }
         let Some(name) = self.core.interner.try_resolve(sym) else {

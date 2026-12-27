@@ -232,8 +232,7 @@ pub(crate) fn record_bash_unit_source<W: OsWorld>(
     state: &mut ShellState,
     world: &W,
 ) {
-    if !state.core.options.dialect.caps().bash_ext
-        || state.get_bash_option("history") != Some(true)
+    if !state.core.options.dialect.caps().bash_ext || state.get_bash_option("history") != Some(true)
     {
         return;
     }

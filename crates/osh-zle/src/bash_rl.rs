@@ -350,8 +350,8 @@ impl ZleEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use osh_core::DialectId;
     use crate::{ReadLineResult, ZleEditor, ZleHost};
+    use osh_core::DialectId;
     use osh_core::Fd;
     use osh_sys::MockWorld;
 
