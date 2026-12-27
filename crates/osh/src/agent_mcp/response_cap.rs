@@ -189,8 +189,14 @@ mod tests {
             .get("result")
             .and_then(|r| r.get("structuredContent"))
             .expect("structuredContent");
-        assert_eq!(sc.get("response_truncated").and_then(JsonValue::as_bool), Some(true));
-        assert_eq!(sc.get("stdout_truncated").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            sc.get("response_truncated").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            sc.get("stdout_truncated").and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 
     #[test]

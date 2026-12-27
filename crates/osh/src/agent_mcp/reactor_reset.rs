@@ -98,7 +98,9 @@ impl<'a> Reactor<'a> {
             .and_then(|s| parse_json(s).ok())
         {
             Some(ref val) => (
-                val.get("ok").and_then(JsonValue::as_bool).unwrap_or(!is_error),
+                val.get("ok")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(!is_error),
                 val.get("exit_code")
                     .and_then(JsonValue::as_i64)
                     .and_then(|n| i32::try_from(n).ok()),

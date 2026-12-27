@@ -135,9 +135,7 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
                 cli_err(format!("--max-response-bytes: invalid byte count '{raw}'"))
             })?;
             if cap != 0 && cap < 256 {
-                return Err(cli_err(
-                    "--max-response-bytes must be 0 or at least 256",
-                ));
+                return Err(cli_err("--max-response-bytes must be 0 or at least 256"));
             }
             max_response_bytes = cap;
         } else if let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--audit-log")? {

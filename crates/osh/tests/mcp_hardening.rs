@@ -164,11 +164,17 @@ fn write_policy_blocks_builtin_and_multios_bypasses() {
         format!("fc -W '{out_dir}/hist'"),
         format!("zcompile '{out_dir}/out.zwc' '{allow_file}'"),
         format!("zmodload zsh/system; zsystem flock '{out_dir}/lock'"),
-        format!("echo hi >'{allowed}/a' >'{out_dir}/b'", allowed = allowed.display()),
+        format!(
+            "echo hi >'{allowed}/a' >'{out_dir}/b'",
+            allowed = allowed.display()
+        ),
     ];
 
     for cmd in commands {
-        let sc = drv.call_tool("exec", &format!(r#"{{"shell":"zsh","command":{}}}"#, json_escape(&cmd)));
+        let sc = drv.call_tool(
+            "exec",
+            &format!(r#"{{"shell":"zsh","command":{}}}"#, json_escape(&cmd)),
+        );
         assert_eq!(
             sc.get("ok").and_then(JsonValue::as_bool),
             Some(false),
@@ -188,7 +194,10 @@ fn write_policy_blocks_builtin_and_multios_bypasses() {
             json_escape(&format!("history -w '{out_dir}/bash_hist'"))
         ),
     );
-    assert_eq!(bash_hist.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        bash_hist.get("ok").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert!(
         bash_hist
             .get("stderr")
@@ -235,7 +244,10 @@ fn max_response_bytes_caps_large_stdout_line() {
 #[test]
 fn concurrent_reset_requests_both_receive_responses() {
     let mut drv = McpDriver::spawn(&["bash"]);
-    let id_exec = drv.send_tool("exec", r#"{"shell":"bash","command":"sleep 0.3; echo done"}"#);
+    let id_exec = drv.send_tool(
+        "exec",
+        r#"{"shell":"bash","command":"sleep 0.3; echo done"}"#,
+    );
     let id_reset_1 = drv.send_tool("reset", r#"{}"#);
     let id_reset_2 = drv.send_tool("reset", r#"{}"#);
 
@@ -243,7 +255,10 @@ fn concurrent_reset_requests_both_receive_responses() {
     for _ in 0..3 {
         let resp = drv.read_json();
         let rid = resp.get("id").and_then(JsonValue::as_i64).expect("id");
-        assert!(resp.get("result").is_some(), "expected result for {rid}: {resp:?}");
+        assert!(
+            resp.get("result").is_some(),
+            "expected result for {rid}: {resp:?}"
+        );
         seen.push(rid);
     }
     seen.sort_unstable();
@@ -287,7 +302,10 @@ fn audit_log_records_exec_and_bg_with_0600_mode() {
     let rec1 = parse_json(lines[1]).expect("line 1 json");
     assert_eq!(rec0.get("tool").and_then(JsonValue::as_str), Some("exec"));
     assert_eq!(rec0.get("ok").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(rec1.get("tool").and_then(JsonValue::as_str), Some("exec_bg"));
+    assert_eq!(
+        rec1.get("tool").and_then(JsonValue::as_str),
+        Some("exec_bg")
+    );
     assert_eq!(rec1.get("ok").and_then(JsonValue::as_bool), Some(true));
     let _ = std::fs::remove_dir_all(&base);
 }

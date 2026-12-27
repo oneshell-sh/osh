@@ -553,7 +553,9 @@ impl<'a> Reactor<'a> {
                                 resp.payload[3],
                             ]);
                             if pid > 0 {
-                                let _ = self.world.send_signal(KillTarget::Pgid(Pgid(pid)), SIG_KILL);
+                                let _ = self
+                                    .world
+                                    .send_signal(KillTarget::Pgid(Pgid(pid)), SIG_KILL);
                                 let _ = self.world.send_signal(KillTarget::Pid(Pid(pid)), SIG_KILL);
                             }
                         }
@@ -657,13 +659,7 @@ impl<'a> Reactor<'a> {
                 );
                 let bytes = self.payload_buf.as_bytes().to_vec();
                 let emitted = self.emit_tool_result(&inf.id, &bytes, true);
-                self.audit_exec_result(
-                    slot,
-                    inf.command_for_job.as_deref(),
-                    &bytes,
-                    true,
-                    emitted,
-                );
+                self.audit_exec_result(slot, inf.command_for_job.as_deref(), &bytes, true, emitted);
             }
         }
         self.dispatch_slot(slot);
