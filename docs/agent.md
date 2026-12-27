@@ -49,6 +49,17 @@ Responses emit clean MCP-native `structuredContent` objects mirrored verbatim in
 | `reset` | — | `shell` | Reset one shell slot, or all active slots when `shell` is omitted |
 | `job` | `action` | `job_id`, `stdout_offset`, `stderr_offset`, `max_bytes`, `wait_ms` | List, inspect status, read incremental output, or kill detached background jobs |
 
+## Benchmarks
+
+Measured with `scripts/bench_mcp_vs_bash.py` on Linux x86_64 (`taskset -c 0`, `--rounds 7 --turns 200`, median per-op):
+
+| Workload | Rust (`osh mcp`) | Blood (`osh mcp`) | `/usr/bin/bash -c` | Speedup vs bash |
+| --- | ---: | ---: | ---: | ---: |
+| `mcp exec echo hi` (x200) | 25.5 µs | 24.2 µs | 770.7 µs | **31.9x** |
+| `mcp exec 4KB echo` (x200) | 45.7 µs | 56.6 µs | 763.7 µs | **16.7x** |
+| `mcp snap+mut+restore` (x200) | 72.5 µs | 73.9 µs | — | ratio 1.02x |
+| `mcp inspect+exec` (x200) | 46.1 µs | 46.1 µs | — | ratio 1.00x |
+
 ## Verification
 
 ```sh
