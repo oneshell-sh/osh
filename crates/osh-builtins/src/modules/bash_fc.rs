@@ -7,6 +7,7 @@ use osh_state::{HistoryEntry, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
+use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
 use crate::modules::bash_history::{rebuild_history_preserving_base, record_bash_history_entry};
 use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr};
@@ -252,6 +253,9 @@ fn create_fc_temp_file<W: OsWorld>(
         ..OpenFlags::WRITE_CREATE
     };
     let tmp_dir = get_var_scalar(state, b"TMPDIR").unwrap_or_else(|| SmallBytes::from("/tmp"));
+    if check_write_path(state, world, "fc", tmp_dir.as_bytes()).is_err() {
+        return Err("policy denied".to_owned());
+    }
     let dir_nfb = NulFreeBytes::new(tmp_dir.as_bytes()).map_err(|_| "invalid TMPDIR".to_owned())?;
     let dirfd = world.open_dir_fd(&dir_nfb).map_err(|e| e.to_string())?;
     let pid = world.pid().0;

@@ -45,6 +45,7 @@ mod bash_lookup;
 mod bash_trap;
 mod comp;
 pub mod control;
+pub(crate) mod exec_policy_fs;
 pub(crate) mod flags;
 pub mod io;
 mod io_columns;

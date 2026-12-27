@@ -11,6 +11,8 @@ Options:
   --cwd <dir>                    Initial working directory
   --max-output <bytes>           Default per-stream capture limit (default: 1048576)
   --max-job-output <bytes>       Per-stream background job output limit (default: 16777216, 0=unlimited)
+  --max-response-bytes <bytes>   Hard JSON-RPC response line limit (0=unlimited, or >= 256)
+  --audit-log <path>             Append 0600 JSONL audit records (or OSH_MCP_AUDIT_LOG env var)
   --timeout-ms <ms>              Default wall-clock timeout in ms (default: 0)
   --truncate <head|tail|middle>  Default truncation mode (default: middle)
   --no-jit                       Disable Tier-2 JIT compilation

@@ -40,11 +40,13 @@ pub struct AgentSessionConfig {
     pub cwd: Option<String>,
     pub max_output: usize,
     pub max_job_output: usize,
+    pub max_response_bytes: usize,
     pub timeout_ms: u64,
     pub truncate: TruncateMode,
     pub jit_enabled: bool,
     pub clear_env: bool,
     pub env_overrides: Vec<(SmallBytes, SmallBytes)>,
+    pub audit_log: Option<String>,
     pub policy: ExecPolicy,
 }
 

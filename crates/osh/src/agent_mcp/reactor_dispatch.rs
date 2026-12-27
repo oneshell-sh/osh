@@ -6,8 +6,8 @@ use osh_core::{Pgid, Signal};
 use osh_sys::{FdIo, KillTarget, SignalOps};
 
 use super::reactor::{
-    PROGRESS_INTERVAL, PendingReq, READ_CHUNK, Reactor, ReqKind, ResetAllBarrier,
-    write_jsonrpc_error, write_progress,
+    PROGRESS_INTERVAL, PendingReq, READ_CHUNK, Reactor, ReqKind, write_jsonrpc_error,
+    write_progress,
 };
 use super::request::{
     IdValue, JobAction, OwnedId, ProgressToken, ValidatedToolCall, parse_mcp_request,
@@ -107,7 +107,7 @@ impl<'a> Reactor<'a> {
                             kind: ReqKind::Normal,
                             req: WorkerReq::Exec(owned_args),
                             progress_token,
-                            command_for_job: None,
+                            command_for_job: Some(command.to_owned()),
                         },
                     );
                 }
@@ -208,7 +208,7 @@ impl<'a> Reactor<'a> {
                         .slots
                         .iter()
                         .any(|s| s.in_flight.is_some() || !s.queue.is_empty());
-                    if !any_busy {
+                    if !any_busy && self.reset_barriers.is_empty() {
                         for slot in ShellSlot::ALL {
                             self.close_and_reap_worker(slot, true);
                         }
@@ -219,7 +219,7 @@ impl<'a> Reactor<'a> {
                         self.payload_buf.write_str(&self.initial_cwd);
                         self.payload_buf.raw("}");
                         let bytes = self.payload_buf.as_bytes().to_vec();
-                        self.emit_tool_result(&id, &bytes, false);
+                        let _ = self.emit_tool_result(&id, &bytes, false);
                     } else {
                         let live: Vec<ShellSlot> = ShellSlot::ALL
                             .into_iter()
@@ -228,7 +228,7 @@ impl<'a> Reactor<'a> {
                                 st.worker.is_some() || !st.queue.is_empty()
                             })
                             .collect();
-                        if live.is_empty() {
+                        if live.is_empty() && self.reset_barriers.is_empty() {
                             self.payload_buf.clear();
                             self.payload_buf.raw("{\"ok\":true,\"shell\":");
                             self.payload_buf.write_str(self.default_slot.as_str());
@@ -236,28 +236,12 @@ impl<'a> Reactor<'a> {
                             self.payload_buf.write_str(&self.initial_cwd);
                             self.payload_buf.raw("}");
                             let bytes = self.payload_buf.as_bytes().to_vec();
-                            self.emit_tool_result(&id, &bytes, false);
+                            let _ = self.emit_tool_result(&id, &bytes, false);
+                        } else if live.is_empty() {
+                            let targets = ShellSlot::ALL.to_vec();
+                            self.alloc_reset_barrier(id, targets);
                         } else {
-                            self.reset_barrier = Some(ResetAllBarrier {
-                                id,
-                                remaining: live.len(),
-                                failed: None,
-                            });
-                            for slot in live {
-                                self.enqueue(
-                                    slot,
-                                    PendingReq {
-                                        id: OwnedId::Null,
-                                        kind: ReqKind::ResetAllBarrier,
-                                        req: WorkerReq::Reset,
-                                        progress_token: None,
-                                        command_for_job: None,
-                                    },
-                                );
-                                if self.is_worker_child {
-                                    return;
-                                }
-                            }
+                            self.alloc_reset_barrier(id, live);
                         }
                     }
                 }

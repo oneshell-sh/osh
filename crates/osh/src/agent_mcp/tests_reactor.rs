@@ -29,11 +29,13 @@ fn test_cfg(policy: ExecPolicy) -> AgentSessionConfig {
         cwd: None,
         max_output: 1024 * 1024,
         max_job_output: 16 * 1024 * 1024,
+        max_response_bytes: 0,
         timeout_ms: 0,
         truncate: TruncateMode::Middle,
         jit_enabled: false,
         clear_env: true,
         env_overrides: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        audit_log: None,
         policy,
     }
 }
@@ -308,7 +310,8 @@ fn wire_io_and_reactor_control_plane_helpers() {
         world,
         slots: std::array::from_fn(|_| SlotState::default()),
         jobs: JobManager::new(),
-        reset_barrier: None,
+        reset_barriers: std::collections::VecDeque::new(),
+        next_barrier_id: 1,
         eof_seen: false,
         write_failed: false,
         is_worker_child: false,

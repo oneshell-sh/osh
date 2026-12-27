@@ -10,6 +10,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
 use crate::util::write_builtin_stderr;
 
@@ -32,6 +33,10 @@ pub(crate) fn builtin_zf_rm<W: OsWorld>(
     }
     let mut status = ExitStatus::SUCCESS;
     for arg in fp.rest() {
+        if check_write_path(state, world, "zf_rm", arg.as_bytes()).is_err() {
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         let path_str = String::from_utf8_lossy(arg.as_bytes());
         let p = Path::new(path_str.as_ref());
         let res = if recursive && p.is_dir() && !p.is_symlink() {
@@ -79,6 +84,13 @@ pub(crate) fn builtin_zf_mv<W: OsWorld>(
         } else {
             dst_p.to_path_buf()
         };
+        let target_s = target.to_string_lossy();
+        if check_write_path(state, world, "zf_mv", src.as_bytes()).is_err()
+            || check_write_path(state, world, "zf_mv", target_s.as_bytes()).is_err()
+        {
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         if let Err(err) = fs::rename(src_p, &target) {
             write_builtin_stderr(state, world, "zf_mv", &format!("{src_s}: {err}"));
             status = ExitStatus::FAILURE;
@@ -107,6 +119,10 @@ pub(crate) fn builtin_zf_mkdir<W: OsWorld>(
     }
     let mut status = ExitStatus::SUCCESS;
     for arg in fp.rest() {
+        if check_write_path(state, world, "zf_mkdir", arg.as_bytes()).is_err() {
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         let dir_s = String::from_utf8_lossy(arg.as_bytes());
         let res = if parents {
             fs::create_dir_all(dir_s.as_ref())
@@ -130,6 +146,10 @@ pub(crate) fn builtin_zf_rmdir<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut status = ExitStatus::SUCCESS;
     for arg in args {
+        if check_write_path(state, world, "zf_rmdir", arg.as_bytes()).is_err() {
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         let dir_s = String::from_utf8_lossy(arg.as_bytes());
         if let Err(err) = fs::remove_dir(dir_s.as_ref()) {
             write_builtin_stderr(state, world, "zf_rmdir", &format!("{dir_s}: {err}"));
@@ -163,6 +183,12 @@ pub(crate) fn builtin_zf_ln<W: OsWorld>(
     }
     let target_s = String::from_utf8_lossy(rest[0].as_bytes());
     let link_s = String::from_utf8_lossy(rest[1].as_bytes());
+    if !symbolic && let Err(st) = check_write_path(state, world, "zf_ln", rest[0].as_bytes()) {
+        return Ok(st);
+    }
+    if let Err(st) = check_write_path(state, world, "zf_ln", rest[1].as_bytes()) {
+        return Ok(st);
+    }
     let link_p = Path::new(link_s.as_ref());
     if force && (link_p.exists() || link_p.is_symlink()) {
         let _ = fs::remove_file(link_p);
@@ -209,6 +235,10 @@ pub(crate) fn builtin_zf_chmod<W: OsWorld>(
     };
     let mut status = ExitStatus::SUCCESS;
     for arg in &args[1..] {
+        if check_write_path(state, world, "zf_chmod", arg.as_bytes()).is_err() {
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         let path_s = String::from_utf8_lossy(arg.as_bytes());
         #[cfg(unix)]
         {
@@ -410,6 +440,10 @@ pub(crate) fn builtin_zf_chown<W: OsWorld>(
         };
         let mut status = ExitStatus::SUCCESS;
         for arg in &rest[1..] {
+            if check_write_path(state, world, "zf_chown", arg.as_bytes()).is_err() {
+                status = ExitStatus::FAILURE;
+                continue;
+            }
             let path_s = String::from_utf8_lossy(arg.as_bytes());
             let st =
                 apply_chown_recursive("zf_chown", Path::new(path_s.as_ref()), opts, state, world);
@@ -467,6 +501,10 @@ pub(crate) fn builtin_zf_chgrp<W: OsWorld>(
         };
         let mut status = ExitStatus::SUCCESS;
         for arg in &rest[1..] {
+            if check_write_path(state, world, "zf_chgrp", arg.as_bytes()).is_err() {
+                status = ExitStatus::FAILURE;
+                continue;
+            }
             let path_s = String::from_utf8_lossy(arg.as_bytes());
             let st =
                 apply_chown_recursive("zf_chgrp", Path::new(path_s.as_ref()), opts, state, world);

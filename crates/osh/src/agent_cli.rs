@@ -15,7 +15,7 @@ use crate::cli::CliError;
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum McpCommand {
     Help(&'static str),
-    Serve { session: AgentSessionConfig },
+    Serve { session: Box<AgentSessionConfig> },
 }
 
 fn cli_err(msg: impl Into<String>) -> CliError {
@@ -94,11 +94,13 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
     let mut cwd: Option<String> = None;
     let mut max_output = DEFAULT_MAX_OUTPUT;
     let mut max_job_output = DEFAULT_MAX_JOB_OUTPUT;
+    let mut max_response_bytes = 0usize;
     let mut timeout_ms = 0u64;
     let mut truncate = TruncateMode::Middle;
     let mut jit_enabled = true;
     let mut clear_env = false;
     let mut env_overrides: Vec<(SmallBytes, SmallBytes)> = Vec::new();
+    let mut audit_log: Option<String> = None;
     let mut policy = ExecPolicy::default();
 
     while idx < raw_args.len() {
@@ -127,6 +129,17 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
             max_job_output = raw
                 .parse::<usize>()
                 .map_err(|_| cli_err(format!("--max-job-output: invalid byte count '{raw}'")))?;
+        } else if let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--max-response-bytes")?
+        {
+            let cap = raw.parse::<usize>().map_err(|_| {
+                cli_err(format!("--max-response-bytes: invalid byte count '{raw}'"))
+            })?;
+            if cap != 0 && cap < 256 {
+                return Err(cli_err("--max-response-bytes must be 0 or at least 256"));
+            }
+            max_response_bytes = cap;
+        } else if let Some(val) = take_flag_value(raw_args, &mut idx, &arg, "--audit-log")? {
+            audit_log = Some(val);
         } else if let Some(raw) = take_flag_value(raw_args, &mut idx, &arg, "--timeout-ms")? {
             timeout_ms = raw
                 .parse::<u64>()
@@ -154,20 +167,28 @@ pub fn parse_mcp_args(raw_args: &[SmallBytes]) -> Result<McpCommand, CliError> {
         idx += 1;
     }
 
+    if audit_log.is_none() {
+        audit_log = std::env::var("OSH_MCP_AUDIT_LOG")
+            .ok()
+            .filter(|s| !s.is_empty());
+    }
+
     Ok(McpCommand::Serve {
-        session: AgentSessionConfig {
+        session: Box::new(AgentSessionConfig {
             dialect,
             shell,
             cwd,
             max_output,
             max_job_output,
+            max_response_bytes,
             timeout_ms,
             truncate,
             jit_enabled,
             clear_env,
             env_overrides,
+            audit_log,
             policy,
-        },
+        }),
     })
 }
 
@@ -312,6 +333,11 @@ mod tests {
             &["osh", "mcp", "--max-job-output=nope"],
             &["osh", "mcp", "--max-job-output="],
             &["osh", "mcp", "--max-job-output"],
+            &["osh", "mcp", "--max-response-bytes=1"],
+            &["osh", "mcp", "--max-response-bytes=255"],
+            &["osh", "mcp", "--max-response-bytes=nope"],
+            &["osh", "mcp", "--max-response-bytes="],
+            &["osh", "mcp", "--audit-log="],
             &["osh", "mcp", "--timeout-ms=-1"],
             &["osh", "mcp", "--timeout-ms=nope"],
             &["osh", "mcp", "--truncate=bogus"],
@@ -323,6 +349,29 @@ mod tests {
             let err = parse_mcp_args(&args(bad)).expect_err("expected error");
             assert_eq!(err.exit_code, 2, "unexpected exit code for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parses_response_cap_and_audit_log_flags() {
+        let cmd = parse_mcp_args(&args(&[
+            "osh",
+            "mcp",
+            "--max-response-bytes",
+            "2048",
+            "--audit-log=/tmp/osh-audit.jsonl",
+        ]))
+        .expect("parse");
+        match cmd {
+            McpCommand::Serve { session } => {
+                assert_eq!(session.max_response_bytes, 2048);
+                assert_eq!(session.audit_log.as_deref(), Some("/tmp/osh-audit.jsonl"));
+            }
+            McpCommand::Help(_) => panic!("expected serve"),
+        }
+        let err = parse_mcp_args(&args(&["osh", "mcp", "--max-response-bytes=100"]))
+            .expect_err("expected min cap error");
+        assert_eq!(err.exit_code, 2);
+        assert!(err.message.contains("at least 256"));
     }
 
     #[test]

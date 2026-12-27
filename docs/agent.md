@@ -27,6 +27,8 @@ Flags (all accept `--flag value` and `--flag=value`):
 - `--cwd <dir>` — Initial working directory
 - `--max-output <bytes>` — Default per-stream capture limit (default: `1048576`)
 - `--max-job-output <bytes>` — Per-stream background job output disk quota (default: `16777216`, `0` = unlimited)
+- `--max-response-bytes <bytes>` — Hard JSON-RPC response line limit (`0` = unlimited, or `>= 256`)
+- `--audit-log <path>` — Append `0600` JSONL audit records for `exec` and `exec_bg` (or set `OSH_MCP_AUDIT_LOG`)
 - `--truncate <head|tail|middle>` — Default truncation mode (default: `middle`)
 - `--timeout-ms <ms>` — Default wall-clock timeout in ms (default: `0`, disabled)
 - `--no-jit` — Disable Tier-2 JIT compilation
