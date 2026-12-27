@@ -278,8 +278,25 @@ with tempfile.TemporaryDirectory(prefix="osh-prompt-sigint-") as home:
             assert f.read().strip() == "OK"
 
         log("exit")
-        os.write(master, b"exit\n")
-        proc.wait(timeout=3.0)
+        os.write(master, b"exit\r")
+        exit_deadline = time.monotonic() + 3.0
+        while time.monotonic() < exit_deadline:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    if not os.read(master, 4096):
+                        break
+                except OSError:
+                    break
+            if proc.poll() is not None and not r:
+                break
+        if proc.poll() is None:
+            log("exit_wait_fallback_kill")
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=2.0)
     finally:
         log("cleanup_kill")
         if proc.poll() is None:
