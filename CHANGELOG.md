@@ -4,7 +4,7 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
-Target release: `0.1.4`.
+## [0.1.4] - 2026-12-27
 
 ### Added
 - Native non-blocking multi-shell MCP server (`osh mcp`) with four lazily forked resident shell slots (`bash`, `zsh`, `sh`, `dash`), `inspect`, `exec`, `snapshot`, `restore`, `state`, `snapshots`, `reset`, and `job`, plus `initialize.instructions`, `notifications/cancelled`, and `notifications/progress`.
