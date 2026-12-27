@@ -430,7 +430,9 @@ impl<'a> Reactor<'a> {
                 self.out_buf.write_str(schema::SERVER_NAME);
                 self.out_buf.raw(",\"version\":");
                 self.out_buf.write_str(env!("CARGO_PKG_VERSION"));
-                self.out_buf.raw("}}}");
+                self.out_buf.raw("},\"instructions\":");
+                self.out_buf.write_str(schema::SERVER_INSTRUCTIONS);
+                self.out_buf.raw("}}");
                 let _ = self.flush_out_buf();
             }
             "ping" => {
