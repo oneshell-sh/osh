@@ -144,9 +144,34 @@ echo "neg=$s1 r257=$s2 r256=$s3 ok=$ok"
         "neg=255 r257=1 r256=0 ok=40\n",
         0,
     );
+    let posix_script = r#"
+f_neg() { return -1; }
+f_257() { return 257; }
+f_256() { return 256; }
+i=0
+while [ "$i" -lt 25 ]; do
+    f_neg; s1=$?
+    f_257; s2=$?
+    f_256; s3=$?
+    i=$((i + 1))
+done
+ok=0
+i=0
+while [ "$i" -lt 40 ]; do
+    if f_256; then ok=$((ok + 1)); fi
+    i=$((i + 1))
+done
+echo "neg=$s1 r257=$s2 r256=$s3 ok=$ok"
+"#;
     assert_parity(
         &["sh", "-c"],
-        bash_script,
+        posix_script,
+        "neg=255 r257=1 r256=0 ok=40\n",
+        0,
+    );
+    assert_parity(
+        &["dash", "-c"],
+        posix_script,
         "neg=255 r257=1 r256=0 ok=40\n",
         0,
     );
