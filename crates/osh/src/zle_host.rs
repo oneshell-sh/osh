@@ -153,38 +153,61 @@ pub(crate) fn sync_bash_winsize<W: OsWorld>(state: &mut ShellState, world: &W) {
 impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     fn expand_prompt(&mut self, state: &mut ShellState, world: &mut W, spec: &[u8]) -> SmallBytes {
         let saved_status = state.core.last_status;
-        if state.core.options.dialect == DialectId::Bash {
-            let escaped = osh_vm::expand_bash_prompt_escapes(state, world, spec);
-            let out = if state.get_bash_shopt("promptvars").unwrap_or(true)
-                && escaped
-                    .as_bytes()
-                    .iter()
-                    .any(|&b| matches!(b, b'$' | b'`' | b'\\'))
-            {
-                self.host
-                    .expand_text(state, world, escaped.clone())
-                    .unwrap_or(escaped)
-            } else {
-                escaped
-            };
-            state.core.last_status = saved_status;
-            return out;
-        }
-        if state.core.options.prompt_subst() && (spec.contains(&b'$') || spec.contains(&b'`')) {
-            let subst = self
-                .host
-                .expand_text(state, world, SmallBytes::from_slice(spec));
-            state.core.last_status = saved_status;
-            if state.core.sigint_abort {
-                return SmallBytes::empty();
+        match state.core.options.dialect {
+            DialectId::Bash => {
+                let escaped = osh_vm::expand_bash_prompt_escapes(state, world, spec);
+                if state.get_bash_shopt("promptvars").unwrap_or(true)
+                    && escaped
+                        .as_bytes()
+                        .iter()
+                        .any(|&b| matches!(b, b'$' | b'`' | b'\\'))
+                {
+                    let subst = self.host.expand_text(state, world, escaped.clone());
+                    state.core.last_status = saved_status;
+                    if state.core.sigint_abort {
+                        return SmallBytes::empty();
+                    }
+                    subst.unwrap_or(escaped)
+                } else {
+                    state.core.last_status = saved_status;
+                    escaped
+                }
             }
-            if let Ok(expanded) = subst {
-                return vm_expand_prompt(expanded.as_bytes(), state, world);
+            DialectId::Posix => {
+                if spec.contains(&b'$') || spec.contains(&b'`') {
+                    let subst = self
+                        .host
+                        .expand_text(state, world, SmallBytes::from_slice(spec));
+                    state.core.last_status = saved_status;
+                    if state.core.sigint_abort {
+                        return SmallBytes::empty();
+                    }
+                    subst.unwrap_or_else(|_| SmallBytes::from_slice(spec))
+                } else {
+                    state.core.last_status = saved_status;
+                    SmallBytes::from_slice(spec)
+                }
+            }
+            DialectId::Zsh => {
+                if state.core.options.prompt_subst()
+                    && (spec.contains(&b'$') || spec.contains(&b'`'))
+                {
+                    let subst = self
+                        .host
+                        .expand_text(state, world, SmallBytes::from_slice(spec));
+                    state.core.last_status = saved_status;
+                    if state.core.sigint_abort {
+                        return SmallBytes::empty();
+                    }
+                    if let Ok(expanded) = subst {
+                        return vm_expand_prompt(expanded.as_bytes(), state, world);
+                    }
+                }
+                let out = vm_expand_prompt(spec, state, world);
+                state.core.last_status = saved_status;
+                out
             }
         }
-        let out = vm_expand_prompt(spec, state, world);
-        state.core.last_status = saved_status;
-        out
     }
 
     fn run_hook_list(

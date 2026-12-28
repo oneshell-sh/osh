@@ -42,6 +42,10 @@ impl<W: OsWorld> ShellSession<W> {
             if self.should_exit() {
                 return Some(self.state.core.last_status);
             }
+            if self.state.core.sigint_abort {
+                self.state.core.sigint_abort = false;
+                break;
+            }
         }
         self.state.core.last_status = saved_status;
         None
@@ -59,10 +63,11 @@ impl<W: OsWorld> ShellSession<W> {
         let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
         sync_terminal_size(&mut self.state, &self.world);
 
+        let is_zsh = self.state.core.options.dialect == DialectId::Zsh;
         let is_bash = self.state.core.options.dialect == DialectId::Bash;
         if is_bash {
             osh_builtins::modules::load_bash_histfile_on_startup(&mut self.state, &mut self.world);
-        } else {
+        } else if is_zsh {
             self.state.session.histfile = HistFileTracker::default();
             self.state
                 .session
@@ -77,7 +82,7 @@ impl<W: OsWorld> ShellSession<W> {
         loop {
             self.state.core.sigint_abort = false;
             osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
-            if !is_bash {
+            if is_zsh {
                 self.state.session.histfile.on_pre_prompt(
                     &self.state.core,
                     &mut self.state.session.history,
@@ -87,7 +92,7 @@ impl<W: OsWorld> ShellSession<W> {
             let precmd_exit = if is_bash {
                 crate::zle_host::sync_bash_winsize(&mut self.state, &self.world);
                 self.run_bash_prompt_commands()
-            } else {
+            } else if is_zsh {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
                 zle_host.run_due_sched_events(&mut self.state, &mut self.world);
@@ -104,13 +109,15 @@ impl<W: OsWorld> ShellSession<W> {
                     zle_host.run_hook_list(&mut self.state, &mut self.world, b"precmd", &[]);
                 }
                 zle_host.exit_requested()
+            } else {
+                None
             };
             if let Some(status) = precmd_exit {
                 self.request_exit(status);
                 exit_override = Some(status);
                 break;
             }
-            let prev_history = (!is_bash).then(|| self.state.session.history.clone());
+            let prev_history = is_zsh.then(|| self.state.session.history.clone());
             let (read_result, read_exit) = {
                 let mut h = SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
                 (
@@ -127,7 +134,7 @@ impl<W: OsWorld> ShellSession<W> {
                 ReadLineResult::Line(line) => {
                     let mut skip_persist = false;
                     if !line.as_bytes().trim_ascii().is_empty() {
-                        if !is_bash {
+                        if is_zsh {
                             let hist_pushed = prev_history.as_ref().is_some_and(|p| {
                                 self.state.session.history.last_id() > p.last_id()
                             });
@@ -204,7 +211,7 @@ impl<W: OsWorld> ShellSession<W> {
                             break;
                         }
                     }
-                    if !is_bash && !skip_persist {
+                    if is_zsh && !skip_persist {
                         self.state.session.histfile.on_post_command(
                             &self.state.core,
                             &mut self.state.session.history,
@@ -235,7 +242,7 @@ impl<W: OsWorld> ShellSession<W> {
         }
         if is_bash {
             osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
-        } else {
+        } else if is_zsh {
             self.state.session.histfile.on_exit(
                 &self.state.core,
                 &mut self.state.session.history,

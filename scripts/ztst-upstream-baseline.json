@@ -10,7 +10,6 @@
     "A06assign.ztst",
     "A07control.ztst",
     "A09zwc.ztst",
-    "B01cd.ztst",
     "B02typeset.ztst",
     "B03print.ztst",
     "B04read.ztst",
@@ -90,14 +89,15 @@
       "reason": "osh passes upstream 0f XFail: math evaluation of commas in array subscripts"
     },
     "E03posix.ztst": {
-      "max_xpass": 4,
+      "max_xpass": 5,
       "expected_failures": [
+        "xpassed | \"foreach\" is not a reserved word",
         "xpassed | A single \"-\" for echo does not end the arguments",
         "xpassed | IFS is a separator, not a delimiter",
         "xpassed | IFS applies to math results (numbers treated as strings)",
         "xpassed | PPID is not a readonly variable"
       ],
-      "reason": "osh passes upstream 0f/-f POSIX XFails (echo '-', IFS math, EUID, PPID)"
+      "reason": "osh passes upstream 0f/-f POSIX XFails (foreach, echo '-', IFS math, PPID)"
     }
   },
   "allowed_skip": {
@@ -110,6 +110,13 @@
         "output differs | 'wait' exit status for unknown ID (POSIX mode)"
       ],
       "reason": "Upstream Zsh 5.9.3 TBD bug: wait %% returns 0 in Zsh 5.9.3 while osh returns POSIX-correct 127"
+    },
+    "B01cd.ztst": {
+      "max_failed_cases": 1,
+      "expected_failures": [
+        "error output differs | Implicit cd with unset HOME."
+      ],
+      "reason": "Upstream Zsh expects `zsh:cd:1: HOME not set` for `ARGV0=sh zsh -c cd`; osh multicall `sh` runs strict DialectId::Posix and prints `sh: line 1: cd: HOME not set`"
     }
   }
 }

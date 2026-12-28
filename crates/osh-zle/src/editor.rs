@@ -642,22 +642,23 @@ impl ZleEditor {
         host: &mut H,
     ) {
         state.core.sigint_abort = false;
-        if state.core.options.dialect == osh_core::DialectId::Bash {
-            let prompt_spec = read_scalar_bytes(state, "PS1").unwrap_or_default();
-            self.prompt_expanded = host.expand_prompt(state, world, prompt_spec.as_bytes());
-            self.rprompt_expanded = SmallBytes::empty();
-            return;
-        }
-        let prompt_spec = read_scalar_bytes(state, "PROMPT")
-            .or_else(|| read_scalar_bytes(state, "PS1"))
-            .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PROMPT_SPEC));
+        let prompt_spec = match state.core.options.dialect {
+            osh_core::DialectId::Zsh => read_scalar_bytes(state, "PROMPT")
+                .or_else(|| read_scalar_bytes(state, "PS1"))
+                .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PROMPT_SPEC)),
+            osh_core::DialectId::Bash => read_scalar_bytes(state, "PS1").unwrap_or_default(),
+            osh_core::DialectId::Posix => {
+                read_scalar_bytes(state, "PS1").unwrap_or_else(|| SmallBytes::from_slice(b"$ "))
+            }
+        };
         self.prompt_expanded = host.expand_prompt(state, world, prompt_spec.as_bytes());
-
-        if state.core.sigint_abort || crate::input::has_pending_sigint(world) {
+        if !state.core.options.dialect.caps().zsh_ext
+            || state.core.sigint_abort
+            || crate::input::has_pending_sigint(world)
+        {
             self.rprompt_expanded = SmallBytes::empty();
             return;
         }
-
         let rprompt_spec = read_scalar_bytes(state, "RPROMPT")
             .or_else(|| read_scalar_bytes(state, "RPS1"))
             .unwrap_or_else(SmallBytes::empty);
@@ -674,12 +675,14 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) {
-        let ps2_spec = if state.core.options.dialect == osh_core::DialectId::Bash {
-            read_scalar_bytes(state, "PS2").unwrap_or_default()
-        } else {
-            read_scalar_bytes(state, "PROMPT2")
+        let ps2_spec = match state.core.options.dialect {
+            osh_core::DialectId::Zsh => read_scalar_bytes(state, "PROMPT2")
                 .or_else(|| read_scalar_bytes(state, "PS2"))
-                .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PS2_SPEC))
+                .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PS2_SPEC)),
+            osh_core::DialectId::Bash => read_scalar_bytes(state, "PS2").unwrap_or_default(),
+            osh_core::DialectId::Posix => {
+                read_scalar_bytes(state, "PS2").unwrap_or_else(|| SmallBytes::from_slice(b"> "))
+            }
         };
         self.prompt_expanded = host.expand_prompt(state, world, ps2_spec.as_bytes());
         self.rprompt_expanded = SmallBytes::empty();
