@@ -10,7 +10,6 @@
     "A06assign.ztst",
     "A07control.ztst",
     "A09zwc.ztst",
-    "B01cd.ztst",
     "B02typeset.ztst",
     "B03print.ztst",
     "B04read.ztst",
@@ -111,6 +110,13 @@
         "output differs | 'wait' exit status for unknown ID (POSIX mode)"
       ],
       "reason": "Upstream Zsh 5.9.3 TBD bug: wait %% returns 0 in Zsh 5.9.3 while osh returns POSIX-correct 127"
+    },
+    "B01cd.ztst": {
+      "max_failed_cases": 1,
+      "expected_failures": [
+        "error output differs | Implicit cd with unset HOME."
+      ],
+      "reason": "Upstream Zsh expects `zsh:cd:1: HOME not set` for `ARGV0=sh zsh -c cd`; osh multicall `sh` runs strict DialectId::Posix and prints `sh: line 1: cd: HOME not set`"
     }
   }
 }
