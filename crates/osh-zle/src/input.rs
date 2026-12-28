@@ -35,7 +35,6 @@ pub(crate) fn take_prompt_sigint_abort<W: OsWorld>(
     }
     let _ = world.take_pending_signals_masked(SignalSet::from_raw(1u64 << (SIGINT.0 as u32)));
     state.core.sigint_abort = false;
-    state.core.last_status = osh_core::ExitStatus::from_signal(SIGINT);
     true
 }
 
