@@ -21,16 +21,14 @@ pub(crate) fn has_pending_sigint<W: OsWorld>(world: &W) -> bool {
         != 0
 }
 
-/// Consumes an untrapped pending `SIGINT` (or `state.core.sigint_abort`) after prompt expansion.
+/// Consumes an interactive prompt-expansion `SIGINT` abort (`state.core.sigint_abort`).
+/// Pre-existing pending `SIGINT` signals outside prompt substitution remain queued for
+/// the main ZLE loop (`finish_interrupted`).
 pub(crate) fn take_prompt_sigint_abort<W: OsWorld>(
     state: &mut osh_state::ShellState,
     world: &mut W,
 ) -> bool {
-    let untrapped = matches!(
-        state.core.traps.get(osh_state::TrapTrigger::Signal(SIGINT)),
-        None | Some(osh_state::TrapAction::Default)
-    );
-    if !state.core.sigint_abort && !(untrapped && has_pending_sigint(world)) {
+    if !state.core.sigint_abort {
         return false;
     }
     let _ = world.take_pending_signals_masked(SignalSet::from_raw(1u64 << (SIGINT.0 as u32)));
