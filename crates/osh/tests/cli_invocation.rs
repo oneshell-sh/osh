@@ -436,8 +436,10 @@ fn bash_var_verifies_file_identity_and_preserves_matching_symlinks() {
         .expect("sh --version");
     assert_eq!(sv.status.code(), Some(2));
 
-    // `$ZSH_NAME` derives from `argv[0]` basename.
-    for (bin, want) in [(&zsh_link, "zsh\n"), (&sh_link, "sh\n")] {
+    // `$ZSH_NAME` derives from `argv[0]` basename in Zsh/ksh mode and stays unset in strict POSIX `sh`.
+    let ksh_link = dir.join("ksh");
+    std::os::unix::fs::symlink(OSH_BIN, &ksh_link).expect("symlink ksh");
+    for (bin, want) in [(&zsh_link, "zsh\n"), (&ksh_link, "ksh\n"), (&sh_link, "\n")] {
         let out = Command::new(bin)
             .args(["-fc", "echo $ZSH_NAME"])
             .output()

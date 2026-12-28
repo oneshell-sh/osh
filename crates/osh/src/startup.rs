@@ -114,7 +114,9 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
             );
         }
     }
-    if let Some(mode) = effective_emulate {
+    if session_dialect == DialectId::Zsh
+        && let Some(mode) = effective_emulate
+    {
         session.state.emulate(mode, false);
     }
     if config.no_rcs {
@@ -468,12 +470,7 @@ fn dispatch_mode(
 #[must_use]
 pub fn resolve_argv0_emulation(config: &CliConfig) -> (DialectId, Option<EmulationMode>) {
     let effective_emulate = config.emulate.or(config.invocation.argv0_emulate);
-    let session_dialect = if config.emulate.is_none() && config.invocation.argv0_emulate.is_some() {
-        DialectId::Zsh
-    } else {
-        config.dialect
-    };
-    (session_dialect, effective_emulate)
+    (config.dialect, effective_emulate)
 }
 
 /// Resolves the startup working directory, trusting `$PWD` only when it is clean and matches `.`.
