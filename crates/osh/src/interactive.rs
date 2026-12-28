@@ -6,8 +6,7 @@ use osh_state::{HistFileTracker, ShellState, Value};
 use osh_sys::{OsWorld, SavedTermios, SigDisp, SignalSet};
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
-use crate::session::ShellSession;
-use crate::zle_host::SessionZleHost;
+use crate::{preexec_alias, session::ShellSession, zle_host::SessionZleHost};
 
 /// Exit status recorded when the interactive line editor is interrupted by `Ctrl-C`/`Signal::INT`.
 const EXIT_INTERRUPTED: ExitStatus = ExitStatus(130);
@@ -171,7 +170,8 @@ impl<W: OsWorld> ShellSession<W> {
                                 }
                                 self.state.session.history = restored;
                             }
-                            let preexec_args = [line.clone(), line.clone(), line.clone()];
+                            let preexec_args =
+                                preexec_alias::args(&self.state, &mut self.host.aliases, &line);
                             let preexec_exit = {
                                 let mut h = SessionZleHost::new(
                                     &mut self.vm,

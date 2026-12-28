@@ -179,16 +179,19 @@ with tempfile.TemporaryDirectory(prefix="osh-bash-parity-") as home:
         os.write(master, b"touch armed; false\r")
         sig = read_until(master, b"INTERRUPT_HERE", timeout=4.0)
         assert b"INTERRUPT_HERE" in sig, f"missing INTERRUPT_HERE: {sig!r}"
+        fallback = b"\x23 " if os.geteuid() == 0 else b"$ "
         t0 = time.monotonic()
         os.write(master, b"\x03")
-        time.sleep(0.2)
+        fb_out = read_until(master, fallback, timeout=2.5)
         dt = time.monotonic() - t0
+        assert fallback in fb_out, f"expected fallback {fallback!r} after SIGINT, got: {fb_out!r}"
+        assert b"READY>" not in fb_out, f"aborted prompt re-ran READY> instead of fallback: {fb_out!r}"
         assert dt < 2.5, f"SIGINT took too long: {dt:.2f}s"
         with open(os.path.join(home, "calls")) as cf:
             assert cf.read() == "", "trailing $(sh ./later) ran after SIGINT!"
         os.write(master, b"echo STATUS=$?\r")
-        after = read_until(master, b"STATUS=130", timeout=4.0)
-        assert b"STATUS=130" in after, f"expected $? == 130 after Ctrl-C, got: {after!r}"
+        after = read_until(master, b"STATUS=1\r", timeout=4.0)
+        assert b"STATUS=1\r" in after, f"expected $? preserved as 1 after Ctrl-C, got: {after!r}"
     finally:
         shutdown(master, proc)
 
@@ -359,15 +362,18 @@ with tempfile.TemporaryDirectory(prefix="osh-sh-parity-") as home:
             os.write(master, b"touch armed; false\r")
             sig = read_until(master, b"INTERRUPT_HERE", timeout=4.0)
             assert b"INTERRUPT_HERE" in sig, f"{mode} missing INTERRUPT_HERE: {sig!r}"
+            fallback = b"\x23 " if os.geteuid() == 0 else b"$ "
             t0 = time.monotonic()
             os.write(master, b"\x03")
-            time.sleep(0.2)
+            fb_out = read_until(master, fallback, timeout=2.5)
+            assert fallback in fb_out, f"{mode} expected fallback {fallback!r}, got: {fb_out!r}"
+            assert b"READY>" not in fb_out, f"{mode} aborted prompt re-ran READY>: {fb_out!r}"
             assert time.monotonic() - t0 < 2.5, f"{mode} SIGINT too slow"
             with open(os.path.join(home, "calls")) as cf:
                 assert cf.read() == "", f"{mode} trailing $(sh ./later) ran after SIGINT!"
-            os.write(master, b"echo OK\r")
-            after = read_until(master, b"OK", timeout=4.0)
-            assert b"OK" in after, f"{mode} shell dead after SIGINT: {after!r}"
+            os.write(master, b"echo STATUS=$?\r")
+            after = read_until(master, b"STATUS=1\r", timeout=4.0)
+            assert b"STATUS=1\r" in after, f"{mode} expected $? preserved as 1, got: {after!r}"
         finally:
             shutdown(master, proc)
 log("done")
