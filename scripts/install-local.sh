@@ -2,7 +2,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CARGO_BIN="${HOME}/.cargo/bin/cargo"
+CARGO_BIN="${CARGO_HOME:-${HOME}/.cargo}/bin/cargo"
+if [[ ! -x "$CARGO_BIN" ]]; then
+    CARGO_BIN="$(command -v cargo || true)"
+fi
 DEST="${HOME}/.local/bin"
 WITH_SHIMS=1
 SHIMS_DIR=""
@@ -318,8 +321,8 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     exit 0
 fi
 
-if [[ ! -x "$CARGO_BIN" ]]; then
-    echo "install-local.sh: cargo not found or not executable at ${CARGO_BIN}" >&2
+if [[ -z "$CARGO_BIN" || ! -x "$CARGO_BIN" ]]; then
+    echo "install-local.sh: cargo not found (checked \${CARGO_HOME:-\$HOME/.cargo}/bin/cargo and PATH)" >&2
     exit 1
 fi
 
@@ -375,6 +378,10 @@ fi
 trap - EXIT
 
 echo "Installed ${BIN_DEST}"
+case ":${PATH}:" in
+    *":${DEST_NORM}:"*) ;;
+    *) echo "Add binary to PATH: export PATH=\"${DEST_NORM}:\$PATH\"" ;;
+esac
 
 LEGACY_ALIASES=()
 for legacy_name in "${LEGACY_ALIAS_NAMES[@]}"; do
@@ -402,3 +409,6 @@ if [[ "$WITH_SHIMS" -eq 1 ]]; then
     echo "To activate them in a shell session, prepend to PATH:"
     echo "  export PATH=\"${SHIMS_NORM}:\$PATH\""
 fi
+echo "Guided setup: ${BIN_DEST} setup"
+echo "Try safely: ${BIN_DEST} zsh"
+echo "Check setup: ${BIN_DEST} doctor"

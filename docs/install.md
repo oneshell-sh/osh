@@ -30,12 +30,13 @@ Supported flags and environment variables:
 
 | Flag / variable | Description |
 | --- | --- |
-| `--blood` | Install the experimental Blood edition from `oneshell-sh/osh-blood` (isolated to `~/.local/opt/osh-blood/bin` with `--no-shims` by default; includes pre-releases) |
-| `--replace` | Allow `--blood` to overwrite an existing non-Blood `osh` binary at `--dest` (still refuses overwriting an active login shell) |
+| `--blood` | Install the Blood edition from `oneshell-sh/osh-blood` into `--dest` (default: `~/.local/bin`) with multicall shims; includes pre-releases (pass `--dest` / `--no-shims` for a side-by-side install) |
+| `--replace` | Accepted as a backward-compatible no-op (`--blood` installs into `--dest` directly) |
 | `--version <tag\|latest>` | Install a specific release tag (default: `latest`) |
 | `--dest <dir>` | Binary install directory (default: `~/.local/bin`) |
 | `--shims-dir <dir>` | Override the multicall shims directory |
 | `--no-shims` | Skip creating `zsh`, `bash`, `rbash`, `sh`, and `dash` shims |
+| `--setup` | Launch `osh setup` after installation completes |
 | `--dry-run` | Print planned actions without network requests or writes |
 | `--uninstall` | Remove `osh` and matching symlinks from the shims directory |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Avoid GitHub API rate limits or download from a private repository (or authenticate `gh`) |
@@ -69,7 +70,7 @@ OneShell ships a self-contained Agent Skill at [`skills/osh/SKILL.md`](../skills
 
 ```sh
 mkdir -p ~/.agents/skills/osh
-curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/v0.1.3/skills/osh/SKILL.md \
+curl -fsSL https://raw.githubusercontent.com/oneshell-sh/osh/v0.1.4/skills/osh/SKILL.md \
   -o ~/.agents/skills/osh/SKILL.md
 ```
 
@@ -92,6 +93,22 @@ cargo build --release --locked --bin osh
 ```
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for the workspace layout and full verification suite.
+
+## Guided setup (`osh setup`)
+
+Run the built-in guided setup to install shims, smoke-test the target dialect, and configure reversible Tier A activation (`# >>> osh >>>` managed `PATH` block), optional AI MCP configs, and the bundled Agent Skill:
+
+```sh
+osh setup              # interactive wizard on a TTY
+osh setup --dry-run    # preview planned changes without writing files
+osh setup --yes        # non-interactive Tier A setup (never triggers chsh)
+osh setup status       # read-only readiness checklist
+osh setup snippet      # print shell PATH, terminal emulator, and MCP snippets
+osh setup mcp --print  # preview MCP configs for Claude/Codex/Cursor/Antigravity/OpenCode
+osh setup mcp --all    # configure detected AI MCP clients idempotently
+osh setup --skill      # install bundled SKILL.md to ~/.agents/skills/osh/SKILL.md
+osh setup undo --mcp   # remove managed RC blocks and osh MCP entries
+```
 
 ## Post-install verification
 
@@ -144,7 +161,7 @@ In a new login session, confirm with:
 ```sh
 echo "$SHELL"
 "$SHELL" --version
-# Zsh shim:  zsh 5.9.3 (osh 0.1.3)
+# Zsh shim:  zsh 5.9.3 (osh 0.1.4)
 # Bash shim: GNU bash, version 5.3.0(1)-osh
 osh --version
 ```

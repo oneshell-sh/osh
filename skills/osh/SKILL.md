@@ -79,11 +79,17 @@ osh dash -c 'echo ok'
 ### Tier A: reversible activation (default)
 
 - **Try interactively**: `osh zsh` or `osh bash` (loads existing `~/.zshrc` or `~/.bashrc`; type `exit` to return).
-- **Prepend shims on `PATH`**:
+- **Guided setup (managed `PATH` block)**:
+  ```sh
+  osh setup --dry-run   # preview without writing
+  osh setup --yes       # non-interactive Tier A (shims + smoke test + `# >>> osh >>>` block)
+  osh setup status      # read-only readiness summary
+  ```
+- **Manual `PATH` activation**:
   ```sh
   export PATH="$(osh shims-dir):$PATH"
   ```
-- **Terminal emulator**: point Ghostty, iTerm2, WezTerm, Kitty, Alacritty, or tmux directly at `"$(osh shims-dir)/zsh"` (or `/bash`).
+- **Terminal emulator**: run `osh setup snippet` or point Ghostty, iTerm2, WezTerm, Kitty, Alacritty, or tmux directly at `"$(osh shims-dir)/zsh"` (or `/bash`).
 
 ### Tier B: default login shell (requires explicit user confirmation)
 
@@ -153,7 +159,7 @@ brew uninstall osh
 SHIMS_DIR="$(osh shims-dir)" && cargo uninstall osh && rm -rf "$SHIMS_DIR"
 ```
 
-Finally remove any `osh` `PATH` export from shell profiles or terminal emulator configs referencing `libexec/osh`.
+Finally remove any managed `# >>> osh >>>` block / MCP entries (`osh setup undo --mcp`) and any manual `PATH` export referencing `libexec/osh`.
 
 ## 7. Multi-shell MCP server (`osh mcp`)
 
@@ -162,6 +168,8 @@ For structured scripting, static pre-checks, persistent shell sessions, and deta
 ```sh
 # All four shells (bash, zsh, sh, dash) run in isolated lazy worker slots via "shell".
 # Optional positional shell sets the default slot (default: bash).
+osh setup mcp --print   # preview configs for Claude, Codex, Cursor, Antigravity, OpenCode
+osh setup mcp --all     # configure detected clients idempotently
 osh mcp --timeout-ms 60000 --max-output 32768 --truncate middle
 ```
 

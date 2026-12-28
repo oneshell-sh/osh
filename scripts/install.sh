@@ -11,6 +11,7 @@ VERSION="latest"
 DEST="${HOME}/.local/bin"
 WITH_SHIMS=1
 SHIMS_DIR=""
+RUN_SETUP=0
 DRY_RUN=0
 UNINSTALL=0
 TMP_DIR=""
@@ -19,7 +20,7 @@ SYSTEM_BIN_DIRS=(/bin /usr/bin /sbin /usr/sbin /usr/local/bin /opt/homebrew/bin)
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--blood] [--replace] [--version <tag|latest>] [--dest <dir>] [--shims-dir <dir>] [--no-shims] [--dry-run] [--uninstall]
+Usage: install.sh [--blood] [--replace] [--version <tag|latest>] [--dest <dir>] [--shims-dir <dir>] [--no-shims] [--setup] [--dry-run] [--uninstall]
 
 Downloads a prebuilt `osh` release tarball from GitHub Releases, verifies its
 SHA256 checksum, validates the staged binary, installs `osh` into <dir>
@@ -31,7 +32,9 @@ Use --blood to install the Blood edition from oneshell-sh/osh-blood into <dir>
 including pre-releases; Linux x86-64/ARM64 and macOS Apple Silicon). Pass
 --dest <dir> and --no-shims for a side-by-side install. --replace is accepted
 as a backward-compatible no-op.
-Use --uninstall to remove `osh` and matching symlinks from the shims directory.
+Use --setup to launch `osh setup` after installation completes.
+Use --uninstall to remove `osh`, matching symlinks from the shims directory,
+and managed `# >>> osh >>>` shell RC blocks when present.
 Use --dry-run to inspect planned actions without network requests or writes.
 
 For private repositories or higher API limits, set GITHUB_TOKEN or GH_TOKEN,
@@ -316,8 +319,29 @@ run_uninstall() {
                 fi
             done
         fi
-        echo "note: remove any PATH export for ${shims_norm} from your shell profile."
+        local rc
+        for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.profile"; do
+            if [[ -f "$rc" ]] && grep -qxF "# >>> osh >>>" "$rc" 2>/dev/null; then
+                echo "would remove managed RC block from: $rc"
+            fi
+        done
+        echo "note: remove any manual PATH export for ${shims_norm} from your shell profile."
         return 0
+    fi
+
+    if [[ -x "$bin_path" ]]; then
+        local help_out
+        help_out="$("$bin_path" --help 2>&1 || true)"
+        if [[ "$help_out" == *setup* ]]; then
+            "$bin_path" setup undo || true
+        fi
+    else
+        local rc
+        for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.profile"; do
+            if [[ -f "$rc" ]] && grep -qxF "# >>> osh >>>" "$rc" 2>/dev/null; then
+                echo "note: remove managed '# >>> osh >>>' block manually from $rc"
+            fi
+        done
     fi
 
     if [[ -d "$shims_norm" ]]; then
@@ -395,6 +419,10 @@ parse_args() {
                 SHIMS_DIR=""
                 shift
                 ;;
+            --setup)
+                RUN_SETUP=1
+                shift
+                ;;
             --dry-run)
                 DRY_RUN=1
                 shift
@@ -457,6 +485,9 @@ main() {
             echo "shims-dir: ${target_shims}"
         else
             echo "shims: disabled"
+        fi
+        if [[ "$RUN_SETUP" -eq 1 ]]; then
+            echo "post-install: would run osh setup"
         fi
         return 0
     fi
@@ -541,13 +572,23 @@ main() {
         echo "Installed shims in ${target_shims}"
         echo "Optional (route zsh/bash/sh through osh): export PATH=\"${target_shims}:\$PATH\""
     fi
-    echo "Try with your current config: ${DEST%/}/osh zsh"
+    local try_shell="zsh"
+    if [[ "${SHELL:-}" == */bash ]]; then
+        try_shell="bash"
+    fi
+    echo "Try with your current config: ${DEST%/}/osh ${try_shell}"
     local help_out
     help_out="$("${DEST%/}/osh" --help 2>&1 || true)"
+    if [[ "$help_out" == *setup* ]]; then
+        echo "Guided setup: ${DEST%/}/osh setup"
+    fi
     if [[ "$help_out" == *doctor* ]]; then
-        echo "Check setup: ${DEST}/osh doctor"
+        echo "Check setup: ${DEST%/}/osh doctor"
     else
-        echo "Verify install: ${DEST}/osh --version"
+        echo "Verify install: ${DEST%/}/osh --version"
+    fi
+    if [[ "$RUN_SETUP" -eq 1 && "$help_out" == *setup* ]]; then
+        "${DEST%/}/osh" setup
     fi
 }
 

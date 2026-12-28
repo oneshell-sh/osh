@@ -304,7 +304,7 @@ fn current_username() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn detect_account_login_shell() -> Option<String> {
+pub(crate) fn detect_account_login_shell() -> Option<String> {
     let user = current_username()?;
     #[cfg(target_os = "macos")]
     {
@@ -334,6 +334,25 @@ fn detect_account_login_shell() -> Option<String> {
         let shell = line.trim().split(':').nth(6)?;
         (!shell.is_empty()).then(|| shell.to_owned())
     }
+}
+
+/// Detects the user's preferred dialect (`bash` or `zsh`) from `$SHELL` or account shell.
+#[must_use]
+pub(crate) fn detect_default_dialect() -> LoginDialect {
+    let raw = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(detect_account_login_shell);
+    if let Some(shell) = raw {
+        let base = Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if base.eq_ignore_ascii_case("bash") || base.eq_ignore_ascii_case("rbash") {
+            return LoginDialect::Bash;
+        }
+    }
+    LoginDialect::Zsh
 }
 
 fn read_saved_previous_shell() -> Option<String> {
@@ -370,23 +389,38 @@ fn run_chsh(target: &str) -> Result<(), String> {
 }
 
 fn register_etc_shell(shim_str: &str) -> Result<(), String> {
-    let mut child = Command::new("sudo")
-        .args(["tee", "-a", ETC_SHELLS_PATH])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("failed to run sudo tee -a {ETC_SHELLS_PATH}: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{shim_str}")
-            .map_err(|err| format!("failed to send shim path to sudo tee: {err}"))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|err| format!("failed waiting for sudo tee: {err}"))?;
-    if !status.success() {
-        return Err(format!(
-            "sudo tee -a {ETC_SHELLS_PATH} exited with status {status}"
-        ));
+    match std::fs::OpenOptions::new()
+        .append(true)
+        .open(ETC_SHELLS_PATH)
+    {
+        Ok(mut file) => {
+            writeln!(file, "{shim_str}")
+                .map_err(|err| format!("failed to write {ETC_SHELLS_PATH}: {err}"))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("Registering {shim_str} in {ETC_SHELLS_PATH} (requires sudo)...");
+            let mut child = Command::new("sudo")
+                .args(["tee", "-a", ETC_SHELLS_PATH])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to run sudo tee -a {ETC_SHELLS_PATH}: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                writeln!(stdin, "{shim_str}")
+                    .map_err(|e| format!("failed to send shim path to sudo tee: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("failed waiting for sudo tee: {e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "sudo tee -a {ETC_SHELLS_PATH} exited with status {status}"
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(format!("cannot open {ETC_SHELLS_PATH} for append: {err}"));
+        }
     }
     let updated = std::fs::read_to_string(ETC_SHELLS_PATH)
         .map_err(|err| format!("cannot re-read {ETC_SHELLS_PATH}: {err}"))?;
@@ -485,6 +519,17 @@ fn run_set(host_argv0: &[u8], dialect: LoginDialect, dry_run: bool) -> i32 {
     }
 
     let account = detect_account_login_shell();
+    if let Some(ref cur) = account
+        && (Path::new(cur) == shim || same_unix_file(Path::new(cur), &shim))
+    {
+        if dry_run {
+            println!("mode: dry-run");
+            println!("status: already set to {shim_str}");
+        } else {
+            println!("Login shell is already set to {shim_str}.");
+        }
+        return 0;
+    }
     let etc_shells = std::fs::read_to_string(ETC_SHELLS_PATH).ok();
     let already_registered = etc_shells
         .as_deref()
@@ -521,6 +566,9 @@ fn run_set(host_argv0: &[u8], dialect: LoginDialect, dry_run: bool) -> i32 {
     if !already_registered && let Err(msg) = register_etc_shell(&shim_str) {
         eprintln!("osh: {msg}");
         return 1;
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!("Running chsh -s '{shim_str}' (you may be prompted for your password)...");
     }
     if let Err(msg) = run_chsh(&shim_str) {
         eprintln!("osh: {msg}");

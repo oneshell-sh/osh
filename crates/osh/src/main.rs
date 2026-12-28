@@ -8,7 +8,7 @@ use std::process;
 use osh::{
     EntryKind, RunMode, argv0_basename, help_text_for, install_shims, parse_args, quick_start_hint,
     resolve_shims_dir, run_cache, run_cli_and_exit, run_doctor, run_login_shell,
-    run_mcp_command_and_exit, version_banner_for,
+    run_mcp_command_and_exit, run_setup, version_banner_for,
 };
 
 fn prog_name() -> String {
@@ -77,6 +77,7 @@ fn main() {
             }
         }
         RunMode::Doctor => process::exit(run_doctor(config.host_argv0.as_bytes())),
+        RunMode::Setup(action) => process::exit(run_setup(config.host_argv0.as_bytes(), action)),
         RunMode::LoginShell(action) => {
             process::exit(run_login_shell(config.host_argv0.as_bytes(), action))
         }

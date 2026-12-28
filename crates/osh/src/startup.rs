@@ -460,6 +460,7 @@ fn dispatch_mode(
         | RunMode::ShimsDir
         | RunMode::InstallShims(_)
         | RunMode::Doctor
+        | RunMode::Setup(_)
         | RunMode::LoginShell(_)
         | RunMode::Cache(_)
         | RunMode::Mcp(_) => ExitStatus::SUCCESS,
