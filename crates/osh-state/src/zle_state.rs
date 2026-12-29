@@ -95,11 +95,46 @@ impl ZleState {
         self.display = DisplayRequest::default();
         self.nolast = false;
     }
+
+    /// Resolves a registered ZLE widget name to its effective [`crate::WidgetKind`],
+    /// mapping Oh My Zsh's contrib `bracketed-paste-magic` wrapper to the built-in
+    /// `bracketed-paste` widget until `zle .read-command` / `zle .undo <change_no>` exist.
+    #[must_use]
+    pub fn resolve_widget(&self, name: &[u8]) -> Option<crate::WidgetKind> {
+        let kind = self.widgets.get(name)?;
+        if matches!(
+            kind,
+            crate::WidgetKind::User(func) if func.as_bytes() == b"bracketed-paste-magic"
+        ) {
+            return Some(crate::WidgetKind::Builtin(SmallBytes::from(
+                "bracketed-paste",
+            )));
+        }
+        Some(kind.clone())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{LineEnd, ZleState};
+    use crate::WidgetKind;
+    use osh_core::SmallBytes;
+
+    #[test]
+    fn resolve_widget_maps_bracketed_paste_magic_to_builtin() {
+        let mut zle = ZleState::default();
+        zle.widgets
+            .define_user("bracketed-paste", "bracketed-paste-magic");
+        zle.widgets.define_user("my-widget", "my_custom_fn");
+        assert_eq!(
+            zle.resolve_widget(b"bracketed-paste"),
+            Some(WidgetKind::Builtin(SmallBytes::from("bracketed-paste")))
+        );
+        assert_eq!(
+            zle.resolve_widget(b"my-widget"),
+            Some(WidgetKind::User(SmallBytes::from("my_custom_fn")))
+        );
+    }
 
     #[test]
     fn an_interrupt_wins_over_an_accept_in_either_order() {

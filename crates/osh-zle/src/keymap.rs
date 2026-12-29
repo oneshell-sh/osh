@@ -101,13 +101,8 @@ pub(crate) fn resolve_widget_name_with_overlay(
 /// in the lazy default table.
 #[must_use]
 pub(crate) fn resolve_widget_kind(state: &ShellState, widget_name: &[u8]) -> WidgetKind {
-    if let Some(kind) = state.zle_ref().and_then(|z| z.widgets.get(widget_name)) {
-        if let WidgetKind::User(func) = kind
-            && func.as_bytes() == b"bracketed-paste-magic"
-        {
-            return WidgetKind::Builtin(SmallBytes::from("bracketed-paste"));
-        }
-        return kind.clone();
+    if let Some(kind) = state.zle_ref().and_then(|z| z.resolve_widget(widget_name)) {
+        return kind;
     }
     let stripped = widget_name.strip_prefix(b".").unwrap_or(widget_name);
     WidgetKind::Builtin(SmallBytes::from_slice(stripped))
