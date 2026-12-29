@@ -46,8 +46,15 @@ impl<'a> ZshWordLexer<'a> {
     fn run(&mut self) {
         let cj = self.opts.csh_junkie_quotes;
         while self.pos < self.src.len() {
-            while self.pos < self.src.len() && matches!(self.src[self.pos], b' ' | b'\t' | b'\r') {
-                self.pos += 1;
+            while self.pos < self.src.len() {
+                let b = self.src[self.pos];
+                if matches!(b, b' ' | b'\t' | b'\r') {
+                    self.pos += 1;
+                } else if b == b'\\' && self.src.get(self.pos + 1) == Some(&b'\n') {
+                    self.pos += 2;
+                } else {
+                    break;
+                }
             }
             let Some(&b) = self.src.get(self.pos) else {
                 break;
@@ -84,7 +91,7 @@ impl<'a> ZshWordLexer<'a> {
             if self.phase == LexPhase::CmdPos && self.src[self.pos..].starts_with(b"((") {
                 if let Some(end) = scan_math_command_end(self.src, self.pos, cj) {
                     self.out
-                        .push(SmallBytes::from_slice(&self.src[self.pos..end]));
+                        .push(strip_bsnl_word(&self.src[self.pos..end], cj, false));
                     self.pos = end;
                     self.phase = LexPhase::ArgPos;
                     continue;
@@ -162,6 +169,7 @@ impl<'a> ZshWordLexer<'a> {
         while p < self.src.len() {
             match self.src[p] {
                 b' ' | b'\t' | b'\r' | b'\n' => p += 1,
+                b'\\' if self.src.get(p + 1) == Some(&b'\n') => p += 2,
                 b'#' if strip_comments => {
                     while p < self.src.len() && self.src[p] != b'\n' {
                         p += 1;
@@ -191,20 +199,20 @@ impl<'a> ZshWordLexer<'a> {
                     self.pos += 1;
                 }
                 b')' if self.src.get(self.pos + 1) == Some(&b')') => {
-                    push_trimmed(&mut self.out, &self.src[seg_start..self.pos]);
+                    push_trimmed(&mut self.out, &self.src[seg_start..self.pos], cj);
                     self.out.push(SmallBytes::from("))"));
                     self.pos += 2;
                     return;
                 }
                 b';' if depth == 0 => {
                     self.pos += 1;
-                    push_trimmed(&mut self.out, &self.src[seg_start..self.pos]);
+                    push_trimmed(&mut self.out, &self.src[seg_start..self.pos], cj);
                     seg_start = self.pos;
                 }
                 _ => self.pos += 1,
             }
         }
-        push_trimmed(&mut self.out, &self.src[seg_start..self.pos]);
+        push_trimmed(&mut self.out, &self.src[seg_start..self.pos], cj);
     }
 
     fn lex_word(&mut self) -> SmallBytes {
@@ -256,7 +264,7 @@ impl<'a> ZshWordLexer<'a> {
                 _ => self.pos += 1,
             }
         }
-        SmallBytes::from_slice(&self.src[start..self.pos])
+        strip_bsnl_word(&self.src[start..self.pos], cj, true)
     }
 }
 
@@ -483,12 +491,167 @@ fn is_scalar_assign(word: &[u8]) -> bool {
         .is_some_and(|eq| is_ident(word[..eq].strip_suffix(b"+").unwrap_or(&word[..eq])))
 }
 
-fn push_trimmed(out: &mut Vec<SmallBytes>, slice: &[u8]) {
-    let start = slice
-        .iter()
-        .position(|&b| !matches!(b, b' ' | b'\t'))
-        .unwrap_or(slice.len());
+fn strip_bsnl_word(slice: &[u8], cj: bool, allow_bt: bool) -> SmallBytes {
+    if !slice.windows(2).any(|w| w == b"\\\n") {
+        return SmallBytes::from_slice(slice);
+    }
+    let mut out = Vec::with_capacity(slice.len());
+    strip_bsnl_into(slice, cj, allow_bt, &mut out);
+    SmallBytes::from_slice(&out)
+}
+
+fn strip_bsnl_into(src: &[u8], cj: bool, allow_bt: bool, out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'\\' && i + 1 < src.len() {
+            if src[i + 1] != b'\n' {
+                out.extend_from_slice(&src[i..i + 2]);
+            }
+            i += 2;
+        } else if b == b'\'' {
+            let end = scan_single_quote(src, i, cj);
+            out.extend_from_slice(&src[i..end]);
+            i = end;
+        } else if b == b'$' && src.get(i + 1) == Some(&b'\'') {
+            let end = scan_ansi_c_quote(src, i + 1);
+            out.extend_from_slice(&src[i..end]);
+            i = end;
+        } else if b == b'"' {
+            i = strip_bsnl_dquote(src, i, cj, out);
+        } else if b == b'`' && allow_bt {
+            i = strip_bsnl_backtick(src, i, cj, out);
+        } else if b == b'$' && src.get(i + 1) == Some(&b'{') {
+            let end = scan_balanced(src, i + 1, b'{', b'}', cj, true).unwrap_or(src.len());
+            out.extend_from_slice(b"${");
+            strip_bsnl_into(&src[i + 2..end], cj, true, out);
+            i = end;
+        } else if b == b'$' && src.get(i + 1) == Some(&b'(') {
+            let end = scan_dollar_paren(src, i, cj).unwrap_or(src.len());
+            out.extend_from_slice(&src[i..end]);
+            i = end;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+}
+
+fn strip_bsnl_dquote(src: &[u8], open: usize, cj: bool, out: &mut Vec<u8>) -> usize {
+    out.push(b'"');
+    let mut i = open + 1;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'\\' && i + 1 < src.len() {
+            if src[i + 1] != b'\n' {
+                out.extend_from_slice(&src[i..i + 2]);
+            }
+            i += 2;
+        } else if b == b'"' {
+            out.push(b'"');
+            return i + 1;
+        } else if b == b'\n' && cj {
+            return i;
+        } else if b == b'`' {
+            i = strip_bsnl_backtick(src, i, cj, out);
+        } else if b == b'$' && src.get(i + 1) == Some(&b'{') {
+            let end = scan_balanced(src, i + 1, b'{', b'}', cj, true).unwrap_or(src.len());
+            out.extend_from_slice(b"${");
+            strip_bsnl_into(&src[i + 2..end], cj, true, out);
+            i = end;
+        } else if b == b'$' && src.get(i + 1) == Some(&b'(') {
+            let end = scan_balanced(src, i + 1, b'(', b')', cj, false).unwrap_or(src.len());
+            out.extend_from_slice(&src[i..end]);
+            i = end;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    i
+}
+
+fn strip_bsnl_backtick(src: &[u8], open: usize, cj: bool, out: &mut Vec<u8>) -> usize {
+    out.push(b'`');
+    let mut i = open + 1;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'\\' && i + 1 < src.len() {
+            if src[i + 1] != b'\n' {
+                out.extend_from_slice(&src[i..i + 2]);
+            }
+            i += 2;
+        } else if b == b'`' {
+            out.push(b'`');
+            return i + 1;
+        } else if b == b'\n' && cj {
+            return i;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    i
+}
+
+fn push_trimmed(out: &mut Vec<SmallBytes>, slice: &[u8], cj: bool) {
+    let mut start = 0;
+    while start < slice.len() {
+        if matches!(slice[start], b' ' | b'\t') {
+            start += 1;
+        } else if slice[start] == b'\\' && slice.get(start + 1) == Some(&b'\n') {
+            start += 2;
+        } else {
+            break;
+        }
+    }
     if start < slice.len() {
-        out.push(SmallBytes::from_slice(&slice[start..]));
+        out.push(strip_bsnl_word(&slice[start..], cj, false));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_z(s: &str) -> Vec<String> {
+        let opts = ZSplitOpts {
+            comments: CommentWords::Ignore,
+            newline_as_ws: false,
+            csh_junkie_quotes: false,
+            interactive_comments: false,
+        };
+        zsh_split_words(s.as_bytes(), opts)
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn z_split_strips_line_continuations_matching_zsh() {
+        let cmd = "mkdir -p a && \\\nscp -p 'x/*' y/ && \\\nchmod 600 y/* && \\\nshasum -a 256 y/*";
+        assert_eq!(
+            split_z(cmd),
+            [
+                "mkdir", "-p", "a", "&&", "scp", "-p", "'x/*'", "y/", "&&", "chmod", "600", "y/*",
+                "&&", "shasum", "-a", "256", "y/*"
+            ]
+        );
+        assert_eq!(split_z("ec\\\nho hel\\\nlo"), ["echo", "hello"]);
+        assert_eq!(split_z("echo \"hel\\\nlo\""), ["echo", "\"hello\""]);
+        assert_eq!(split_z("echo a\\\\\nb"), ["echo", "a\\\\", ";", "b"]);
+        assert_eq!(split_z("echo a\\\\\\\nb"), ["echo", "a\\\\b"]);
+        assert_eq!(split_z("echo \"hel\\\\\nlo\""), ["echo", "\"hel\\\\\nlo\""]);
+        assert_eq!(split_z("echo 'hel\\\nlo'"), ["echo", "'hel\\\nlo'"]);
+        assert_eq!(split_z("echo $'hel\\\nlo'"), ["echo", "$'hel\\\nlo'"]);
+        assert_eq!(split_z("echo `ec\\\nho hi`"), ["echo", "`echo hi`"]);
+        assert_eq!(split_z("echo ${foo:-a\\\nb}"), ["echo", "${foo:-ab}"]);
+        assert_eq!(split_z("echo $(ec\\\nho hi)"), ["echo", "$(ec\\\nho hi)"]);
+        assert_eq!(split_z("(( 1 + \\\n 2 ))"), ["(( 1 +  2 ))"]);
+        assert_eq!(split_z("echo hi \\\n"), ["echo", "hi"]);
+        assert!(split_z("\\\n").is_empty());
+        assert_eq!(split_z("a \\\n  b"), ["a", "b"]);
+        assert_eq!(split_z("a &\\\n& b"), ["a", "&", "&", "b"]);
+        assert_eq!(split_z("echo a\\"), ["echo", "a\\"]);
     }
 }
