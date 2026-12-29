@@ -61,6 +61,12 @@ brew tap oneshell-sh/tap && brew trust oneshell-sh/tap && brew install osh
 cargo binstall osh && osh install-shims
 ```
 
+**Guided setup** (after install — shims, smoke test, reversible `PATH` block, and optional MCP configs):
+
+```sh
+osh setup
+```
+
 **Agent-assisted setup**:
 
 ```text
@@ -134,8 +140,8 @@ See [docs/agent.md](https://github.com/oneshell-sh/osh/blob/main/docs/agent.md) 
 | [CONTRIBUTING.md](https://github.com/oneshell-sh/osh/blob/main/CONTRIBUTING.md) | 11-crate workspace layout and full verification suite |
 | [docs/architecture.md](https://github.com/oneshell-sh/osh/blob/main/docs/architecture.md) | Crate DAG, design boundaries, concurrency invariants, and requirement matrix |
 | [docs/ir-spec.md](https://github.com/oneshell-sh/osh/blob/main/docs/ir-spec.md) | Core types, options, state, HIR, bytecode cache, and JIT reference |
-| [docs/roadmap.md](https://github.com/oneshell-sh/osh/blob/main/docs/roadmap.md) | Shipped `0.1.3` scope, upcoming milestones, and non-goals |
-| [CHANGELOG.md](https://github.com/oneshell-sh/osh/blob/main/CHANGELOG.md) | Release notes from `0.1.0` through `0.1.3` |
+| [docs/roadmap.md](https://github.com/oneshell-sh/osh/blob/main/docs/roadmap.md) | Shipped `0.1.3` / `0.1.4` scope, upcoming milestones, and non-goals |
+| [CHANGELOG.md](https://github.com/oneshell-sh/osh/blob/main/CHANGELOG.md) | Release notes from `0.1.0` through `0.1.4` |
 | [SECURITY.md](https://github.com/oneshell-sh/osh/blob/main/SECURITY.md) | Supported versions and private vulnerability reporting |
 
 ## Blog and related projects

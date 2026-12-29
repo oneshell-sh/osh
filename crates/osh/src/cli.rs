@@ -35,6 +35,8 @@ pub enum RunMode {
     InstallShims(Option<PathBuf>),
     /// Check installation, shims, cache, and terminal UX status.
     Doctor,
+    /// Guided idempotent setup wizard, MCP client config, snippets, and undo.
+    Setup(crate::setup::SetupAction),
     /// Inspect or clear bytecode cache artifacts.
     Cache(crate::manage::CacheAction),
     /// Inspect, safely set, or revert the user's login shell.
@@ -138,6 +140,7 @@ impl ParserState {
                 | RunMode::ShimsDir
                 | RunMode::InstallShims(_)
                 | RunMode::Doctor
+                | RunMode::Setup(_)
                 | RunMode::Cache(_)
                 | RunMode::Mcp(_)
         );
@@ -342,6 +345,11 @@ fn parse_host_dispatch(
         }
         b"doctor" | b"--doctor" => {
             return flag_cmd(RunMode::Doctor, "doctor takes no arguments");
+        }
+        b"setup" => {
+            return Ok(HostDispatch::Command(RunMode::Setup(
+                crate::setup::parse_setup_args(raw_args)?,
+            )));
         }
         b"cache" => {
             return Ok(HostDispatch::Command(RunMode::Cache(
@@ -704,6 +712,7 @@ pub const fn help_text() -> &'static str {
        --no-jit <applet>      Disable Tier-2 JIT (or set OSH_NO_JIT=1)\n\
      \n\
      Commands:\n\
+       setup [cmd]            Guided setup (shims, PATH block, MCP, undo)\n\
        shims-dir              Print compatibility shims directory (OSH_SHIMS_DIR override)\n\
        install-shims [dir]    Install shell symlinks into [dir]\n\
        doctor                 Check install, shims, cache, and terminal setup\n\

@@ -27,6 +27,7 @@ pub mod session;
 mod session_host;
 mod session_host_batch;
 mod session_host_eval;
+pub mod setup;
 pub mod shims;
 pub mod startup;
 mod stdin_loop;
@@ -57,6 +58,7 @@ pub use invocation::{
 pub use login_shell::{LoginDialect, LoginShellAction, run_login_shell};
 pub use manage::{CacheAction, format_doctor_report, quick_start_hint, run_cache, run_doctor};
 pub use session::{AliasAdapter, ShellSession};
+pub use setup::{SetupAction, SetupOptions, run_setup};
 pub use shims::{SHIM_NAMES, canonicalize_prospective_dir, install_shims};
 pub use startup::{
     RcStage, resolve_argv0_emulation, resolve_startup_pwd, run_cli, run_cli_and_exit,

@@ -8,7 +8,11 @@ use osh_sys::TrustedDir;
 
 use crate::bc_cache::{EVAL_SEEN_FILE, resolve_cache_dir_for_diagnostics};
 use crate::cli::{CliError, version_banner};
-use crate::invocation::{argv0_basename, env_disables_jit, resolve_shims_dir};
+use crate::invocation::{argv0_basename, env_disables_jit, file_dev_ino, resolve_shims_dir};
+use crate::login_shell::{detect_account_login_shell, is_osh_shell_path};
+use crate::setup::mcp_clients::{ALL_MCP_CLIENTS, McpConfigStatus, inspect_client};
+use crate::setup::rc::{find_managed_rc_files, shell_quote_if_needed};
+use crate::setup::ui::UiStyle;
 use crate::shims::SHIM_NAMES;
 
 const CACHEDIR_TAG_FILE: &str = "CACHEDIR.TAG";
@@ -113,16 +117,106 @@ fn shims_path_position(shims_dir: &Path) -> String {
     }
 }
 
-fn shim_status_line(shims_dir: &Path, name: &str) -> String {
+fn same_unix_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+            return false;
+        };
+        file_dev_ino(&ma) == file_dev_ino(&mb)
+    }
+    #[cfg(not(unix))]
+    {
+        a == b
+    }
+}
+
+fn osh_path_status(exe: Option<&Path>) -> (String, Option<String>) {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return ("PATH unset".to_owned(), None);
+    };
+    let mut first_match: Option<PathBuf> = None;
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join("osh");
+        if cand.is_file() {
+            first_match = Some(cand);
+            break;
+        }
+    }
+    match (first_match, exe) {
+        (Some(found), Some(cur)) if same_unix_file(&found, cur) => {
+            (format!("ok ({})", found.display()), None)
+        }
+        (Some(found), Some(cur)) => (
+            format!("shadowed by {}", found.display()),
+            Some(format!(
+                "Add {} earlier on PATH than {}",
+                cur.parent().map_or_else(|| cur.display(), Path::display),
+                found
+                    .parent()
+                    .map_or_else(|| found.display(), Path::display)
+            )),
+        ),
+        (Some(found), None) => (format!("found ({})", found.display()), None),
+        (None, Some(cur)) => {
+            let dir = cur.parent().unwrap_or(cur);
+            (
+                "not on PATH".to_owned(),
+                Some(format!("export PATH=\"{}:$PATH\"", dir.display())),
+            )
+        }
+        (None, None) => ("not on PATH".to_owned(), None),
+    }
+}
+
+fn shim_status_line(
+    shims_dir: &Path,
+    name: &str,
+    exe: Option<&Path>,
+    style: UiStyle,
+) -> (String, bool) {
     let target = shims_dir.join(name);
+    let badge_ok = if style.color || style.unicode {
+        format!("{} ", style.ok_badge())
+    } else {
+        String::new()
+    };
+    let badge_warn = if style.color || style.unicode {
+        format!("{} ", style.warn_badge())
+    } else {
+        String::new()
+    };
+    let badge_fail = if style.color || style.unicode {
+        format!("{} ", style.fail_badge())
+    } else {
+        String::new()
+    };
     match std::fs::symlink_metadata(&target) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let link = std::fs::read_link(&target)
                 .map_or_else(|_| "?".to_owned(), |p| p.display().to_string());
-            format!("  {name}: symlink -> {link}")
+            if !target.exists() {
+                (
+                    format!("  {badge_fail}{name}: broken -> {link} (dangling)"),
+                    false,
+                )
+            } else if exe.is_some_and(|e| !same_unix_file(&target, e)) {
+                (
+                    format!("  {badge_warn}{name}: stale -> {link} (different binary)"),
+                    false,
+                )
+            } else {
+                (format!("  {badge_ok}{name}: ok -> {link}"), true)
+            }
         }
-        Ok(_) => format!("  {name}: present (non-symlink)"),
-        Err(_) => format!("  {name}: missing"),
+        Ok(_) => (
+            format!("  {badge_fail}{name}: present (non-symlink)"),
+            false,
+        ),
+        Err(_) => (format!("  {badge_fail}{name}: missing"), false),
     }
 }
 
@@ -232,26 +326,132 @@ fn mcp_section(out: &mut String) {
     );
 }
 
-/// Builds the full diagnostic report printed by `osh doctor`.
+/// Builds the plain-text diagnostic report printed by `osh doctor`.
 #[must_use]
 pub fn format_doctor_report(host_argv0: &[u8]) -> String {
-    let mut out = String::with_capacity(512);
-    let _ = writeln!(out, "version: {}", version_banner().trim());
-    let exe =
-        std::env::current_exe().map_or_else(|_| "unknown".to_owned(), |p| p.display().to_string());
-    let _ = writeln!(out, "executable: {exe}");
+    format_doctor_report_with_style(host_argv0, UiStyle::plain())
+}
 
-    let _ = writeln!(out, "shims:");
+/// Builds the diagnostic report printed by `osh doctor` using the given [`UiStyle`].
+#[must_use]
+pub fn format_doctor_report_with_style(host_argv0: &[u8], style: UiStyle) -> String {
+    let mut out = String::with_capacity(768);
+    let mut fixes: Vec<String> = Vec::new();
+    let use_badges = style.color || style.unicode;
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("version:"),
+        version_banner().trim()
+    );
+    let exe_path = std::env::current_exe().ok();
+    let exe = exe_path
+        .as_deref()
+        .map_or_else(|| "unknown".to_owned(), |p| p.display().to_string());
+    let _ = writeln!(out, "{} {exe}", style.bold("executable:"));
+    let (path_status, path_fix) = osh_path_status(exe_path.as_deref());
+    let path_badge = if use_badges {
+        if path_status.starts_with("ok") || path_status.starts_with("found") {
+            format!("{} ", style.ok_badge())
+        } else {
+            format!("{} ", style.warn_badge())
+        }
+    } else {
+        String::new()
+    };
+    let _ = writeln!(out, "  {path_badge}PATH: {path_status}");
+    if let Some(fix) = path_fix {
+        fixes.push(fix);
+    }
+
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let zdotdir = std::env::var_os("ZDOTDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let managed_rcs = home
+        .as_deref()
+        .map(|h| find_managed_rc_files(h, zdotdir.as_deref()))
+        .unwrap_or_default();
+
+    let _ = writeln!(out, "{}", style.bold("shims:"));
+    let resolved_shims = resolve_shims_dir(host_argv0).ok();
     match resolve_shims_dir(host_argv0) {
         Ok(dir) => {
             let _ = writeln!(out, "  dir: {}", dir.display());
-            let _ = writeln!(out, "  PATH: {}", shims_path_position(&dir));
+            let shims_pos = shims_path_position(&dir);
+            if shims_pos.starts_with("not on PATH")
+                && let Some(first_rc) = managed_rcs.first()
+            {
+                let q = shell_quote_if_needed(&first_rc.to_string_lossy());
+                fixes.push(format!("Reload shell: source {q}"));
+            }
+            let _ = writeln!(out, "  PATH: {shims_pos}");
+            let mut shims_bad = false;
             for name in SHIM_NAMES {
-                let _ = writeln!(out, "{}", shim_status_line(&dir, name));
+                let (line, ok) = shim_status_line(&dir, name, exe_path.as_deref(), style);
+                let _ = writeln!(out, "{line}");
+                if !ok {
+                    shims_bad = true;
+                }
+            }
+            if shims_bad {
+                fixes.push("Repair shims: osh install-shims".to_owned());
             }
         }
         Err(err) => {
             let _ = writeln!(out, "  dir: unresolved ({err})");
+        }
+    }
+
+    let _ = writeln!(out, "{}", style.bold("setup:"));
+    let account = detect_account_login_shell();
+    let env_shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+    let (shell_display, shell_candidate) = match (&account, &env_shell) {
+        (Some(acc), _) => (acc.clone(), Some(acc.as_str())),
+        (None, Some(env)) => (format!("{env} (from $SHELL)"), Some(env.as_str())),
+        (None, None) => ("unknown".to_owned(), None),
+    };
+    let uses_osh = shell_candidate.is_some_and(|a| {
+        is_osh_shell_path(Path::new(a), exe_path.as_deref(), resolved_shims.as_deref())
+    });
+    let _ = writeln!(
+        out,
+        "  login shell: {shell_display} (uses osh: {})",
+        if uses_osh { "yes" } else { "no" }
+    );
+    if let Some(ref h) = home {
+        if managed_rcs.is_empty() {
+            let _ = writeln!(out, "  shell rc: none");
+        } else {
+            let list: Vec<String> = managed_rcs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            let _ = writeln!(out, "  shell rc: {}", list.join(", "));
+        }
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let path_env = std::env::var_os("PATH");
+        let mut mcp_items = Vec::new();
+        for c in ALL_MCP_CLIENTS {
+            match inspect_client(c, h, xdg.as_deref()) {
+                McpConfigStatus::Configured => mcp_items.push(format!("{}(configured)", c.slug())),
+                McpConfigStatus::ParseError => mcp_items.push(format!("{}(parse-error)", c.slug())),
+                McpConfigStatus::NotConfigured
+                    if c.is_detected(h, xdg.as_deref(), path_env.as_deref()) =>
+                {
+                    mcp_items.push(format!("{}(detected)", c.slug()));
+                }
+                McpConfigStatus::NotConfigured => {}
+            }
+        }
+        if mcp_items.is_empty() {
+            let _ = writeln!(out, "  mcp clients: none detected");
+        } else {
+            let _ = writeln!(out, "  mcp clients: {}", mcp_items.join(", "));
         }
     }
 
@@ -261,7 +461,7 @@ pub fn format_doctor_report(host_argv0: &[u8]) -> String {
     let term = std::env::var("TERM").unwrap_or_default();
     let term_int = std::env::var("OSH_TERM_INTEGRATION").unwrap_or_default();
     let modern = term_int != "0" && osh_zle::term_supports_modern_ux(term.as_bytes());
-    let _ = writeln!(out, "terminal:");
+    let _ = writeln!(out, "{}", style.bold("terminal:"));
     let _ = writeln!(
         out,
         "  TERM: {}",
@@ -290,10 +490,22 @@ pub fn format_doctor_report(host_argv0: &[u8]) -> String {
             "enabled"
         }
     );
-    let _ = writeln!(out, "next:");
-    let _ = writeln!(out, "  Try safely: osh zsh   (type 'exit' to return)");
-    let _ = writeln!(out, "  Login shell: osh login-shell status");
-    let _ = writeln!(out, "  Clear cache: osh cache clear");
+    let _ = writeln!(out, "{}", style.bold("next:"));
+    for fix in fixes {
+        let _ = writeln!(out, "  Fix: {}", style.cmd(&fix));
+    }
+    let _ = writeln!(out, "  Guided setup: {}", style.cmd("osh setup"));
+    let _ = writeln!(
+        out,
+        "  Try safely: {}   (type 'exit' to return)",
+        style.cmd("osh zsh")
+    );
+    let _ = writeln!(
+        out,
+        "  Login shell: {}",
+        style.cmd("osh login-shell status")
+    );
+    let _ = writeln!(out, "  Clear cache: {}", style.cmd("osh cache clear"));
     out
 }
 
@@ -304,17 +516,20 @@ pub fn quick_start_hint(shell_env: Option<&std::ffi::OsStr>) -> &'static str {
         .map(|s| argv0_basename(s.as_encoded_bytes()).0)
         .unwrap_or_default();
     if dialect.eq_ignore_ascii_case(b"bash") {
-        "\nQuick start: osh bash   (type 'exit' to return)\n"
+        "\nQuick start: osh bash   (type 'exit' to return)\nGuided setup: osh setup\n"
     } else if dialect.eq_ignore_ascii_case(b"dash") {
-        "\nQuick start: osh dash   (type 'exit' to return)\n"
+        "\nQuick start: osh dash   (type 'exit' to return)\nGuided setup: osh setup\n"
     } else {
-        "\nQuick start: osh zsh    (type 'exit' to return)\n"
+        "\nQuick start: osh zsh    (type 'exit' to return)\nGuided setup: osh setup\n"
     }
 }
 
 /// Prints the `osh doctor` diagnostic report and returns exit code `0`.
 pub fn run_doctor(host_argv0: &[u8]) -> i32 {
-    print!("{}", format_doctor_report(host_argv0));
+    print!(
+        "{}",
+        format_doctor_report_with_style(host_argv0, UiStyle::detect())
+    );
     0
 }
 
