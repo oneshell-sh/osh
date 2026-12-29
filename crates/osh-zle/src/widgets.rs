@@ -10,6 +10,26 @@ use crate::history_search::{ISearchState, SearchDirection};
 use crate::input::{KeyEvent, KeyKind};
 use crate::sync::read_wordchars;
 
+/// Normalizes `\r\n` and lone `\r` paste line endings to `\n`, matching Zsh `bracketed-paste`.
+pub(crate) fn normalize_paste_newlines(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Widgets that call back into the host for completion, history expansion, or prompt expansion.
 pub(crate) const HOST_WIDGETS: &[&[u8]] = &[
     b"complete-word",
@@ -190,7 +210,8 @@ impl ZleEditor {
             }
             b"bracketed-paste" => {
                 if let KeyKind::Paste(ref text) = event.kind {
-                    self.buffer.insert_str(text);
+                    let normalized = normalize_paste_newlines(text);
+                    self.buffer.insert_str(&normalized);
                     self.history_nav.reset();
                 }
             }

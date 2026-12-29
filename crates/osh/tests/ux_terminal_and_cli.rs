@@ -230,3 +230,60 @@ print -r -- "AFTER_EVAL_CLEAR=$(trap --)"
         "unexpected stderr: {err:?}"
     );
 }
+
+#[test]
+fn pty_multiline_prompt_reuses_header_and_normalizes_cr_paste() {
+    let bin = env!("CARGO_BIN_EXE_osh");
+    let script = r#"
+import os, pty, select, subprocess, time, termios, struct, fcntl, tempfile, sys
+shell = sys.argv[1]
+with tempfile.TemporaryDirectory() as home:
+    env = os.environ.copy()
+    env["HOME"] = home
+    env["ZDOTDIR"] = home
+    env["TERM"] = "xterm-256color"
+    env["PS1"] = "\nheader-line\n> "
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    p = subprocess.Popen([shell, "zsh", "-f", "-i"], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)
+    os.close(slave)
+    def drain(w=0.6):
+        out = b""
+        end = time.time() + w
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], max(0.01, end - time.time()))
+            if not r: break
+            try:
+                c = os.read(master, 65536)
+                if not c: break
+                out += c
+            except OSError: break
+        return out
+    try:
+        init = drain(1.0)
+        assert init.count(b"\x1b]133;A\x07") == 1, f"init OSC 133;A: {init!r}"
+        os.write(master, b"\x1b[200~echo one\recho two\recho three\x1b[201~")
+        p_out = drain(0.5)
+        assert b"\x1b]133;A\x07" not in p_out and b"header-line" not in p_out, f"paste re-emitted prompt: {p_out!r}"
+        os.write(master, b"\x1b[D" * 24)
+        drain(0.4)
+        os.write(master, b"\x7f\x7f")
+        bs_out = drain(0.5)
+        assert b"\x1b]133;A\x07" not in bs_out, f"BS re-emitted OSC 133;A: {bs_out!r}"
+        assert b"header-line" not in bs_out, f"BS re-printed header: {bs_out!r}"
+        os.write(master, b"\r")
+        run_out = drain(0.8)
+        assert b"two" in run_out and b"three" in run_out and b"^M" not in run_out, f"bad run: {run_out!r}"
+    finally:
+        try: os.write(master, b"exit\r")
+        except OSError: pass
+        os.close(master)
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill()
+"#;
+    let status = Command::new("python3")
+        .args(["-c", script, bin])
+        .status()
+        .expect("run python3 pty check");
+    assert!(status.success(), "multiline PTY regression failed");
+}

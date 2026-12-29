@@ -711,14 +711,15 @@ fn multiline_starship_prompt_redraws_in_place_without_drifting() {
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("echo ")));
 
     let stderr = String::from_utf8_lossy(world.stderr_bytes());
-    // Burst type-ahead coalesces redraws and still moves up 2 rows in place to prompt row 0.
-    let up2_redraws = stderr.matches("\x1b[2A\r\x1b[J").count();
+    // Burst type-ahead coalesces redraws and reuses the multiline prompt without climbing above it.
     assert!(
-        up2_redraws >= 1 && stderr.contains("echo "),
-        "expected in-place 2-row-up redraw of 'echo ', stderr={stderr:?}"
+        stderr.matches("~/code").count() == 1
+            && !stderr.contains("\x1b[2A")
+            && stderr.contains("\r\x1b[2C\x1b[Jecho "),
+        "expected multiline prompt reuse redraw of 'echo ', stderr={stderr:?}"
     );
 
-    // Wrapped single-line prompt (85 visible cols on an 80-col terminal) moves up 1 row.
+    // Wrapped single-line prompt (85 visible cols on an 80-col terminal) reuses its tail row in place.
     let mut host_wrap = MockHost {
         prompt_prefix: SmallBytes::from(format!("\x1b[33m{}\x1b[0m", "x".repeat(85))),
         ..MockHost::default()
@@ -730,7 +731,7 @@ fn multiline_starship_prompt_redraws_in_place_without_drifting() {
     assert_eq!(res_wrap, ReadLineResult::Line(SmallBytes::from("ab")));
     let stderr_wrap = String::from_utf8_lossy(world_wrap.stderr_bytes());
     assert!(
-        stderr_wrap.matches("\x1b[1A\r\x1b[J").count() >= 1 && stderr_wrap.contains("ab"),
-        "expected wrapped prompt to move up 1 row on redraw, stderr={stderr_wrap:?}"
+        !stderr_wrap.contains("\x1b[1A") && stderr_wrap.contains("\r\x1b[5C\x1b[Jab"),
+        "expected wrapped prompt to reuse tail row in place, stderr={stderr_wrap:?}"
     );
 }

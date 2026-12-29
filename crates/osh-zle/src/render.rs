@@ -268,6 +268,7 @@ pub fn emit_osc133_cmd_end<W: OsWorld>(
 pub(crate) struct ScreenRenderer {
     prev_cursor_row: usize,
     prev_end_row: usize,
+    prev_term_cols: usize,
     last_prompt: Option<Vec<u8>>,
     prev_had_overlay: bool,
     trashed_rows: Option<usize>,
@@ -281,12 +282,13 @@ impl ScreenRenderer {
     pub(crate) fn reset(&mut self) {
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.prev_term_cols = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
         self.trashed_rows = None;
     }
 
-    /// Forces the next render frame to emit the full prompt text (used by `zle -R`).
+    /// Forces the next render frame to emit the full prompt text (used by `zle redisplay`).
     pub(crate) fn invalidate_prompt(&mut self) {
         self.last_prompt = None;
     }
@@ -306,6 +308,7 @@ impl ScreenRenderer {
         self.trashed_rows = Some(self.prev_end_row + 1);
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.prev_term_cols = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
         Some(out)
@@ -327,6 +330,7 @@ impl ScreenRenderer {
         write_all_fd(world, out_fd, b"\r\x1b[J");
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.prev_term_cols = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
         self.trashed_rows = None;
@@ -346,6 +350,7 @@ impl ScreenRenderer {
         }
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.prev_term_cols = 0;
         self.last_prompt = None;
         self.prev_had_overlay = false;
         self.trashed_rows = None;
@@ -387,7 +392,8 @@ impl ScreenRenderer {
         }
 
         let reuse_prompt = !frame.clear_screen
-            && prompt_rows == 0
+            && self.prev_term_cols == cols
+            && self.prev_cursor_row >= prompt_rows
             && prompt_tail_cols < cols
             && self.last_prompt.as_deref() == Some(prompt_clean.as_slice());
 
@@ -404,8 +410,13 @@ impl ScreenRenderer {
             self.prev_cursor_row = 0;
             self.prev_end_row = 0;
         } else {
-            if self.prev_cursor_row > 0 {
-                let _ = write!(ByteWriter(&mut out), "\x1b[{}A", self.prev_cursor_row);
+            let up = if reuse_prompt {
+                self.prev_cursor_row - prompt_rows
+            } else {
+                self.prev_cursor_row
+            };
+            if up > 0 {
+                let _ = write!(ByteWriter(&mut out), "\x1b[{up}A");
             }
             out.push(b'\r');
             if reuse_prompt {
@@ -501,6 +512,7 @@ impl ScreenRenderer {
         let _ = end_col;
         self.prev_cursor_row = cursor_row;
         self.prev_end_row = end_row;
+        self.prev_term_cols = cols;
         self.prev_had_overlay = !frame.postdisplay.is_empty()
             || frame.status_line.is_some()
             || !frame.menu_rows.is_empty();
@@ -590,6 +602,11 @@ pub(crate) fn measure_ansi_text(bytes: &[u8], cols: usize) -> (usize, usize) {
             i += 1;
             continue;
         }
+        if bytes[i] == b'\t' {
+            advance_tab(cols, &mut row, &mut col);
+            i += 1;
+            continue;
+        }
         let (ch, step) = decode_one_utf8(&bytes[i..]);
         i += step;
         if !in_zero_width {
@@ -599,21 +616,10 @@ pub(crate) fn measure_ansi_text(bytes: &[u8], cols: usize) -> (usize, usize) {
     (row, col)
 }
 
-#[inline]
-fn advance_cell_width(w: usize, cols: usize, row: &mut usize, col: &mut usize) {
-    if w == 0 {
-        return;
-    }
-    if *col >= cols || (*col > 0 && *col + w > cols) {
-        *row += 1;
-        *col = 0;
-    }
-    *col += w;
-    if *col > cols {
-        *row += (*col - 1) / cols;
-        *col = ((*col - 1) % cols) + 1;
-    }
-}
+#[path = "render_width.rs"]
+mod render_width;
+
+use self::render_width::{advance_cell_width, advance_tab, char_display_width, decode_one_utf8};
 
 fn advance_position(text: &str, cols: usize, row: &mut usize, col: &mut usize) {
     let cols = cols.max(1);
@@ -625,6 +631,10 @@ fn advance_position(text: &str, cols: usize, row: &mut usize, col: &mut usize) {
         }
         if ch == '\r' {
             *col = 0;
+            continue;
+        }
+        if ch == '\t' {
+            advance_tab(cols, row, col);
             continue;
         }
         advance_cell_width(char_display_width(ch), cols, row, col);
@@ -664,73 +674,6 @@ fn skip_ansi_escape(bytes: &[u8], start: usize) -> usize {
     }
 }
 
-fn decode_one_utf8(bytes: &[u8]) -> (char, usize) {
-    let max_len = bytes.len().min(4);
-    for len in 1..=max_len {
-        if let Ok(s) = std::str::from_utf8(&bytes[..len])
-            && let Some(ch) = s.chars().next()
-        {
-            return (ch, len);
-        }
-    }
-    ('\u{FFFD}', 1)
-}
-
-fn char_display_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if ch.is_control() || (0x0300..=0x036f).contains(&cp) || matches!(cp, 0x200b..=0x200d | 0xfeff)
-    {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115f
-            | 0x2e80..=0x303e
-            | 0x3041..=0x33bf
-            | 0x3400..=0x4dbf
-            | 0x4e00..=0xa4cf
-            | 0xac00..=0xd7a3
-            | 0xf900..=0xfaff
-            | 0xfe10..=0xfe19
-            | 0xfe30..=0xfe6b
-            | 0xff01..=0xff60
-            | 0xffe0..=0xffe6
-            | 0x1f300..=0x1f9ff
-    ) {
-        2
-    } else {
-        1
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::term_supports_modern_ux;
-
-    #[test]
-    fn term_supports_modern_ux_excludes_legacy_and_screen() {
-        for legacy in [
-            b"".as_slice(),
-            b"dumb",
-            b"DUMB",
-            b"vt100",
-            b"vt220",
-            b"vt52",
-            b"linux",
-            b"ansi",
-            b"screen",
-            b"screen-256color",
-            b"screen.xterm-256color",
-            b"SCREEN.xterm",
-        ] {
-            assert!(!term_supports_modern_ux(legacy), "should reject {legacy:?}");
-        }
-        for modern in [
-            b"xterm-256color".as_slice(),
-            b"tmux-256color",
-            b"xterm-kitty",
-        ] {
-            assert!(term_supports_modern_ux(modern), "should allow {modern:?}");
-        }
-    }
-}
+#[path = "render_tests.rs"]
+mod tests;

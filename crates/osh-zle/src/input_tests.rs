@@ -152,3 +152,75 @@ fn split_escape_sequence_waits_for_followup_bytes() {
         ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape))
     );
 }
+
+#[test]
+fn kitty_csi_u_decodes_backspace_and_enter_and_ignores_release() {
+    let cases = [
+        (b"\x1b[127u".as_slice(), KeyKind::Backspace),
+        (b"\x1b[127;1u", KeyKind::Backspace),
+        (b"\x1b[127;1:1u", KeyKind::Backspace),
+        (b"\x1b[127;1:3u", KeyKind::Sequence),
+        (b"\x1b[127;3u", KeyKind::AltBackspace),
+        (b"\x1b[13u", KeyKind::Ctrl(b'M')),
+        (b"\x1b[13;1u", KeyKind::Ctrl(b'M')),
+        (b"\x1b[13;1:1u", KeyKind::Ctrl(b'M')),
+        (b"\x1b[13;1:3u", KeyKind::Sequence),
+        (b"\x1b[13;2u", KeyKind::ShiftEnter),
+        (b"\x1b[10u", KeyKind::Ctrl(b'J')),
+    ];
+    for (raw, expected) in cases {
+        let mut world = MockWorld::new();
+        world.set_stdin(raw);
+        let mut dec = KeyDecoder::new();
+        assert_eq!(
+            dec.next_event(&mut world, Fd::STDIN, false, |_| false),
+            ReadKeyOutcome::Event(KeyEvent::new(raw, expected)),
+            "for raw {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn bracketed_paste_normalizes_cr_and_crlf_to_lf() {
+    assert_eq!(
+        crate::widgets::normalize_paste_newlines("one\rtwo\r\nthree\nfour"),
+        "one\ntwo\nthree\nfour"
+    );
+}
+
+#[test]
+fn bracketed_paste_magic_resolves_to_builtin_and_double_dash_populates_var() {
+    use osh_core::{DialectId, ExitStatus, SmallBytes};
+    use osh_state::{ShellState, WidgetKind, ZleEngine};
+
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    state
+        .ensure_zle_mut()
+        .widgets
+        .define_user("bracketed-paste", "bracketed-paste-magic");
+    assert_eq!(
+        crate::keymap::resolve_widget_kind(&state, b"bracketed-paste"),
+        WidgetKind::Builtin(SmallBytes::from("bracketed-paste"))
+    );
+
+    let mut ed = crate::ZleEditor::new();
+    ed.widget_event = KeyEvent::new(
+        b"\x1b[200~a\rb\r\nc\x1b[201~",
+        KeyKind::Paste("a\rb\r\nc".to_owned()),
+    );
+    let status = ed.run_widget_args(
+        b".bracketed-paste",
+        &[SmallBytes::from("--"), SmallBytes::from("PASTED")],
+        &mut state,
+    );
+    assert_eq!(status, Some(ExitStatus::SUCCESS));
+    let sym = state.core.interner.lookup(b"PASTED").expect("PASTED set");
+    let val = state
+        .core
+        .scopes
+        .get(sym)
+        .and_then(|s| s.value.as_ref())
+        .expect("PASTED value")
+        .to_scalar_bytes(b' ');
+    assert_eq!(val.as_bytes(), b"a\nb\nc");
+}

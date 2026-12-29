@@ -314,8 +314,6 @@ impl ZleEditor {
         }
         if invalidate {
             self.renderer.invalidate(world, out_fd);
-        } else if redraw {
-            self.renderer.invalidate_prompt();
         }
         AppliedDisplay {
             requested_redraw: invalidate || redraw || clear_list,
