@@ -16,6 +16,16 @@ pub trait ZleEngine: Debug + Send {
     /// Runs built-in widget `name`; returns `None` when the editor does not implement it.
     fn run_widget(&mut self, name: &[u8], state: &mut ShellState) -> Option<ExitStatus>;
 
+    /// Runs built-in widget `name` with optional arguments (e.g. `zle .bracketed-paste PASTED`).
+    fn run_widget_args(
+        &mut self,
+        name: &[u8],
+        _args: &[SmallBytes],
+        state: &mut ShellState,
+    ) -> Option<ExitStatus> {
+        self.run_widget(name, state)
+    }
+
     /// Moves cursor below the active display immediately on `zle -I`.
     /// Returns `Some((out_fd, bytes))` the first time per frame, or `None` if already trashed.
     fn begin_invalidate(&mut self) -> Option<(Fd, Vec<u8>)> {
@@ -57,6 +67,18 @@ impl ZleLineVars {
 }
 
 impl ShellState {
+    /// Assigns a scalar variable in the active scope using default dynamic lookup rules.
+    pub fn set_zle_scalar(&mut self, name: &[u8], bytes: &[u8]) {
+        let sym = self.intern(name);
+        let policy = self.core.options;
+        let _ = self.core.scopes.set_var(
+            sym,
+            Value::Scalar(SmallBytes::from_slice(bytes)),
+            AssignScope::Default,
+            &policy,
+        );
+    }
+
     /// Writes a line split at the cursor to `$BUFFER`, `$LBUFFER`, `$RBUFFER`, and `$CURSOR`.
     pub fn publish_zle_line(&mut self, lbuffer: &str, rbuffer: &str) {
         let vars = ZleLineVars::new(lbuffer, rbuffer);

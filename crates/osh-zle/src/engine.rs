@@ -15,7 +15,28 @@ use crate::widgets::HOST_WIDGETS;
 
 impl ZleEngine for ZleEditor {
     fn run_widget(&mut self, name: &[u8], state: &mut ShellState) -> Option<ExitStatus> {
+        self.run_widget_args(name, &[], state)
+    }
+
+    fn run_widget_args(
+        &mut self,
+        name: &[u8],
+        args: &[SmallBytes],
+        state: &mut ShellState,
+    ) -> Option<ExitStatus> {
         let name = name.strip_prefix(b".").unwrap_or(name);
+        let effective_args = args
+            .first()
+            .filter(|a| a.as_bytes() == b"--")
+            .map_or(args, |_| &args[1..]);
+        if name == b"bracketed-paste"
+            && let Some(target_var) = effective_args.first()
+            && let crate::input::KeyKind::Paste(ref text) = self.widget_event.kind
+        {
+            let normalized = crate::widgets::normalize_paste_newlines(text);
+            state.set_zle_scalar(target_var.as_bytes(), normalized.as_bytes());
+            return Some(ExitStatus::SUCCESS);
+        }
         let (text, cursor) = state.resolve_zle_line();
         if text != self.buffer.text() {
             self.buffer.set_text_and_cursor_char(text, cursor);

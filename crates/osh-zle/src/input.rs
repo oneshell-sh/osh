@@ -603,6 +603,58 @@ fn utf8_char_width(first: u8) -> usize {
     }
 }
 
+fn decode_csi_u(params: &[u8]) -> KeyKind {
+    let mut fields = params.split(|&b| b == b';');
+    let Some(first) = fields.next() else {
+        return KeyKind::Sequence;
+    };
+    let Some(key_bytes) = first.split(|&b| b == b':').next() else {
+        return KeyKind::Sequence;
+    };
+    let Ok(key_code) = std::str::from_utf8(key_bytes)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or(())
+    else {
+        return KeyKind::Sequence;
+    };
+    let mut mod_val = 1u32;
+    let mut ev_type = 1u32;
+    if let Some(second) = fields.next() {
+        let mut sub = second.split(|&b| b == b':');
+        if let Some(mb) = sub.next()
+            && !mb.is_empty()
+            && let Ok(m) = std::str::from_utf8(mb).unwrap_or("").parse::<u32>()
+        {
+            mod_val = m;
+        }
+        if let Some(eb) = sub.next()
+            && !eb.is_empty()
+            && let Ok(ev) = std::str::from_utf8(eb).unwrap_or("").parse::<u32>()
+        {
+            ev_type = ev;
+        }
+    }
+    if fields.next().is_some() || ev_type == 3 {
+        return KeyKind::Sequence;
+    }
+    let bits = mod_val.saturating_sub(1);
+    let shift = (bits & 1) != 0;
+    let alt = (bits & 2) != 0;
+    let ctrl = (bits & 4) != 0;
+    if (bits & !7) != 0 {
+        return KeyKind::Sequence;
+    }
+    match key_code {
+        127 | 8 if bits == 0 => KeyKind::Backspace,
+        127 | 8 if alt && !shift && !ctrl => KeyKind::AltBackspace,
+        13 if bits == 0 => KeyKind::Ctrl(b'M'),
+        10 if bits == 0 => KeyKind::Ctrl(b'J'),
+        13 | 10 if (shift || alt) && !ctrl && !(shift && alt) => KeyKind::ShiftEnter,
+        _ => KeyKind::Sequence,
+    }
+}
+
 fn classify_csi(raw: &[u8]) -> KeyKind {
     match raw {
         b"\x1b[A" => KeyKind::Up,
@@ -616,6 +668,9 @@ fn classify_csi(raw: &[u8]) -> KeyKind {
         b"\x1b[13;2u" | b"\x1b[27;2;13~" => KeyKind::ShiftEnter,
         b"\x1b[1;5C" | b"\x1b[5C" => KeyKind::CtrlRight,
         b"\x1b[1;5D" | b"\x1b[5D" => KeyKind::CtrlLeft,
+        _ if raw.starts_with(b"\x1b[") && raw.ends_with(b"u") => {
+            decode_csi_u(&raw[2..raw.len() - 1])
+        }
         _ => KeyKind::Sequence,
     }
 }

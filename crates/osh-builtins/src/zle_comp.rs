@@ -109,10 +109,19 @@ fn zle_invoke_widget<W: OsWorld>(
         .zle_ref()
         .and_then(|z| z.widgets.get(raw_name).cloned())
     {
+        Some(WidgetKind::User(func_name)) if func_name.as_bytes() == b"bracketed-paste-magic" => {
+            Ok(run_builtin_zle_widget(
+                b"bracketed-paste",
+                parsed.rest,
+                state,
+            ))
+        }
         Some(WidgetKind::User(func_name)) => {
             host.call_function(state, world, func_name.as_bytes(), parsed.rest)
         }
-        Some(WidgetKind::Builtin(b)) => Ok(run_builtin_zle_widget(b.as_bytes(), state)),
+        Some(WidgetKind::Builtin(b)) => {
+            Ok(run_builtin_zle_widget(b.as_bytes(), parsed.rest, state))
+        }
         Some(WidgetKind::Completion { name, builtin }) => crate::comp::invoke_completion_widget(
             builtin.as_bytes(),
             name.as_bytes(),
@@ -121,7 +130,7 @@ fn zle_invoke_widget<W: OsWorld>(
             world,
             host,
         ),
-        None => Ok(run_builtin_zle_widget(raw_name, state)),
+        None => Ok(run_builtin_zle_widget(raw_name, parsed.rest, state)),
     };
     ops::restore_invoke_overrides(state, saved);
     if !parsed.nolast
@@ -141,14 +150,14 @@ fn zle_invoke_widget<W: OsWorld>(
 }
 
 /// Runs built-in widget `name` on the editor that is executing the current user widget.
-fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
+fn run_builtin_zle_widget(name: &[u8], args: &[SmallBytes], state: &mut ShellState) -> ExitStatus {
     let base = name.strip_prefix(b".").unwrap_or(name);
     if matches!(base, b"kill-whole-line" | b"kill-buffer") {
         state.ensure_completion_mut().reset_menu();
     }
     if let Some(engine) = state.zle_ref().and_then(|z| z.engine.clone())
         && let Ok(mut engine) = engine.try_lock()
-        && let Some(status) = engine.run_widget(name, state)
+        && let Some(status) = engine.run_widget_args(name, args, state)
     {
         return status;
     }
