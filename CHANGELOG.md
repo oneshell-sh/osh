@@ -4,6 +4,20 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-29
+
+### Added
+- Guided `osh setup` wizard (shims, managed shell RC `PATH` block, MCP client config, `status`, `undo`, `snippet`) and styled `osh doctor` output with live `mcp:` diagnostics (`#19`, `#20`).
+- Cross-built Darwin packages in CI ahead of native checks (`#17`).
+
+### Fixed
+- Reaped detached `exec` process substitutions across `exec_simple_cmd`, `reap_completed_bg_jobs`, and `zle -F`/`EINTR`, preserving exit statuses in `procsub_statuses` (cap bumped `64 -> 256`) for Bash `wait $!` (`#20`).
+- Reaped zombie children inherited across `exec zsh` / `exec osh` on interactive startup (`#20`).
+- Stripped backslash-newline (`\\\n`) line continuations in Zsh `${(z)...}` / `${(Z)...}` word splitting matching `/usr/bin/zsh`, fixing multiline syntax highlighting with `zsh-syntax-highlighting` (`#21`).
+- Unified MCP write-policy enforcement, capped JSON-RPC responses, added optional `--audit-log` JSONL, and hardened the reactor (`#14`).
+- Brought interactive Bash and POSIX `sh` prompt, `SIGINT`, and PTY behavior to Zsh parity (`#15`, `#16`, `#18`).
+- Expanded aliases for Zsh `preexec` `$2`/`$3` arguments and aligned prompt `SIGINT` fallback behavior (`#18`).
+
 ## [0.1.4] - 2026-12-27
 
 ### Added
