@@ -4,6 +4,14 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-29
+
+### Added
+- Downstream release sync helper (`scripts/sync-downstream-release.sh`) and end-to-end release runbook (`docs/release.md`) (`#23`).
+
+### Fixed
+- Reused unchanged multiline prompts across redraws and `zle -R` without climbing above the prompt header or re-emitting `OSC 133;A/B`, normalized `\r`/`\r\n` bracketed paste endings, routed Oh My Zsh `bracketed-paste-magic` to built-in `bracketed-paste` (and supported `zle .bracketed-paste [--] <var>`), decoded Kitty `CSI u` Backspace/Enter sequences while ignoring `:3` releases, and aligned tab-stop and Unicode emoji display widths (`#24`).
+
 ## [0.1.5] - 2026-12-29
 
 ### Added
