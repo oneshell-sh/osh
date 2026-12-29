@@ -42,6 +42,7 @@ struct BashCoproc {
 pub struct JobTable {
     jobs: BTreeMap<JobId, JobEntry>,
     procsub_statuses: FxHashMap<Pid, ExitStatus>,
+    detached_proc_subs: Vec<Pid>,
     bash_coprocs: Vec<BashCoproc>,
     next_id: u32,
     current: Option<JobId>,
@@ -84,6 +85,7 @@ impl JobTable {
     ) -> JobId {
         if self.inherited_snapshot {
             self.jobs.clear();
+            self.detached_proc_subs.clear();
             self.next_id = 0;
             self.current = None;
             self.previous = None;
@@ -123,6 +125,7 @@ impl JobTable {
     /// Marks the current jobs as a read-only parent snapshot upon entering a forked subshell.
     pub fn mark_inherited_snapshot(&mut self) {
         self.inherited_snapshot = true;
+        self.detached_proc_subs.clear();
         self.bash_coprocs.clear();
         self.warned_on_exit = false;
         self.just_warned_on_exit = false;
@@ -287,9 +290,9 @@ impl JobTable {
         self.jobs.is_empty()
     }
 
-    /// Records the exit status of a reaped process-substitution child (capped at 64 entries).
+    /// Records the exit status of a reaped process-substitution child (capped at 256 entries).
     pub fn record_procsub_status(&mut self, pid: Pid, status: ExitStatus) {
-        if self.procsub_statuses.len() >= 64
+        if self.procsub_statuses.len() >= 256
             && let Some(&oldest) = self.procsub_statuses.keys().next()
         {
             self.procsub_statuses.remove(&oldest);
@@ -300,6 +303,30 @@ impl JobTable {
     /// Returns and removes the recorded exit status for a process-substitution child `pid`.
     pub fn take_procsub_status(&mut self, pid: Pid) -> Option<ExitStatus> {
         self.procsub_statuses.remove(&pid)
+    }
+
+    /// Tracks a detached `exec` process-substitution child PID for non-blocking reaping.
+    pub fn push_detached_procsub(&mut self, pid: Pid) {
+        self.detached_proc_subs.push(pid);
+    }
+
+    /// Returns `true` when at least one detached process-substitution child awaits reaping.
+    #[must_use]
+    pub fn has_detached_procsubs(&self) -> bool {
+        !self.detached_proc_subs.is_empty()
+    }
+
+    /// Takes ownership of all pending detached process-substitution child PIDs.
+    pub fn take_detached_procsubs(&mut self) -> Vec<Pid> {
+        std::mem::take(&mut self.detached_proc_subs)
+    }
+
+    /// Restores still-running detached process-substitution PIDs, preserving any newly pushed ones.
+    pub fn restore_detached_procsubs(&mut self, mut pids: Vec<Pid>) {
+        if !self.detached_proc_subs.is_empty() {
+            pids.append(&mut self.detached_proc_subs);
+        }
+        self.detached_proc_subs = pids;
     }
 
     /// Registers an active Bash coprocess for FD-close (`-1`) and wait cleanup.

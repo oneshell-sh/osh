@@ -36,7 +36,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use osh_core::{DialectId, ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol};
+use osh_core::{DialectId, ExitStatus, Fd, Interner, SmallBytes, Symbol};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RuntimeParser, StmtId};
 use osh_jit::mir::{MirFuncId, MirFunction};
 use osh_jit::{CompiledCode, ForgeJitBackend, JitCompileError, JitOptTier};
@@ -272,7 +272,6 @@ pub struct ShellVm {
     pub(crate) proc_sub_scopes: Vec<Vec<fd_ops::ProcSubEntry>>,
     pub(crate) temp_file_scopes: Vec<Vec<tempfile::OwnedTempFile>>,
     pub(crate) redir_target_scopes: Vec<smallvec::SmallVec<[Fd; 4]>>,
-    pub(crate) detached_proc_subs: Vec<Pid>,
     pub(crate) pipe_multio_in: bool,
     pub(crate) pipe_multio_out: bool,
     pub tail_exit_eligible: bool,
@@ -342,7 +341,6 @@ impl ShellVm {
             proc_sub_scopes: Vec::new(),
             temp_file_scopes: Vec::new(),
             redir_target_scopes: Vec::new(),
-            detached_proc_subs: Vec::new(),
             pipe_multio_in: false,
             pipe_multio_out: false,
             tail_exit_eligible: false,

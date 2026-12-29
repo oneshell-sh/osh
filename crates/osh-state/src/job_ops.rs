@@ -12,11 +12,63 @@ pub fn signal_arg(signal: Signal) -> SmallBytes {
     SmallBytes::from(signal.0.to_string())
 }
 
+/// Reaps any exited detached process-substitution children with `WNOHANG`, recording their
+/// exit statuses so `wait $!` remains observable.
+pub fn reap_detached_procsubs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
+    if state.session.jobs.is_inherited_snapshot() || !state.session.jobs.has_detached_procsubs() {
+        return 0;
+    }
+    let pending = state.session.jobs.take_detached_procsubs();
+    let opts = WaitOpts {
+        nohang: true,
+        untraced: false,
+    };
+    let mut still_running = Vec::with_capacity(pending.len());
+    let mut reaped = 0usize;
+    for pid in pending {
+        match world.wait_pid(pid, opts) {
+            Ok(WaitStatus::Exited(st)) => {
+                state.session.jobs.record_procsub_status(pid, st);
+                reaped += 1;
+            }
+            Ok(WaitStatus::Signaled(sig)) => {
+                state
+                    .session
+                    .jobs
+                    .record_procsub_status(pid, ExitStatus::from_signal(sig));
+                reaped += 1;
+            }
+            Ok(WaitStatus::Running | WaitStatus::Stopped(_)) => still_running.push(pid),
+            Err(err) if err.is_interrupted() => still_running.push(pid),
+            Err(_) => {}
+        }
+    }
+    state.session.jobs.restore_detached_procsubs(still_running);
+    reaped
+}
+
+/// Reaps any zombie children inherited across `exec zsh` / `exec osh` at interactive startup.
+pub fn reap_inherited_zombies<W: OsWorld>(state: &ShellState, world: &mut W) -> usize {
+    if state.core.subshell_depth != 0 {
+        return 0;
+    }
+    let opts = WaitOpts {
+        nohang: true,
+        untraced: false,
+    };
+    let mut reaped = 0usize;
+    while let Ok(WaitStatus::Exited(_) | WaitStatus::Signaled(_)) = world.wait_pid(Pid(-1), opts) {
+        reaped += 1;
+    }
+    reaped
+}
+
 /// Reaps any finished `Running` background jobs with `WNOHANG`, returning how many jobs completed.
 pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
     if state.session.jobs.is_inherited_snapshot() {
         return 0;
     }
+    let detached = reap_detached_procsubs(state, world);
     let running: Vec<(JobId, Vec<Pid>)> = state
         .session
         .jobs
@@ -54,7 +106,7 @@ pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W)
             completed += 1;
         }
     }
-    completed
+    completed + detached
 }
 
 /// Formats a job's status string matching Zsh (`running`, `suspended`, `done`, `exit N`, or signal).

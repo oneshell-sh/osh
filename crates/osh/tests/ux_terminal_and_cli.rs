@@ -135,10 +135,25 @@ fn doctor_and_cache_commands_report_and_clear_safely() {
         .expect("run osh doctor");
     assert!(doctor.status.success());
     let doc_out = String::from_utf8_lossy(&doctor.stdout);
-    for section in ["version:", "shims:", "cache:", "terminal:", "next:"] {
+    for section in ["version:", "shims:", "cache:", "mcp:", "terminal:", "next:"] {
         assert!(doc_out.contains(section), "missing {section}: {doc_out}");
     }
+    assert!(doc_out.contains("live:"), "doctor: {doc_out}");
+    assert!(doc_out.contains("audit_log: disabled"), "doctor: {doc_out}");
     assert!(doc_out.contains("1 .oshbc files"), "doctor: {doc_out}");
+
+    let doctor_audit = Command::new(bin)
+        .arg("doctor")
+        .env("OSH_CACHE_DIR", &cache_dir)
+        .env("OSH_MCP_AUDIT_LOG", "/tmp/osh-doctor-audit.jsonl")
+        .output()
+        .expect("run osh doctor with audit log");
+    assert!(doctor_audit.status.success());
+    let audit_out = String::from_utf8_lossy(&doctor_audit.stdout);
+    assert!(
+        audit_out.contains("audit_log: /tmp/osh-doctor-audit.jsonl"),
+        "doctor audit: {audit_out}"
+    );
 
     let status = Command::new(bin)
         .args(["cache", "status"])

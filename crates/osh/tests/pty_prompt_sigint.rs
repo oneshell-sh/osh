@@ -254,28 +254,30 @@ with tempfile.TemporaryDirectory(prefix="osh-prompt-sigint-") as home:
         log("arm_prompt")
         calls_path = os.path.join(home, "calls")
         open(calls_path, "w").close()
-        os.write(master, b"touch armed; true\n")
+        os.write(master, b"touch armed; false\n")
         out, ok = read_until(b"INTERRUPT_HERE", timeout=4.0)
         assert ok, f"prompt substitution did not start: {out!r}"
 
         log("ctrl_c")
+        fallback = b"\x23 " if os.geteuid() == 0 else b"$ "
         t0 = time.monotonic()
         os.write(master, b"\x03")
-        after, ok = read_until(b"READY_MARK", timeout=2.5)
+        after, ok = read_until(fallback, timeout=2.5)
         elapsed = time.monotonic() - t0
-        assert ok, f"prompt did not recover after ctrl-c ({elapsed:.2f}s): {after!r}"
+        assert ok, f"prompt did not fall back to {fallback!r} after ctrl-c ({elapsed:.2f}s): {after!r}"
         assert b"PARTIAL_MARK" not in after, f"aborted prompt leaked partial output: {after!r}"
+        assert b"READY_MARK" not in after, f"aborted prompt re-ran READY_MARK instead of fallback: {after!r}"
         assert os.stat(calls_path).st_size == 0, "later command substitution ran after SIGINT"
 
         log("recover")
-        os.write(master, b"echo OK > proof\n")
+        os.write(master, b"echo STATUS=$? > proof\n")
         proof_path = os.path.join(home, "proof")
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not os.path.exists(proof_path):
             time.sleep(0.05)
         assert os.path.exists(proof_path), "shell did not execute command after recovery"
         with open(proof_path) as f:
-            assert f.read().strip() == "OK"
+            assert f.read().strip() == "STATUS=1", f"previous command status not preserved"
 
         log("exit")
         os.write(master, b"exit\r")

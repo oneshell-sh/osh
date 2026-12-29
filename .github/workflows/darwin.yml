@@ -1,0 +1,72 @@
+name: Cross-build macOS
+
+on:
+  workflow_call:
+    inputs:
+      check-only:
+        type: boolean
+        default: false
+      tag:
+        type: string
+  push:
+    branches: ['ci/**']
+    paths:
+      - '.github/workflows/darwin.yml'
+      - 'scripts/build-darwin.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  darwin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+      # A manually selected release tag may predate the cross-build script.
+      - uses: actions/checkout@v5
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          path: tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: '0.15.2'
+      - name: Install Mach-O tools
+        run: sudo apt-get update -qq && sudo apt-get install -y clang lld llvm
+      - name: Check Darwin targets
+        if: inputs.check-only
+        run: scripts/build-darwin.sh clippy
+      - name: Cross-build and package macOS binaries
+        if: ${{ !inputs.check-only }}
+        env:
+          TAG: ${{ inputs.tag || 'snapshot' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tooling/scripts/build-darwin.sh
+          else
+            scripts/build-darwin.sh
+          fi
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            BIN="target/${TARGET}/release/osh"
+            PKG_DIR="osh-${TAG}-${TARGET}"
+            mkdir -p "dist/${PKG_DIR}/skills/osh"
+            cp "${BIN}" "dist/${PKG_DIR}/osh"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
+            cp skills/osh/SKILL.md "dist/${PKG_DIR}/skills/osh/SKILL.md"
+            chmod 0755 "dist/${PKG_DIR}/osh"
+            tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.check-only }}
+        with:
+          name: release-macos
+          path: dist/osh-*.tar.gz

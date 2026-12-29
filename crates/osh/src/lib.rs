@@ -22,6 +22,7 @@ pub mod interactive;
 pub mod invocation;
 pub mod login_shell;
 mod manage;
+mod preexec_alias;
 pub mod session;
 mod session_host;
 mod session_host_batch;

@@ -180,8 +180,9 @@ impl ZleEditor {
         //    cancels `prompt_subst` command substitutions via a real kernel SIGINT.
         self.expand_primary_prompts(state, world, host);
         if crate::input::take_prompt_sigint_abort(state, world) {
-            self.renderer.finish_line(world, out_fd, b"^C\r\n");
-            return ReadLineResult::Interrupted;
+            let fb: &[u8] = if world.euid() == 0 { b"# " } else { b"$ " };
+            self.prompt_expanded = SmallBytes::from_slice(fb);
+            self.rprompt_expanded = SmallBytes::empty();
         }
 
         // 3. Enter raw terminal mode under a strict RAII restore guard.
@@ -684,7 +685,11 @@ impl ZleEditor {
                 read_scalar_bytes(state, "PS2").unwrap_or_else(|| SmallBytes::from_slice(b"> "))
             }
         };
+        state.core.sigint_abort = false;
         self.prompt_expanded = host.expand_prompt(state, world, ps2_spec.as_bytes());
+        if crate::input::take_prompt_sigint_abort(state, world) {
+            self.prompt_expanded = SmallBytes::from_slice(b"> ");
+        }
         self.rprompt_expanded = SmallBytes::empty();
     }
 
