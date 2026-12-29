@@ -132,6 +132,9 @@ impl ZleEditor {
                     sync_term_dimensions(state, raw_guard.world(), out_fd);
                     self.render_current(state, raw_guard.world_mut(), out_fd);
                 }
+                if state.session.jobs.has_detached_procsubs() {
+                    let _ = osh_state::reap_detached_procsubs(state, raw_guard.world_mut());
+                }
                 return FdPollStep::ContinueLoop;
             }
             Err(_) => return FdPollStep::ReadStdin,
@@ -194,6 +197,9 @@ impl ZleEditor {
                 raw_guard.world_mut(),
                 host,
             );
+            if state.session.jobs.has_detached_procsubs() {
+                let _ = osh_state::reap_detached_procsubs(state, raw_guard.world_mut());
+            }
             let injected_unread = state
                 .zle_ref()
                 .is_some_and(|z| z.unread_keys.len() > prev_unread_len);
