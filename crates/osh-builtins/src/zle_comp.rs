@@ -105,17 +105,7 @@ fn zle_invoke_widget<W: OsWorld>(
     };
     let saved = ops::apply_invoke_overrides(state, &parsed);
     let raw_name = parsed.widget.as_bytes();
-    let status_res = match state
-        .zle_ref()
-        .and_then(|z| z.widgets.get(raw_name).cloned())
-    {
-        Some(WidgetKind::User(func_name)) if func_name.as_bytes() == b"bracketed-paste-magic" => {
-            Ok(run_builtin_zle_widget(
-                b"bracketed-paste",
-                parsed.rest,
-                state,
-            ))
-        }
+    let status_res = match state.zle_ref().and_then(|z| z.resolve_widget(raw_name)) {
         Some(WidgetKind::User(func_name)) => {
             host.call_function(state, world, func_name.as_bytes(), parsed.rest)
         }
