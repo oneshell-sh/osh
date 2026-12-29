@@ -158,6 +158,80 @@ fn cache_section(out: &mut String) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cmdline_is_osh_mcp(cmdline: &[u8]) -> bool {
+    let mut has_osh = false;
+    let mut has_mcp = false;
+    for tok in cmdline.split(|&b| b == 0) {
+        if tok.is_empty() {
+            continue;
+        }
+        let base = tok.rsplit(|&b| b == b'/').next().unwrap_or(tok);
+        if base == b"osh" || base == b"osh-blood" {
+            has_osh = true;
+        } else if tok == b"mcp" {
+            has_mcp = true;
+        }
+    }
+    has_osh && has_mcp
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_live_mcp_procs() -> Option<(usize, usize)> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut total = 0usize;
+    let mut stale = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(cmdline) = std::fs::read(dir.join("cmdline")) else {
+            continue;
+        };
+        if !cmdline_is_osh_mcp(&cmdline) {
+            continue;
+        }
+        total += 1;
+        if let Ok(target) = std::fs::read_link(dir.join("exe"))
+            && target.to_string_lossy().ends_with(" (deleted)")
+        {
+            stale += 1;
+        }
+    }
+    Some((total, stale))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect_live_mcp_procs() -> Option<(usize, usize)> {
+    None
+}
+
+fn mcp_section(out: &mut String) {
+    let _ = writeln!(out, "mcp:");
+    match inspect_live_mcp_procs() {
+        Some((total, stale)) => {
+            let _ = writeln!(
+                out,
+                "  live: {total} process(es) ({stale} on deleted binary)"
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  live: unavailable (/proc not accessible)");
+        }
+    }
+    let audit = std::env::var("OSH_MCP_AUDIT_LOG").unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "  audit_log: {}",
+        if audit.is_empty() { "disabled" } else { &audit }
+    );
+}
+
 /// Builds the full diagnostic report printed by `osh doctor`.
 #[must_use]
 pub fn format_doctor_report(host_argv0: &[u8]) -> String {
@@ -182,6 +256,7 @@ pub fn format_doctor_report(host_argv0: &[u8]) -> String {
     }
 
     cache_section(&mut out);
+    mcp_section(&mut out);
 
     let term = std::env::var("TERM").unwrap_or_default();
     let term_int = std::env::var("OSH_TERM_INTEGRATION").unwrap_or_default();

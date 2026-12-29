@@ -121,7 +121,7 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
     let res = exec_simple_cmd_inner(ctx, unit, stmt_id);
     let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
-    match res {
+    let outcome = match res {
         Ok(SimpleOutcome::PushFunctionCall {
             entry,
             args,
@@ -146,7 +146,11 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             other
         }
+    };
+    if ctx.state.session.jobs.has_detached_procsubs() {
+        let _ = osh_state::reap_detached_procsubs(ctx.state, ctx.world);
     }
+    outcome
 }
 
 fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(

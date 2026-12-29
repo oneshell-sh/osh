@@ -350,21 +350,10 @@ impl crate::vm::ShellVm {
     ) {
         for (id, pid) in psubs {
             close_proc_sub_by_id(state, world, id);
-            self.detached_proc_subs.push(pid);
+            state.session.jobs.push_detached_procsub(pid);
         }
-        if !self.detached_proc_subs.is_empty() {
-            self.detached_proc_subs.retain(|&pid| {
-                matches!(
-                    world.wait_pid(
-                        pid,
-                        osh_sys::WaitOpts {
-                            nohang: true,
-                            untraced: false
-                        }
-                    ),
-                    Ok(osh_sys::WaitStatus::Running)
-                )
-            });
+        if state.session.jobs.has_detached_procsubs() {
+            let _ = osh_state::reap_detached_procsubs(state, world);
         }
     }
 
