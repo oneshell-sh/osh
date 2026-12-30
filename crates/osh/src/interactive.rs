@@ -194,6 +194,7 @@ impl<W: OsWorld> ShellSession<W> {
                             }
                         }
                         osh_zle::emit_osc133_cmd_start(&self.state, &mut self.world, Fd::STDERR);
+                        let _ = osh_state::reap_detached_procsubs(&mut self.state, &mut self.world);
                         let _ = self.eval_source(line.as_bytes());
                         osh_zle::emit_osc133_cmd_end(
                             &self.state,

@@ -149,6 +149,10 @@ pub trait ProcessOps {
     fn exit_subshell(&mut self, status: ExitStatus) -> !;
     /// Waits for `pid` according to `opts`.
     fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError>;
+    /// Waits for any child process according to `opts`, returning `Ok(None)` when `nohang` sees none ready.
+    fn wait_any(&mut self, _opts: WaitOpts) -> Result<Option<(Pid, WaitStatus)>, SysError> {
+        Err(SysError::new(libc::ENOSYS, "waitpid"))
+    }
     /// Spawns a single-threaded forked relay that copies `input` to every descriptor in `outputs`.
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
     /// Spawns a single-threaded forked relay that concatenates `inputs` sequentially to `output`.
