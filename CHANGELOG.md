@@ -4,6 +4,15 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-30
+
+### Fixed
+- Reaped exited background and disowned children during foreground command waits (`OsWorld::wait_any` + `record_reaped_child` + pre-eval `reap_detached_procsubs`) to prevent zombie accumulation during long-running foreground commands (`#28`).
+
+### Changed
+- Centralized ZLE widget resolution in `osh-state` (`#26`).
+- Migrated macOS CI checks from GitHub `macos-*` runners to an ARM64 Linux Darwin container (`#27`).
+
 ## [0.1.6] - 2026-12-29
 
 ### Added
