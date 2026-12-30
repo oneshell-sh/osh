@@ -545,33 +545,11 @@ impl ProcessOps for UnixWorld {
     }
 
     fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
-        let mut raw_status: libc::c_int = 0;
-        let mut flags: libc::c_int = 0;
-        if opts.nohang {
-            flags |= libc::WNOHANG;
-        }
-        if opts.untraced {
-            flags |= libc::WUNTRACED;
-        }
-        // SAFETY: `raw_status` is a valid writable `c_int`.
-        let rc = unsafe { libc::waitpid(pid.0, &raw mut raw_status, flags) };
-        if rc < 0 {
-            return Err(SysError::last_os_error("waitpid"));
-        }
-        if rc == 0 {
-            return Ok(WaitStatus::Running);
-        }
-        if libc::WIFEXITED(raw_status) {
-            Ok(WaitStatus::Exited(ExitStatus(libc::WEXITSTATUS(
-                raw_status,
-            ))))
-        } else if libc::WIFSIGNALED(raw_status) {
-            Ok(WaitStatus::Signaled(Signal(libc::WTERMSIG(raw_status))))
-        } else if libc::WIFSTOPPED(raw_status) {
-            Ok(WaitStatus::Stopped(Signal(libc::WSTOPSIG(raw_status))))
-        } else {
-            Ok(WaitStatus::Running)
-        }
+        Ok(waitpid_raw(pid.0, opts)?.map_or(WaitStatus::Running, |(_, st)| st))
+    }
+
+    fn wait_any(&mut self, opts: WaitOpts) -> Result<Option<(Pid, WaitStatus)>, SysError> {
+        waitpid_raw(-1, opts)
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
@@ -697,6 +675,30 @@ fn set_raw_errno(val: libc::c_int) {
     unsafe {
         *errno_ptr() = val;
     }
+}
+
+fn waitpid_raw(pid: libc::c_int, opts: WaitOpts) -> Result<Option<(Pid, WaitStatus)>, SysError> {
+    let mut raw_status: libc::c_int = 0;
+    let flags = (if opts.nohang { libc::WNOHANG } else { 0 })
+        | (if opts.untraced { libc::WUNTRACED } else { 0 });
+    // SAFETY: `raw_status` is a valid writable `c_int`.
+    let rc = unsafe { libc::waitpid(pid, &raw mut raw_status, flags) };
+    if rc < 0 {
+        return Err(SysError::last_os_error("waitpid"));
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    let st = if libc::WIFEXITED(raw_status) {
+        WaitStatus::Exited(ExitStatus(libc::WEXITSTATUS(raw_status)))
+    } else if libc::WIFSIGNALED(raw_status) {
+        WaitStatus::Signaled(Signal(libc::WTERMSIG(raw_status)))
+    } else if libc::WIFSTOPPED(raw_status) {
+        WaitStatus::Stopped(Signal(libc::WSTOPSIG(raw_status)))
+    } else {
+        WaitStatus::Running
+    };
+    Ok(Some((Pid(rc), st)))
 }
 
 #[cfg(test)]

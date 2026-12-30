@@ -119,3 +119,64 @@ assert z == 0, f"expected 0 inherited zombies, got {z}: {out!r}"
         String::from_utf8_lossy(&status.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn foreground_wait_reaps_exited_disowned_child() {
+    let script = r#"
+import os, pty, select, shutil, subprocess, sys, tempfile, time
+
+osh_bin = sys.argv[1]
+home = tempfile.mkdtemp(prefix="osh_fg_reap_")
+m, s = pty.openpty()
+p = subprocess.Popen(
+    [osh_bin, "zsh", "-fi"],
+    stdin=s, stdout=s, stderr=s,
+    env=dict(os.environ, HOME=home, ZDOTDIR=home, TERM="xterm-256color"),
+    close_fds=True,
+    preexec_fn=lambda: (os.setsid(), __import__("fcntl").ioctl(s, __import__("termios").TIOCSCTTY, 0)),
+)
+os.close(s)
+try:
+    time.sleep(0.25)
+    os.write(m, b'(sleep 0.05) &! sleep 1.2; echo FG_REAP"_"OK\r')
+    time.sleep(0.35)
+    zombies = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            st = open(f"/proc/{entry}/stat", "r", encoding="utf-8").read()
+        except OSError:
+            continue
+        rest = st.rsplit(")", 1)[1].split()
+        if rest[1] == str(p.pid) and rest[0] == "Z":
+            zombies.append(entry)
+    assert not zombies, f"found zombies during fg wait: {zombies}"
+    buf = bytearray()
+    deadline = time.monotonic() + 5.0
+    while b"FG_REAP_OK" not in buf and time.monotonic() < deadline:
+        r, _, _ = select.select([m], [], [], 0.1)
+        if r:
+            buf.extend(os.read(m, 4096))
+    assert b"FG_REAP_OK" in buf, f"missing marker: {bytes(buf)!r}"
+    os.write(m, b"exit 0\r")
+    assert p.wait(timeout=4.0) == 0
+finally:
+    os.close(m)
+    if p.poll() is None:
+        p.kill()
+        p.wait(timeout=2.0)
+    shutil.rmtree(home, ignore_errors=True)
+"#;
+    let status = Command::new("python3")
+        .args(["-c", script, osh_bin()])
+        .output()
+        .expect("run foreground_wait_reaps_exited_disowned_child");
+    assert!(
+        status.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+}

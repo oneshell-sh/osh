@@ -197,6 +197,49 @@ pub fn reap_and_notify_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W
     notify_done_jobs(state, world);
 }
 
+/// Records an exited, signaled, or stopped non-target child returned by `waitpid(-1, ...)`
+/// during a blocking foreground wait, updating tracked jobs or caching untracked wait statuses.
+pub fn record_reaped_child(state: &mut ShellState, pid: Pid, status: WaitStatus) {
+    if state.session.jobs.is_inherited_snapshot() {
+        return;
+    }
+    if let Some(id) = state.session.jobs.find_by_pid(pid).map(|j| j.id) {
+        let is_single = state
+            .session
+            .jobs
+            .get(id)
+            .is_some_and(|j| j.pids.len() <= 1);
+        match status {
+            WaitStatus::Exited(st) if is_single => {
+                state.session.jobs.update_done(id, st, None);
+            }
+            WaitStatus::Signaled(sig) if is_single => {
+                state
+                    .session
+                    .jobs
+                    .update_done(id, ExitStatus::from_signal(sig), Some(sig));
+            }
+            WaitStatus::Stopped(sig) => {
+                state.session.jobs.update_state(id, JobState::Stopped(sig));
+                state.session.jobs.promote_to_current(id);
+            }
+            _ => {}
+        }
+        return;
+    }
+    let pending = state.session.jobs.take_detached_procsubs();
+    let kept: Vec<Pid> = pending.into_iter().filter(|&p| p != pid).collect();
+    state.session.jobs.restore_detached_procsubs(kept);
+    match status {
+        WaitStatus::Exited(st) => state.session.jobs.record_procsub_status(pid, st),
+        WaitStatus::Signaled(sig) => state
+            .session
+            .jobs
+            .record_procsub_status(pid, ExitStatus::from_signal(sig)),
+        _ => {}
+    }
+}
+
 /// Enforces Zsh `CHECK_JOBS` / `CHECK_RUNNING_JOBS` / `HUP` when an interactive shell exits.
 ///
 /// Returns `false` when `allow_warn` is true and the first `exit` warns without exiting;

@@ -116,7 +116,8 @@ pub use file_test::{eval_file_binary, eval_file_unary, is_nameref};
 pub use histfile::{HistDiskKind, HistFileTracker, HistObserver, HistObserverSlot, HistTraceEvent};
 pub use job_ops::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
-    reap_completed_bg_jobs, reap_detached_procsubs, reap_inherited_zombies, signal_arg,
+    reap_completed_bg_jobs, reap_detached_procsubs, reap_inherited_zombies, record_reaped_child,
+    signal_arg,
 };
 pub use launch_error::{LaunchError, read_shebang};
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};

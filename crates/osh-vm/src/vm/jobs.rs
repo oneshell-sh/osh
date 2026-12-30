@@ -45,6 +45,35 @@ pub(super) fn wait_pid_blocking<W: OsWorld>(
     }
 }
 
+fn wait_fg_pid_reaping_others<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    pid: Pid,
+    untraced: bool,
+) -> WaitOutcome {
+    let opts = WaitOpts {
+        nohang: false,
+        untraced,
+    };
+    loop {
+        match world.wait_any(opts) {
+            Ok(Some((got, st))) if got == pid => {
+                return match st {
+                    WaitStatus::Exited(s) => WaitOutcome::Exit(s),
+                    WaitStatus::Signaled(sig) => WaitOutcome::Exit(ExitStatus::from_signal(sig)),
+                    WaitStatus::Stopped(sig) => WaitOutcome::Stopped(sig),
+                    WaitStatus::Running => WaitOutcome::Exit(ExitStatus::SUCCESS),
+                };
+            }
+            Ok(Some((got, st))) => osh_state::record_reaped_child(state, got, st),
+            Ok(None) => return WaitOutcome::Error,
+            Err(err) if err.is_interrupted() => continue,
+            Err(err) if is_enosys(err) => return wait_pid_blocking(world, pid, untraced),
+            Err(_) => return WaitOutcome::Error,
+        }
+    }
+}
+
 /// Cohesive interactive foreground job-control coordinator (`setpgid`, `tcsetpgrp` handoff,
 /// `WUNTRACED` wait, guaranteed TTY reclaim, and stopped-job registration).
 pub(crate) struct FgJobControl {
@@ -161,10 +190,20 @@ impl FgJobControl {
         let mut statuses = Vec::with_capacity(entries.len());
         let mut stopped: Option<(Signal, usize)> = None;
         let mut saw_wait_error = false;
+        let reap_others = entries.len() == 1
+            && state.core.interactive
+            && state.core.subshell_depth == 0
+            && (!state.session.jobs.is_empty()
+                || state.session.jobs.has_detached_procsubs()
+                || state.core.last_bg_pid.is_some());
         for (idx, &entry) in entries.iter().enumerate() {
             match entry {
                 Err(st) => statuses.push(st),
-                Ok(pid) => match wait_pid_blocking(world, pid, true) {
+                Ok(pid) => match if reap_others {
+                    wait_fg_pid_reaping_others(state, world, pid, true)
+                } else {
+                    wait_pid_blocking(world, pid, true)
+                } {
                     WaitOutcome::Exit(st) => statuses.push(st),
                     WaitOutcome::Stopped(sig) => {
                         statuses.push(ExitStatus::from_signal(sig));
