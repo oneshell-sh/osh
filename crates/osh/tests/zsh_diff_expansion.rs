@@ -577,7 +577,11 @@ fn diff_zsh_replace_anchors_parse_time_only_and_bash_unanchored() {
         ])
         .output()
         .expect("run bash applet");
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "Found %alias_type here|Found %alias_type here\n"
