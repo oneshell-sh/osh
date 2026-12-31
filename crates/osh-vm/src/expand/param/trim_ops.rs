@@ -174,11 +174,7 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }));
     }
     let raw_pat_bytes = crate::expand::bash_ops::expand_bash_trim_pattern(ctx, unit, pattern)?;
-    let (eff_mode, pat_slice) = if ctx.state.core.options.dialect == osh_core::DialectId::Zsh {
-        crate::expand::bash_ops::normalize_replace_anchors(mode, raw_pat_bytes.as_bytes())
-    } else {
-        (mode, raw_pat_bytes.as_bytes())
-    };
+    let (eff_mode, pat_slice) = (mode, raw_pat_bytes.as_bytes());
     if is_bash && pat_slice.is_empty() && matches!(eff_mode, ReplaceMode::First | ReplaceMode::All)
     {
         return Ok(val);
