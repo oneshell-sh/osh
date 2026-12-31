@@ -75,9 +75,21 @@ impl ProtoFds {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum BgResponseMode {
+    Job,
+    Task,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct EmitReport {
+    pub(super) bytes: usize,
+    pub(super) capped: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum ReqKind {
     Normal,
-    BgSpawn { job_id: u64 },
+    BgSpawn { job_id: u64, mode: BgResponseMode },
     ResetAllBarrier { barrier_id: u64 },
     SyncFence,
 }
@@ -243,17 +255,17 @@ impl<'a> Reactor<'a> {
         id: &OwnedId,
         payload: &[u8],
         is_error: bool,
-    ) -> usize {
-        wrap_tool_result_capped(
+    ) -> EmitReport {
+        let capped = wrap_tool_result_capped(
             &mut self.out_buf,
             id,
             payload,
             is_error,
             self.cfg.max_response_bytes,
         );
-        let emitted = self.out_buf.as_bytes().len() + 1;
+        let bytes = self.out_buf.as_bytes().len() + 1;
         let _ = self.flush_out_buf();
-        emitted
+        EmitReport { bytes, capped }
     }
 
     fn has_pending_work(&self) -> bool {
@@ -569,7 +581,7 @@ impl<'a> Reactor<'a> {
                         let _ = self.flush_out_buf();
                     }
                     match (resp.kind, inf.kind) {
-                        (RESP_BG_SPAWNED, ReqKind::BgSpawn { job_id })
+                        (RESP_BG_SPAWNED, ReqKind::BgSpawn { job_id, mode })
                             if resp.payload.len() == 4 =>
                         {
                             let pid = i32::from_le_bytes([
@@ -580,18 +592,7 @@ impl<'a> Reactor<'a> {
                             ]);
                             let cmd = inf.command_for_job.unwrap_or_default();
                             self.jobs.register(job_id, slot, cmd.clone(), pid);
-                            self.payload_buf.clear();
-                            self.payload_buf.raw("{\"ok\":true,\"job_id\":");
-                            self.payload_buf.write_u64(job_id);
-                            self.payload_buf.raw(",\"shell\":");
-                            self.payload_buf.write_str(slot.as_str());
-                            self.payload_buf.raw(",\"pid\":");
-                            self.payload_buf.write_i64(i64::from(pid));
-                            self.payload_buf.raw(",\"pgid\":");
-                            self.payload_buf.write_i64(i64::from(pid));
-                            self.payload_buf.raw(",\"status\":\"running\"}");
-                            let bytes = self.payload_buf.as_bytes().to_vec();
-                            let emitted = self.emit_tool_result(&inf.id, &bytes, false);
+                            let emitted = self.emit_bg_spawned(&inf.id, slot, job_id, pid, mode);
                             if let Some(ref log_path) = self.cfg.audit_log {
                                 append_audit_bg(
                                     &mut self.world,

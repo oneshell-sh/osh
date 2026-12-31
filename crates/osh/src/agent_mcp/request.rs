@@ -124,6 +124,8 @@ pub(super) struct McpRequest<'a> {
     pub(super) params_is_object: bool,
     pub(super) protocol_version: Option<Cow<'a, str>>,
     pub(super) protocol_version_invalid: bool,
+    pub(super) task_id: Option<Cow<'a, str>>,
+    pub(super) meta_tasks_enabled: bool,
     pub(super) cancel_request_id: Option<OwnedId>,
     pub(super) progress_token: Option<ProgressToken>,
     pub(super) tool_name: Option<Cow<'a, str>>,
@@ -339,6 +341,13 @@ fn parse_meta_object(parser: &mut JsonParser<'_>, req: &mut McpRequest<'_>) -> R
                     _ => req.progress_token = None,
                 }
             }
+        } else if key.as_ref() == "io.modelcontextprotocol/clientCapabilities" {
+            let caps = parser.parse_value()?;
+            if let Some(exts) = caps.get("extensions").and_then(JsonValue::as_object)
+                && exts.contains_key(super::schema::TASKS_EXTENSION)
+            {
+                req.meta_tasks_enabled = true;
+            }
         } else {
             parser.skip_value()?;
         }
@@ -489,6 +498,8 @@ fn reset_params(req: &mut McpRequest<'_>) {
     req.params_is_object = false;
     req.protocol_version = None;
     req.protocol_version_invalid = false;
+    req.task_id = None;
+    req.meta_tasks_enabled = false;
     req.cancel_request_id = None;
     req.progress_token = None;
     req.tool_name = None;
@@ -556,6 +567,7 @@ fn parse_params_object<'a>(
                 let id = parse_id(parser)?;
                 req.cancel_request_id = Some(id.to_owned_id());
             }
+            "taskId" => req.task_id = parse_opt_str(parser)?,
             "_meta" => parse_meta_object(parser, req)?,
             "name" => req.tool_name = parse_opt_str(parser)?,
             "arguments" => parse_tool_args_object(parser, req)?,

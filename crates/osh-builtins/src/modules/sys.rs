@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{PrivateFdKind, ShellState, Value};
+use osh_state::{PrivateFdKind, ShellState, Value, check_user_fd};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
@@ -89,10 +89,28 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
         write_builtin_stderr(state, world, "sysopen", "missing -u var");
         return Ok(ExitStatus::FAILURE);
     };
-    if !is_valid_ident(var_name.as_bytes()) {
+    enum SysopenTarget<'a> {
+        NumericFd(Fd),
+        VarName(&'a [u8]),
+    }
+
+    let target = if !var_name.is_empty() && var_name.as_bytes().iter().all(u8::is_ascii_digit) {
+        let Ok(parsed_fd) = std::str::from_utf8(var_name.as_bytes())
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .and_then(|raw| Fd::new(raw).ok())
+            .ok_or(())
+        else {
+            write_builtin_stderr(state, world, "sysopen", "invalid file descriptor");
+            return Ok(ExitStatus::FAILURE);
+        };
+        SysopenTarget::NumericFd(parsed_fd)
+    } else if is_valid_ident(var_name.as_bytes()) {
+        SysopenTarget::VarName(var_name.as_bytes())
+    } else {
         write_builtin_stderr(state, world, "sysopen", "invalid variable name");
         return Ok(ExitStatus::FAILURE);
-    }
+    };
     let Some(file) = fp.rest().first() else {
         write_builtin_stderr(state, world, "sysopen", "missing file path");
         return Ok(ExitStatus::FAILURE);
@@ -117,16 +135,40 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
-    let sym = state.intern(var_name.as_bytes());
-    let policy = state.core.options;
-    if let Err(err) = state.core.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(fd.as_raw().to_string())),
-        AssignScope::Default,
-        &policy,
-    ) {
-        let _ = world.close_fd(fd);
-        return Err(err.into());
+    match target {
+        SysopenTarget::NumericFd(target_fd) => {
+            if !check_user_fd(state, target_fd) {
+                let _ = world.close_fd(fd);
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "sysopen",
+                    &format!("{}: bad file descriptor", target_fd.as_raw()),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+            if fd != target_fd {
+                let dup_res = world.dup2(fd, target_fd);
+                let _ = world.close_fd(fd);
+                if let Err(err) = dup_res {
+                    write_builtin_stderr(state, world, "sysopen", &err.to_string());
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+        }
+        SysopenTarget::VarName(name) => {
+            let sym = state.intern(name);
+            let policy = state.core.options;
+            if let Err(err) = state.core.scopes.set_var(
+                sym,
+                Value::Scalar(SmallBytes::from(fd.as_raw().to_string())),
+                AssignScope::Default,
+                &policy,
+            ) {
+                let _ = world.close_fd(fd);
+                return Err(err.into());
+            }
+        }
     }
     Ok(ExitStatus::SUCCESS)
 }

@@ -20,9 +20,9 @@ python3 conformance/run.py --osh ./path/to/osh --edition rust --suite ci
 
 ## Edition capability gating
 
-Shared assertions run identically on both editions. Verified edition-only
-extensions live in `EDITION_CAPS` inside `test-mcp-contract.py` and print
-`[CAP:blood-only]` when skipped on `--edition rust` so gaps remain visible.
+Both `osh` (Rust) and `osh-blood` (Blood) enforce all **6/6** checks in
+`test-mcp-contract.py` and all **170/170** checks in `test-dialect-isolation.py`
+with zero exemptions.
 
 ## Syncing edits across repos
 

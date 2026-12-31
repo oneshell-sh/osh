@@ -8,16 +8,17 @@ use crate::agent_json::{JsonValue, JsonWriter, parse_json};
 
 /// Serializes a tool result into `out` while guaranteeing that the emitted JSON-RPC line
 /// (including the trailing `\n` appended on flush) never exceeds `max_response_bytes` when non-zero.
+/// Returns `true` when the response had to be truncated or replaced due to the byte cap.
 pub(super) fn wrap_tool_result_capped(
     out: &mut JsonWriter,
     id: &OwnedId,
     payload: &[u8],
     is_error: bool,
     max_response_bytes: usize,
-) {
+) -> bool {
     wrap_tool_result(out, id, payload, is_error);
     if max_response_bytes == 0 || out.as_bytes().len() < max_response_bytes {
-        return;
+        return false;
     }
 
     if let Ok(text) = std::str::from_utf8(payload)
@@ -25,7 +26,7 @@ pub(super) fn wrap_tool_result_capped(
     {
         let mut shrunk = JsonWriter::with_capacity(max_response_bytes.min(4096));
         if try_shrink_streams(&mut map, out, id, is_error, max_response_bytes, &mut shrunk) {
-            return;
+            return true;
         }
     }
 
@@ -35,13 +36,14 @@ pub(super) fn wrap_tool_result_capped(
     );
     wrap_tool_result(out, id, fallback.as_bytes(), true);
     if out.as_bytes().len() < max_response_bytes {
-        return;
+        return true;
     }
 
     out.clear();
     out.raw("{\"jsonrpc\":\"2.0\",\"id\":");
     id.write_to(out);
     out.raw(",\"error\":{\"code\":-32000,\"message\":\"response exceeded cap\"}}");
+    true
 }
 
 fn try_shrink_streams(
