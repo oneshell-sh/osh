@@ -35,7 +35,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" />
-    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell benchmark comparison: Zsh 50k calls 122x faster, Bash 200k loop 95x faster, zsh-syntax-highlighting 2.05x faster, Oh My Zsh startup 1.21x faster" width="720" />
+    <img src="https://raw.githubusercontent.com/oneshell-sh/.github/main/assets/bench-light.svg" alt="OneShell v0.1.7 benchmark comparison: Zsh 50k calls 85x faster, Bash 200k loop 101x faster, zsh-syntax-highlighting 1.52x faster, Oh My Zsh startup 1.24x faster" width="720" />
   </picture>
   <br />
   <sub>Linux x86-64 · Lower is faster. Full 23 benchmarks on <a href="https://oneshell.sh/benchmarks">oneshell.sh/benchmarks</a>.</sub>
