@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
-use osh_state::zsh_ext::ModuleFeatureKind;
+use osh_state::zsh_tables::ModuleFeatureKind;
 use osh_state::{TrapAction, TrapTrigger};
 use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 

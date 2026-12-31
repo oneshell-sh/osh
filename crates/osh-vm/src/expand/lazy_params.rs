@@ -12,7 +12,7 @@ pub(super) use lazy_mapfile::{ensure_term_module_loaded, mapfile_entry_exists};
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
 use osh_state::bash_params::os_type;
-use osh_state::zsh_ext::ModuleFeatureKind;
+use osh_state::zsh_tables::ModuleFeatureKind;
 use osh_state::{CaseMap, ModuleState, Value, VarFlags};
 use osh_sys::OsWorld;
 
@@ -387,7 +387,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         ),
         b"modules" => build_modules_assoc(ctx),
         b"keymaps" => ParamVal::Array(ctx.state.zle_ref().map_or_else(
-            || osh_state::zsh_ext::KeymapTable::new().keymap_names(),
+            || osh_state::zsh_tables::KeymapTable::new().keymap_names(),
             |z| z.keymaps.keymap_names(),
         )),
         b"widgets" => {
@@ -395,7 +395,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
             let table = match ctx.state.zle_ref() {
                 Some(z) => &z.widgets,
                 None => {
-                    default_widgets = osh_state::zsh_ext::WidgetTable::new();
+                    default_widgets = osh_state::zsh_tables::WidgetTable::new();
                     &default_widgets
                 }
             };
@@ -666,7 +666,7 @@ pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
             let table = match ctx.state.zle_ref() {
                 Some(z) => &z.widgets,
                 None => {
-                    default_widgets = osh_state::zsh_ext::WidgetTable::new();
+                    default_widgets = osh_state::zsh_tables::WidgetTable::new();
                     &default_widgets
                 }
             };

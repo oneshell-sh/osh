@@ -3,7 +3,7 @@
 //! and dispatch to `zmodload_features` for `-F` feature operations.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::zsh_ext::{ModuleFeature, ModuleFeatureKind};
+use osh_state::zsh_tables::{ModuleFeature, ModuleFeatureKind};
 use osh_state::{ModuleState, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};

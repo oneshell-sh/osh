@@ -162,7 +162,7 @@ fn ephemeral_zshaddhistory_excluded_under_inc_append_and_share_history() {
         b"HISTFILE=/tmp/eph_rw.hist\nHISTSIZE=100\nSAVEHIST=100\nsetopt NO_APPEND_HISTORY\n",
     );
     let mut tracker = HistFileTracker::default();
-    let mut hist = osh_state::zsh_ext::HistoryStore::new();
+    let mut hist = osh_state::zsh_tables::HistoryStore::new();
     hist.push(1, SmallBytes::from("keep_one"));
     let eph = hist.push(2, SmallBytes::from("drop_secret"));
     hist.push(3, SmallBytes::from("keep_two"));

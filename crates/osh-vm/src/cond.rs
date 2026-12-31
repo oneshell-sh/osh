@@ -293,7 +293,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(cname) = other.strip_prefix(b"-") {
                 let _ = crate::vm::mod_autoload::try_autoload_module_feature(
                     ctx,
-                    osh_state::zsh_ext::ModuleFeatureKind::Condition,
+                    osh_state::zsh_tables::ModuleFeatureKind::Condition,
                     cname,
                 )?;
             }
@@ -604,7 +604,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(cname) = other.strip_prefix(b"-") {
                 let _ = crate::vm::mod_autoload::try_autoload_module_feature(
                     ctx,
-                    osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
+                    osh_state::zsh_tables::ModuleFeatureKind::InfixCond,
                     cname,
                 )?;
             }
@@ -685,7 +685,7 @@ fn regex_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !ctx.state.session.modules.is_loaded(b"zsh/regex") {
         match crate::vm::mod_autoload::try_autoload_module_feature(
             ctx,
-            osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
+            osh_state::zsh_tables::ModuleFeatureKind::InfixCond,
             b"regex-match",
         )? {
             crate::vm::mod_autoload::ModAutoloadOutcome::Loaded => {}
@@ -705,7 +705,7 @@ fn regex_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
         .enabled_features(b"zsh/regex")
         .is_none_or(|feats| {
             feats.iter().any(|f| {
-                f.kind == osh_state::zsh_ext::ModuleFeatureKind::InfixCond
+                f.kind == osh_state::zsh_tables::ModuleFeatureKind::InfixCond
                     && f.name.as_bytes() == b"regex-match"
             })
         }))

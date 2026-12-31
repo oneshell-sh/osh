@@ -4,7 +4,7 @@ use osh_core::SmallBytes;
 use rustc_hash::FxHashMap;
 
 use crate::bash_complete::BashCompletions;
-use crate::zsh_ext::CompDefTable;
+use crate::zsh_tables::CompDefTable;
 
 /// Sorting order applied to a completion match group (`compadd -J` / `-V` / `-o[spec]`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
