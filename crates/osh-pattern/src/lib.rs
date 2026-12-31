@@ -48,6 +48,62 @@ pub use glob_fs::{
 };
 pub use regex::MatchCaptures;
 
+/// Scans unescaped `(#...)` glob flag groups outside `[...]` and returns `(has_b, has_m)`.
+#[must_use]
+pub fn has_backref_or_match_flag(pat: &[u8]) -> (bool, bool) {
+    let mut has_b = false;
+    let mut has_m = false;
+    let mut in_bracket = false;
+    let mut i = 0usize;
+    while i < pat.len() {
+        if pat[i] == b'\\' {
+            i = (i + 2).min(pat.len());
+            continue;
+        }
+        if in_bracket {
+            if pat[i..].starts_with(b"[:")
+                && let Some(rel) = pat[i + 2..].windows(2).position(|w| w == b":]")
+            {
+                i += 2 + rel + 2;
+                continue;
+            }
+            if pat[i] == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        if pat[i] == b'[' {
+            in_bracket = true;
+            i += 1;
+            if pat.get(i) == Some(&b'^') || pat.get(i) == Some(&b'!') {
+                i += 1;
+            }
+            if pat.get(i) == Some(&b']') {
+                i += 1;
+            }
+            continue;
+        }
+        if pat[i..].starts_with(b"(#")
+            && let Some(rel) = pat[i + 2..].iter().position(|&c| c == b')')
+        {
+            let body = &pat[i + 2..i + 2 + rel];
+            if body.first() != Some(&b'q') {
+                if body.contains(&b'b') {
+                    has_b = true;
+                }
+                if body.contains(&b'm') {
+                    has_m = true;
+                }
+            }
+            i += 2 + rel + 1;
+            continue;
+        }
+        i += 1;
+    }
+    (has_b, has_m)
+}
+
 #[cfg(test)]
 mod tests {
     use osh_core::{NulFreeBytes, SmallBytes};
@@ -55,6 +111,17 @@ mod tests {
     use osh_sys::{FdIo, FsOps, HostInfo, MockWorld};
 
     use super::*;
+
+    #[test]
+    fn backref_and_match_flag_scanner() {
+        assert_eq!(has_backref_or_match_flag(b"foo*"), (false, false));
+        assert_eq!(has_backref_or_match_flag(b"(#b)(a*)"), (true, false));
+        assert_eq!(has_backref_or_match_flag(b"(#m)*"), (false, true));
+        assert_eq!(has_backref_or_match_flag(b"(#bm)*"), (true, true));
+        assert_eq!(has_backref_or_match_flag(b"\\(#b)foo"), (false, false));
+        assert_eq!(has_backref_or_match_flag(b"[(#bm)]"), (false, false));
+        assert_eq!(has_backref_or_match_flag(b"(#q1,2)"), (false, false));
+    }
 
     fn ext_opts() -> PatternOpts {
         PatternOpts {

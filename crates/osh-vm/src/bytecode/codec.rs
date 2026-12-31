@@ -14,13 +14,9 @@
 //! every deferred function body be accessed zero-copy without allocating or validating uncalled
 //! function bodies at startup.
 
-#[path = "codec_lazy.rs"]
 mod lazy;
-#[path = "codec_stream.rs"]
 mod stream;
-#[path = "codec_types.rs"]
 mod types;
-#[path = "zwc_manifest.rs"]
 mod zwc_manifest;
 
 pub use lazy::{CachedEntry, CachedLazyFuncGroup, CachedLazyFuncItem, exec_cached_entry};

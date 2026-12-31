@@ -1,12 +1,8 @@
 //! Pipeline, subshell, background job, command substitution, and process substitution engine.
 
-#[path = "funsub.rs"]
-mod funsub;
-#[path = "jobs.rs"]
-mod jobs;
-
-use funsub::{exec_function_subst, exec_funsub_reply};
-pub(crate) use jobs::{FgJobControl, exec_async};
+use super::funsub::{exec_function_subst, exec_funsub_reply};
+use super::jobs;
+pub(crate) use super::jobs::{FgJobControl, exec_async};
 
 use std::sync::Arc;
 
@@ -120,7 +116,7 @@ pub(crate) fn unwrap_isolated_status(
     }
 }
 
-fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(super) fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     res: Result<ExitStatus, VmError>,
     run_exit_traps: bool,
@@ -700,7 +696,7 @@ pub(crate) fn wait_for_exit_status<W: OsWorld>(world: &mut W, pid: Pid) -> ExitS
     }
 }
 
-fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {
+pub(super) fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {
     for &(r, w) in pipes {
         let _ = (world.close_fd(r), world.close_fd(w));
     }

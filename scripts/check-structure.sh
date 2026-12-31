@@ -342,8 +342,9 @@ fi
 # 8. Enforce audited waitpid/wait_pid allowlist outside osh-sys (non-test production code).
 # 9. Ratchet raw `dialect ==/!= DialectId::` checks in non-test production code.
 # 10. Ratchet non-test `#[path = ...]` directives and overflow-named production files.
+# 11. Enforce `osh-vm` internal DAG purity, zero `#[path = ...]`, `osh_jit` confinement, and proc-op allowlist.
 MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-335}"
-MAX_PATH_ATTRS="${OSH_MAX_PATH_ATTRS:-20}"
+MAX_PATH_ATTRS="${OSH_MAX_PATH_ATTRS:-12}"
 if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" "$MAX_PATH_ATTRS" <<'PY'
 import pathlib
 import re
@@ -374,6 +375,29 @@ ALLOWED_OVERFLOW_FILES = {
     "crates/osh-jit/src/osr/analyze_helpers.rs",
 }
 
+ALLOWED_VM_JIT_FILES = {
+    "crates/osh-vm/src/osr.rs",
+    "crates/osh-vm/src/vm.rs",
+    "crates/osh-vm/src/vm/trace.rs",
+}
+
+ALLOWED_VM_PROC_FILES = {
+    "crates/osh-vm/src/builtin_services.rs",
+    "crates/osh-vm/src/redir.rs",
+    "crates/osh-vm/src/redir/frame.rs",
+    "crates/osh-vm/src/redir/multios.rs",
+    "crates/osh-vm/src/vm/cmd_subst_fast.rs",
+    "crates/osh-vm/src/vm/coproc.rs",
+    "crates/osh-vm/src/vm/exec.rs",
+    "crates/osh-vm/src/vm/external.rs",
+    "crates/osh-vm/src/vm/jobs.rs",
+    "crates/osh-vm/src/vm/pipeline.rs",
+    "crates/osh-vm/src/vm/pipeline_fast.rs",
+    "crates/osh-vm/src/vm/step/exec_builtin.rs",
+    "crates/osh-vm/src/vm/step/nullcmd.rs",
+    "crates/osh-vm/src/vm/traps.rs",
+}
+
 cfg_test_re = re.compile(
     r"^\s*#\[cfg\(\s*(?:test|all\([^)]*\btest\b[^)]*\)|any\(\s*test\b[^)]*\))\s*\)\]\s*$"
 )
@@ -383,6 +407,14 @@ dialect_re = re.compile(r"\bdialect\s*[!=]=\s*DialectId::")
 waitpid_re = re.compile(r"\bwait_?pid\b")
 path_attr_re = re.compile(r"#\s*\[\s*path\s*=")
 overflow_re = re.compile(r"_(?:slow|cold|compat|helpers|ext|extra|more|part\d*)\.rs$")
+vm_jit_re = re.compile(r"\bosh_jit\b")
+vm_proc_re = re.compile(
+    r"\b(?:wait_?pid|fork_subshell|fork_raw|spawn_external\w*|spawn_multio\w*|exec_replace|kill_process|kill_pgid)\b"
+)
+vm_arith_forbid_re = re.compile(r"\bcrate::(?:bytecode|osr|redir|cond)\b")
+vm_cond_forbid_re = re.compile(r"\bcrate::(?:bytecode|osr|redir)\b")
+vm_expand_forbid_re = re.compile(r"\bcrate::(?:bytecode|osr|redir)\b")
+vm_bytecode_forbid_re = re.compile(r"\bcrate::(?:arith|cond|expand|redir|vm::step)\b")
 
 
 def sanitize_line(line: str, state: dict) -> str:
@@ -450,17 +482,22 @@ dialect_hits = 0
 path_attr_hits = 0
 waitpid_files = set()
 overflow_files = set()
+vm_proc_files = set()
+vm_violations = []
 repo_root = root.parent
+vm_src_root = root / "osh-vm" / "src"
 
 for path in sorted(root.glob("*/src/**/*.rs")):
     if any(part == "tests" for part in path.parts) or "test" in path.name:
         continue
+    rel = str(path.relative_to(repo_root))
+    in_vm = vm_src_root in path.parents
     if overflow_re.search(path.name):
-        overflow_files.add(str(path.relative_to(repo_root)))
+        overflow_files.add(rel)
     state = {"block_comment": 0, "in_string": False, "raw_hashes": None}
     pending_test = False
     depth = 0
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         code = sanitize_line(raw, state)
         stripped = code.strip()
         if depth > 0:
@@ -486,8 +523,27 @@ for path in sorted(root.glob("*/src/**/*.rs")):
         dialect_hits += len(dialect_re.findall(code))
         if path_attr_re.search(code):
             path_attr_hits += 1
+            if in_vm:
+                vm_violations.append(f"FAIL: Gate 11a #[path = ...] forbidden in osh-vm: {rel}:{lineno}")
         if "osh-sys" not in path.parts and waitpid_re.search(code):
-            waitpid_files.add(str(path.relative_to(repo_root)))
+            waitpid_files.add(rel)
+        if in_vm:
+            if (
+                vm_jit_re.search(code)
+                and rel not in ALLOWED_VM_JIT_FILES
+                and not rel.startswith("crates/osh-vm/src/osr/")
+            ):
+                vm_violations.append(f"FAIL: Gate 11b unauthorized osh_jit ref: {rel}:{lineno}")
+            if (rel == "crates/osh-vm/src/arith.rs" or rel.startswith("crates/osh-vm/src/arith/")) and vm_arith_forbid_re.search(code):
+                vm_violations.append(f"FAIL: Gate 11c arith forbidden edge: {rel}:{lineno}: {stripped}")
+            if (rel == "crates/osh-vm/src/cond.rs" or rel.startswith("crates/osh-vm/src/cond/")) and vm_cond_forbid_re.search(code):
+                vm_violations.append(f"FAIL: Gate 11c cond forbidden edge: {rel}:{lineno}: {stripped}")
+            if (rel == "crates/osh-vm/src/expand.rs" or rel.startswith("crates/osh-vm/src/expand/")) and vm_expand_forbid_re.search(code):
+                vm_violations.append(f"FAIL: Gate 11c expand forbidden edge: {rel}:{lineno}: {stripped}")
+            if (rel == "crates/osh-vm/src/bytecode.rs" or rel.startswith("crates/osh-vm/src/bytecode/")) and vm_bytecode_forbid_re.search(code):
+                vm_violations.append(f"FAIL: Gate 11c bytecode forbidden edge: {rel}:{lineno}: {stripped}")
+            if vm_proc_re.search(code):
+                vm_proc_files.add(rel)
 
 failed = False
 unexpected = sorted(waitpid_files - ALLOWED_WAITPID_FILES)
@@ -524,6 +580,20 @@ if stale_overflow:
     for f in stale_overflow:
         print(f"FAIL: stale ALLOWED_OVERFLOW_FILES entry (remove it): {f}", file=sys.stderr)
     failed = True
+if vm_violations:
+    for v in vm_violations:
+        print(v, file=sys.stderr)
+    failed = True
+unexpected_vm_proc = sorted(vm_proc_files - ALLOWED_VM_PROC_FILES)
+stale_vm_proc = sorted(ALLOWED_VM_PROC_FILES - vm_proc_files)
+if unexpected_vm_proc:
+    for f in unexpected_vm_proc:
+        print(f"FAIL: Gate 11d unauthorized osh-vm process op: {f}", file=sys.stderr)
+    failed = True
+if stale_vm_proc:
+    for f in stale_vm_proc:
+        print(f"FAIL: Gate 11d stale ALLOWED_VM_PROC_FILES entry (remove it): {f}", file=sys.stderr)
+    failed = True
 if failed:
     sys.exit(1)
 PY
@@ -532,6 +602,6 @@ then
 fi
 
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate + waitpid allowlist + raw dialect ratchet <= ${MAX_RAW_DIALECT_CHECKS} + path-attr ratchet <= ${MAX_PATH_ATTRS} & overflow allowlist)"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate + waitpid allowlist + raw dialect ratchet <= ${MAX_RAW_DIALECT_CHECKS} + path-attr ratchet <= ${MAX_PATH_ATTRS} & overflow allowlist + osh-vm internal DAG)"
 fi
 exit "$status"

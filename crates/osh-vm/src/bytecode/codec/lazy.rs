@@ -685,5 +685,4 @@ pub(crate) fn validate_decoded_chunk_with_scratch(
 }
 
 #[cfg(test)]
-#[path = "codec_lazy_tests.rs"]
 mod tests;

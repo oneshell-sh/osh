@@ -14,7 +14,7 @@ use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-pub(crate) use osh_jit::has_backref_or_match_flag;
+pub(crate) use osh_pattern::has_backref_or_match_flag;
 
 #[inline]
 fn byte_offset_to_pos_1based(haystack: &[u8], byte_off: usize, utf8: bool) -> usize {
