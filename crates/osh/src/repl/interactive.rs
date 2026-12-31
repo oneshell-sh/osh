@@ -55,7 +55,7 @@ impl<W: OsWorld> ShellSession<W> {
     /// Lazily constructs [`ZleEditor`] only when called, keeping non-interactive startup
     /// (`osh -fc ':'`) completely free of ZLE allocations.
     pub fn run_interactive_zle(&mut self) -> ExitStatus {
-        let _ = osh_state::reap_inherited_zombies(&self.state, &mut self.world);
+        let _ = osh_state::reap_all_nonblocking(&mut self.state, &mut self.world);
         install_interactive_signals(&self.state, &mut self.world);
 
         let is_tty = self.world.isatty(Fd::STDIN);

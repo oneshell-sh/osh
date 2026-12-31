@@ -198,11 +198,17 @@ pub fn reap_and_notify_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W
 }
 
 /// Single non-blocking child-reaping entry point draining detached process substitutions,
-/// completed tracked background jobs, and inherited zombie children.
+/// completed tracked background jobs, and (when no tracked jobs are live) inherited zombies.
 pub fn reap_all_nonblocking<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
-    let mut reaped = reap_detached_procsubs(state, world);
-    reaped += reap_completed_bg_jobs(state, world);
-    reaped += reap_inherited_zombies(state, world);
+    let mut reaped = reap_completed_bg_jobs(state, world);
+    let has_live_tracked = state
+        .session
+        .jobs
+        .iter()
+        .any(|(_, e)| matches!(e.state, JobState::Running | JobState::Stopped(_)));
+    if !has_live_tracked {
+        reaped += reap_inherited_zombies(state, world);
+    }
     reaped
 }
 

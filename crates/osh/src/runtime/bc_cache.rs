@@ -5,7 +5,6 @@
 //! `eval` / `-c` batches use a fixed 512-byte 2-hit admission filter (`eval_seen.bin`) so
 //! repeated static init scripts promote cleanly while dynamic hooks never write `.oshbc` files.
 
-#[path = "bc_cache_zwc.rs"]
 mod zwc;
 
 pub(crate) use zwc::{

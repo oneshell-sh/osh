@@ -5,33 +5,21 @@
 //! Wires `osh-state`, `osh-parse`, `osh-vm`, `osh-builtins`, and `osh-sys` into
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
-pub mod agent_cli;
-pub mod agent_exec;
-pub mod agent_inspect;
-pub mod agent_json;
-pub mod agent_mcp;
-mod alias_snapshot;
-mod bash_script_hist;
-pub mod bc_cache;
+pub mod agent;
 pub mod cli;
-mod cli_text;
-pub mod dialect_dispatch;
-mod eval_cache;
-pub mod histfile_trace;
-pub mod interactive;
-pub mod invocation;
-pub mod login_shell;
-mod manage;
-mod preexec_alias;
-pub mod session;
-mod session_host;
-mod session_host_batch;
-mod session_host_eval;
-pub mod setup;
-pub mod shims;
-pub mod startup;
-mod stdin_loop;
-mod zle_host;
+pub mod host;
+pub mod repl;
+pub mod runtime;
+
+pub use agent::{agent_cli, agent_exec, agent_inspect, agent_json, agent_mcp};
+pub(crate) use cli::cli_text;
+pub use cli::invocation;
+pub(crate) use host::manage;
+pub use host::{login_shell, setup, shims, startup};
+pub use repl::interactive;
+pub(crate) use repl::{bash_script_hist, preexec_alias, stdin_loop, zle_host};
+pub(crate) use runtime::{alias_snapshot, eval_cache, session_host};
+pub use runtime::{bc_cache, dialect_dispatch, histfile_trace, session};
 
 pub use agent_cli::{McpCommand, parse_mcp_args, run_mcp_command, run_mcp_command_and_exit};
 pub use agent_exec::{

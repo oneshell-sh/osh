@@ -17,7 +17,6 @@ use osh_zle::{CompletionItem, ZleHost, default_complete_word};
 
 use crate::session_host::SessionHost;
 
-#[path = "bash_complete_host.rs"]
 mod bash_complete_host;
 
 /// Borrowed host adapter implementing [`ZleHost`] over a live [`crate::ShellSession`].
