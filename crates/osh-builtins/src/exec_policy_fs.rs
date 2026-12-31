@@ -22,14 +22,11 @@ pub(crate) fn check_write_path<W: OsWorld>(
     let Some(pol) = state.core.exec_policy.clone() else {
         return Ok(());
     };
-    let denial = pol.check_network(raw_path).err().or_else(|| {
-        let cwd = world
-            .getcwd()
-            .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
-            .unwrap_or_default();
-        pol.check_write_redir_resolved(&cwd, &String::from_utf8_lossy(raw_path))
-    });
-    if let Some(reason) = denial {
+    let cwd = world
+        .getcwd()
+        .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
+        .unwrap_or_default();
+    if let Err(reason) = pol.check_write_path(&cwd, raw_path) {
         state.core.last_policy_denied = Some(reason.clone());
         write_builtin_stderr(state, world, builtin, &format!("policy denied: {reason}"));
         return Err(ExitStatus::FAILURE);

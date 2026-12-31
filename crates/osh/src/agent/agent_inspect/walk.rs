@@ -16,6 +16,7 @@ use super::{InspectCommand, InspectFeatures, InspectRedir, is_write_redir_op};
 pub(super) struct Inspector {
     pub(super) commands: Vec<InspectCommand>,
     pub(super) redirs: Vec<InspectRedir>,
+    pub(super) mapfile_writes: Vec<Option<String>>,
     pub(super) features: InspectFeatures,
     pub(super) defined_funcs: BTreeSet<String>,
 }
@@ -44,6 +45,20 @@ impl Inspector {
                     argv.push(static_word(unit, wid));
                 }
                 if !argv.is_empty() || !assigns.is_empty() {
+                    if argv.first().and_then(Option::as_deref) == Some("unset") {
+                        for (&wid, static_arg) in cmd.args.iter().skip(1).zip(argv.iter().skip(1)) {
+                            if let Some(arg) = static_arg.as_deref() {
+                                if let Some(rest) = arg.strip_prefix("mapfile[") {
+                                    let target = rest.strip_suffix(']').unwrap_or(rest);
+                                    self.features.has_write_redir = true;
+                                    self.mapfile_writes.push(Some(target.to_owned()));
+                                }
+                            } else if word_starts_with_literal(unit, wid, b"mapfile[") {
+                                self.features.has_write_redir = true;
+                                self.mapfile_writes.push(None);
+                            }
+                        }
+                    }
                     self.record_command(argv, assigns, in_subshell, in_cmd_subst);
                 }
                 for a in &cmd.assigns {
@@ -312,7 +327,11 @@ impl Inspector {
         in_subshell: bool,
         in_cmd_subst: bool,
     ) {
-        if let AssignTarget::Subscript { index, .. } = a.target {
+        if let AssignTarget::Subscript { var, index } = a.target {
+            if interner.try_resolve(var) == Some(b"mapfile") {
+                self.features.has_write_redir = true;
+                self.mapfile_writes.push(static_word(unit, index));
+            }
             self.walk_word(unit, interner, index, in_subshell, in_cmd_subst);
         }
         match &a.rhs {
@@ -654,6 +673,38 @@ fn assign_var_name(interner: &Interner, a: &Assignment) -> String {
     interner
         .try_resolve(sym)
         .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned())
+}
+
+fn collect_leading_literal(parts: &[WordPart], out: &mut Vec<u8>, target_len: usize) -> bool {
+    for part in parts {
+        match part {
+            WordPart::Literal { bytes, .. } => {
+                out.extend_from_slice(bytes.as_bytes());
+                if out.len() >= target_len {
+                    return true;
+                }
+            }
+            WordPart::DoubleQuoted(inner) => {
+                if !collect_leading_literal(inner, out, target_len) {
+                    return false;
+                }
+                if out.len() >= target_len {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn word_starts_with_literal(unit: &HirUnit, wid: WordId, prefix: &[u8]) -> bool {
+    let Some((word, _)) = unit.word(wid) else {
+        return false;
+    };
+    let mut collected = Vec::with_capacity(prefix.len());
+    let _ = collect_leading_literal(&word.parts, &mut collected, prefix.len());
+    collected.starts_with(prefix)
 }
 
 fn static_word(unit: &HirUnit, wid: WordId) -> Option<String> {

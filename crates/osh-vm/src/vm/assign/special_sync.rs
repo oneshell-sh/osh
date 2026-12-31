@@ -4,20 +4,40 @@ use std::sync::Arc;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_state::zgdbm::{load_db_file, save_db_file};
-use osh_state::{Message, Value, VarFlags};
+use osh_state::{Message, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
+fn check_exec_policy_write<W: OsWorld>(
+    state: &mut ShellState,
+    world: &W,
+    path: &[u8],
+) -> Result<(), VmError> {
+    let Some(pol) = state.core.exec_policy.clone() else {
+        return Ok(());
+    };
+    let cwd = world
+        .getcwd()
+        .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
+        .unwrap_or_default();
+    if let Err(reason) = pol.check_write_path(&cwd, path) {
+        state.core.last_policy_denied = Some(reason.clone());
+        return Err(VmError::Runtime(format!("policy denied: {reason}")));
+    }
+    Ok(())
+}
+
 /// Writes or appends `data` to `path` for `mapfile[path]=data` / `mapfile[path]+=data`.
-pub(super) fn write_mapfile_entry<W: OsWorld>(
-    world: &mut W,
+pub(super) fn write_mapfile_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
     path: &[u8],
     data: &[u8],
     append: bool,
 ) -> Result<(), VmError> {
+    check_exec_policy_write(ctx.state, ctx.world, path)?;
     let nfb = osh_core::NulFreeBytes::new(path.to_vec())
         .map_err(|_| VmError::Runtime("mapfile: path contains NUL byte".to_owned()))?;
     let flags = if append {
@@ -25,11 +45,11 @@ pub(super) fn write_mapfile_entry<W: OsWorld>(
     } else {
         osh_sys::OpenFlags::WRITE_TRUNC
     };
-    let fd = world.open_fd(&nfb, flags, 0o666).map_err(|e| {
+    let fd = ctx.world.open_fd(&nfb, flags, 0o666).map_err(|e| {
         VmError::Runtime(format!("mapfile: {}: {e}", String::from_utf8_lossy(path)))
     })?;
-    let res = osh_sys::write_all_fd(world, fd, data);
-    let _ = world.close_fd(fd);
+    let res = osh_sys::write_all_fd(ctx.world, fd, data);
+    let _ = ctx.world.close_fd(fd);
     res.map_err(|e| VmError::Runtime(format!("mapfile: {}: {e}", String::from_utf8_lossy(path))))
 }
 
@@ -64,6 +84,7 @@ pub(super) fn try_write_zgdbm_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.message(Message::Readonly { name: &name_s }),
         ));
     }
+    check_exec_policy_write(ctx.state, ctx.world, binding.path.as_bytes())?;
     let mut map = load_db_file(ctx.world, binding.path.as_bytes()).map_err(VmError::Runtime)?;
     if append {
         let entry = map.entry(key).or_default();

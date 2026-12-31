@@ -56,6 +56,9 @@ pub(super) enum SpecErr {
     TooLarge,
 }
 
+/// Hard ceiling for `printf` field width and numeric zero-pad precision (16 MiB) to prevent DoS hangs.
+pub(super) const MAX_PAD_WIDTH: usize = 16 * 1024 * 1024;
+
 /// Converts a width or precision to a C `int`. Zsh drops the high bits; others report an error.
 fn to_c_int(value: i64, state: &ShellState) -> Result<i32, SpecErr> {
     if state.core.options.dialect == DialectId::Zsh {
@@ -164,8 +167,12 @@ pub(super) fn parse_spec(
         };
         let w = spec.take_int(raw, state);
         if let Ok(w) = to_c_int(w, state) {
+            let abs = w.unsigned_abs() as usize;
+            if abs > MAX_PAD_WIDTH {
+                return Err(SpecErr::TooLarge);
+            }
             spec.left |= w < 0;
-            spec.width = Some(w.unsigned_abs() as usize);
+            spec.width = Some(abs);
         } else {
             spec.note_range_err(state);
         }
@@ -176,8 +183,12 @@ pub(super) fn parse_spec(
         }
         if i > start {
             if let Ok(w) = to_c_int(parse_digits(&fmt[start..i]), state) {
+                let abs = w.unsigned_abs() as usize;
+                if abs > MAX_PAD_WIDTH {
+                    return Err(SpecErr::TooLarge);
+                }
                 spec.left |= w < 0;
-                spec.width = Some(w.unsigned_abs() as usize);
+                spec.width = Some(abs);
             } else {
                 spec.prec_overflow = true;
             }
@@ -196,7 +207,11 @@ pub(super) fn parse_spec(
             };
             let p = spec.take_int(raw, state);
             if let Ok(p) = to_c_int(p, state) {
-                spec.precision = usize::try_from(p).ok();
+                let prec = usize::try_from(p).ok();
+                if prec.is_some_and(|v| v > MAX_PAD_WIDTH) {
+                    return Err(SpecErr::TooLarge);
+                }
+                spec.precision = prec;
             } else {
                 spec.note_range_err(state);
             }
@@ -206,7 +221,11 @@ pub(super) fn parse_spec(
                 i += 1;
             }
             if let Ok(p) = to_c_int(parse_digits(&fmt[start..i]), state) {
-                spec.precision = usize::try_from(p).ok();
+                let prec = usize::try_from(p).ok();
+                if prec.is_some_and(|v| v > MAX_PAD_WIDTH) {
+                    return Err(SpecErr::TooLarge);
+                }
+                spec.precision = prec;
             } else {
                 spec.prec_overflow = true;
             }

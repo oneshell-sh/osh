@@ -144,6 +144,22 @@ impl ExecPolicy {
         }
     }
 
+    /// Checks both network and filesystem write/delete constraints for `raw_path` under `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable denial reason when blocked by `no_network`, `no_write_redir`,
+    /// or `allow_write_dirs`.
+    pub fn check_write_path(&self, cwd: &str, raw_path: &[u8]) -> Result<(), String> {
+        self.check_network(raw_path)?;
+        if let Some(reason) =
+            self.check_write_redir_resolved(cwd, &String::from_utf8_lossy(raw_path))
+        {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     /// Checks whether opening `target` is permitted under `no_network`.
     ///
     /// # Errors
