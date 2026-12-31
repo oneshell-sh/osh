@@ -19,9 +19,10 @@ Preconditions:
 - `OSH_BIN` points to an executable `osh` binary.
 
 - **Doctor bundle.** Run `python3 .agents/skills/verify/scripts/verify-osh.py doctor --bin "$OSH_BIN"`. Output JSON contains `"ok": true` with passing `version`, `doctor`, `zsh_echo`, and `mcp_initialize` checks.
-- **Login shell read-only check.** Run `python3 .agents/skills/verify/scripts/verify-osh.py cli --bin "$OSH_BIN" --dialect zsh --cmd "\"$OSH_BIN\" login-shell status" --scratch "$SCRATCH" --evidence "$EVIDENCE" --feature doctor-and-cache`. Exit code `0` and stdout reports status without modifying system files.
+- **Cache, shims, and login shell read-only check.** Run `python3 .agents/skills/verify/scripts/verify-osh.py cli --bin "$OSH_BIN" --dialect zsh --cmd "\"$OSH_BIN\" cache status && \"$OSH_BIN\" shims-dir && \"$OSH_BIN\" login-shell status" --scratch "$SCRATCH" --evidence "$EVIDENCE" --feature doctor-and-cache`. Exit code `0` and stdout reports cache dir, shims dir, and account shell status without modifying system files.
 
 ## Gotchas
 
 - Never run `osh login-shell set` during automated verification.
-- `doctor` runs inside an isolated `HOME` when invoked via `verify-osh.py`, so shim-in-`PATH` warnings reflect the test environment.
+- `osh doctor` always exits `0`; inspect `checks.doctor.detail` rather than relying on exit code alone.
+- `verify-osh.py` isolates `HOME`/`ZDOTDIR`/`TMPDIR`/`XDG_CACHE_HOME` while inheriting caller `PATH`.

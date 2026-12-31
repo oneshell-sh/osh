@@ -73,7 +73,7 @@ python3 .agents/skills/verify/scripts/verify-osh.py cleanup --scratch "$SCRATCH"
 
 - [`.agents/skills/verify/scripts/verify-osh.py`](./scripts/verify-osh.py) (executable, Python 3 stdlib only):
   - `doctor --bin <path> [--scratch <dir>]`
-  - `cli --bin <path> --dialect <zsh|bash|sh|dash> --cmd <script> --evidence <dir> --feature <id> [--scratch <dir>] [--timeout <sec>]`
+  - `cli --bin <path> --dialect <zsh|bash|rbash|sh|dash|ksh> --cmd <script> --evidence <dir> --feature <id> [--scratch <dir>] [--timeout <sec>]`
   - `pty --bin <path> --dialect <zsh|bash> --send <escaped-bytes> [--expect <substr>] --evidence <dir> --feature <id> [--scratch <dir>] [--timeout <sec>]`
-  - `mcp --bin <path> --tool <exec|inspect|job|state> --args <json> [--flag=<mcp-flag>...] --evidence <dir> --feature <id> [--scratch <dir>] [--timeout <sec>]`
+  - `mcp --bin <path> --tool <exec|inspect|job|state|snapshot|restore|snapshots|reset> --args <json> [--flag=<mcp-flag>...] --evidence <dir> --feature <id> [--scratch <dir>] [--timeout <sec>]`
   - `cleanup --scratch <dir>`

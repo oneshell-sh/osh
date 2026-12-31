@@ -303,7 +303,7 @@ def main() -> int:
 
     p_cli = sub.add_parser("cli")
     p_cli.add_argument("--bin", required=True)
-    p_cli.add_argument("--dialect", required=True, choices=["zsh", "bash", "sh", "dash"])
+    p_cli.add_argument("--dialect", required=True, choices=["zsh", "bash", "rbash", "sh", "dash", "ksh"])
     p_cli.add_argument("--cmd", required=True)
     p_cli.add_argument("--evidence", required=True)
     p_cli.add_argument("--feature", required=True)
@@ -324,7 +324,7 @@ def main() -> int:
 
     p_mcp = sub.add_parser("mcp")
     p_mcp.add_argument("--bin", required=True)
-    p_mcp.add_argument("--tool", required=True, choices=["exec", "inspect", "job", "state"])
+    p_mcp.add_argument("--tool", required=True, choices=["exec", "inspect", "job", "state", "snapshot", "restore", "snapshots", "reset"])
     p_mcp.add_argument("--args", required=True)
     p_mcp.add_argument("--flag", action="append", default=[])
     p_mcp.add_argument("--evidence", required=True)
