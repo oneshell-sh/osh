@@ -533,3 +533,53 @@ fn diff_zsh_double_star_recurses_only_before_a_slash_or_with_globstarshort() {
     assert_batched_parity("double_star", &named);
     std::fs::remove_dir_all(&dir).expect("remove directories");
 }
+
+#[test]
+fn diff_zsh_replace_anchors_parse_time_only_and_bash_unanchored() {
+    assert_batched_parity(
+        "replace_anchors",
+        &[
+            (
+                "zsh_ysu_escaped_percent",
+                r#"local m='Found existing %alias_type for "%command"'; local t=alias; m="${m//\%alias_type/$t}"; print -r -- "$m""#,
+            ),
+            (
+                "zsh_double_slash_pct_suffix",
+                r#"local s='Found %alias_type here'; print -r -- "${s//%here/END}""#,
+            ),
+            (
+                "zsh_double_slash_escaped_pct",
+                r#"local s='Found %alias_type here'; print -r -- "${s//\%alias_type/alias}""#,
+            ),
+            (
+                "zsh_double_slash_hash_prefix",
+                r#"local s='Found %alias_type here'; print -r -- "${s//#Found/X}""#,
+            ),
+            (
+                "zsh_double_slash_escaped_hash",
+                r#"local s='Found #hash here'; print -r -- "${s//\#hash/X}""#,
+            ),
+            (
+                "zsh_whole_single_and_double",
+                r#"local s='Found'; print -r -- "${s/#%Found/X}|${s//#%Found/Y}""#,
+            ),
+            (
+                "zsh_var_expansion_not_anchor",
+                r#"local s='Found %alias_type here'; local p='%here'; print -r -- "${s//$p/END}""#,
+            ),
+        ],
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_osh"))
+        .args([
+            "bash",
+            "-c",
+            r#"s='Found %alias_type here'; printf '%s|%s\n' "${s//#Found/X}" "${s//%here/END}""#,
+        ])
+        .output()
+        .expect("run bash applet");
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Found %alias_type here|Found %alias_type here\n"
+    );
+}
