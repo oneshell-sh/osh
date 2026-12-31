@@ -197,6 +197,15 @@ pub fn reap_and_notify_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W
     notify_done_jobs(state, world);
 }
 
+/// Single non-blocking child-reaping entry point draining detached process substitutions,
+/// completed tracked background jobs, and inherited zombie children.
+pub fn reap_all_nonblocking<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
+    let mut reaped = reap_detached_procsubs(state, world);
+    reaped += reap_completed_bg_jobs(state, world);
+    reaped += reap_inherited_zombies(state, world);
+    reaped
+}
+
 /// Records an exited, signaled, or stopped non-target child returned by `waitpid(-1, ...)`
 /// during a blocking foreground wait, updating tracked jobs or caching untracked wait statuses.
 pub fn record_reaped_child(state: &mut ShellState, pid: Pid, status: WaitStatus) {

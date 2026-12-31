@@ -3,7 +3,7 @@
 use osh_core::{DialectId, ExitStatus, Fd, JobId, Pid, Signal, SmallBytes, split_subscript};
 use osh_state::{JobState, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, WaitOpts, WaitStatus};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
@@ -583,7 +583,14 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
     if let Some(TrapAction::Run { source, dialect }) =
         state.core.traps.get(TrapTrigger::Signal(sig)).cloned()
     {
-        let _ = host.run_trap_text(state, world, TrapTrigger::Signal(sig), dialect, &source)?;
+        let _ = BuiltinServices::run_trap_text(
+            state,
+            world,
+            host,
+            TrapTrigger::Signal(sig),
+            dialect,
+            &source,
+        )?;
         return Ok(true);
     }
     if let Some(sym) = state.trap_fn(sig) {

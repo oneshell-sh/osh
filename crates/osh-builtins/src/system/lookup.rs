@@ -7,7 +7,7 @@ use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{LaunchError, ShellState};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 use crate::bash_lookup::{builtin_bash_type, describe_commands};
 use crate::flags::FlagParser;
@@ -253,7 +253,7 @@ fn spawn_external_direct<W: OsWorld>(
     path_override: Option<&[u8]>,
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     if cmd.contains(&b'/') && state.core.options.get(osh_core::OptId::Restricted) {
@@ -282,7 +282,7 @@ fn spawn_external_direct<W: OsWorld>(
         c_argv.push(nfb);
     }
     let envp = state.core.scopes.export_env_pairs(&state.core.interner);
-    host.spawn_external_fg(state, world, program, c_argv, envp, argv, None)
+    BuiltinServices::spawn_external_fg(state, world, program, c_argv, envp, argv, None)
 }
 
 /// `whence [-vwpafmc] name...`

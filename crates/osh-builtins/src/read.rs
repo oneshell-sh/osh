@@ -4,7 +4,7 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, StateError, Value, VarFlags};
 use osh_sys::{CtypeLocale, OsWorld, SavedTermios, SysError};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::io_columns::{get_ifs, split_ifs_all_escaped, split_ifs_n_escaped, trim_ifs_ws};
@@ -252,7 +252,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     }
                 } else {
                     let sym = state.intern_str("REPLY");
-                    let _ = host.store_text(sym, SmallBytes::empty(), state, world);
+                    let _ =
+                        BuiltinServices::store_text(sym, SmallBytes::empty(), state, world, host);
                 }
             }
             return Ok(if bash && ms > 0 {
@@ -467,7 +468,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
             let sym = state.intern(target);
             let mut elements = Vec::with_capacity(fields.len());
             for field in fields {
-                elements.push(host.element_text(sym, field, state, world)?);
+                elements.push(BuiltinServices::element_text(
+                    sym, field, state, world, host,
+                )?);
             }
             let policy = state.core.options;
             state.core.scopes.set_var(
@@ -496,7 +499,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if let Some(v) = val {
             let sym = state.intern_str("REPLY");
-            host.store_text(sym, v, state, world)?;
+            BuiltinServices::store_text(sym, v, state, world, host)?;
         }
         return Ok(if hit_eof {
             ExitStatus::FAILURE
@@ -554,7 +557,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if plain_var {
             let sym = state.intern(name);
-            if let Err(err) = host.store_text(sym, trimmed, state, world) {
+            if let Err(err) = BuiltinServices::store_text(sym, trimmed, state, world, host) {
                 return handle_read_assign_err(err, bash, true, state, world);
             }
         } else if !no_assign {

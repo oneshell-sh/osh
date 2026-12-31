@@ -23,12 +23,7 @@ fn prog_name() -> String {
 }
 
 fn main() {
-    osh_sys::register_bash_strmatch(osh_builtins::bash_strmatch);
-    osh_builtins::modules::register_bash_hist_expander(|line, history, cwd, hc| {
-        osh_zle::history_expand::expand_bash_history_line_mut(line, history, cwd, hc)
-            .map(|r| (r.line, r.expanded, r.print_only))
-            .map_err(|e| e.message)
-    });
+    osh::ensure_runtime_hooks_registered();
     let config = match parse_args(std::env::args_os()) {
         Ok(cfg) => cfg,
         Err(err) => {

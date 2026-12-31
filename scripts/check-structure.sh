@@ -185,6 +185,7 @@ ALLOWED = {
     "BuiltinDispatcher",
     "BuiltinHandler",
     "BuiltinLookup",
+    "BuiltinServices",
     "ControlFlow",
     "EvalHost",
     "NoopEvalHost",
@@ -338,7 +339,164 @@ if ! python3 "$ROOT/conformance/sync.py" --check; then
     status=1
 fi
 
+# 8. Enforce audited waitpid/wait_pid allowlist outside osh-sys (non-test production code).
+# 9. Ratchet raw `dialect ==/!= DialectId::` checks in non-test production code.
+MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-335}"
+if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1]) / "crates"
+max_dialect_checks = int(sys.argv[2])
+
+ALLOWED_WAITPID_FILES = {
+    "crates/osh-builtins/src/modules/bash_jobs.rs",
+    "crates/osh-builtins/src/modules/zpty_reap.rs",
+    "crates/osh-builtins/src/modules/zsh_misc.rs",
+    "crates/osh-builtins/src/system/jobs.rs",
+    "crates/osh-builtins/src/system/wait.rs",
+    "crates/osh-state/src/job_ops.rs",
+    "crates/osh-vm/src/redir/frame.rs",
+    "crates/osh-vm/src/vm/jobs.rs",
+    "crates/osh-vm/src/vm/traps.rs",
+    "crates/osh/src/agent_mcp/reactor.rs",
+    "crates/osh/src/agent_mcp/worker_bg.rs",
+}
+
+cfg_test_re = re.compile(
+    r"^\s*#\[cfg\(\s*(?:test|all\([^)]*\btest\b[^)]*\)|any\(\s*test\b[^)]*\))\s*\)\]\s*$"
+)
+attr_re = re.compile(r"^\s*#\[")
+char_lit_re = re.compile(r"^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'")
+dialect_re = re.compile(r"\bdialect\s*[!=]=\s*DialectId::")
+waitpid_re = re.compile(r"\bwait_?pid\b")
+
+
+def sanitize_line(line: str, state: dict) -> str:
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if state["block_comment"] > 0:
+            if line.startswith("/*", i):
+                state["block_comment"] += 1
+                i += 2
+            elif line.startswith("*/", i):
+                state["block_comment"] -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if state["raw_hashes"] is not None:
+            end_tok = '"' + "#" * state["raw_hashes"]
+            if line.startswith(end_tok, i):
+                state["raw_hashes"] = None
+                i += len(end_tok)
+            else:
+                i += 1
+            continue
+        if state["in_string"]:
+            if line[i] == "\\":
+                i += 2
+            elif line[i] == '"':
+                state["in_string"] = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if line.startswith("//", i):
+            break
+        if line.startswith("/*", i):
+            state["block_comment"] = 1
+            i += 2
+            continue
+        raw_start = i + 1 if line[i] in ("b", "c") and i + 1 < n and line[i + 1] == "r" else i
+        if line[raw_start] == "r" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            j = raw_start + 1
+            while j < n and line[j] == "#":
+                j += 1
+            if j < n and line[j] == '"':
+                state["raw_hashes"] = j - (raw_start + 1)
+                i = j + 1
+                continue
+        if line[i] == '"':
+            state["in_string"] = True
+            i += 1
+            continue
+        if line[i] == "'":
+            m = char_lit_re.match(line[i:])
+            if m:
+                i += m.end()
+                continue
+        out.append(line[i])
+        i += 1
+    return "".join(out)
+
+
+dialect_hits = 0
+waitpid_files = set()
+repo_root = root.parent
+
+for path in sorted(root.glob("*/src/**/*.rs")):
+    if any(part == "tests" for part in path.parts) or "test" in path.name:
+        continue
+    state = {"block_comment": 0, "in_string": False, "raw_hashes": None}
+    pending_test = False
+    depth = 0
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        code = sanitize_line(raw, state)
+        stripped = code.strip()
+        if depth > 0:
+            depth += code.count("{") - code.count("}")
+            if depth <= 0:
+                depth = 0
+            continue
+        if cfg_test_re.match(code):
+            pending_test = True
+            continue
+        if pending_test:
+            if not stripped or attr_re.match(code):
+                continue
+            opens, closes = code.count("{"), code.count("}")
+            if opens > 0:
+                depth = max(0, opens - closes)
+                pending_test = False
+                continue
+            if ";" in code:
+                pending_test = False
+                continue
+            continue
+        dialect_hits += len(dialect_re.findall(code))
+        if "osh-sys" not in path.parts and waitpid_re.search(code):
+            waitpid_files.add(str(path.relative_to(repo_root)))
+
+failed = False
+unexpected = sorted(waitpid_files - ALLOWED_WAITPID_FILES)
+stale = sorted(ALLOWED_WAITPID_FILES - waitpid_files)
+if unexpected:
+    for f in unexpected:
+        print(f"FAIL: unauthorized waitpid/wait_pid usage outside osh-sys: {f}", file=sys.stderr)
+    failed = True
+if stale:
+    for f in stale:
+        print(f"FAIL: stale ALLOWED_WAITPID_FILES entry (remove it): {f}", file=sys.stderr)
+    failed = True
+if dialect_hits > max_dialect_checks:
+    print(
+        f"FAIL: raw `dialect ==/!= DialectId::` count {dialect_hits} exceeds ratchet {max_dialect_checks} "
+        "(use DialectCaps or EvalPolicy instead)",
+        file=sys.stderr,
+    )
+    failed = True
+if failed:
+    sys.exit(1)
+PY
+then
+    status=1
+fi
+
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate)"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate + waitpid allowlist + raw dialect ratchet <= ${MAX_RAW_DIALECT_CHECKS})"
 fi
 exit "$status"

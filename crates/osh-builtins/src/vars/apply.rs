@@ -6,7 +6,7 @@ use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot, adopt_text_base};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 pub(super) use super::slot_ops::{
     find_slot_location, local_frame_idx, report_var_state_err, report_var_state_err_opts,
@@ -494,13 +494,14 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         }
         let mut store = |for_elements: bool, text: &[u8]| {
             let text = SmallBytes::from_slice(text);
-            host.eval_store_value(
+            BuiltinServices::eval_store_value(
                 new_flags,
                 for_elements,
                 appended_to.clone(),
                 text,
                 state,
                 world,
+                host,
             )
             .map_err(|err| match err {
                 VmError::Arith(msg)

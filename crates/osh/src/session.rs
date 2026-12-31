@@ -33,6 +33,7 @@ pub struct ShellSession<W: OsWorld> {
 
 impl<W: OsWorld> ShellSession<W> {
     fn from_state(world: W, mut state: ShellState, dialect: DialectId) -> Self {
+        crate::ensure_runtime_hooks_registered();
         let host = SessionHost::for_dialect(dialect);
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);

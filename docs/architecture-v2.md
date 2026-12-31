@@ -1,0 +1,62 @@
+# `osh` architecture v2 (Shape A — living contract)
+
+Adopted in `/pstack:architect` on `2026-12-31` to resolve the 5 internal seam and state-coupling
+fractures inside the existing 11-crate lower-triangular DAG without prematurely locking dirty
+seams into new cross-crate public APIs. Mirrors [osh-blood `docs/architecture-v2.md`](https://github.com/oneshell-sh/osh-blood/blob/main/docs/architecture-v2.md).
+
+## Baseline metrics (before Phase 1, `main @ 1ea9069`)
+
+| Metric | Baseline | Notes |
+| --- | ---: | --- |
+| Production `.rs` files / LOC | `563` / `222,179` | Total with tests: `740` / `288,977` |
+| Files near `750`-LOC cap (`>= 700` LOC) | `70` | `15` files crammed at `746–750` LOC |
+| `#[path = ...]` directives | `26` across `15` files | Horizontal cap-pressure splits |
+| `EvalHost<W>` trait methods | `19` | `9` were VM-internal default helpers; `3` had `too_many_arguments` |
+| `CoreState` / `SessionState` `pub` fields | `64/64` and `26/26` | Raw state penetration across crates |
+| `.core.options` / `.core.scopes` hits | `1,248` (`206` files) / `701` (`149` files) | Direct internal field access |
+| Raw `dialect ==/!= DialectId::` hits | `351` across `103` files | `DialectCaps` existed (`156` hits) with no ratchet |
+| Production `waitpid`/`wait_pid` outside `osh-sys` | `12` files across `4` crates | No allowlist or single non-blocking reap entry |
+| Root `.rs` files (`osh-state` / `osh` / `osh-builtins`) | `48` / `31` / `30` | Flat god-roots |
+| Library-mode runtime hooks | `main.rs` only | `ShellSession::from_state` skipped `register_bash_*` |
+
+## Target single-owner facades (Shape A)
+
+1. **`EvalHost<W>` + `BuiltinServices` (`osh-vm`)**
+   - `EvalHost<W>` narrows to the `10` genuine host callbacks (`eval_bytes`, `source_file`,
+     `exec_hir_unit`, `call_function`, `expand_text`, `param_elements`, `eval_autoload_bytes`,
+     `compile_zwc_file`, `is_set`, `eval_arith`).
+   - `BuiltinServices` (`crates/osh-vm/src/builtin_services.rs`) hosts the `9` stateless VM-internal
+     helpers (`store_text`, `element_text`, `eval_store_value`, `eval_element_value`,
+     `expand_prompt`, `run_trap_text`, `report_arith_error`, `read_zwc_manifest`,
+     `spawn_external_fg`) as associated functions and joins Gate #5's seam allowlist.
+2. **`EvalPolicy` (`osh-core` + `osh-state`)**
+   - Single `Copy` runtime policy snapshot derived from `ShellOptions` + `DialectCaps`, exposed via
+     `ShellOptions::eval_policy(&self)` and `ShellState::eval_policy(&self)`.
+3. **`ChildReaper` (`osh-state/src/job_ops.rs`)**
+   - Single non-blocking child-reaping entry point (`reap_all_nonblocking`) backed by Gate #8
+     auditing every production `waitpid`/`wait_pid` file outside `osh-sys`.
+4. **`VarStore` facade (Phase 2)**
+   - Single write owner encapsulating `tied_vars`, `readonly`, `integer`, `allexport`, and special
+     parameter hooks, gradually retiring raw `.core.scopes` writes.
+5. **Internal sub-domain DAGs (Phases 2–4)**
+   - `osh-vm` 5-domain one-way DAG (`arith`/`cond` -> `expand` -> `redir`/`jobs` -> `bytecode`/`osr` -> `vm`).
+   - `osh-state` 5-subdomain layout (`core`, `scope`, `options`, `proc`, `modules`).
+   - `osh` 5-subdomain layout (`cli`, `runtime`, `repl`, `host`, `agent`).
+
+## 4-phase migration roadmap & static ratchets (`scripts/check-structure.sh`)
+
+- **Phase 1 — Seam & policy boundaries:** `ensure_runtime_hooks_registered()` in `ShellSession`,
+  `EvalHost` split (`19 -> 10`) + `BuiltinServices`, `EvalPolicy`, `reap_all_nonblocking`,
+  Gate #8 (`waitpid` allowlist outside `osh-sys`), Gate #9 (raw `dialect ==/!= DialectId::` ratchet).
+- **Phase 2 — `osh-state` encapsulation & de-flattening:** `VarStore` facade, `CoreState`/`SessionState`
+  accessors, 5-subdomain reorganization, Gate #10 (no new `#[path = ...]` / overflow filenames).
+- **Phase 3 — `osh-vm` internal 5-domain DAG:** eliminate `expand -> vm`/`osh_jit`, `arith -> vm`,
+  `redir/frame -> waitpid`, and `bytecode -> vm` reverse edges; Gate #11 (`osh-vm` DAG + `vm/jobs` ratchet).
+- **Phase 4 — `osh` composition root & doc alignment:** organize `osh/src/` into 5 subdomains and
+  refresh `docs/architecture.md` metrics and Mermaid diagram.
+
+## Deviation log
+
+| Date | Unit | Deviation from sketch | Accepted by |
+| --- | --- | --- | --- |
+| 2026-12-31 | Phase 1 | `EvalHost<W>` narrowed `19 -> 10` methods; `9` stateless VM helpers moved to `BuiltinServices` (`crates/osh-vm/src/builtin_services.rs`, added to Gate #5 allowlist, `13` `osh-builtins` caller files migrated, 2 unused `_host` params prefixed). `ensure_runtime_hooks_registered()` (`std::sync::Once`) wired into `ShellSession::from_state` and `main.rs` with library-mode test. Added `EvalPolicy` (`osh-core` + `osh-state`) and `reap_all_nonblocking()` (`osh-state/src/job_ops.rs`). Gate #8 (`waitpid`/`wait_pid` outside `osh-sys`) locked at exact **`11`** prod files (`kill.rs` only matched comments/strings/tests). Gate #9 (raw `dialect ==/!= DialectId::`) locked at **`<= 335`** (sanitizer-stripped count). Verified: `check-structure.sh`, `cargo fmt --all --check`, `clippy -D warnings`, `doctests` (`14/14`), `rustdoc -D warnings`, `check-formal.sh --all` (`7/7` TLA+ models + `20/20` mutants + conform), and `conformance/run.py --edition rust --suite ci` (`170/170` + `6/6`). | Verified locally (PR pending CI) |

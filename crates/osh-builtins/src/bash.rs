@@ -4,7 +4,7 @@ use osh_core::{ArrayBase, ExitStatus, Fd, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_state::{InPlaceOutcome, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
-use osh_vm::{ControlFlow, EvalHost, VmError};
+use osh_vm::{BuiltinServices, ControlFlow, EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
@@ -559,7 +559,7 @@ fn deliver_mapfile_line<W: OsWorld>(
             return Err(err);
         }
     }
-    let item = host.element_text(sym, item, state, world)?;
+    let item = BuiltinServices::element_text(sym, item, state, world, host)?;
     store_mapfile_elem(state, sym, idx, item)?;
     *lines_stored = next_count;
     Ok(())

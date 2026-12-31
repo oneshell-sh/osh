@@ -6,7 +6,7 @@ use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{AutoloadSpec, JobState, ShellState, Value};
 use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
@@ -595,7 +595,7 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     }
 
     if let Some(ref p) = prompt {
-        let expanded = host.expand_prompt(p.as_bytes(), state, world);
+        let expanded = BuiltinServices::expand_prompt(p.as_bytes(), state, world, host);
         let _ = write_all_fd(world, Fd::STDERR, expanded.as_bytes());
     }
 

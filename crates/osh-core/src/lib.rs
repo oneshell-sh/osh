@@ -5,6 +5,7 @@
 
 mod bash_quote;
 pub mod bytes;
+pub mod eval_policy;
 pub mod ids;
 mod int_constant;
 mod nul_free;
@@ -16,6 +17,7 @@ mod var_name;
 
 pub use bash_quote::BashQuoter;
 pub use bytes::{SMALL_BYTES_INLINE_CAP, SmallBytes, strip_nul_bytes};
+pub use eval_policy::EvalPolicy;
 pub use ids::{
     ExitStatus, Fd, Interner, InvalidFdError, JobId, Pgid, Pid, Signal, SourceId, Span, Symbol,
 };

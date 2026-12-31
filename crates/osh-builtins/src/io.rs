@@ -386,7 +386,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        host.store_text(sym, SmallBytes::from(out), state, world)?;
+        osh_vm::BuiltinServices::store_text(sym, SmallBytes::from(out), state, world, host)?;
     } else {
         return write_print_output(state, world, out_fd, &out);
     }
@@ -469,7 +469,9 @@ fn expand_print_prompt<W: OsWorld>(
         cur = out;
     }
     if state.core.options.get(osh_core::OptId::PromptPercent) {
-        return Ok(host.expand_prompt(&cur, state, world));
+        return Ok(osh_vm::BuiltinServices::expand_prompt(
+            &cur, state, world, host,
+        ));
     }
     Ok(SmallBytes::from(cur))
 }
