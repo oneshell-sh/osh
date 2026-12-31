@@ -341,14 +341,17 @@ fi
 
 # 8. Enforce audited waitpid/wait_pid allowlist outside osh-sys (non-test production code).
 # 9. Ratchet raw `dialect ==/!= DialectId::` checks in non-test production code.
+# 10. Ratchet non-test `#[path = ...]` directives and overflow-named production files.
 MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-335}"
-if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" <<'PY'
+MAX_PATH_ATTRS="${OSH_MAX_PATH_ATTRS:-20}"
+if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" "$MAX_PATH_ATTRS" <<'PY'
 import pathlib
 import re
 import sys
 
 root = pathlib.Path(sys.argv[1]) / "crates"
 max_dialect_checks = int(sys.argv[2])
+max_path_attrs = int(sys.argv[3])
 
 ALLOWED_WAITPID_FILES = {
     "crates/osh-builtins/src/modules/bash_jobs.rs",
@@ -356,12 +359,19 @@ ALLOWED_WAITPID_FILES = {
     "crates/osh-builtins/src/modules/zsh_misc.rs",
     "crates/osh-builtins/src/system/jobs.rs",
     "crates/osh-builtins/src/system/wait.rs",
-    "crates/osh-state/src/job_ops.rs",
+    "crates/osh-state/src/proc/job_ops.rs",
     "crates/osh-vm/src/redir/frame.rs",
     "crates/osh-vm/src/vm/jobs.rs",
     "crates/osh-vm/src/vm/traps.rs",
     "crates/osh/src/agent_mcp/reactor.rs",
     "crates/osh/src/agent_mcp/worker_bg.rs",
+}
+
+ALLOWED_OVERFLOW_FILES = {
+    "crates/osh-builtins/src/bash_ext.rs",
+    "crates/osh-builtins/src/modules/sys_extra.rs",
+    "crates/osh-jit/src/lower_ext.rs",
+    "crates/osh-jit/src/osr/analyze_helpers.rs",
 }
 
 cfg_test_re = re.compile(
@@ -371,6 +381,8 @@ attr_re = re.compile(r"^\s*#\[")
 char_lit_re = re.compile(r"^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'")
 dialect_re = re.compile(r"\bdialect\s*[!=]=\s*DialectId::")
 waitpid_re = re.compile(r"\bwait_?pid\b")
+path_attr_re = re.compile(r"#\s*\[\s*path\s*=")
+overflow_re = re.compile(r"_(?:slow|cold|compat|helpers|ext|extra|more|part\d*)\.rs$")
 
 
 def sanitize_line(line: str, state: dict) -> str:
@@ -435,12 +447,16 @@ def sanitize_line(line: str, state: dict) -> str:
 
 
 dialect_hits = 0
+path_attr_hits = 0
 waitpid_files = set()
+overflow_files = set()
 repo_root = root.parent
 
 for path in sorted(root.glob("*/src/**/*.rs")):
     if any(part == "tests" for part in path.parts) or "test" in path.name:
         continue
+    if overflow_re.search(path.name):
+        overflow_files.add(str(path.relative_to(repo_root)))
     state = {"block_comment": 0, "in_string": False, "raw_hashes": None}
     pending_test = False
     depth = 0
@@ -468,6 +484,8 @@ for path in sorted(root.glob("*/src/**/*.rs")):
                 continue
             continue
         dialect_hits += len(dialect_re.findall(code))
+        if path_attr_re.search(code):
+            path_attr_hits += 1
         if "osh-sys" not in path.parts and waitpid_re.search(code):
             waitpid_files.add(str(path.relative_to(repo_root)))
 
@@ -489,6 +507,23 @@ if dialect_hits > max_dialect_checks:
         file=sys.stderr,
     )
     failed = True
+if path_attr_hits > max_path_attrs:
+    print(
+        f"FAIL: production #[path = ...] count {path_attr_hits} exceeds ratchet {max_path_attrs} "
+        "(use normal module directory layout instead)",
+        file=sys.stderr,
+    )
+    failed = True
+unexpected_overflow = sorted(overflow_files - ALLOWED_OVERFLOW_FILES)
+stale_overflow = sorted(ALLOWED_OVERFLOW_FILES - overflow_files)
+if unexpected_overflow:
+    for f in unexpected_overflow:
+        print(f"FAIL: new overflow-named file (name by domain): {f}", file=sys.stderr)
+    failed = True
+if stale_overflow:
+    for f in stale_overflow:
+        print(f"FAIL: stale ALLOWED_OVERFLOW_FILES entry (remove it): {f}", file=sys.stderr)
+    failed = True
 if failed:
     sys.exit(1)
 PY
@@ -497,6 +532,6 @@ then
 fi
 
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate + waitpid allowlist + raw dialect ratchet <= ${MAX_RAW_DIALECT_CHECKS})"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate + waitpid allowlist + raw dialect ratchet <= ${MAX_RAW_DIALECT_CHECKS} + path-attr ratchet <= ${MAX_PATH_ATTRS} & overflow allowlist)"
 fi
 exit "$status"

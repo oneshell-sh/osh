@@ -31,7 +31,7 @@ pub(super) fn example_prefix_len_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     module_cond_enabled(
         ctx,
         b"zsh/example",
-        osh_state::zsh_ext::ModuleFeatureKind::Condition,
+        osh_state::zsh_tables::ModuleFeatureKind::Condition,
         b"len",
     )
 }
@@ -72,7 +72,7 @@ fn infix_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     module_cond_enabled(
         ctx,
         module,
-        osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
+        osh_state::zsh_tables::ModuleFeatureKind::InfixCond,
         cond_name,
     )
 }
@@ -80,7 +80,7 @@ fn infix_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn module_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     module: &[u8],
-    kind: osh_state::zsh_ext::ModuleFeatureKind,
+    kind: osh_state::zsh_tables::ModuleFeatureKind,
     cond_name: &[u8],
 ) -> Result<bool, VmError> {
     if !ctx.state.session.modules.is_loaded(module) {

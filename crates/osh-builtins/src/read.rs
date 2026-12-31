@@ -232,13 +232,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     let target = single_var.unwrap_or(b"reply");
                     if is_valid_ident(target) {
                         let sym = state.intern(target);
-                        let policy = state.core.options;
-                        let _ = state.core.scopes.set_var(
-                            sym,
-                            Value::indexed(Vec::new(), state.core.options.sparse_arrays()),
-                            AssignScope::Default,
-                            &policy,
-                        );
+                        let val = Value::indexed(Vec::new(), state.options().sparse_arrays());
+                        let _ = state.vars_mut().set(sym, val, AssignScope::Default);
                     }
                 } else if let Some(first_var) = single_var {
                     for (idx_v, name) in std::iter::once(first_var)
@@ -472,13 +467,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     sym, field, state, world, host,
                 )?);
             }
-            let policy = state.core.options;
-            state.core.scopes.set_var(
-                sym,
-                Value::indexed(elements, state.core.options.sparse_arrays()),
-                AssignScope::Default,
-                &policy,
-            )?;
+            let val = Value::indexed(elements, state.options().sparse_arrays());
+            state.vars_mut().set(sym, val, AssignScope::Default)?;
         }
         return Ok(if hit_eof {
             ExitStatus::FAILURE
@@ -713,13 +703,9 @@ fn validate_ifs<W: OsWorld>(
         );
         let default_ifs = SmallBytes::from(" \t\n\0");
         let sym = state.intern_str("IFS");
-        let policy = state.core.options;
-        let _ = state.core.scopes.set_var(
-            sym,
-            Value::Scalar(default_ifs.clone()),
-            AssignScope::Default,
-            &policy,
-        );
+        let _ = state
+            .vars_mut()
+            .set_scalar(sym, default_ifs.clone(), AssignScope::Default);
         return default_ifs;
     }
     ifs

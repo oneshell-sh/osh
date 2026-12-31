@@ -145,6 +145,39 @@ impl Default for CoreState {
 }
 
 impl CoreState {
+    /// Returns the active [`ShellOptions`].
+    #[inline]
+    #[must_use]
+    pub const fn options(&self) -> &ShellOptions {
+        &self.options
+    }
+
+    /// Returns a mutable reference to the active [`ShellOptions`].
+    #[inline]
+    pub const fn options_mut(&mut self) -> &mut ShellOptions {
+        &mut self.options
+    }
+
+    /// Returns a zero-allocation [`osh_core::EvalPolicy`] snapshot for the active options.
+    #[inline]
+    #[must_use]
+    pub const fn eval_policy(&self) -> osh_core::EvalPolicy {
+        self.options.eval_policy()
+    }
+
+    /// Returns a read-only [`crate::VarStoreRef`] facade over variables and options.
+    #[inline]
+    #[must_use]
+    pub const fn vars(&self) -> crate::VarStoreRef<'_> {
+        crate::VarStoreRef::new(self)
+    }
+
+    /// Returns an exclusive [`crate::VarStore`] facade over variables and options.
+    #[inline]
+    pub const fn vars_mut(&mut self) -> crate::VarStore<'_> {
+        crate::VarStore::new(self)
+    }
+
     /// Creates a minimal, lazily initialized core state for `dialect` and `interactive`.
     #[must_use]
     pub fn new(dialect: DialectId, interactive: bool) -> Self {

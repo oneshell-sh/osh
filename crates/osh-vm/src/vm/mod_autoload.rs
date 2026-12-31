@@ -1,7 +1,7 @@
 //! Runtime module feature autoloading (`zmodload -aF`, `-ab`, `-ap`, `-ac`).
 
 use osh_core::SmallBytes;
-use osh_state::zsh_ext::{ModuleFeature, ModuleFeatureKind};
+use osh_state::zsh_tables::{ModuleFeature, ModuleFeatureKind};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;

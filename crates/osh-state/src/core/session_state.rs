@@ -17,7 +17,7 @@ use crate::zgdbm::ZgdbmState;
 use crate::zle_state::ZleState;
 use crate::zprof::ZprofState;
 use crate::zpty::ZptyEntry;
-use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
+use crate::zsh_tables::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
 
 /// Direction of an open `zsh/net/tcp` session.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

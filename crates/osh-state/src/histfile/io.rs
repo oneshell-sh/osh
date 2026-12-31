@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use osh_core::{Fd, NulFreeBytes};
 use osh_sys::{OpenFlags, OsWorld, SysError};
 
-use crate::zsh_ext::{HistoryEntry, HistoryStore};
+use crate::zsh_tables::{HistoryEntry, HistoryStore};
 
 pub(crate) type FileStamp = (u64, u64, i64, i64);
 

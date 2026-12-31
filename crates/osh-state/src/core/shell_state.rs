@@ -200,6 +200,32 @@ impl ShellState {
             .switch_dialect(target, self.core.interactive);
     }
 
+    /// Returns the active [`ShellOptions`].
+    #[inline]
+    #[must_use]
+    pub const fn options(&self) -> &ShellOptions {
+        &self.core.options
+    }
+
+    /// Returns a mutable reference to the active [`ShellOptions`].
+    #[inline]
+    pub const fn options_mut(&mut self) -> &mut ShellOptions {
+        &mut self.core.options
+    }
+
+    /// Returns a read-only [`crate::VarStoreRef`] facade over variables and options.
+    #[inline]
+    #[must_use]
+    pub const fn vars(&self) -> crate::VarStoreRef<'_> {
+        crate::VarStoreRef::new(&self.core)
+    }
+
+    /// Returns an exclusive [`crate::VarStore`] facade over variables and options.
+    #[inline]
+    pub const fn vars_mut(&mut self) -> crate::VarStore<'_> {
+        crate::VarStore::new(&mut self.core)
+    }
+
     /// Returns a zero-allocation [`osh_core::EvalPolicy`] snapshot for the active shell options.
     #[inline]
     #[must_use]

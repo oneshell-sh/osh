@@ -4,7 +4,7 @@ use osh_core::{DialectId, Fd, int_constant_len, is_valid_ident, parse_int_consta
 use std::sync::Arc;
 
 use osh_hir::ArithText;
-use osh_state::zsh_ext::ModuleFeatureKind;
+use osh_state::zsh_tables::ModuleFeatureKind;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 

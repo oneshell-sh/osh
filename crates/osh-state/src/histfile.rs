@@ -12,7 +12,7 @@ use osh_sys::{OpenFlags, OsWorld};
 
 use crate::core_state::CoreState;
 use crate::value::Value;
-use crate::zsh_ext::{HistoryEntry, HistoryStore};
+use crate::zsh_tables::{HistoryEntry, HistoryStore};
 
 use self::io::{
     DiskHistState, FileStamp, atomic_rewrite, disk_matches_imported, format_entries,

@@ -1,6 +1,6 @@
 //! Static `.rodata` catalog of standard Zsh 5.9 modules and their exposed features.
 
-use osh_state::zsh_ext::{ModuleFeature, ModuleFeatureKind};
+use osh_state::zsh_tables::{ModuleFeature, ModuleFeatureKind};
 
 /// Static module descriptor matching Zsh 5.9's feature declarations.
 pub(crate) struct ModuleCatalogEntry {
