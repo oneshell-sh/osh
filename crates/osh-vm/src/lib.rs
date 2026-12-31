@@ -37,6 +37,7 @@
 //! ```
 
 pub mod arith;
+mod builtin_services;
 pub mod bytecode;
 pub mod cond;
 mod cond_regex;
@@ -52,6 +53,7 @@ pub mod vm;
 mod tests;
 
 pub use arith::{ArithVal, eval_arith, eval_math_func};
+pub use builtin_services::BuiltinServices;
 pub use bytecode::codec::{
     BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeCodecError,
     CachedChunk, CachedChunkRef, FileStamp, ZwcManifest, decode_bytecode_bundle,

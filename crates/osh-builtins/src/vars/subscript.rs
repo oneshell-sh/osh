@@ -4,7 +4,7 @@ use osh_core::{ArrayBase, DialectId, ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 use std::sync::Arc;
 
 use super::apply::{
@@ -401,8 +401,14 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         }
     });
     let elem_flags = opts.applied_to(old_flags);
-    let val =
-        host.eval_element_value(elem_flags, None, SmallBytes::from_slice(val), state, world)?;
+    let val = BuiltinServices::eval_element_value(
+        elem_flags,
+        None,
+        SmallBytes::from_slice(val),
+        state,
+        world,
+        host,
+    )?;
     let Some((fi, si)) = existing_loc else {
         if make_local && !state.core.options.dialect.caps().bash_ext {
             write_builtin_stderr(
@@ -536,7 +542,9 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         _ => None,
     };
     let val = match old {
-        Some(old) => host.eval_element_value(elem_flags, Some(old), val, state, world)?,
+        Some(old) => {
+            BuiltinServices::eval_element_value(elem_flags, Some(old), val, state, world, host)?
+        }
         None => val,
     };
     let is_bash = state.core.options.dialect == DialectId::Bash;

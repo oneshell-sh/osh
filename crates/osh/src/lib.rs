@@ -64,6 +64,23 @@ pub use startup::{
     RcStage, resolve_argv0_emulation, resolve_startup_pwd, run_cli, run_cli_and_exit,
 };
 
+static RUNTIME_HOOKS_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Registers cross-crate Bash runtime callbacks once per process.
+///
+/// Called automatically by [`ShellSession`] construction so library callers get the same
+/// runtime hooks as the CLI binary entry point.
+pub fn ensure_runtime_hooks_registered() {
+    RUNTIME_HOOKS_INIT.call_once(|| {
+        osh_sys::register_bash_strmatch(osh_builtins::bash_strmatch);
+        osh_builtins::modules::register_bash_hist_expander(|line, history, cwd, hc| {
+            osh_zle::history_expand::expand_bash_history_line_mut(line, history, cwd, hc)
+                .map(|r| (r.line, r.expanded, r.print_only))
+                .map_err(|e| e.message)
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -263,5 +280,17 @@ mod tests {
         );
         handle.join().expect("fifo test thread panicked");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_session_registers_bash_history_expander() {
+        let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Bash, false);
+        sess.state
+            .session
+            .history
+            .push(0, SmallBytes::from("echo from_lib"));
+        let status = sess.eval_command_string(b"history -p '!!'");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(sess.world.stdout_bytes(), b"echo from_lib\n");
     }
 }

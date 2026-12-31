@@ -4,7 +4,7 @@
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 use crate::exec_policy_fs::check_write_path;
 use crate::flags::FlagParser;
@@ -123,7 +123,7 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
 
 fn run_zcompile_test<W: OsWorld>(
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    _host: &mut dyn EvalHost<W>,
     rest: &[SmallBytes],
 ) -> Result<ExitStatus, VmError> {
     let Some(file) = rest.first() else {
@@ -132,7 +132,7 @@ fn run_zcompile_test<W: OsWorld>(
     let Some(raw) = read_file_bytes_via_world(world, file.as_bytes()) else {
         return Ok(ExitStatus::FAILURE);
     };
-    let Some((mapped, members)) = host.read_zwc_manifest(&raw) else {
+    let Some((mapped, members)) = BuiltinServices::read_zwc_manifest(&raw) else {
         return Ok(ExitStatus::FAILURE);
     };
     if rest.len() == 1 {

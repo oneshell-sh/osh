@@ -200,6 +200,13 @@ impl ShellState {
             .switch_dialect(target, self.core.interactive);
     }
 
+    /// Returns a zero-allocation [`osh_core::EvalPolicy`] snapshot for the active shell options.
+    #[inline]
+    #[must_use]
+    pub const fn eval_policy(&self) -> osh_core::EvalPolicy {
+        self.core.options.eval_policy()
+    }
+
     /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.
     #[inline]
     #[must_use]

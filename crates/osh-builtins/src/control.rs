@@ -7,7 +7,7 @@ pub(crate) use alias::{builtin_alias, builtin_unalias};
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, OptId, SmallBytes};
 use osh_state::{CallSite, Message, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SysError};
-use osh_vm::{ControlFlow, EvalHost, VmError};
+use osh_vm::{BuiltinServices, ControlFlow, EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::test_expr::run_test;
@@ -82,7 +82,8 @@ pub(crate) fn builtin_exit<W: OsWorld>(
         && let Some(TrapAction::Run { source, dialect }) =
             state.core.traps.remove(TrapTrigger::Exit)
     {
-        let res = host.run_trap_text(state, world, TrapTrigger::Exit, dialect, &source);
+        let res =
+            BuiltinServices::run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
         let _ = state.core.traps.remove(TrapTrigger::Exit);
         if let Err(VmError::Exit(ex) | VmError::Control(ControlFlow::Exit(ex))) = res {
             state.core.last_status = ex;
@@ -692,7 +693,7 @@ pub(crate) fn builtin_let<W: OsWorld>(
                         VmError::Arith(msg) if is_let_subscript_arith_err(expr.as_bytes(), msg)
                     );
                 let cmd_prefix = if is_sub_err { "" } else { "let" };
-                host.report_arith_error(state, world, cmd_prefix, err)?;
+                BuiltinServices::report_arith_error(state, world, cmd_prefix, err)?;
                 if is_sub_err {
                     return Err(VmError::Aborted(ExitStatus::FAILURE));
                 }

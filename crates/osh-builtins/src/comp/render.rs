@@ -10,7 +10,7 @@ use osh_state::comp_state::{
     CompOverlayItem,
 };
 use osh_sys::{FileMeta, OsWorld};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{BuiltinServices, EvalHost, VmError};
 
 use crate::util::{shell_quote_zsh, write_all_fd};
 
@@ -287,7 +287,7 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
         let visible_matches: Vec<&CompMatch> = g.matches.iter().filter(|m| !m.hidden).collect();
         if !visible_matches.is_empty() {
             for exp in &g.explanations {
-                let rendered = host.expand_prompt(exp.as_bytes(), state, world);
+                let rendered = BuiltinServices::expand_prompt(exp.as_bytes(), state, world, host);
                 if !any {
                     out.extend_from_slice(b"\r\n");
                     any = true;
@@ -320,7 +320,7 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
             }
         }
         for msg in &g.messages {
-            let rendered = host.expand_prompt(msg.as_bytes(), state, world);
+            let rendered = BuiltinServices::expand_prompt(msg.as_bytes(), state, world, host);
             if !any {
                 out.extend_from_slice(b"\r\n");
                 any = true;
@@ -380,7 +380,7 @@ fn push_expanded_lines<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) {
     for raw in raw_items {
-        let rendered = host.expand_prompt(raw.as_bytes(), state, world);
+        let rendered = BuiltinServices::expand_prompt(raw.as_bytes(), state, world, host);
         for line in rendered.as_bytes().split(|&b| b == b'\n') {
             let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
             if !trimmed.is_empty() {

@@ -597,6 +597,13 @@ impl ShellOptions {
     pub const fn bash_inherit_errexit(&self) -> bool {
         self.get(OptId::ShoptInheritErrexit)
     }
+
+    /// Captures a zero-allocation [`crate::EvalPolicy`] snapshot for evaluators and builtins.
+    #[inline]
+    #[must_use]
+    pub const fn eval_policy(&self) -> crate::EvalPolicy {
+        crate::EvalPolicy::from_options(self)
+    }
 }
 
 impl Default for ShellOptions {
