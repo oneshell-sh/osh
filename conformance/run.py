@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -45,7 +46,7 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    osh_bin = str(Path(args.osh).resolve())
+    osh_bin = os.path.abspath(args.osh)
     py = sys.executable
     steps: list[tuple[str, list[str]]] = []
 
