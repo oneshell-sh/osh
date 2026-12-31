@@ -4,6 +4,22 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-31
+
+### Added
+- Added MCP `tasks` protocol support, `stdout_truncated`/`stderr_truncated` audit fields, and Zsh `sysopen` numeric fd (`#32`).
+- Added shared conformance suite manifest with drift gate (`#30`).
+- Added project-local verification skill and feature map (`#41`, `#42`).
+
+### Fixed
+- Enforced `ExecPolicy` write checks on `zsh/mapfile` and `zsh/db/gdbm`, unwrapped nested `command`/`builtin`/`exec` wrappers in `inspect`, and capped `printf` and Zsh `${(l:...)}`/`${(r:...)}` pad widths at 16 MiB (`#38`).
+- Parsed Zsh `//#`, `//%`, `/#%`, and `//#%` replace anchors before expansion instead of stripping post-expansion (`#39`).
+- Fixed GNU bash race in `SIGCHLD` trap test (`#33`).
+
+### Changed
+- Completed 4-phase architecture consolidation (`EvalHost` split, `EvalPolicy`, `VarStore` 5-subdomain layout, `osh-vm` internal DAG, `osh` composition root, and structural ratchets `#34`–`#37`).
+- Refreshed benchmark SVG alt text (`#31`) and synced the formal-verification skill to `0aaadf3` (`#40`).
+
 ## [0.1.7] - 2026-12-30
 
 ### Fixed

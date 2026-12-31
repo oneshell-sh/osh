@@ -12,7 +12,7 @@ Follow these safety invariants on every task:
 - Keep the current terminal session open until a **new** login session is verified.
 - Always revert the login shell before uninstalling if the account login shell points to `osh`.
 
-Prebuilt `v0.1.7` targets: `x86_64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-apple-darwin`, and `x86_64-apple-darwin`. Older Linux systems build from source (Rust 1.88+).
+Prebuilt `v0.1.8` targets: `x86_64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-unknown-linux-gnu` (`glibc 2.28+`), `aarch64-apple-darwin`, and `x86_64-apple-darwin`. Older Linux systems build from source (Rust 1.88+).
 
 ## 1. Inspect environment (read-only)
 
@@ -107,7 +107,7 @@ Keep the current terminal open. Open a **new** login session and verify:
 ```sh
 echo "$SHELL"
 "$SHELL" --version
-# Zsh shim:  zsh 5.9.3 (osh 0.1.7)
+# Zsh shim:  zsh 5.9.3 (osh 0.1.8)
 # Bash shim: GNU bash, version 5.3.0(1)-osh
 osh --version
 ```
