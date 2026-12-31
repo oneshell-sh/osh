@@ -150,8 +150,8 @@ print "${arr[@]/#%drop/}"
 "##
     .as_bytes();
     let (out, _) = run_pair(DialectId::Zsh, zsh_cases);
-    // Note: `\%` -> `%` anchor and `${arr[@]/#%drop/}` deletion match osh's existing slow path.
-    let expected = b"aXb_c_d\na-b-c-d\nZ_c_d\na_b_W\nQa_b_c_d\na_b_c_dQ\n!a%b!\n#a%b#?\ncafe_cafe\ncaf\xc3\xa9_caf\xc3\xa9\nbar_bar_bar\nkeep keep2\n";
+    // Note: `${arr[@]/#%drop/}` deletion matches osh's existing slow path.
+    let expected = b"aXb_c_d\na-b-c-d\nZ_c_d\na_b_W\nQa_b_c_d\na_b_c_dQ\n!a%b!\n#a?b#\ncafe_cafe\ncaf\xc3\xa9_caf\xc3\xa9\nbar_bar_bar\nkeep keep2\n";
     assert_eq!(out, expected);
 
     let bash_cases = br#"

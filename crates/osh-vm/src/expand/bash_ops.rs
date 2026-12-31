@@ -453,34 +453,6 @@ pub(super) fn transform_case_string(
     SmallBytes::from(bytes)
 }
 
-/// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.
-pub(crate) fn normalize_replace_anchors(
-    mode: osh_hir::ReplaceMode,
-    pat: &[u8],
-) -> (osh_hir::ReplaceMode, &[u8]) {
-    match mode {
-        osh_hir::ReplaceMode::All => {
-            if let Some(rest) = pat.strip_prefix(b"#%") {
-                (osh_hir::ReplaceMode::Whole, rest)
-            } else if let Some(rest) = pat.strip_prefix(b"#") {
-                (osh_hir::ReplaceMode::Prefix, rest)
-            } else if let Some(rest) = pat.strip_prefix(b"%") {
-                (osh_hir::ReplaceMode::Suffix, rest)
-            } else {
-                (mode, pat)
-            }
-        }
-        osh_hir::ReplaceMode::Prefix => {
-            if let Some(rest) = pat.strip_prefix(b"%") {
-                (osh_hir::ReplaceMode::Whole, rest)
-            } else {
-                (mode, pat)
-            }
-        }
-        _ => (mode, pat),
-    }
-}
-
 /// Expands a scalar word in Bash assignment / fallback contexts, joining `$@` / `${arr[@]}`
 /// with spaces while joining `$*` / `${arr[*]}` with the first byte of `$IFS`.
 pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(

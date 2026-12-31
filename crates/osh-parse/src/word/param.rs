@@ -115,6 +115,18 @@ pub fn parse_param_op<S: WordSyntax>(
         }
     }
     if ctx.has_extensions() {
+        if S::ZSH {
+            for (operator, mode) in [
+                (b"//#%".as_slice(), ReplaceMode::Whole),
+                (b"/#%", ReplaceMode::Whole),
+                (b"//#", ReplaceMode::Prefix),
+                (b"//%", ReplaceMode::Suffix),
+            ] {
+                if let Some(rest) = source.strip_prefix(operator) {
+                    return parse_replace_op(mode, rest, in_double, span, ctx);
+                }
+            }
+        }
         for (operator, mode) in [
             (b"//".as_slice(), ReplaceMode::All),
             (b"/#", ReplaceMode::Prefix),
