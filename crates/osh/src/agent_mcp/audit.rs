@@ -75,16 +75,18 @@ fn truncate_cmd_preview(cmd: &str) -> &str {
     &cmd[..idx]
 }
 
+/// Structured fields for a foreground `exec` JSONL audit entry.
+pub(super) struct AuditExecRecord<'a> {
+    pub(super) shell: &'a str,
+    pub(super) ok: bool,
+    pub(super) exit_code: Option<i32>,
+    pub(super) truncated: bool,
+    pub(super) cmd: &'a str,
+    pub(super) response_bytes: usize,
+}
+
 /// Appends a single JSONL audit record for a completed foreground `exec` tool call.
-pub(super) fn append_audit_exec(
-    world: &mut UnixWorld,
-    path: &str,
-    shell: &str,
-    ok: bool,
-    exit_code: Option<i32>,
-    cmd: &str,
-    response_bytes: usize,
-) {
+pub(super) fn append_audit_exec(world: &mut UnixWorld, path: &str, record: &AuditExecRecord<'_>) {
     let (ts, _) = world.realtime_now();
     let pid = std::process::id();
     let mut w = JsonWriter::with_capacity(256);
@@ -93,18 +95,20 @@ pub(super) fn append_audit_exec(
     w.raw(",\"pid\":");
     w.write_u64(u64::from(pid));
     w.raw(",\"shell\":");
-    w.write_str(shell);
+    w.write_str(record.shell);
     w.raw(",\"tool\":\"exec\",\"ok\":");
-    w.write_bool(ok);
+    w.write_bool(record.ok);
     w.raw(",\"exit_code\":");
-    match exit_code {
+    match record.exit_code {
         Some(code) => w.write_i64(i64::from(code)),
         None => w.raw("null"),
     }
+    w.raw(",\"truncated\":");
+    w.write_bool(record.truncated);
     w.raw(",\"response_bytes\":");
-    w.write_u64(response_bytes as u64);
+    w.write_u64(record.response_bytes as u64);
     w.raw(",\"cmd\":");
-    w.write_str(truncate_cmd_preview(cmd));
+    w.write_str(truncate_cmd_preview(record.cmd));
     w.raw("}\n");
     append_audit_line(world, path, w.as_bytes());
 }

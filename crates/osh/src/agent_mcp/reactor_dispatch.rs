@@ -6,8 +6,8 @@ use osh_core::{Pgid, Signal};
 use osh_sys::{FdIo, KillTarget, SignalOps};
 
 use super::reactor::{
-    PROGRESS_INTERVAL, PendingReq, READ_CHUNK, Reactor, ReqKind, write_jsonrpc_error,
-    write_progress,
+    BgResponseMode, PROGRESS_INTERVAL, PendingReq, READ_CHUNK, Reactor, ReqKind,
+    write_jsonrpc_error, write_progress,
 };
 use super::request::{
     IdValue, JobAction, OwnedId, ProgressToken, ValidatedToolCall, parse_mcp_request,
@@ -29,6 +29,7 @@ impl<'a> Reactor<'a> {
         id: OwnedId,
         call: ValidatedToolCall<'_>,
         progress_token: Option<ProgressToken>,
+        bg_mode: BgResponseMode,
     ) {
         match call {
             ValidatedToolCall::Inspect { command, shell } => {
@@ -89,7 +90,10 @@ impl<'a> Reactor<'a> {
                         target,
                         PendingReq {
                             id,
-                            kind: ReqKind::BgSpawn { job_id },
+                            kind: ReqKind::BgSpawn {
+                                job_id,
+                                mode: bg_mode,
+                            },
                             req: WorkerReq::SpawnBg {
                                 job_id,
                                 job_dir,
@@ -438,6 +442,9 @@ impl<'a> Reactor<'a> {
                 self.out_buf.raw("}");
                 let _ = self.flush_out_buf();
             }
+            "server/discover" => self.handle_server_discover(&req.id),
+            "tasks/get" => self.handle_tasks_get(&req.id, req.task_id.as_deref()),
+            "tasks/cancel" => self.handle_tasks_cancel(&req.id, req.task_id.as_deref()),
             "tools/call" => {
                 let call = match validate_tool_call(&req) {
                     Ok(c) => c,
@@ -454,7 +461,12 @@ impl<'a> Reactor<'a> {
                 };
                 let id = req.id.to_owned_id();
                 let tok = req.progress_token.clone();
-                self.handle_tool_call(id, call, tok);
+                let bg_mode = if req.meta_tasks_enabled {
+                    BgResponseMode::Task
+                } else {
+                    BgResponseMode::Job
+                };
+                self.handle_tool_call(id, call, tok, bg_mode);
             }
             other => {
                 write_jsonrpc_error(

@@ -462,6 +462,33 @@ impl JobManager {
         false
     }
 
+    pub(super) fn task_status(&mut self, job_id: u64) -> Option<&'static str> {
+        let entry = self.jobs.get_mut(&job_id)?;
+        Self::refresh_entry(entry);
+        Some(match entry.status {
+            JobStatus::Running => "working",
+            JobStatus::Exited => "completed",
+            JobStatus::TimedOut => "failed",
+            JobStatus::Killed => "cancelled",
+        })
+    }
+
+    pub(super) fn cancel_task(
+        &mut self,
+        world: &mut UnixWorld,
+        job_id: u64,
+    ) -> Option<&'static str> {
+        let entry = self.jobs.get_mut(&job_id)?;
+        Self::refresh_entry(entry);
+        if entry.status == JobStatus::Running {
+            let _ = world.send_signal(KillTarget::Pgid(Pgid(entry.pgid)), SIG_TERM);
+            let _ = world.send_signal(KillTarget::Pgid(Pgid(entry.pgid)), SIG_KILL);
+            let _ = world.send_signal(KillTarget::Pid(Pid(entry.pid)), SIG_KILL);
+            entry.status = JobStatus::Killed;
+        }
+        Some("cancelled")
+    }
+
     pub(super) fn cancel_waiter(&mut self, target: &OwnedId) -> bool {
         let before = self.waiters.len();
         self.waiters.retain(|w| &w.id != target);

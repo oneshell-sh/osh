@@ -1,7 +1,13 @@
 //! Static MCP protocol constants and pre-encoded `tools/list` schema for `osh mcp`.
 
 /// Supported MCP protocol versions in negotiation preference order.
-pub(super) const PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+pub(super) const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-03-26", "2024-11-05"];
+
+/// Modern MCP protocol version advertised by `server/discover`.
+pub(super) const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// MCP Tasks extension capability identifier.
+pub(super) const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 
 /// Default MCP protocol version returned when the client requests an unsupported version.
 pub(super) const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";

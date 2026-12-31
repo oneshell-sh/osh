@@ -129,27 +129,7 @@ def check_overlapping_resets(osh_bin: str) -> None:
     print("  [PASS] overlapping_resets (ids=[1, 2, 3])")
 
 
-EDITION_CAPS: dict[str, set[str]] = {
-    "blood": {"audit_truncated_post_cap", "zsh_sysopen_numeric_fd", "modern_mcp_tasks"},
-    "rust": set(),
-}
-
-CAP_REASONS: dict[str, str] = {
-    "audit_truncated_post_cap": "audit entry 'truncated: true' post-cap is currently implemented in osh-blood only",
-    "zsh_sysopen_numeric_fd": "sysopen -w -u <numeric_fd> is currently implemented in osh-blood only",
-    "modern_mcp_tasks": "MCP 2026-07-28 server/discover and io.modelcontextprotocol/tasks are currently implemented in osh-blood only",
-}
-
-
-def has_cap(edition: str, cap: str) -> bool:
-    return cap in EDITION_CAPS.get(edition, set())
-
-
-def note_cap_skip(cap: str) -> None:
-    print(f"  [CAP:blood-only] {cap}: {CAP_REASONS[cap]}")
-
-
-def check_audit_log(osh_bin: str, edition: str) -> None:
+def check_audit_log(osh_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="osh_mcp_aud_") as td:
         log_path = os.path.join(td, "audit.jsonl")
         payload = (
@@ -169,36 +149,28 @@ def check_audit_log(osh_bin: str, edition: str) -> None:
         tools = {e.get("tool") for e in entries}
         assert "exec" in tools and "exec_bg" in tools, f"audit missing tools: {entries}"
         exec_entries = [e for e in entries if e.get("tool") == "exec"]
-        if has_cap(edition, "audit_truncated_post_cap"):
-            assert any(e.get("truncated") is True for e in exec_entries), f"audit truncated not updated post-cap: {exec_entries}"
-        else:
-            note_cap_skip("audit_truncated_post_cap")
+        assert any(e.get("truncated") is True for e in exec_entries), f"audit truncated not updated post-cap: {exec_entries}"
 
         bad_path = os.path.join(td, "nonexistent_dir", "audit.jsonl")
         msgs2, stderr2, rc2 = run_mcp(osh_bin, ["bash", f"--audit-log={bad_path}"], call_tool(1, "exec", {"command": "echo hi"}))
         assert rc2 == 0 and len(msgs2) == 1
         assert "warning:" in stderr2.lower() and "audit" in stderr2.lower(), f"expected audit warning on stderr, got: {stderr2!r}"
-    suffix = " (0600, exec truncated post-cap, exec_bg, stderr warning)" if has_cap(edition, "audit_truncated_post_cap") else " (0600, exec, exec_bg, stderr warning)"
-    print(f"  [PASS] audit_log{suffix}")
+    print("  [PASS] audit_log (0600, exec truncated post-cap, exec_bg, stderr warning)")
 
 
-def check_semantic_regressions(osh_bin: str, edition: str) -> None:
+def check_semantic_regressions(osh_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="osh_sem_") as td:
         sym = os.path.join(td, "osh")
         os.symlink(os.path.realpath(osh_bin), sym)
         r_dash = subprocess.run([sym, "dash", "-c", "x=abc; echo ${x: -2}"], text=True, capture_output=True)
         assert r_dash.returncode != 0, f"dash substr should fail, got rc=0 out={r_dash.stdout!r}"
 
-        if has_cap(edition, "zsh_sysopen_numeric_fd"):
-            r_so = subprocess.run([sym, "zsh", "-c", "zmodload zsh/system; sysopen -w -u 9 /dev/null"], text=True, capture_output=True)
-            assert r_so.returncode == 0, f"zsh sysopen -u 9 failed: rc={r_so.returncode} err={r_so.stderr!r}"
-        else:
-            note_cap_skip("zsh_sysopen_numeric_fd")
+        r_so = subprocess.run([sym, "zsh", "-c", "zmodload zsh/system; sysopen -w -u 9 /dev/null"], text=True, capture_output=True)
+        assert r_so.returncode == 0, f"zsh sysopen -u 9 failed: rc={r_so.returncode} err={r_so.stderr!r}"
 
         r_src = subprocess.run([sym, "bash", "-c", 'set --; . /dev/null arg; echo "$#"'], text=True, capture_output=True)
         assert r_src.returncode == 0 and r_src.stdout.strip() == "0", f"bash source empty params leaked: rc={r_src.returncode} out={r_src.stdout!r}"
-    suffix = " (dash substr, zsh sysopen -u 9, bash source empty params)" if has_cap(edition, "zsh_sysopen_numeric_fd") else " (dash substr, bash source empty params)"
-    print(f"  [PASS] semantic_regressions{suffix}")
+    print("  [PASS] semantic_regressions (dash substr, zsh sysopen -u 9, bash source empty params)")
 
 
 def check_modern_mcp_and_tasks(osh_bin: str) -> None:
@@ -300,30 +272,13 @@ def main() -> int:
     )
     args = parser.parse_args()
     print(f"MCP Contract & Regression Suite (edition={args.edition}, osh={args.osh})")
-    passed = 0
-    total = 0
     check_write_policy(args.osh)
-    passed += 1
-    total += 1
     check_max_response_bytes(args.osh)
-    passed += 1
-    total += 1
     check_overlapping_resets(args.osh)
-    passed += 1
-    total += 1
-    check_audit_log(args.osh, args.edition)
-    passed += 1
-    total += 1
-    check_semantic_regressions(args.osh, args.edition)
-    passed += 1
-    total += 1
-    total += 1
-    if has_cap(args.edition, "modern_mcp_tasks"):
-        check_modern_mcp_and_tasks(args.osh)
-        passed += 1
-    else:
-        note_cap_skip("modern_mcp_tasks")
-    print(f"Total: {passed}/{total} contract checks passed (edition={args.edition})")
+    check_audit_log(args.osh)
+    check_semantic_regressions(args.osh)
+    check_modern_mcp_and_tasks(args.osh)
+    print(f"Total: 6/6 contract checks passed (edition={args.edition})")
     return 0
 
 
