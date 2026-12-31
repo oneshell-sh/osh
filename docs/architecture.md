@@ -2,33 +2,34 @@
 
 OneShell (`osh`) is a single-threaded Rust shell that targets Zsh 5.9.3 as its primary dialect. Bash 5.3 and POSIX `sh` and `dash` share the same HIR, runtime state, VM, and Forge JIT pipeline. Fish is not supported and has no parser or stub variants.
 
-Read [ir-spec.md](ir-spec.md) for exact data shapes and IR contracts. Read [roadmap.md](roadmap.md) for shipped scope and next milestones.
+Read [architecture-v2.md](architecture-v2.md) for the Shape A living contract and Phase 1–4 deviation log. Read [ir-spec.md](ir-spec.md) for exact data shapes and IR contracts. Read [roadmap.md](roadmap.md) for shipped scope and next milestones.
 
 ## Workspace layout and dependency DAG
 
-The workspace contains 11 crates, 517 non-test `.rs` files, and 199,672 non-test lines at commit `76befc1` (668 total `.rs` files and 255,601 total lines). Regenerate those counts with the command below.
+The workspace contains 11 crates, 576 non-test `.rs` files, and 222,787 non-test lines (753 total `.rs` files and 289,585 total lines) as of Architecture v2 Phase 4. Regenerate those counts with the command below.
 
 ```sh
-python3 -c 'import pathlib; f=[p for p in pathlib.Path("crates").rglob("*.rs") if "tests" not in p.parts and not p.name.startswith("tests")]; a=list(pathlib.Path("crates").rglob("*.rs")); print(len(f), sum(len(p.read_text().splitlines()) for p in f), len(a), sum(len(p.read_text().splitlines()) for p in a))'
+python3 -c 'import pathlib; f=[p for p in pathlib.Path("crates").rglob("*.rs") if "tests" not in p.parts and not p.name.startswith("tests") and not p.name.endswith("_tests.rs")]; a=list(pathlib.Path("crates").rglob("*.rs")); print(len(f), sum(len(p.read_text().splitlines()) for p in f), len(a), sum(len(p.read_text().splitlines()) for p in a))'
 ```
 
-Every crate except `osh-sys` and `osh-jit` enforces `#![forbid(unsafe_code)]`. The script [scripts/check-structure.sh](../scripts/check-structure.sh) enforces zero `unsafe` tokens outside those two crates, a 750-line cap per `.rs` file, zero `.unwrap()` calls in non-test production code, the `osh-builtins -> osh-vm` seam allowlist (`EvalHost`, `BuiltinDispatcher`, `BuiltinHandler`, `BuiltinLookup`, `ControlFlow`, `NoopEvalHost`, `VmError`), and domain-only `.rs` file and symbol naming.
+Every crate except `osh-sys` and `osh-jit` enforces `#![forbid(unsafe_code)]`. The script [scripts/check-structure.sh](../scripts/check-structure.sh) enforces 11 structural gates: zero `unsafe` tokens outside `osh-sys` and `osh-jit`, `#![forbid(unsafe_code)]` on the other 9 crates, a 750-line cap per `.rs` file, zero `.unwrap()` calls in non-test production code, the `osh-builtins -> osh-vm` seam allowlist (`EvalHost`, `BuiltinDispatcher`, `BuiltinHandler`, `BuiltinLookup`, `BuiltinServices`, `ControlFlow`, `NoopEvalHost`, `VmError`), domain-only `.rs` file and symbol naming, shared `conformance/` manifest SHA-256 parity, audited `waitpid`/`wait_pid` allowlist outside `osh-sys` (11 files), raw `dialect ==/!= DialectId::` ratchet (`<= 344`), `#[path = ...]` ratchet (`<= 10`) & overflow-filename allowlist (4 files), and `osh-vm` internal DAG purity / `osh_jit` confinement / `osh-vm`+`osh` zero `#[path = ...]` / `ALLOWED_VM_PROC_FILES` (14 files).
 
 ```text
 osh/
 ├── Cargo.toml             # Workspace manifest, shared lints, published osh-forge-* 0.2.2 deps
+├── conformance/           # Byte-identical shared harnesses synced with osh-blood (MANIFEST.sha256)
 └── crates/
-    ├── osh-core/          # SmallBytes (24B), Symbol, Interner, NulFreeBytes, Fd, DialectId, OptionBits (40B), ShellOptions, BashQuoter
+    ├── osh-core/          # SmallBytes (24B), Symbol, Interner, NulFreeBytes, Fd, DialectId, OptionBits (40B), ShellOptions, EvalPolicy, BashQuoter
     ├── osh-sys/           # Unsafe boundary #1: 7-trait OsWorld, SysErrorKind, UnixWorld, MockWorld, SignalBridge, TZif/POSIX TZ, xattr, NetOps, LoadedBuiltins
     ├── osh-hir/           # Arena-backed HirUnit, WordExpr, ParamExpand, Redir, verifier, rkyv lazy archive
-    ├── osh-pattern/       # Glob compiler and matcher (including (#b)/(#m) captures), FsOps pathname glob, ERE and PCRE facade, RegexCache
+    ├── osh-pattern/       # Glob compiler and matcher (including (#b)/(#m) captures & has_backref_or_match_flag), FsOps pathname glob, ERE and PCRE facade, RegexCache
     ├── osh-parse/         # Unified Bourne-family parser (shared lexer, grammar, cond, alias, diag plus zsh/ and bash/ frontends)
-    ├── osh-state/         # CoreState, SessionState (HistFileTracker, zprof, zftp, zcurses, zgdbm, lazy ZleState and CompletionState), RngState, ScopeStack
+    ├── osh-state/         # 5 Rust-2024 subdomains (core/, scope/ incl. VarStore, options/, proc/ incl. reap_all_nonblocking, modules/) + histfile/
     ├── osh-jit/           # Unsafe boundary #2: HIR to compact SSA OSR analyzer, 6 opt passes, Forge lowering, page-sealed CodeArena, OsrBridge
-    ├── osh-vm/            # Tier-1 bytecode compiler and VM, VmScratch, expander, arith, cond, redir, EvalHost, BuiltinDispatcher, OSR glue
-    ├── osh-builtins/      # Zsh, POSIX, and Bash builtins plus standard zmodload modules over EvalHost and osh-state
+    ├── osh-vm/            # Tier-1 bytecode compiler and VM, VmScratch, expander, arith, cond, redir, EvalHost (10 methods), BuiltinServices, OSR glue (0 #[path])
+    ├── osh-builtins/      # Zsh, POSIX, and Bash builtins plus standard zmodload modules over EvalHost, BuiltinServices, and osh-state
     ├── osh-zle/           # Interactive ZLE line editor, widgets, keymaps, vi mode, FD watch, and RAII-guarded engine loan
-    └── osh/               # Thin CLI (main.rs 76L, cli.rs 730L), startup.rs, ShellSession, bytecode and .zwc disk cache, ZleHost
+    └── osh/               # Thin CLI + 5 Rust-2024 subdomains (cli/, runtime/, repl/, host/, agent/) and ensure_runtime_hooks_registered() (0 #[path])
 ```
 
 ```mermaid
@@ -146,4 +147,4 @@ The non-test process-global statics are:
 | **FR9** | X | X | | | | X | | | **X** | |
 | **FR10** | X | X | X | X | X | X | X | X | X | **X** |
 
-The crate dependency matrix is strictly lower triangular. Two runtime seams remain inside `osh-vm` and `osh-builtins` for future narrowing: `EvalHost` keeps 10 methods because `BuiltinHandler` receives `&mut dyn EvalHost<W>` rather than a VM handle, and `osh-builtins` retains helper imports from `osh_vm` (`element_text`, `expand_prompt_with_host`, `store_text`, and related evaluation helpers).
+The crate dependency matrix is strictly lower triangular. `EvalHost<W>` now exposes `10` host callback methods (down from `19`); the `9` stateless VM-internal default helpers live on `osh_vm::BuiltinServices`.

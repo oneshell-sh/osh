@@ -82,7 +82,7 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
     session.set_raw_argv0(config.raw_argv0.clone());
     session.init_params_with_pwd(verified_pwd.as_deref());
     if interactive {
-        let _ = osh_state::reap_inherited_zombies(&session.state, &mut session.world);
+        let _ = osh_state::reap_all_nonblocking(&mut session.state, &mut session.world);
         session.init_interactive_signals();
         session.init_terminal_size();
         if is_zsh {

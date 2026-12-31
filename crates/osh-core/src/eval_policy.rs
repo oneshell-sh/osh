@@ -40,6 +40,7 @@ impl EvalPolicy {
     #[must_use]
     pub const fn from_options(opts: &ShellOptions) -> Self {
         let caps = opts.dialect.caps();
+        let no_match = opts.glob_nomatch();
         Self {
             dialect: opts.dialect,
             caps,
@@ -48,7 +49,7 @@ impl EvalPolicy {
             sh_word_split: opts.word_split_default(),
             glob_subst: opts.get(OptId::GlobSubst),
             extended_glob: opts.get(OptId::ExtendedGlob),
-            null_glob: opts.get(OptId::NullGlob) || opts.get(OptId::ShoptNullglob),
+            null_glob: matches!(no_match, NoMatchPolicy::NullGlob),
             nocase_glob: opts.glob_nocase(),
             nocase_match: opts.bash_nocasematch(),
             prompt_subst: opts.prompt_subst(),
@@ -57,7 +58,7 @@ impl EvalPolicy {
             rematch_mode: opts.rematch_mode(),
             cond_glob_mode: opts.cond_glob_mode(),
             nounset_error_kind: opts.nounset_error_kind(),
-            no_match: opts.glob_nomatch(),
+            no_match,
             nul_policy: opts.nul_in_scalar(),
         }
     }
@@ -91,7 +92,7 @@ mod tests {
         assert!(zp2.sh_word_split);
         assert!(zp2.extended_glob);
 
-        let bash = ShellOptions::for_dialect(DialectId::Bash, false);
+        let mut bash = ShellOptions::for_dialect(DialectId::Bash, false);
         let bp = bash.eval_policy();
         assert_eq!(bp.dialect, DialectId::Bash);
         assert_eq!(bp.array_base, ArrayBase::ZeroBased);
@@ -101,6 +102,16 @@ mod tests {
         assert_eq!(bp.nounset_error_kind, NounsetErrorKind::UnboundVariable);
         assert_eq!(bp.no_match, NoMatchPolicy::KeepLiteral);
         assert_eq!(bp.nul_policy, NulPolicy::StripSilent);
+
+        bash.set(OptId::ShoptNullglob, true);
+        let bng = bash.eval_policy();
+        assert_eq!(bng.no_match, NoMatchPolicy::NullGlob);
+        assert!(bng.null_glob);
+
+        bash.set(OptId::ShoptFailglob, true);
+        let bfg = bash.eval_policy();
+        assert_eq!(bfg.no_match, NoMatchPolicy::Error);
+        assert!(!bfg.null_glob);
 
         let posix = ShellOptions::for_dialect(DialectId::Posix, false);
         let pp = posix.eval_policy();

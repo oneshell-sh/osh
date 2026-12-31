@@ -128,8 +128,17 @@ candidates = sorted(
 )
 violations = []
 
+def is_test_rs(path: pathlib.Path) -> bool:
+    return (
+        any(part == "tests" for part in path.parts)
+        or path.name == "tests.rs"
+        or path.name.startswith("tests_")
+        or path.name.endswith("_tests.rs")
+    )
+
+
 for path in candidates:
-    if any(part == "tests" for part in path.parts) or "test" in path.name:
+    if is_test_rs(path):
         continue
     state = {"block_comment": 0, "in_string": False, "raw_hashes": None}
     pending_test_item = False
@@ -340,11 +349,11 @@ if ! python3 "$ROOT/conformance/sync.py" --check; then
 fi
 
 # 8. Enforce audited waitpid/wait_pid allowlist outside osh-sys (non-test production code).
-# 9. Ratchet raw `dialect ==/!= DialectId::` checks in non-test production code.
+# 9. Ratchet raw `dialect ==/!= DialectId::` checks in non-test production code (incl. test_expr.rs & file_test.rs).
 # 10. Ratchet non-test `#[path = ...]` directives and overflow-named production files.
-# 11. Enforce `osh-vm` internal DAG purity, zero `#[path = ...]`, `osh_jit` confinement, and proc-op allowlist.
-MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-335}"
-MAX_PATH_ATTRS="${OSH_MAX_PATH_ATTRS:-12}"
+# 11. Enforce `osh-vm`/`osh` zero `#[path = ...]`, `osh-vm` `osh_jit` confinement, DAG purity (incl. grouped & super:: imports), and proc-op allowlist.
+MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-344}"
+MAX_PATH_ATTRS="${OSH_MAX_PATH_ATTRS:-10}"
 if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" "$MAX_PATH_ATTRS" <<'PY'
 import pathlib
 import re
@@ -364,8 +373,8 @@ ALLOWED_WAITPID_FILES = {
     "crates/osh-vm/src/redir/frame.rs",
     "crates/osh-vm/src/vm/jobs.rs",
     "crates/osh-vm/src/vm/traps.rs",
-    "crates/osh/src/agent_mcp/reactor.rs",
-    "crates/osh/src/agent_mcp/worker_bg.rs",
+    "crates/osh/src/agent/agent_mcp/reactor.rs",
+    "crates/osh/src/agent/agent_mcp/worker_bg.rs",
 }
 
 ALLOWED_OVERFLOW_FILES = {
@@ -411,10 +420,29 @@ vm_jit_re = re.compile(r"\bosh_jit\b")
 vm_proc_re = re.compile(
     r"\b(?:wait_?pid|fork_subshell|fork_raw|spawn_external\w*|spawn_multio\w*|exec_replace|kill_process|kill_pgid)\b"
 )
-vm_arith_forbid_re = re.compile(r"\bcrate::(?:bytecode|osr|redir|cond)\b")
-vm_cond_forbid_re = re.compile(r"\bcrate::(?:bytecode|osr|redir)\b")
-vm_expand_forbid_re = re.compile(r"\bcrate::(?:bytecode|osr|redir)\b")
-vm_bytecode_forbid_re = re.compile(r"\bcrate::(?:arith|cond|expand|redir|vm::step)\b")
+use_group_path_re = re.compile(r"\buse\s+(?:crate|super)(?:::(?:super|self))*::\{([^}]*)\}", re.S)
+rel_or_crate_path_re = re.compile(r"\b(?:crate|super)(?:::(?:super|self))*::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?)")
+
+
+def is_test_rs(path: pathlib.Path) -> bool:
+    return (
+        any(part == "tests" for part in path.parts)
+        or path.name == "tests.rs"
+        or path.name.startswith("tests_")
+        or path.name.endswith("_tests.rs")
+    )
+
+
+def vm_domain_forbidden(rel: str):
+    if rel == "crates/osh-vm/src/arith.rs" or rel.startswith("crates/osh-vm/src/arith/"):
+        return ("arith", {"bytecode", "osr", "redir", "cond"})
+    if rel == "crates/osh-vm/src/cond.rs" or rel.startswith("crates/osh-vm/src/cond/"):
+        return ("cond", {"bytecode", "osr", "redir"})
+    if rel == "crates/osh-vm/src/expand.rs" or rel.startswith("crates/osh-vm/src/expand/"):
+        return ("expand", {"bytecode", "osr", "redir"})
+    if rel == "crates/osh-vm/src/bytecode.rs" or rel.startswith("crates/osh-vm/src/bytecode/"):
+        return ("bytecode", {"arith", "cond", "expand", "redir", "vm::step"})
+    return None
 
 
 def sanitize_line(line: str, state: dict) -> str:
@@ -486,17 +514,20 @@ vm_proc_files = set()
 vm_violations = []
 repo_root = root.parent
 vm_src_root = root / "osh-vm" / "src"
+osh_src_root = root / "osh" / "src"
 
 for path in sorted(root.glob("*/src/**/*.rs")):
-    if any(part == "tests" for part in path.parts) or "test" in path.name:
+    if is_test_rs(path):
         continue
     rel = str(path.relative_to(repo_root))
     in_vm = vm_src_root in path.parents
+    in_osh = osh_src_root in path.parents
     if overflow_re.search(path.name):
         overflow_files.add(rel)
     state = {"block_comment": 0, "in_string": False, "raw_hashes": None}
     pending_test = False
     depth = 0
+    sanitized_lines = []
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         code = sanitize_line(raw, state)
         stripped = code.strip()
@@ -520,11 +551,12 @@ for path in sorted(root.glob("*/src/**/*.rs")):
                 pending_test = False
                 continue
             continue
+        sanitized_lines.append((lineno, code))
         dialect_hits += len(dialect_re.findall(code))
         if path_attr_re.search(code):
             path_attr_hits += 1
-            if in_vm:
-                vm_violations.append(f"FAIL: Gate 11a #[path = ...] forbidden in osh-vm: {rel}:{lineno}")
+            if in_vm or in_osh:
+                vm_violations.append(f"FAIL: Gate 11a #[path = ...] forbidden in osh-vm/osh: {rel}:{lineno}")
         if "osh-sys" not in path.parts and waitpid_re.search(code):
             waitpid_files.add(rel)
         if in_vm:
@@ -534,16 +566,31 @@ for path in sorted(root.glob("*/src/**/*.rs")):
                 and not rel.startswith("crates/osh-vm/src/osr/")
             ):
                 vm_violations.append(f"FAIL: Gate 11b unauthorized osh_jit ref: {rel}:{lineno}")
-            if (rel == "crates/osh-vm/src/arith.rs" or rel.startswith("crates/osh-vm/src/arith/")) and vm_arith_forbid_re.search(code):
-                vm_violations.append(f"FAIL: Gate 11c arith forbidden edge: {rel}:{lineno}: {stripped}")
-            if (rel == "crates/osh-vm/src/cond.rs" or rel.startswith("crates/osh-vm/src/cond/")) and vm_cond_forbid_re.search(code):
-                vm_violations.append(f"FAIL: Gate 11c cond forbidden edge: {rel}:{lineno}: {stripped}")
-            if (rel == "crates/osh-vm/src/expand.rs" or rel.startswith("crates/osh-vm/src/expand/")) and vm_expand_forbid_re.search(code):
-                vm_violations.append(f"FAIL: Gate 11c expand forbidden edge: {rel}:{lineno}: {stripped}")
-            if (rel == "crates/osh-vm/src/bytecode.rs" or rel.startswith("crates/osh-vm/src/bytecode/")) and vm_bytecode_forbid_re.search(code):
-                vm_violations.append(f"FAIL: Gate 11c bytecode forbidden edge: {rel}:{lineno}: {stripped}")
             if vm_proc_re.search(code):
                 vm_proc_files.add(rel)
+    if in_vm:
+        dom_info = vm_domain_forbidden(rel)
+        if dom_info is not None:
+            dom_name, forbidden = dom_info
+            full_code = "\n".join(c for _, c in sanitized_lines)
+            for m in rel_or_crate_path_re.finditer(full_code):
+                target = m.group(1)
+                head = target.split("::", 1)[0]
+                if head in forbidden or target in forbidden:
+                    vm_violations.append(
+                        f"FAIL: Gate 11c {dom_name} forbidden edge '{m.group(0)}' in {rel}"
+                    )
+            for m in use_group_path_re.finditer(full_code):
+                for item in m.group(1).split(","):
+                    tok = item.split(" as ", 1)[0].strip()
+                    if not tok:
+                        continue
+                    head = tok.split("::", 1)[0].strip()
+                    pair = "::".join(p.strip() for p in tok.split("::")[:2])
+                    if head in forbidden or pair in forbidden:
+                        vm_violations.append(
+                            f"FAIL: Gate 11c {dom_name} forbidden grouped import '{tok}' in {rel}"
+                        )
 
 failed = False
 unexpected = sorted(waitpid_files - ALLOWED_WAITPID_FILES)
