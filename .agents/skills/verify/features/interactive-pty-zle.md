@@ -23,5 +23,6 @@ Preconditions:
 
 ## Gotchas
 
-- `verify-osh.py` isolates `HOME`/`ZDOTDIR`, so user plugins (such as `you-should-use` or `zsh-syntax-highlighting`) are not loaded by default.
-- For formal TTY/raw-mode invariants, run `./scripts/check-formal.sh --all`.
+- `verify-osh.py` spawns via multicall `[dialect, "-i"]` and isolates `HOME`/`ZDOTDIR`, so user plugins (such as `you-should-use` or `zsh-syntax-highlighting`) are not loaded by default.
+- `cmd_pty` checks substring matching after the injected keys; inspect `pty-*.log` to verify absence of raw stderr noise.
+- For formal `FgJobControl` and `ZleFdWatchFairness` invariants, run `./scripts/check-formal.sh --all`.
