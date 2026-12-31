@@ -1,7 +1,6 @@
 //! Unified zero-fork `posix_spawn` engine for external, captured, and `lastpipe` pipelines.
 
-#[path = "pipeline_stage.rs"]
-mod pipeline_stage;
+use super::pipeline_stage;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId};

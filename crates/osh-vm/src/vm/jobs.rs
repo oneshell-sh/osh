@@ -7,7 +7,7 @@ use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{JobState, OptId, ShellState};
 use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SigDisp, WaitOpts, WaitStatus, write_all_fd};
 
-use super::{close_all_pipes, exec_pipeline_stage_stmt, finish_child_and_exit};
+use super::pipeline::{close_all_pipes, exec_pipeline_stage_stmt, finish_child_and_exit};
 use crate::error::VmError;
 use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;

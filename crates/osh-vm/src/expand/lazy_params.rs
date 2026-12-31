@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(super) mod history;
-#[path = "lazy_mapfile.rs"]
 mod lazy_mapfile;
 pub(super) use lazy_mapfile::{ensure_term_module_loaded, mapfile_entry_exists};
 
