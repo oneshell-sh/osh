@@ -148,25 +148,54 @@ echo "top:${BASH_ARGV+set}:${BASH_ARGC+set}"
 
 #[test]
 fn sigchld_trap_counts_wait_and_foreground_children_without_double_fire() {
-    let script = r#"
-set -m
-trap 'echo CHLD' SIGCHLD
-{ echo before; :; echo after; } &
-wait
-sleep 0.2 &
-sleep 0.2 &
-sleep 0.2
-wait
-trap - SIGCHLD
-echo done
-"#;
     let strip_job_notices = |s: &str| -> Vec<String> {
         s.lines()
             .filter(|l| !(l.starts_with('[') && l.contains("] ")))
             .map(ToOwned::to_owned)
             .collect()
     };
-    let (bash, osh) = run_pair(script);
+
+    // Staggered completion guarantees both background jobs exit while the foreground
+    // sleep is still running, exercising foreground-reap-background without double-fire.
+    let concurrent_script = r#"
+set -m
+trap 'echo CHLD' SIGCHLD
+{ echo before; :; echo after; } &
+wait
+sleep 0.05 &
+sleep 0.15 &
+sleep 0.25
+wait
+trap - SIGCHLD
+echo done
+"#;
+    let out = Command::new(OSH_BIN)
+        .args(["bash", "-c", concurrent_script])
+        .output()
+        .expect("spawn osh");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        strip_job_notices(&stdout),
+        vec!["before", "after", "CHLD", "CHLD", "CHLD", "CHLD", "done"],
+        "unexpected CHLD trap sequence: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Deterministic sequential parity check against GNU Bash (avoids simultaneous
+    // sleep-completion SIGCHLD coalescing in upstream Bash under heavy CI load).
+    let seq_script = r#"
+set -m
+trap 'echo CHLD' SIGCHLD
+{ echo before; :; echo after; } &
+wait
+/bin/true &
+wait
+/bin/true
+trap - SIGCHLD
+echo done
+"#;
+    let (bash, osh) = run_pair(seq_script);
     assert_eq!(strip_job_notices(&osh.0), strip_job_notices(&bash.0));
     assert_eq!(osh.2, bash.2);
 }
