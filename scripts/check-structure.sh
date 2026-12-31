@@ -333,7 +333,12 @@ then
     status=1
 fi
 
+# 7. Verify shared conformance/ manifest matches file digests.
+if ! python3 "$ROOT/conformance/sync.py" --check; then
+    status=1
+fi
+
 if (( status == 0 )); then
-    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming)"
+    echo "OK: structural gates passed (unsafe boundaries + <= ${MAX_LOC} LOC cap + zero production .unwrap() + osh-builtins->osh-vm seam + domain file & symbol naming + conformance manifest gate)"
 fi
 exit "$status"

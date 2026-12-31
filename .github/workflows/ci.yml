@@ -30,6 +30,7 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'crates/**'
+              - 'conformance/**'
               - 'scripts/check-structure.sh'
               - 'scripts/check-coverage.sh'
               - 'scripts/coverage-baseline.json'
@@ -109,6 +110,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Nextest
         run: cargo nextest run --workspace --locked --no-fail-fast -j num-cpus
+      - name: Shared conformance (CI suite)
+        run: |
+          set -euo pipefail
+          cargo build --bin osh --locked
+          python3 conformance/run.py --osh target/debug/osh --edition rust --suite ci
       - name: Doctests
         run: cargo test --doc --workspace --locked
       - name: Rustdoc
