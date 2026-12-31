@@ -411,11 +411,11 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && ctx.state.core.interner.try_resolve(var) == Some(b"mapfile")
             {
                 let key = index.assoc_key(ctx, unit)?;
-                let rhs_scalar = rhs.into_scalar();
-                crate::vm::assign::special_sync::write_mapfile_entry(
-                    ctx.world,
+                let val = rhs.into_scalar();
+                super::special_sync::write_mapfile_entry(
+                    ctx,
                     key.as_bytes(),
-                    rhs_scalar.as_bytes(),
+                    val.as_bytes(),
                     append,
                 )?;
                 return Ok(());

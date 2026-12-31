@@ -155,6 +155,16 @@ pub(super) fn unset_array_element<W: OsWorld>(
                 );
                 return Ok(false);
             }
+            if crate::exec_policy_fs::check_write_path(
+                state,
+                world,
+                "unset",
+                binding.path.as_bytes(),
+            )
+            .is_err()
+            {
+                return Ok(false);
+            }
             let mut map = match osh_state::zgdbm::load_db_file(world, binding.path.as_bytes()) {
                 Ok(m) => m,
                 Err(msg) => {
@@ -528,7 +538,10 @@ pub(super) fn unset_func_arg<W: OsWorld>(
     true
 }
 
-fn unlink_mapfile_entry<W: OsWorld>(state: &ShellState, world: &mut W, path: &[u8]) -> bool {
+fn unlink_mapfile_entry<W: OsWorld>(state: &mut ShellState, world: &mut W, path: &[u8]) -> bool {
+    if crate::exec_policy_fs::check_write_path(state, world, "unset", path).is_err() {
+        return false;
+    }
     let (dir, base) = match path.iter().rposition(|&b| b == b'/') {
         Some(0) => (b"/".as_slice(), &path[1..]),
         Some(pos) => (&path[..pos], &path[pos + 1..]),

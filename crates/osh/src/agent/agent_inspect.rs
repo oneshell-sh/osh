@@ -238,6 +238,85 @@ fn push_unique(out: &mut Vec<String>, msg: String) {
     }
 }
 
+fn unwrap_command_wrapper<'a>(
+    head: &'a str,
+    argv: &'a [Option<String>],
+) -> Option<(bool, Option<&'a str>)> {
+    let mut cur_head = head;
+    let mut cur_idx = 1usize;
+    let mut seen_exec = false;
+    let mut unwrapped = false;
+    loop {
+        match cur_head {
+            "command" | "builtin" => {
+                let mut i = cur_idx;
+                let mut end_opts = false;
+                let mut next = None;
+                while i < argv.len() {
+                    let Some(arg) = argv[i].as_deref() else {
+                        return Some((seen_exec, None));
+                    };
+                    if !end_opts {
+                        if arg == "--" {
+                            end_opts = true;
+                            i += 1;
+                            continue;
+                        }
+                        if cur_head == "command" && arg.starts_with('-') && arg.len() > 1 {
+                            if arg.contains('v') || arg.contains('V') {
+                                return None;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    next = Some((arg, i + 1));
+                    break;
+                }
+                let Some((inner_head, next_idx)) = next else {
+                    return unwrapped.then_some((seen_exec, None));
+                };
+                unwrapped = true;
+                cur_head = inner_head;
+                cur_idx = next_idx;
+            }
+            "exec" => {
+                let mut i = cur_idx;
+                let mut end_opts = false;
+                let mut next = None;
+                while i < argv.len() {
+                    let Some(arg) = argv[i].as_deref() else {
+                        return Some((true, None));
+                    };
+                    if !end_opts {
+                        if arg == "--" {
+                            end_opts = true;
+                            i += 1;
+                            continue;
+                        }
+                        if arg == "-a" {
+                            i += 2;
+                            continue;
+                        }
+                        if arg.starts_with('-') && arg.len() > 1 {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    next = Some((arg, i + 1));
+                    break;
+                }
+                let (inner_head, next_idx) = next?;
+                unwrapped = true;
+                seen_exec = true;
+                cur_head = inner_head;
+                cur_idx = next_idx;
+            }
+            _ => return unwrapped.then_some((seen_exec, Some(cur_head))),
+        }
+    }
+}
+
 fn evaluate_static_policy(
     dialect: DialectId,
     walker: &Inspector,
@@ -259,16 +338,41 @@ fn evaluate_static_policy(
                 );
             }
         }
+        for target in &walker.mapfile_writes {
+            let label = target.as_deref().unwrap_or("<dynamic>");
+            push_unique(
+                &mut violations,
+                format!("write redirection denied: mapfile[{label}]"),
+            );
+        }
     } else if !policy.allow_write_dirs.is_empty() {
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "/".to_owned());
         for r in &walker.redirs {
-            if is_write_redir_op(r.op)
-                && let Some(target) = r.target.as_deref()
-                && let Some(reason) = policy.check_write_redir_resolved(&cwd, target)
-            {
-                push_unique(&mut violations, reason);
+            if is_write_redir_op(r.op) {
+                if let Some(target) = r.target.as_deref() {
+                    if let Some(reason) = policy.check_write_redir_resolved(&cwd, target) {
+                        push_unique(&mut violations, reason);
+                    }
+                } else {
+                    push_unique(
+                        &mut violations,
+                        "write redirection target is dynamic and cannot be verified against allow_write_dirs".to_owned(),
+                    );
+                }
+            }
+        }
+        for target in &walker.mapfile_writes {
+            if let Some(t) = target.as_deref() {
+                if let Some(reason) = policy.check_write_redir_resolved(&cwd, t) {
+                    push_unique(&mut violations, reason);
+                }
+            } else {
+                push_unique(
+                    &mut violations,
+                    "write redirection target is dynamic and cannot be verified against allow_write_dirs".to_owned(),
+                );
             }
         }
     }
@@ -279,6 +383,11 @@ fn evaluate_static_policy(
                 && ExecPolicy::is_network_path(target.as_bytes())
             {
                 push_unique(&mut violations, format!("network access denied: {target}"));
+            }
+        }
+        for t in walker.mapfile_writes.iter().flatten() {
+            if ExecPolicy::is_network_path(t.as_bytes()) {
+                push_unique(&mut violations, format!("network access denied: {t}"));
             }
         }
         for cmd in &walker.commands {
@@ -332,6 +441,51 @@ fn evaluate_static_policy(
             };
             if let Err(reason) = ext_policy.check_external(head.as_bytes()) {
                 push_unique(&mut violations, reason);
+            }
+        }
+
+        if let Some((is_exec, inner)) = unwrap_command_wrapper(head, &cmd.argv) {
+            match inner {
+                Some(inner_head) => {
+                    if !policy.deny_cmds.is_empty() {
+                        let deny_only = ExecPolicy {
+                            deny_cmds: policy.deny_cmds.clone(),
+                            ..ExecPolicy::default()
+                        };
+                        if let Err(reason) = deny_only.check_external(inner_head.as_bytes()) {
+                            push_unique(&mut violations, reason);
+                            continue;
+                        }
+                    }
+                    let inner_is_builtin = !is_exec
+                        && (<BuiltinRegistry as BuiltinDispatcher<osh_sys::MockWorld>>::is_builtin(
+                            &builtins,
+                            inner_head.as_bytes(),
+                            dialect,
+                        ) || <BuiltinRegistry as BuiltinDispatcher<osh_sys::MockWorld>>::is_special_builtin(
+                            &builtins,
+                            inner_head.as_bytes(),
+                            dialect,
+                        ));
+                    if !inner_is_builtin && (policy.no_external || !policy.allow_cmds.is_empty()) {
+                        let ext_policy = ExecPolicy {
+                            no_external: policy.no_external,
+                            allow_cmds: policy.allow_cmds.clone(),
+                            ..ExecPolicy::default()
+                        };
+                        if let Err(reason) = ext_policy.check_external(inner_head.as_bytes()) {
+                            push_unique(&mut violations, reason);
+                        }
+                    }
+                }
+                None if policy.no_external || !policy.allow_cmds.is_empty() => {
+                    push_unique(
+                        &mut violations,
+                        "external command target is dynamic and cannot be statically verified"
+                            .to_owned(),
+                    );
+                }
+                None => {}
             }
         }
     }

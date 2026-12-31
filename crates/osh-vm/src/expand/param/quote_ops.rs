@@ -418,11 +418,18 @@ fn eval_pad_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(flag) = flag else {
         return Ok(None);
     };
+    // Hard ceiling (16 MiB) prevents unbounded allocation / hang on adversarial pad widths.
+    const MAX_PAD_WIDTH: usize = 16 * 1024 * 1024;
     // Zsh keeps the width in a C `int`, so it wraps at 32 bits and must not end up negative.
     let width = eval_arith(ctx, unit, flag.width)?.to_int().wrapping_abs() as i32;
     let Ok(width) = usize::try_from(width) else {
         return Err(VmError::Runtime("error in flags".to_owned()));
     };
+    if width > MAX_PAD_WIDTH {
+        return Err(VmError::Runtime(format!(
+            "pad width {width} exceeds maximum allowed ({MAX_PAD_WIDTH})"
+        )));
+    }
     if width == 0 {
         return Ok(None);
     }

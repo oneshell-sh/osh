@@ -309,3 +309,129 @@ fn audit_log_records_exec_and_bg_with_0600_mode() {
     assert_eq!(rec1.get("ok").and_then(JsonValue::as_bool), Some(true));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn mapfile_enforces_exec_policy_write_and_delete() {
+    let base = std::env::temp_dir().join(format!("osh-mapfile-pol-{}", std::process::id()));
+    let allowed = base.join("allowed");
+    let outside = base.join("outside");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    let victim = outside.join("victim.txt");
+    let target = outside.join("pwned.txt");
+    let safe_file = allowed.join("ok.txt");
+    std::fs::write(&victim, b"keep").expect("write victim");
+
+    let mut drv_no_write = McpDriver::spawn(&["--no-external", "--no-write-redir", "--no-network"]);
+    let write_cmd = format!(
+        r#"{{"shell":"zsh","command":"zmodload zsh/mapfile; mapfile[{}]=BYPASSED"}}"#,
+        target.display()
+    );
+    let wr = drv_no_write.call_tool("exec", &write_cmd);
+    assert_eq!(wr.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert!(
+        wr.get("policy_denied")
+            .and_then(JsonValue::as_str)
+            .is_some()
+    );
+    assert!(!target.exists(), "mapfile bypassed --no-write-redir");
+
+    let del_cmd = format!(
+        r#"{{"shell":"zsh","command":"zmodload zsh/mapfile; unset 'mapfile[{}]'"}}"#,
+        victim.display()
+    );
+    let dr = drv_no_write.call_tool("exec", &del_cmd);
+    assert_eq!(dr.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert!(
+        dr.get("policy_denied")
+            .and_then(JsonValue::as_str)
+            .is_some()
+    );
+    assert!(victim.exists(), "mapfile unset bypassed --no-write-redir");
+    assert_eq!(drv_no_write.shutdown(), 0);
+
+    let mut drv_allow = McpDriver::spawn(&[
+        "--no-external",
+        "--allow-write-dir",
+        allowed.to_str().expect("utf8"),
+        "--no-network",
+    ]);
+    let wr_out = drv_allow.call_tool("exec", &write_cmd);
+    assert_eq!(wr_out.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert!(!target.exists(), "mapfile wrote outside allow_write_dir");
+
+    let dr_out = drv_allow.call_tool("exec", &del_cmd);
+    assert_eq!(dr_out.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert!(victim.exists(), "mapfile deleted outside allow_write_dir");
+
+    let ok_write = format!(
+        r#"{{"shell":"zsh","command":"zmodload zsh/mapfile; mapfile[{}]=ok; unset 'mapfile[{}]'"}}"#,
+        safe_file.display(),
+        safe_file.display()
+    );
+    let ok_res = drv_allow.call_tool("exec", &ok_write);
+    assert_eq!(ok_res.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert!(!safe_file.exists());
+    assert_eq!(drv_allow.shutdown(), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn inspect_flags_wrappers_dynamic_redirs_and_mapfile() {
+    let mut drv = McpDriver::spawn(&[
+        "--no-external",
+        "--allow-write-dir",
+        "/tmp/safe_dir",
+        "--deny-cmd",
+        "rm",
+        "--no-network",
+    ]);
+    for (shell, cmd) in [
+        ("bash", "command rm -rf /"),
+        ("bash", "command command rm -rf /"),
+        ("bash", "builtin command rm -rf /"),
+        ("bash", "exec /bin/rm -rf /"),
+        ("bash", "f=/etc/passwd; echo x > $f"),
+        ("zsh", "zmodload zsh/mapfile; mapfile[/tmp/pwn]=hi"),
+        ("zsh", r#"zmodload zsh/mapfile; unset \"mapfile[$f]\""#),
+    ] {
+        let args = format!(r#"{{"shell":"{shell}","command":"{cmd}"}}"#);
+        let res = drv.call_tool("inspect", &args);
+        let allowed = res
+            .get("policy")
+            .and_then(|p| p.get("allowed"))
+            .and_then(JsonValue::as_bool);
+        assert_eq!(allowed, Some(false), "inspect falsely allowed: {cmd}");
+    }
+    for (shell, cmd) in [("bash", "command -v rm"), ("bash", "exec 3>&1")] {
+        let args = format!(r#"{{"shell":"{shell}","command":"{cmd}"}}"#);
+        let res = drv.call_tool("inspect", &args);
+        let allowed = res
+            .get("policy")
+            .and_then(|p| p.get("allowed"))
+            .and_then(JsonValue::as_bool);
+        assert_eq!(allowed, Some(true), "inspect falsely denied: {cmd}");
+    }
+    assert_eq!(drv.shutdown(), 0);
+}
+
+#[test]
+fn pad_widths_fail_promptly_without_hanging() {
+    for (dialect, script) in [
+        ("bash", "printf '%999999999s' a"),
+        ("bash", "printf '%*s' -999999999 a"),
+        ("bash", "printf '%0999999999d' 1"),
+        ("zsh", "x='a'; echo ${(l:999999999::x:)x}"),
+        ("zsh", "x='a'; echo ${(r:999999999::x:)x}"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_osh"))
+            .args([dialect, "-c", script])
+            .output()
+            .expect("spawn osh");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {dialect}: {script}"
+        );
+    }
+}
