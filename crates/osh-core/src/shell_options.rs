@@ -3,7 +3,8 @@
 
 use crate::options::{EmulationMode, OptId, OptionBits};
 use crate::policy::{
-    AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, SyntaxOptions,
+    AliasMode, ArrayBase, ConcatMode, DialectId, EchoMode, NoMatchPolicy, NulPolicy, ShellProfile,
+    SpecialBuiltinMode, SyntaxOptions,
 };
 
 /// How `set -u` / `nounset` reports an unset parameter reference.
@@ -126,10 +127,22 @@ pub struct ShellOptions {
     pub bits: OptionBits,
     pub explicit: OptionBits,
     pub dialect: DialectId,
+    pub profile: ShellProfile,
     pub emulation: EmulationMode,
 }
 
 impl ShellOptions {
+    /// Default options for `profile` and `interactive` mode (zero allocations).
+    #[must_use]
+    pub const fn for_profile(profile: ShellProfile, interactive: bool) -> Self {
+        let mut opts = Self::for_dialect(profile.base_dialect(), interactive);
+        opts.profile = profile;
+        if profile.is_restricted() {
+            opts.bits.insert(OptId::Restricted);
+        }
+        opts
+    }
+
     /// Default options for `dialect` and `interactive` mode (zero allocations).
     #[must_use]
     pub const fn for_dialect(dialect: DialectId, interactive: bool) -> Self {
@@ -193,6 +206,7 @@ impl ShellOptions {
             bits,
             explicit: OptionBits::empty(),
             dialect,
+            profile: ShellProfile::for_dialect(dialect),
             emulation: EmulationMode::for_dialect(dialect),
         }
     }
@@ -482,6 +496,47 @@ impl ShellOptions {
     #[must_use]
     pub const fn posix_builtins(&self) -> bool {
         self.get(OptId::PosixBuiltins) || self.posix_mode()
+    }
+
+    /// Effective special-builtin precedence/persistence/abort mode.
+    #[inline]
+    #[must_use]
+    pub const fn special_builtin_mode(&self) -> SpecialBuiltinMode {
+        if self.posix_mode() {
+            SpecialBuiltinMode::PosixStrict
+        } else if matches!(self.dialect, DialectId::Zsh) {
+            if self.get(OptId::PosixBuiltins) {
+                SpecialBuiltinMode::PosixStrict
+            } else {
+                SpecialBuiltinMode::ZshDefault
+            }
+        } else {
+            SpecialBuiltinMode::BashDefault
+        }
+    }
+
+    /// Default escape-interpretation mode for `echo`.
+    #[inline]
+    #[must_use]
+    pub const fn echo_mode(&self) -> EchoMode {
+        match self.profile {
+            ShellProfile::Dash => EchoMode::DashEscapes,
+            ShellProfile::PosixSh => EchoMode::PosixLiteral,
+            ShellProfile::Bash | ShellProfile::Rbash => {
+                if self.get(OptId::ShoptXpgEcho) {
+                    EchoMode::BashXpgEcho
+                } else {
+                    EchoMode::BashLiteral
+                }
+            }
+            ShellProfile::Zsh | ShellProfile::Ksh => {
+                if self.get(OptId::BsdEcho) {
+                    EchoMode::ZshBsdEcho
+                } else {
+                    EchoMode::ZshEscapes
+                }
+            }
+        }
     }
 
     /// Whether `[[ -t fd ]]` rejects non-integer fd arguments (Bash).

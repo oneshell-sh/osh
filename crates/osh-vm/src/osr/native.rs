@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, NulPolicy, SmallBytes};
+use osh_core::{ArrayBase, NulPolicy, SmallBytes};
 use osh_jit::mir::{MirFuncId, MirFunction, optimize_mir};
 use osh_jit::osr::array_access::{restore_owned_arrays, take_owned_arrays};
 use osh_jit::osr::layout::SlotLayout;
@@ -34,17 +34,18 @@ pub(super) struct CodeSettings {
     pattern_opts: PatternOpts,
     glob_subst: bool,
     pub(super) array_base: ArrayBase,
+    policy_key: u64,
 }
 
 impl CodeSettings {
     pub(super) fn of(state: &ShellState) -> Self {
-        let nocase = state.core.options.glob_nocase()
-            || (state.core.options.dialect == DialectId::Bash
-                && state.core.options.bash_nocasematch());
+        let ep = state.core.options.eval_policy();
+        let nocase = ep.nocase_glob || (ep.caps.bash_ext && ep.nocase_match);
         Self {
             pattern_opts: PatternOpts::of(&state.syntax_view(), nocase),
             glob_subst: state.core.options.glob_on_expansion(),
-            array_base: state.core.options.array_base(),
+            array_base: ep.array_base,
+            policy_key: ep.policy_key(),
         }
     }
 }

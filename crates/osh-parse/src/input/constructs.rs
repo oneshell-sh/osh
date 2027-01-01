@@ -239,7 +239,7 @@ impl ShellInput<'_, '_, '_> {
             Some(b' ' | b'\t' | b'\n' | b'\r' | b'|')
         );
         let posix = !self.is_zsh()
-            && (self.view.options.dialect == osh_core::DialectId::Posix
+            && (self.view.options.dialect.caps().strict_posix
                 || self.view.options.posix_aliases);
         let inner = crate::scan::param_inner_within(self.is_zsh(), within, posix, |n| {
             self.peek_raw_n(1 + n)

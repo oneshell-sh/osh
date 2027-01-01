@@ -22,6 +22,87 @@ pub enum DialectId {
     Bash,
 }
 
+/// Concrete invocation profile distinguishing `sh`/`dash` and `bash`/`rbash`.
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+pub enum ShellProfile {
+    #[default]
+    Zsh,
+    PosixSh,
+    Dash,
+    Bash,
+    Rbash,
+    Ksh,
+}
+
+impl ShellProfile {
+    /// Returns the base [`DialectId`] family for this profile.
+    #[inline]
+    #[must_use]
+    pub const fn base_dialect(self) -> DialectId {
+        match self {
+            Self::PosixSh | Self::Dash => DialectId::Posix,
+            Self::Bash | Self::Rbash => DialectId::Bash,
+            Self::Zsh | Self::Ksh => DialectId::Zsh,
+        }
+    }
+
+    /// Returns the default profile corresponding to `dialect`.
+    #[inline]
+    #[must_use]
+    pub const fn for_dialect(dialect: DialectId) -> Self {
+        match dialect {
+            DialectId::Posix => Self::PosixSh,
+            DialectId::Bash => Self::Bash,
+            DialectId::Zsh => Self::Zsh,
+        }
+    }
+
+    /// Returns `true` when invoked as `dash`.
+    #[inline]
+    #[must_use]
+    pub const fn is_dash(self) -> bool {
+        matches!(self, Self::Dash)
+    }
+
+    /// Returns `true` when invoked as a restricted profile (`rbash`).
+    #[inline]
+    #[must_use]
+    pub const fn is_restricted(self) -> bool {
+        matches!(self, Self::Rbash)
+    }
+}
+
+/// How POSIX special builtins behave for lookup precedence, prefix assignments, and error aborts.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum SpecialBuiltinMode {
+    PosixStrict,
+    BashDefault,
+    ZshDefault,
+}
+
+/// Default escape-interpretation mode for the `echo` builtin.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum EchoMode {
+    PosixLiteral,
+    DashEscapes,
+    BashLiteral,
+    BashXpgEcho,
+    ZshEscapes,
+    ZshBsdEcho,
+}
+
 /// Diagnostic formatting family shared by POSIX/Bash versus Zsh.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum DiagStyle {

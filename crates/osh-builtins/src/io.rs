@@ -57,10 +57,13 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut no_newline = false;
-    let mut interpret_escapes = match state.core.options.dialect {
-        DialectId::Posix => false,
-        DialectId::Bash => state.bash_xpg_echo(),
-        _ => !state.get_zsh_option("bsdecho").unwrap_or(false),
+    let mut interpret_escapes = match state.core.options.eval_policy().echo_mode {
+        osh_core::EchoMode::PosixLiteral
+        | osh_core::EchoMode::BashLiteral
+        | osh_core::EchoMode::ZshBsdEcho => false,
+        osh_core::EchoMode::DashEscapes
+        | osh_core::EchoMode::BashXpgEcho
+        | osh_core::EchoMode::ZshEscapes => true,
     };
     let mut idx = 0usize;
 

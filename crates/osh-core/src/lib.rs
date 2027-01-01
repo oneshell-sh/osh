@@ -25,8 +25,8 @@ pub use int_constant::{IntConstantError, int_constant_len, parse_int_constant};
 pub use nul_free::{NulByteError, NulFreeBytes};
 pub use options::{EmulationMode, OPTION_WORDS, OptId, OptionBits};
 pub use policy::{
-    AliasMode, ArrayBase, ConcatMode, DiagStyle, DialectCaps, DialectId, NoMatchPolicy, NulPolicy,
-    SyntaxOptions,
+    AliasMode, ArrayBase, ConcatMode, DiagStyle, DialectCaps, DialectId, EchoMode, NoMatchPolicy,
+    NulPolicy, ShellProfile, SpecialBuiltinMode, SyntaxOptions,
 };
 pub use shell_options::{
     CondGlobMode, NounsetErrorKind, RematchMode, ShellOptions, SubshellExitTrapPolicy,
