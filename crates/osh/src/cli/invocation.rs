@@ -77,12 +77,22 @@ fn match_applet(name: &[u8], login: bool) -> Option<InvocationIdentity> {
         sh_letters,
     };
     match name {
-        b"sh" => Some(make(ShellProfile::PosixSh, Some(EmulationMode::Sh), false, true)),
+        b"sh" => Some(make(
+            ShellProfile::PosixSh,
+            Some(EmulationMode::Sh),
+            false,
+            true,
+        )),
         b"dash" => Some(make(ShellProfile::Dash, None, false, true)),
         b"bash" => Some(make(ShellProfile::Bash, None, false, false)),
         b"rbash" => Some(make(ShellProfile::Rbash, None, true, false)),
         b"zsh" => Some(make(ShellProfile::Zsh, None, false, false)),
-        b"ksh" => Some(make(ShellProfile::Ksh, Some(EmulationMode::Ksh), false, true)),
+        b"ksh" => Some(make(
+            ShellProfile::Ksh,
+            Some(EmulationMode::Ksh),
+            false,
+            true,
+        )),
         _ => None,
     }
 }

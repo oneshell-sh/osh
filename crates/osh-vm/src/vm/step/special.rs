@@ -551,8 +551,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let posix_traps = state.core.options.get(osh_core::OptId::PosixTraps);
     let in_fn = state.in_function();
     let has_source = state.core.current_source_file.is_some() || state.core.current_lineno > 0;
-    let bash_posix =
-        state.core.options.posix_mode() && state.core.options.dialect.caps().bash_ext;
+    let bash_posix = state.core.options.posix_mode() && state.core.options.dialect.caps().bash_ext;
     let raw_name = (state.core.options.dialect.caps().bash_ext && names.len() == 1)
         .then(|| {
             unit.word(names[0])

@@ -174,15 +174,14 @@ impl ShellVm {
                                 state.core.options.get(osh_core::OptId::Xtrace),
                                 state.core.xtrace_local,
                             );
-                            let saved_xtrace = if (entry.traced || prev_xt.1)
-                                && func_dialect.caps().zsh_ext
-                            {
-                                let _ = state.set_zsh_option("xtrace", entry.traced);
-                                state.core.xtrace_local = entry.traced && entry.trace_local;
-                                Some(prev_xt)
-                            } else {
-                                None
-                            };
+                            let saved_xtrace =
+                                if (entry.traced || prev_xt.1) && func_dialect.caps().zsh_ext {
+                                    let _ = state.set_zsh_option("xtrace", entry.traced);
+                                    state.core.xtrace_local = entry.traced && entry.trace_local;
+                                    Some(prev_xt)
+                                } else {
+                                    None
+                                };
                             (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
                             let fn_last_arg = args.last().cloned().or_else(|| {
                                 ((func_name.0 as usize) < state.core.interner.len())

@@ -23,9 +23,7 @@ pub fn report_arith_error<W: OsWorld>(
     err: VmError,
 ) -> Result<(), VmError> {
     let msg = match err {
-        VmError::Arith(msg)
-            if state.core.options.dialect.caps().zsh_ext || command.is_empty() =>
-        {
+        VmError::Arith(msg) if state.core.options.dialect.caps().zsh_ext || command.is_empty() => {
             msg
         }
         VmError::Arith(msg) => format!("{command}: {msg}"),

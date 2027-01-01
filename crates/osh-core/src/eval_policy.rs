@@ -145,19 +145,45 @@ impl EvalPolicy {
         k |= cg << 14; // bit 14
         k |= rm << 15; // bit 15
         k |= ab << 16; // bit 16
-        if self.ksh_zero_subscript { k |= 1u64 << 17; }
-        if self.sh_word_split { k |= 1u64 << 18; }
-        if self.glob_subst { k |= 1u64 << 19; }
-        if self.extended_glob { k |= 1u64 << 20; }
-        if self.null_glob { k |= 1u64 << 21; }
-        if self.nocase_glob { k |= 1u64 << 22; }
-        if self.nocase_match { k |= 1u64 << 23; }
-        if self.prompt_subst { k |= 1u64 << 24; }
-        if self.c_bases { k |= 1u64 << 25; }
-        if self.octal_zeroes { k |= 1u64 << 26; }
-        if self.posix_mode { k |= 1u64 << 27; }
-        if self.posix_builtins { k |= 1u64 << 28; }
-        if self.restricted { k |= 1u64 << 29; }
+        if self.ksh_zero_subscript {
+            k |= 1u64 << 17;
+        }
+        if self.sh_word_split {
+            k |= 1u64 << 18;
+        }
+        if self.glob_subst {
+            k |= 1u64 << 19;
+        }
+        if self.extended_glob {
+            k |= 1u64 << 20;
+        }
+        if self.null_glob {
+            k |= 1u64 << 21;
+        }
+        if self.nocase_glob {
+            k |= 1u64 << 22;
+        }
+        if self.nocase_match {
+            k |= 1u64 << 23;
+        }
+        if self.prompt_subst {
+            k |= 1u64 << 24;
+        }
+        if self.c_bases {
+            k |= 1u64 << 25;
+        }
+        if self.octal_zeroes {
+            k |= 1u64 << 26;
+        }
+        if self.posix_mode {
+            k |= 1u64 << 27;
+        }
+        if self.posix_builtins {
+            k |= 1u64 << 28;
+        }
+        if self.restricted {
+            k |= 1u64 << 29;
+        }
         k
     }
 }
@@ -223,7 +249,10 @@ mod tests {
     fn policy_key_distinguishes_profiles_and_runtime_flips() {
         let dash = ShellOptions::for_profile(ShellProfile::Dash, false);
         let posix = ShellOptions::for_profile(ShellProfile::PosixSh, false);
-        assert_ne!(dash.eval_policy().policy_key(), posix.eval_policy().policy_key());
+        assert_ne!(
+            dash.eval_policy().policy_key(),
+            posix.eval_policy().policy_key()
+        );
         assert_eq!(dash.eval_policy().echo_mode, EchoMode::DashEscapes);
         assert_eq!(posix.eval_policy().echo_mode, EchoMode::PosixLiteral);
 
@@ -232,7 +261,10 @@ mod tests {
         bash.set(OptId::BashPosix, true);
         let k_posix = bash.eval_policy().policy_key();
         assert_ne!(k_def, k_posix);
-        assert_eq!(bash.eval_policy().special_builtin, SpecialBuiltinMode::PosixStrict);
+        assert_eq!(
+            bash.eval_policy().special_builtin,
+            SpecialBuiltinMode::PosixStrict
+        );
 
         bash.set(OptId::ShoptXpgEcho, true);
         assert_ne!(k_posix, bash.eval_policy().policy_key());
@@ -242,7 +274,10 @@ mod tests {
         zsh.set(OptId::KshArrays, true);
         assert_ne!(kz_def, zsh.eval_policy().policy_key());
         zsh.set(OptId::PosixBuiltins, true);
-        assert_eq!(zsh.eval_policy().special_builtin, SpecialBuiltinMode::PosixStrict);
+        assert_eq!(
+            zsh.eval_policy().special_builtin,
+            SpecialBuiltinMode::PosixStrict
+        );
         assert_ne!(kz_def, zsh.eval_policy().policy_key());
     }
 }

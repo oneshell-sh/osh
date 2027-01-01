@@ -355,8 +355,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         || argv[0].as_bytes() == b"times")
         && (dialect.caps().strict_posix
             || ctx.state.core.options.get(osh_core::OptId::PosixBuiltins)
-            || (dialect.caps().bash_ext
-                && ctx.state.core.options.get(osh_core::OptId::BashPosix)));
+            || (dialect.caps().bash_ext && ctx.state.core.options.get(osh_core::OptId::BashPosix)));
     let outlive_assigns = is_posix_special
         || crate::vm::step::keyword::bash_assigns_outlive(&argv, dialect, ctx.state.in_function());
     let cmd_sym = (!is_posix_special)
