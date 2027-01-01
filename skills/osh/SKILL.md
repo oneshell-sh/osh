@@ -107,7 +107,7 @@ Keep the current terminal open. Open a **new** login session and verify:
 ```sh
 echo "$SHELL"
 "$SHELL" --version
-# Zsh shim:  zsh 5.9.3 (osh 0.1.8)
+# Zsh shim:  zsh 5.9.3 (osh 0.1.9)
 # Bash shim: GNU bash, version 5.3.0(1)-osh
 osh --version
 ```
