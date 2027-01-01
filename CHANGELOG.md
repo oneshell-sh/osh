@@ -4,6 +4,18 @@ All notable changes to OneShell (`osh`) are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.9] - 2027-01-01
+
+### Added
+- Added Shape A multi-dialect contracts (`ShellProfile`, `SpecialBuiltinMode`, `EchoMode`, and `EvalPolicy::policy_key() -> u64`) across CLI, JIT `CodeSettings`, and `SmallEvalKey` (`#44`, `#47`).
+- Added shared 6-mode conformance matrix `conformance/dialect_matrix.py` verified against host `dash`, `bash`, and `zsh` (`#44`).
+
+### Fixed
+- Enabled `OptId::BashPosix` when `POSIXLY_CORRECT` is present in the environment at Bash startup (`#44`).
+
+### Changed
+- Drained all **344** raw `dialect ==/!= DialectId::*` checks in production code to `DialectCaps`/`EvalPolicy` and locked `OSH_MAX_RAW_DIALECT_CHECKS=0` (`#44`, `#45`, `#46`).
+
 ## [0.1.8] - 2026-12-31
 
 ### Added
