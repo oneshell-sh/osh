@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::zsh_tables::ModuleFeatureKind;
 use osh_state::{TrapAction, TrapTrigger};
@@ -61,7 +61,7 @@ pub(crate) fn build_external_spawn_spec(
     fd_actions: Vec<FdAction>,
     pgid: Option<Pgid>,
 ) -> SpawnSpec {
-    let script_shell = (state.core.options.dialect == DialectId::Bash)
+    let script_shell = (state.core.options.dialect.caps().bash_ext)
         .then(bash_script_shell)
         .flatten();
     SpawnSpec {
@@ -189,13 +189,13 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if posix && !ctx.state.core.interactive {
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
-                if ctx.state.core.options.dialect == DialectId::Bash {
+                if ctx.state.core.options.dialect.caps().bash_ext {
                     return Err(VmError::Aborted(ExitStatus::FAILURE));
                 }
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
             Err(VmError::Runtime(msg))
-                if ctx.state.core.options.dialect == DialectId::Bash
+                if ctx.state.core.options.dialect.caps().bash_ext
                     && ctx.state.core.options.get(osh_core::OptId::BashPosix)
                     && !ctx.state.core.interactive =>
             {
@@ -233,7 +233,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         cmd.args.as_slice()
     };
     let kw_mode =
-        dialect == DialectId::Bash && ctx.state.core.options.get(osh_core::OptId::BashKeyword);
+        dialect.caps().bash_ext && ctx.state.core.options.get(osh_core::OptId::BashKeyword);
     let mut kw_words: Vec<osh_hir::WordId> = Vec::new();
     let mut argv = std::mem::take(&mut ctx.vm.argv_scratch);
     let expand_res = if kw_mode {
@@ -282,7 +282,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         let patched_assigns;
-        let assigns: &[osh_hir::Assignment] = if dialect == DialectId::Bash
+        let assigns: &[osh_hir::Assignment] = if dialect.caps().bash_ext
             && cmd
                 .assigns
                 .iter()
@@ -320,7 +320,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         restore_res?;
         if outcome == AssignOutcome::AbortCommand {
             ctx.state.core.last_status = ExitStatus::FAILURE;
-            if ctx.state.core.options.dialect == DialectId::Bash {
+            if ctx.state.core.options.dialect.caps().bash_ext {
                 return Err(VmError::Aborted(ExitStatus::FAILURE));
             }
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
@@ -353,9 +353,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let is_posix_special = (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
         || argv[0].as_bytes() == b"times")
-        && (dialect == DialectId::Posix
+        && (dialect.caps().strict_posix
             || ctx.state.core.options.get(osh_core::OptId::PosixBuiltins)
-            || (dialect == DialectId::Bash
+            || (dialect.caps().bash_ext
                 && ctx.state.core.options.get(osh_core::OptId::BashPosix)));
     let outlive_assigns = is_posix_special
         || crate::vm::step::keyword::bash_assigns_outlive(&argv, dialect, ctx.state.in_function());
@@ -415,8 +415,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 keep_pushed,
             )? {
                 PrefixEnv::Aborted => {
-                    let posix = dialect == DialectId::Posix
-                        || (dialect == DialectId::Bash
+                    let posix = dialect.caps().strict_posix
+                        || (dialect.caps().bash_ext
                             && ctx.state.core.options.get(osh_core::OptId::BashPosix));
                     if posix {
                         if is_posix_special && !ctx.state.core.interactive {
@@ -606,7 +606,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         match ctx.builtins.resolve_builtin(argv[0].as_bytes(), dialect) {
             crate::traits::BuiltinLookup::Found(h) => (true, Some(h)),
             crate::traits::BuiltinLookup::NotFound => (
-                dialect == DialectId::Bash && ctx.world.has_loaded_builtin(argv[0].as_bytes()),
+                dialect.caps().bash_ext && ctx.world.has_loaded_builtin(argv[0].as_bytes()),
                 None,
             ),
             crate::traits::BuiltinLookup::Fallback => {
@@ -701,7 +701,7 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // 6. Bash jobspec command (`%1`, `%%`, etc.) -> dispatch to `fg`.
-    if dialect == DialectId::Bash && argv[0].as_bytes().starts_with(b"%") {
+    if dialect.caps().bash_ext && argv[0].as_bytes().starts_with(b"%") {
         return Ok(SimpleOutcome::Done(
             crate::vm::step::keyword::exec_bash_jobspec(ctx, &argv[0], saved_redirs)?,
         ));

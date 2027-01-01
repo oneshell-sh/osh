@@ -144,8 +144,8 @@ impl ShellVm {
                                     state, world, &name_s, limit,
                                 );
                                 state.core.last_status = ExitStatus::FAILURE;
-                                if state.core.options.dialect == osh_core::DialectId::Bash
-                                    || func_dialect == osh_core::DialectId::Bash
+                                if state.core.options.dialect.caps().bash_ext
+                                    || func_dialect.caps().bash_ext
                                 {
                                     return Err(VmError::Aborted(ExitStatus::FAILURE));
                                 }
@@ -175,7 +175,7 @@ impl ShellVm {
                                 state.core.xtrace_local,
                             );
                             let saved_xtrace = if (entry.traced || prev_xt.1)
-                                && func_dialect == osh_core::DialectId::Zsh
+                                && func_dialect.caps().zsh_ext
                             {
                                 let _ = state.set_zsh_option("xtrace", entry.traced);
                                 state.core.xtrace_local = entry.traced && entry.trace_local;
@@ -218,7 +218,7 @@ impl ShellVm {
                             );
                             (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
                                 (fn_last_arg, saved_sticky, saved_optind);
-                            if state.core.options.dialect == osh_core::DialectId::Bash
+                            if state.core.options.dialect.caps().bash_ext
                                 && !state.core.traps.is_empty()
                             {
                                 cf.uninherited_traps = state.take_uninherited_traps(entry.traced);
@@ -274,7 +274,7 @@ impl ShellVm {
                     state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     run_arith_cmd(&mut ctx, unit, arith_id)?;
-                    if state.core.options.dialect == osh_core::DialectId::Bash {
+                    if state.core.options.dialect.caps().bash_ext {
                         state.record_single_pipestatus();
                     }
                     check_err_action(self, state, world, host)
@@ -293,7 +293,7 @@ impl ShellVm {
                     state.core.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     state.core.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
-                    if state.core.options.dialect == osh_core::DialectId::Bash {
+                    if state.core.options.dialect.caps().bash_ext {
                         state.record_single_pipestatus();
                     }
                     check_err_action(self, state, world, host)
@@ -599,7 +599,7 @@ impl ShellVm {
             .map(|c| c.scrutinee.clone())
             .unwrap_or_default();
         let nocase = state.core.options.glob_nocase()
-            || (state.core.options.dialect == osh_core::DialectId::Bash
+            || (state.core.options.dialect.caps().bash_ext
                 && state.core.options.bash_nocasematch());
         let opts = PatternOpts::of(&state.syntax_view(), nocase);
         let mut matched = false;
@@ -646,7 +646,7 @@ pub(super) fn current_function_depth(state: &ShellState) -> usize {
 }
 
 pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
-    let min_nest = i64::from(state.core.options.dialect == osh_core::DialectId::Bash);
+    let min_nest = i64::from(state.core.options.dialect.caps().bash_ext);
     vm.lookup_funcnest_sym(&state.core.interner)
         .and_then(|s| state.core.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
@@ -735,7 +735,7 @@ pub fn report_no_exec_bad_subst<W: OsWorld>(
 /// Records the status of a simple command in `$pipestatus`. Zsh leaves out plain assignments.
 fn record_simple_pipestatus(state: &mut ShellState, unit: &HirUnit, stmt_id: StmtId) {
     let only_assigns = matches!(unit.stmt(stmt_id), Some((Stmt::Simple(cmd), _)) if cmd.args.is_empty() && cmd.redirs.is_empty());
-    if !only_assigns || state.core.options.dialect == osh_core::DialectId::Bash {
+    if !only_assigns || state.core.options.dialect.caps().bash_ext {
         state.record_single_pipestatus();
     }
 }

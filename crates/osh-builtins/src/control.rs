@@ -59,7 +59,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
         },
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
         CountArg::Invalid => {
-            if state.core.options.dialect == DialectId::Bash
+            if state.core.options.dialect.caps().bash_ext
                 && !state.core.options.get(osh_core::OptId::PosixBuiltins)
                 && !state.core.options.get(osh_core::OptId::BashPosix)
             {
@@ -76,7 +76,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     state.core.last_status = code;
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && !state.core.trap_run.is_running(TrapTrigger::Exit)
         && state.should_run_subshell_exit_trap()
         && let Some(TrapAction::Run { source, dialect }) =
@@ -115,13 +115,13 @@ pub(crate) fn builtin_return<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash && args.len() > 1 {
+    if state.core.options.dialect.caps().bash_ext && args.len() > 1 {
         let _ = count_arg("return", args, state, world, host)?;
     }
     let core = &state.core;
     let in_func_or_source =
         state.in_function() || core.eval_context.iter().any(|c| c.as_bytes() == b"file");
-    if state.core.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+    if state.core.options.dialect.caps().bash_ext && !in_func_or_source {
         write_builtin_stderr(
             state,
             world,
@@ -146,7 +146,7 @@ pub(crate) fn builtin_return<W: OsWorld>(
             _ => state.core.last_status,
         },
         CountArg::Number(n)
-            if state.core.options.dialect == DialectId::Zsh
+            if state.core.options.dialect.caps().zsh_ext
                 && state.core.options.emulation != osh_state::EmulationMode::Sh =>
         {
             // The result of a function that `functions -M` made callable in arithmetic.
@@ -177,7 +177,7 @@ fn run_loop_flow<W: OsWorld>(
     let levels = match count_arg(cmd, args, state, world, host)? {
         CountArg::Absent => 1u32,
         CountArg::Number(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
-        CountArg::Number(n) if state.core.options.dialect == DialectId::Zsh => {
+        CountArg::Number(n) if state.core.options.dialect.caps().zsh_ext => {
             let msg = format!("argument is not positive: {n}");
             write_builtin_stderr(state, world, cmd, &msg);
             state.core.last_status = ExitStatus::FAILURE;
@@ -229,8 +229,8 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_zsh = state.core.options.dialect == DialectId::Zsh;
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_zsh = state.core.options.dialect.caps().zsh_ext;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let args = if is_bash {
         let mut fp = FlagParser::new(args).with_single_dash();
         if let Some((_, c)) = fp.next_flag() {
@@ -421,7 +421,7 @@ fn run_source<W: OsWorld>(
             arg_idx += 1;
             continue;
         }
-        if state.core.options.dialect == DialectId::Bash && b == b"-p" {
+        if state.core.options.dialect.caps().bash_ext && b == b"-p" {
             if restricted {
                 write_builtin_stderr(state, world, cmd_name, "-p: restricted");
                 return Ok(ExitStatus::FAILURE);
@@ -438,7 +438,7 @@ fn run_source<W: OsWorld>(
             arg_idx += 1;
             break;
         }
-        if state.core.options.dialect == DialectId::Bash && b.starts_with(b"-") && b.len() > 1 {
+        if state.core.options.dialect.caps().bash_ext && b.starts_with(b"-") && b.len() > 1 {
             let flag = b[1];
             let fp = FlagParser::new(&args[arg_idx..arg_idx + 1]);
             let st = fp.bad_option(state, world, cmd_name, flag);
@@ -451,7 +451,7 @@ fn run_source<W: OsWorld>(
         break;
     }
     let Some(file) = args.get(arg_idx) else {
-        let st = if state.core.options.dialect == DialectId::Bash {
+        let st = if state.core.options.dialect.caps().bash_ext {
             write_builtin_stderr(state, world, cmd_name, "filename argument required");
             crate::usage::report_usage(cmd_name, state, world)
         } else {
@@ -477,7 +477,7 @@ fn run_source<W: OsWorld>(
         explicit_path.as_ref(),
         is_posix_mode,
     ) else {
-        let is_zsh = state.core.options.dialect == DialectId::Zsh;
+        let is_zsh = state.core.options.dialect.caps().zsh_ext;
         if is_zsh {
             let text = state.message(Message::System {
                 subject: &String::from_utf8_lossy(file.as_bytes()),
@@ -524,7 +524,7 @@ fn run_source<W: OsWorld>(
         }
         return Ok(ExitStatus::FAILURE);
     }
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && let Ok(nfb) = NulFreeBytes::new(resolved.as_bytes())
         && world.stat(&nfb).is_ok_and(|m| m.is_file)
         && let Ok(fd) = world.open_fd(&nfb, osh_sys::OpenFlags::READ_ONLY, 0)
@@ -668,7 +668,7 @@ pub(crate) fn builtin_let<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_zsh = state.core.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect.caps().zsh_ext;
     let exprs = match args {
         [first, rest @ ..] if !is_zsh && first.as_bytes() == b"--" => rest,
         _ => args,

@@ -23,7 +23,7 @@ pub(crate) mod zsh_flags;
 pub use bash_ops::transform::expand_bash_prompt_escapes;
 pub use prompt::{expand_prompt, expand_prompt_with_host};
 
-use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
+use osh_core::{NoMatchPolicy, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
@@ -109,7 +109,7 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut suppress_all_glob = false;
     let mut decl_suppress_assign_glob = false;
     let mut csh_tracker = CshNullGlobTracker {
-        active: dialect == DialectId::Zsh
+        active: dialect.caps().zsh_ext
             && ctx.state.core.options.glob_nomatch() != NoMatchPolicy::NullGlob
             && ctx.state.core.options.get(osh_core::OptId::CshNullGlob),
         any_nomatch: false,
@@ -122,7 +122,7 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut arr_cmd_pos: Option<usize> = None;
     let mut unquoted_arr_refs: Vec<usize> = Vec::new();
     for &word_id in args {
-        if argv.is_empty() && dialect == DialectId::Zsh {
+        if argv.is_empty() && dialect.caps().zsh_ext {
             if is_unquoted_literal(unit, word_id, b"noglob") {
                 suppress_all_glob = true;
                 continue;
@@ -141,10 +141,10 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         let word_parts = unit.word(word_id).map(|(w, _)| w.parts.as_slice());
         let is_unquoted_arr_ref = unset_cmd_pos.is_some()
-            && dialect == DialectId::Bash
+            && dialect.caps().bash_ext
             && word_parts.is_some_and(is_unquoted_bash_array_ref);
         let has_unquoted_lbracket = arr_cmd_pos.is_some()
-            && dialect == DialectId::Bash
+            && dialect.caps().bash_ext
             && word_parts.is_some_and(|parts| {
                 parts.iter().any(|p| {
                     matches!(
@@ -174,7 +174,7 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         {
             unquoted_arr_refs.push(prev_len - pos - 1);
         }
-        if dialect == DialectId::Bash
+        if dialect.caps().bash_ext
             && let Some(last) = argv.last()
             && (argv.len() == 1
                 || (argv.len() == 2 && matches!(argv[0].as_bytes(), b"builtin" | b"command")))
@@ -240,11 +240,11 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if glob_mode == GlobMode::SuppressOnAssign {
         let dialect = ctx.state.core.options.dialect;
-        if dialect == DialectId::Bash && starts_with_assign_literal(&word.parts) {
+        if dialect.caps().bash_ext && starts_with_assign_literal(&word.parts) {
             out.push(bash_ops::expand_bash_word_scalar(ctx, unit, word_id)?);
             return Ok(());
         }
-        if dialect == DialectId::Zsh
+        if dialect.caps().zsh_ext
             && let Some(inner) = synthetic_decl_assign_parts(&word.parts)
         {
             out.push(expand_parts_scalar(ctx, unit, inner)?);
@@ -472,7 +472,7 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
-    let ifs_sep = if ctx.state.core.options.dialect == DialectId::Bash {
+    let ifs_sep = if ctx.state.core.options.dialect.caps().bash_ext {
         Some(crate::expand::param::slice_ops::first_ifs_sep(ctx))
     } else {
         None
@@ -557,10 +557,10 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if raw.starts_with(b"~[")
                     || (raw.starts_with(b"=")
                         && raw.len() > 1
-                        && ctx.state.core.options.dialect == DialectId::Zsh
+                        && ctx.state.core.options.dialect.caps().zsh_ext
                         && opts.get(osh_core::OptId::Equals))
                     || (opts.get(osh_core::OptId::MagicEqualSubst) && raw.contains(&b'='))
-                    || (ctx.state.core.options.dialect == DialectId::Bash
+                    || (ctx.state.core.options.dialect.caps().bash_ext
                         && raw.contains(&b'=')
                         && raw.contains(&b'~'))
                     || (glob_mode != GlobMode::Disabled

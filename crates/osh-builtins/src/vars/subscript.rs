@@ -130,7 +130,7 @@ fn eval_bash_subscript_idx<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<i64, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         if state.get_bash_shopt("array_expand_once") == Some(true)
             && (key.windows(2).any(|w| w == b"$(") || key.contains(&b'`'))
         {
@@ -166,7 +166,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let sym = state.intern(name_b);
-    let is_global = opts.global_flag == Some(true) && state.core.options.dialect == DialectId::Bash;
+    let is_global = opts.global_flag == Some(true) && state.core.options.dialect.caps().bash_ext;
     let existing_readonly = if make_local {
         find_slot_location(state, sym, true).is_some_and(|(fi, si)| {
             matches!(&state.core.scopes.frames[fi].slots[si], ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY))
@@ -218,7 +218,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
         let mut effective_add = non_ro_add;
         let mut inherited_val = None;
         if loc.is_none()
-            && state.core.options.dialect == DialectId::Bash
+            && state.core.options.dialect.caps().bash_ext
             && let Some((ov, oflags)) = super::inherit::inherited_slot_for_local(sym, opts, state)
         {
             inherited_val = ov;
@@ -334,7 +334,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    if state.core.options.dialect == DialectId::Bash && key.is_empty() {
+    if state.core.options.dialect.caps().bash_ext && key.is_empty() {
         write_shell_stderr(
             state,
             world,
@@ -343,7 +343,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         return Ok(false);
     }
     let base_idx = state.core.options.array_base();
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && let Some(base_sym) = state.core.interner.lookup(base)
     {
         let nr = if make_local && opts.global_flag != Some(true) && state.in_function() {
@@ -432,7 +432,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             let n = match eval_bash_subscript_idx(key, state, world, host) {
                 Ok(n) => n,
                 Err(err) => {
-                    if state.core.options.dialect == DialectId::Bash && !make_local {
+                    if state.core.options.dialect.caps().bash_ext && !make_local {
                         let policy = state.core.options;
                         let _ = state.core.scopes.set_var(
                             sym,
@@ -452,7 +452,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                     return Err(err);
                 }
             };
-            let mut arr = if state.core.options.dialect == DialectId::Bash {
+            let mut arr = if state.core.options.dialect.caps().bash_ext {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
@@ -494,7 +494,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                 Some(Value::AssocArray(_)) => 0u8,
                 Some(Value::DenseArray(_) | Value::SparseArray(_)) => 1u8,
                 Some(Value::Scalar(_)) => 2u8,
-                Some(_) if state.core.options.dialect == DialectId::Bash => 2u8,
+                Some(_) if state.core.options.dialect.caps().bash_ext => 2u8,
                 None if opts.assoc || slot.flags.contains(VarFlags::ASSOC) => 0u8,
                 None => 1u8,
                 _ => 3u8,
@@ -516,7 +516,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         let n = match eval_bash_subscript_idx(key, state, world, host) {
             Ok(n) => n,
             Err(err) => {
-                if state.core.options.dialect == DialectId::Bash {
+                if state.core.options.dialect.caps().bash_ext {
                     if let Some(sym) = state.core.scopes.frames[fi].slots[si].name() {
                         state.core.scopes.note_export_sym(sym);
                     }
@@ -547,13 +547,13 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         }
         None => val,
     };
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut stored = Ok(());
     if let ScopeCell::Slot(ref mut slot) = state.core.scopes.frames[fi].slots[si] {
         let cur = slot.value.get_or_insert_with(|| {
             if kind == 0 {
                 Value::AssocArray(Arc::default())
-            } else if state.core.options.dialect == DialectId::Bash {
+            } else if is_bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())

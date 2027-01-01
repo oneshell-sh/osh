@@ -28,7 +28,7 @@ use bash_list::{Selection, list_assignments, list_declarations, print_declaratio
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
 use funcs::{export_bash_functions, list_bash_functions};
-use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_state::{CaseMap, ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
@@ -73,7 +73,7 @@ pub(crate) fn builtin_local<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash && !is_in_function(state) {
+    if state.core.options.dialect.caps().bash_ext && !is_in_function(state) {
         write_builtin_stderr(state, world, "local", "can only be used in a function");
         return Ok(ExitStatus::FAILURE);
     }
@@ -166,7 +166,7 @@ fn run_typeset<W: OsWorld>(
         if !state.core.options.dialect.caps().zsh_ext && !bash_options_of(cmd_name).contains(&c) {
             return Ok(fp.bad_option(state, world, cmd_name, c));
         }
-        if state.core.options.dialect == DialectId::Bash
+        if state.core.options.dialect.caps().bash_ext
             && matches!(
                 c,
                 b'a' | b'A' | b'c' | b'g' | b'i' | b'I' | b'l' | b'u' | b'n'
@@ -182,12 +182,12 @@ fn run_typeset<W: OsWorld>(
                 opts.global_flag = Some(adding);
                 opts.has_attr_flags = true;
             }
-            b'x' if opts.functions && state.core.options.dialect == DialectId::Zsh => {
+            b'x' if opts.functions && state.core.options.dialect.caps().zsh_ext => {
                 if let Some(n) = fp.take_opt_num(0, 1024) {
                     opts.func_tab_spaces = Some(n as usize);
                 }
             }
-            b'l' | b'u' | b'c' if state.core.options.dialect == DialectId::Bash => {
+            b'l' | b'u' | b'c' if state.core.options.dialect.caps().bash_ext => {
                 set_case_flag(&mut opts, c, adding);
                 opts.has_attr_flags = true;
             }
@@ -252,15 +252,15 @@ fn run_typeset<W: OsWorld>(
             b'T' if opts.functions => opts.func_trace_local = Some(adding),
             b'T' if adding => opts.tied = true,
             b'T' => opts.untie_error = true,
-            b'n' if cmd_name == "export" && state.core.options.dialect == DialectId::Bash => {
+            b'n' if cmd_name == "export" && state.core.options.dialect.caps().bash_ext => {
                 opts.unexport = adding;
                 if adding {
                     opts.add_flags.remove(VarFlags::EXPORT);
                     opts.remove_flags |= VarFlags::EXPORT;
                 }
             }
-            b'n' if cmd_name == "readonly" && state.core.options.dialect == DialectId::Bash => {}
-            b'n' if state.core.options.dialect == DialectId::Bash => {
+            b'n' if cmd_name == "readonly" && state.core.options.dialect.caps().bash_ext => {}
+            b'n' if state.core.options.dialect.caps().bash_ext => {
                 opts.nameref = adding;
                 opts.remove_nameref = !adding;
             }
@@ -282,7 +282,7 @@ fn run_typeset<W: OsWorld>(
                     opts.unexport = true;
                 }
             }
-            b'I' if state.core.options.dialect == DialectId::Bash => opts.inherit = adding,
+            b'I' if state.core.options.dialect.caps().bash_ext => opts.inherit = adding,
             b'm' => {
                 opts.pattern_mode = true;
                 if !adding {
@@ -323,7 +323,7 @@ fn run_typeset<W: OsWorld>(
     let rest = fp.rest();
     let local_dash_filtered: Vec<SmallBytes>;
     let rest = if cmd_name == "local"
-        && state.core.options.dialect == DialectId::Bash
+        && state.core.options.dialect.caps().bash_ext
         && rest.iter().any(|a| a.as_bytes() == b"-")
     {
         if !state.enable_bash_local_options() {
@@ -343,7 +343,7 @@ fn run_typeset<W: OsWorld>(
         rest
     };
     if opts.functions {
-        if state.core.options.dialect == DialectId::Bash
+        if state.core.options.dialect.caps().bash_ext
             && let Some((adding, bad_c)) = var_only_flag
         {
             write_builtin_stderr(
@@ -429,7 +429,7 @@ fn run_typeset<W: OsWorld>(
         };
         return print_vars_with_mode(state, world, opts.add_flags, Some(&pats), "typeset ", mode);
     }
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         if rest.is_empty() {
             let selection = Selection::from_options(cmd_name, &opts, state);
             return if selection.is_everything() && !opts.print_mode {
@@ -481,7 +481,7 @@ fn run_typeset<W: OsWorld>(
         };
         return print_vars_with_mode(state, world, opts.add_flags, None, "typeset ", mode);
     }
-    if opts.print_mode && state.core.options.dialect == DialectId::Zsh {
+    if opts.print_mode && state.core.options.dialect.caps().zsh_ext {
         if (cmd_name == "export" || cmd_name == "readonly")
             && state.core.options.get(osh_core::OptId::PosixBuiltins)
         {
@@ -526,7 +526,7 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         None => {
             !opts.force_local
                 && (cmd_name == "export"
-                    || (state.core.options.dialect == DialectId::Bash && cmd_name == "readonly")
+                    || (state.core.options.dialect.caps().bash_ext && cmd_name == "readonly")
                     || (opts.add_flags.contains(VarFlags::EXPORT)
                         && !state.core.options.dialect.caps().bash_ext
                         && state.core.options.get(osh_core::OptId::GlobalExport))

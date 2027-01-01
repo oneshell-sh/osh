@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, NulPolicy, SmallBytes, Symbol};
+use osh_core::{NulPolicy, SmallBytes, Symbol};
 use osh_hir::{
     ArithId, ArrayInitItem, AssignRhs, AssignScope, Assignment, HirUnit, Subscript, WordId,
 };
@@ -140,7 +140,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     scope: AssignScope,
     env_prefix: bool,
 ) -> Result<(), VmError> {
-    if env_prefix && ctx.state.core.options.dialect == DialectId::Bash {
+    if env_prefix && ctx.state.core.options.dialect.caps().bash_ext {
         let vname = resolve_var_name_lossy(ctx, var);
         let msg = format!(
             "`{vname}[{}]': not a valid identifier",
@@ -150,7 +150,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     }
     if !env_prefix
-        && ctx.state.core.options.dialect == DialectId::Bash
+        && ctx.state.core.options.dialect.caps().bash_ext
         && ctx
             .state
             .core
@@ -213,7 +213,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
         append,
     } = write;
     if !env_prefix
-        && ctx.state.core.options.dialect == DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && !ctx.state.session.zgdbm.bindings.is_empty()
         && ctx
             .state
@@ -235,7 +235,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
     let existing_kind = {
         let existing_slot = ctx.state.core.scopes.try_get(var)?;
         if existing_slot.is_none() {
-            if !env_prefix && ctx.state.core.options.dialect == DialectId::Bash {
+            if !env_prefix && ctx.state.core.options.dialect.caps().bash_ext {
                 if let Some((_, _, None, None, _)) = ctx.state.core.scopes.lookup_nameref_cell(var)
                 {
                     crate::vm::diag::write_diag_stderr(
@@ -259,7 +259,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
             if !env_prefix
-                && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && ctx.state.core.options.dialect.caps().zsh_ext
                 && !crate::vm::assign::special::is_posix_sh_startup_emulation(ctx.state)
                 && ctx.state.core.interner.try_resolve(var) == Some(b"argv")
             {
@@ -297,7 +297,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.core.options.dialect == DialectId::Bash
+                && ctx.state.core.options.dialect.caps().bash_ext
                 && ctx.state.core.interner.try_resolve(var) == Some(b"BASH_ALIASES")
             {
                 let key = index.assoc_key(ctx, unit)?;
@@ -332,7 +332,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.core.options.dialect == DialectId::Bash
+                && ctx.state.core.options.dialect.caps().bash_ext
                 && ctx.state.core.interner.try_resolve(var) == Some(b"DIRSTACK")
             {
                 let key = index.index_text(ctx, unit)?;
@@ -369,7 +369,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.core.options.dialect == DialectId::Bash
+                && ctx.state.core.options.dialect.caps().bash_ext
                 && ctx.state.core.interner.try_resolve(var) == Some(b"BASH_CMDS")
             {
                 let key = index.assoc_key(ctx, unit)?;
@@ -382,7 +382,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 );
                 return Ok(());
             }
-            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+            if ctx.state.core.options.dialect.caps().zsh_ext
                 && ctx.state.core.interner.try_resolve(var) == Some(b"functions")
             {
                 let key = index.assoc_key(ctx, unit)?;
@@ -393,7 +393,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+                && ctx.state.core.options.dialect.caps().zsh_ext
                 && ctx.state.core.interner.try_resolve(var) == Some(b"options")
             {
                 let key = index.assoc_key(ctx, unit)?;
@@ -402,7 +402,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
             if !env_prefix
-                && ctx.state.core.options.dialect == DialectId::Zsh
+                && ctx.state.core.options.dialect.caps().zsh_ext
                 && ctx
                     .state
                     .session
@@ -421,7 +421,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
         }
-        let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+        let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
         match existing_slot.and_then(|s| s.value.as_ref()) {
             Some(Value::AssocArray(_)) => SubscriptTargetKind::Assoc,
             Some(Value::SparseArray(_)) => SubscriptTargetKind::Sparse,
@@ -548,7 +548,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     strip_nuls: bool,
 ) -> Result<(), VmError> {
     let key = index.assoc_key(ctx, unit)?;
-    if key.is_empty() && ctx.state.core.options.dialect == DialectId::Bash {
+    if key.is_empty() && ctx.state.core.options.dialect.caps().bash_ext {
         let source = index.source(ctx.state, unit);
         let name = ctx.state.core.interner.resolve_small(var).as_bytes();
         return Err(name_element(

@@ -4,7 +4,7 @@ mod c_number;
 mod ext;
 pub(crate) mod spec;
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, split_subscript};
+use osh_core::{ExitStatus, Fd, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
 use osh_state::{Message, ShellState, Value};
 use osh_sys::OsWorld;
@@ -31,7 +31,7 @@ pub(crate) fn run_printf<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     out_fd: Fd,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut target_var: Option<&[u8]> = None;
     let mut fp = FlagParser::new(args);
     while is_bash
@@ -99,7 +99,7 @@ pub(crate) fn run_printf<W: OsWorld>(
             combined.extend_from_slice(p);
         }
         if !check_printf_target(var_name, state, world) {
-            return Ok(if state.core.options.dialect == DialectId::Zsh {
+            return Ok(if state.core.options.dialect.caps().zsh_ext {
                 ExitStatus::FAILURE
             } else {
                 ExitStatus::MISUSE
@@ -148,7 +148,7 @@ fn format_once<W: OsWorld>(
     world: &mut W,
     direct_out_fd: Option<Fd>,
 ) -> Result<bool, VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let lc_ctype = ext::effective_locale_var(state, b"LC_CTYPE");
     let mut i = 0;
     while i < fmt.len() {
@@ -261,7 +261,7 @@ fn report_number<W: OsWorld>(
     let Some(msg) = error else {
         return;
     };
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         write_shell_stderr(state, world, &msg);
     } else {
         write_builtin_stderr(state, world, "printf", &msg);
@@ -461,7 +461,7 @@ fn format_arg<W: OsWorld>(
                 false,
                 lc_ctype.as_ref().map(SmallBytes::as_bytes),
             );
-            if missing_hex && state.core.options.dialect == DialectId::Bash {
+            if missing_hex && state.core.options.dialect.caps().bash_ext {
                 write_builtin_stderr(state, world, "printf", "missing hex digit for \\x");
                 *status = ExitStatus::FAILURE;
             }
@@ -499,7 +499,7 @@ fn format_arg<W: OsWorld>(
             } else {
                 raw
             };
-            let quoted = if state.core.options.dialect == DialectId::Bash {
+            let quoted = if state.core.options.dialect.caps().bash_ext {
                 let mut quoted = Vec::new();
                 let quoter = state.bash_quoter();
                 if spec.alt {
@@ -548,7 +548,7 @@ fn format_arg<W: OsWorld>(
                     out.clear();
                 }
                 let text = String::from_utf8_lossy(raw);
-                if state.core.options.dialect == DialectId::Zsh {
+                if state.core.options.dialect.caps().zsh_ext {
                     write_shell_stderr(
                         state,
                         world,

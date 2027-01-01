@@ -95,7 +95,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let plain = StoreAttr::Plain;
     if let Some(name) = ctx.state.core.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
-            let msg = if ctx.state.core.options.dialect == osh_core::DialectId::Bash {
+            let msg = if ctx.state.core.options.dialect.caps().bash_ext {
                 ctx.state.message(Message::Readonly {
                     name: &String::from_utf8_lossy(name),
                 })
@@ -116,7 +116,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if !env_prefix
-        && ctx.state.core.options.dialect == osh_core::DialectId::Bash
+        && ctx.state.core.options.dialect.caps().bash_ext
         && let Some(name) = ctx.state.core.interner.try_resolve(sym)
     {
         if bash_special::is_bash_noassign_var(name) {
@@ -147,7 +147,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if !env_prefix
-        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && !special::is_posix_sh_startup_emulation(ctx.state)
         && ctx.state.core.interner.try_resolve(sym) == Some(b"argv")
         && ctx.state.core.scopes.try_get(sym)?.is_none()
@@ -181,7 +181,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && ctx.state.core.scopes.try_get(sym)?.is_none()
         && ctx.state.core.interner.try_resolve(sym) == Some(b"functions")
     {
@@ -194,7 +194,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && matches!(assign.rhs, AssignRhs::Array(_))
-        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && ctx.state.core.scopes.try_get(sym)?.is_none()
         && ctx.state.core.interner.try_resolve(sym) == Some(b"options")
     {
@@ -213,7 +213,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sub_nr = match ctx.state.core.scopes.resolve_nameref_subscript(sym) {
         Ok(res) => res,
         Err(osh_state::StateError::NamerefCycle { .. })
-            if ctx.state.core.options.dialect == osh_core::DialectId::Bash =>
+            if ctx.state.core.options.dialect.caps().bash_ext =>
         {
             None
         }
@@ -243,7 +243,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         let existing = match ctx.state.core.scopes.try_get(sym) {
             Ok(slot) => slot,
             Err(osh_state::StateError::NamerefCycle { .. })
-                if ctx.state.core.options.dialect == osh_core::DialectId::Bash =>
+                if ctx.state.core.options.dialect.caps().bash_ext =>
             {
                 return crate::vm::assign::sparse::handle_bash_nameref_cycle_assign(
                     ctx, unit, assign, sym, plain,
@@ -298,7 +298,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let (uid_name, tied_name, path_kind) = classify_special_var_name(ctx, sym);
     let dialect = ctx.state.core.options.dialect;
-    let is_zsh = dialect == osh_core::DialectId::Zsh;
+    let is_zsh = dialect.caps().zsh_ext;
     let attr = if env_prefix && !is_zsh {
         plain
     } else if is_array_rhs {
@@ -329,7 +329,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !assign.append
         && !env_prefix
         && !existing_is_readonly
-        && dialect == osh_core::DialectId::Bash
+        && dialect.caps().bash_ext
         && let AssignRhs::Array(items) = &assign.rhs
     {
         let outcome = crate::vm::assign::bash_array_init::apply_bash_array_init_fresh(
@@ -386,7 +386,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if !env_prefix
         && scope == AssignScope::Default
-        && ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && let Some(name_bytes) = tied_name
     {
         ensure_special_tied_on_assign(ctx.state, name_bytes);
@@ -485,7 +485,7 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         PathVarKind::None => {}
         PathVarKind::Upper => {
             ctx.state.core.path_table.clear();
-            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+            if ctx.state.core.options.dialect.caps().zsh_ext
                 && !env_prefix
                 && !special::is_posix_sh_startup_emulation(ctx.state)
             {
@@ -516,7 +516,7 @@ pub(super) fn sync_path_after_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         PathVarKind::Lower => {
-            if ctx.state.core.options.dialect == osh_core::DialectId::Zsh
+            if ctx.state.core.options.dialect.caps().zsh_ext
                 && !env_prefix
                 && !special::is_posix_sh_startup_emulation(ctx.state)
             {
@@ -704,7 +704,7 @@ pub(super) fn try_exec_simple_arith_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     if is_special_assign_name(name)
         || matches!(name, b"IFS" | b"BASH_ARGV0" | b"BASH_XTRACEFD")
-        || (ctx.state.core.options.dialect == osh_core::DialectId::Bash
+        || (ctx.state.core.options.dialect.caps().bash_ext
             && bash_special::is_bash_noassign_var(name))
         || !ctx
             .state

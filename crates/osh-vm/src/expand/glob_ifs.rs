@@ -46,12 +46,12 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
         }),
         TildePrefix::OldPwd => lookup_scalar(b"OLDPWD").unwrap_or_else(|| SmallBytes::from("~-")),
         TildePrefix::User(user) => {
-            if ctx.state.core.options.dialect == DialectId::Bash
+            if ctx.state.core.options.dialect.caps().bash_ext
                 && let Some(dir) = expand_bash_dirstack_tilde(ctx, user.as_bytes())
             {
                 return dir;
             }
-            if ctx.state.core.options.dialect == DialectId::Zsh
+            if ctx.state.core.options.dialect.caps().zsh_ext
                 && let Some(dir) = expand_zsh_user_or_named_tilde(ctx, user.as_bytes())
             {
                 return dir;
@@ -265,7 +265,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ext = ctx.state.core.options.get(osh_core::OptId::ExtendedGlob);
     let ksh = ctx.state.core.options.get(osh_core::OptId::KshGlob);
-    let bare_qual = ctx.state.core.options.dialect == DialectId::Zsh
+    let bare_qual = ctx.state.core.options.dialect.caps().zsh_ext
         && ctx.state.core.options.get(osh_core::OptId::BareGlobQual);
     // An operator can span segments: the `]` of a bracket expression may follow a quote.
     let can_glob = field
@@ -273,7 +273,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         .any(|s| s.glob_eligible && s.bytes.as_bytes().iter().any(|b| b"*?[^#@+!(<".contains(b)));
     let has_meta = !qualifiers.is_empty() || (can_glob && has_glob_meta_field(ctx.state, field));
 
-    let bad_pat_opt = ctx.state.core.options.dialect == DialectId::Zsh
+    let bad_pat_opt = ctx.state.core.options.dialect.caps().zsh_ext
         && ctx.state.core.options.get(osh_core::OptId::BadPattern);
     let has_unquoted_bracket = bad_pat_opt
         && field
@@ -323,7 +323,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         effective_quals.push(ZshGlobQualifier::NullGlob);
     }
 
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let globignore_raw = is_bash
         .then(|| {
             ctx.state
@@ -346,13 +346,13 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     let opts = GlobFsOpts {
         dotglob: ctx.state.core.options.glob_dot() || globignore_raw.is_some(),
         recursion: match (
-            ctx.state.core.options.dialect,
+            ctx.state.core.options.dialect.caps().zsh_ext,
             ctx.state.core.options.glob_star(),
         ) {
-            (DialectId::Zsh, true) => Recursion::Prefix,
-            (DialectId::Zsh, false) => Recursion::BeforeSlash,
-            (_, true) => Recursion::Component,
-            (_, false) => Recursion::Off,
+            (true, true) => Recursion::Prefix,
+            (true, false) => Recursion::BeforeSlash,
+            (false, true) => Recursion::Component,
+            (false, false) => Recursion::Off,
         },
         pattern: PatternOpts::of(
             &ctx.state.syntax_view(),
@@ -508,7 +508,7 @@ pub(super) fn has_glob_meta(state: &ShellState, bytes: &[u8]) -> bool {
         state.core.options.get(osh_core::OptId::ExtendedGlob),
         state.core.options.get(osh_core::OptId::KshGlob),
     );
-    let is_zsh = state.core.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect.caps().zsh_ext;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];

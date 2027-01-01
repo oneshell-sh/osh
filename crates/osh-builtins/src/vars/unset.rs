@@ -1,6 +1,6 @@
 //! `unset 'name[subscript]'`.
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, Value, VarFlags, resolve_sparse_index};
@@ -114,7 +114,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     if is_bash {
         match state.core.interner.try_resolve(sym) {
             Some(b"BASH_ALIASES") => {
@@ -133,14 +133,14 @@ pub(super) fn unset_array_element<W: OsWorld>(
         }
     }
     if !is_bash
-        && state.core.options.dialect == DialectId::Zsh
+        && state.core.options.dialect.caps().zsh_ext
         && state.session.modules.is_param_feature_enabled(b"mapfile")
         && state.core.interner.try_resolve(sym) == Some(b"mapfile")
     {
         return Ok(unlink_mapfile_entry(state, world, key));
     }
     if !is_bash
-        && state.core.options.dialect == DialectId::Zsh
+        && state.core.options.dialect.caps().zsh_ext
         && !state.session.zgdbm.bindings.is_empty()
         && let Some(name) = state.core.interner.try_resolve(sym)
     {
@@ -271,7 +271,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
             true
         }
         // A scalar is element 0 of an array in Bash.
-        _ if state.core.options.dialect == DialectId::Bash => {
+        _ if state.core.options.dialect.caps().bash_ext => {
             if eval_arith_int_arg(key, state, world, host)? == 0 {
                 return unset_whole(sym, state, world);
             }
@@ -321,7 +321,7 @@ pub(super) fn report_unset_err<W: OsWorld>(
     cmd_name: &str,
     err: &osh_state::StateError,
 ) {
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && let osh_state::StateError::ReadonlyVariable { name } = err
     {
         let vname = state
@@ -356,7 +356,7 @@ fn unset_whole<W: OsWorld>(
         report_unset_err(state, world, "unset", &err);
         return Ok(false);
     }
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && state.core.interner.try_resolve(sym) == Some(b"IGNOREEOF")
     {
         state.set_bash_option("ignoreeof", false);
@@ -500,7 +500,7 @@ pub(super) fn unset_func_arg<W: OsWorld>(
     }
     let mut existed = false;
     if let Some(sym) = state.core.interner.lookup(raw) {
-        if state.core.options.dialect == DialectId::Bash
+        if state.core.options.dialect.caps().bash_ext
             && state.core.scopes.is_readonly_bash_func(sym)
         {
             write_builtin_stderr(
