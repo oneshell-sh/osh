@@ -1,6 +1,6 @@
 //! Parameter expansion operator dispatch (`${#x}`, `${x:-w}`, `${x#p}`, `${x/p/r}`, `${x@op}`, ...).
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{HirUnit, LengthUnit, ParamExpand, ParamOp, Subscript};
 use osh_sys::OsWorld;
 
@@ -44,7 +44,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamOp::None => Ok(val),
         ParamOp::Length => {
             let indexing = active_str_indexing(ctx);
-            let count = if ctx.state.core.options.dialect == DialectId::Bash
+            let count = if ctx.state.core.options.dialect.caps().bash_ext
                 && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
                 && matches!(val, ParamVal::Scalar(_))
             {
@@ -138,7 +138,7 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             if ops::is_missing(&val, *colon_null) {
                 // `"${@+word}"` without parameters is no word at all in Bash.
                 let is_list = matches!(val, ParamVal::Unset)
-                    && ctx.state.core.options.dialect == DialectId::Bash
+                    && ctx.state.core.options.dialect.caps().bash_ext
                     && keeps_elements_in_dquotes(unit, param);
                 Ok(if is_list {
                     ParamVal::Array(Vec::new())
@@ -200,7 +200,7 @@ pub(super) fn bad_subst_error(state: &osh_state::ShellState, msg: &SmallBytes) -
     } else {
         String::from_utf8_lossy(msg.as_bytes()).into_owned()
     };
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && !state.core.interactive
         && state.core.eval_context.is_empty()
     {

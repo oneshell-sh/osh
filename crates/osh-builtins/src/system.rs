@@ -19,7 +19,7 @@ pub(crate) use lookup::{
     builtin_whence, builtin_where, builtin_which,
 };
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{Message, ShellState, Value, logical_cwd};
 use osh_sys::OsWorld;
@@ -49,7 +49,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
         write_builtin_stderr(state, world, "cd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut opts = CdOpts {
         physical: state.core.options.get(osh_core::OptId::ChaseLinks),
         ..CdOpts::default()
@@ -255,7 +255,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
     let mut cdspell_printed: Option<SmallBytes> = None;
     let mut cdable_label: Option<SmallBytes> = None;
     if let Err(err) = world.chdir(&nfb) {
-        let is_bash = state.core.options.dialect == DialectId::Bash;
+        let is_bash = state.core.options.dialect.caps().bash_ext;
         let cdable_enabled = (is_bash && state.get_bash_shopt("cdable_vars") == Some(true))
             || (!is_bash && state.core.options.get(osh_core::OptId::CdableVars));
         let mut recovered = false;
@@ -332,7 +332,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         Value::Scalar(old_pwd),
         AssignScope::Default,
         &policy,
-    ) && state.core.options.dialect == DialectId::Bash
+    ) && state.core.options.dialect.caps().bash_ext
     {
         crate::util::write_shell_stderr(state, world, &state.describe_error(&err));
         assign_err = true;
@@ -342,7 +342,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         Value::Scalar(new_pwd.clone()),
         AssignScope::Default,
         &policy,
-    ) && state.core.options.dialect == DialectId::Bash
+    ) && state.core.options.dialect.caps().bash_ext
     {
         crate::util::write_shell_stderr(state, world, &state.describe_error(&err));
         assign_err = true;
@@ -351,7 +351,7 @@ pub(super) fn change_directory_as<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let suppress_print =
         opts.quiet || (!is_bash && state.core.options.get(osh_core::OptId::CdSilent));
     if opts.print_dir && !suppress_print {

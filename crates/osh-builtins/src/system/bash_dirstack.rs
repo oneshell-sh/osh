@@ -1,6 +1,6 @@
 //! Directory stack (`pushd`, `popd`, `dirs`) and `umask` builtins with full Bash 5.3 parity.
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::{ShellState, logical_cwd};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
@@ -23,7 +23,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
         write_builtin_stderr(state, world, "pushd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return bash_pushd(args, state, world, host);
     }
     let cur = logical_cwd(state, world);
@@ -216,7 +216,7 @@ pub(crate) fn builtin_popd<W: OsWorld>(
         write_builtin_stderr(state, world, "popd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return bash_popd(args, state, world, host);
     }
     let mut cd_opts = CdOpts {
@@ -351,7 +351,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut numbered = false;
     let mut per_line = false;
     let mut long_paths = false;
@@ -459,7 +459,7 @@ fn print_dirs_output<W: OsWorld>(
     long_paths: bool,
     single_idx: Option<usize>,
 ) -> Result<(), VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let cur = logical_cwd(state, world);
     let home = (!long_paths)
         .then(|| get_var_scalar(state, b"HOME"))
@@ -512,7 +512,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut symbolic = false;
     let mut print_reusable = false;
     let mut fp = FlagParser::new(args);
@@ -536,7 +536,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
         }
         if symbolic {
             line.push_str(&format_umask_symbolic(mask));
-        } else if state.core.options.dialect == DialectId::Zsh {
+        } else if state.core.options.dialect.caps().zsh_ext {
             line.push_str(&format!("{mask:03o}\n"));
         } else {
             line.push_str(&format!("{mask:04o}\n"));

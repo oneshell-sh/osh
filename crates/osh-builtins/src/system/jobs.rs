@@ -1,6 +1,6 @@
 //! Job control builtins (`jobs`, `wait`).
 
-use osh_core::{DialectId, ExitStatus, Fd, JobId, Pid, Signal, SmallBytes, split_subscript};
+use osh_core::{ExitStatus, Fd, JobId, Pid, Signal, SmallBytes, split_subscript};
 use osh_state::{JobState, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{BuiltinServices, EvalHost, VmError};
@@ -21,7 +21,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
     let mut running_only = false;
     let mut stopped_only = false;
     let mut changed_only = false;
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
@@ -189,7 +189,7 @@ pub(super) fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W)
                 .get(id)
                 .is_some_and(|e| matches!(e.state, JobState::Stopped(_)));
             state.session.jobs.update_state(id, JobState::Stopped(sig));
-            if !was_stopped && state.core.options.dialect == DialectId::Bash {
+            if !was_stopped && state.core.options.dialect.caps().bash_ext {
                 state.session.jobs.promote_to_current(id);
             }
         } else if !any_live
@@ -253,7 +253,7 @@ fn is_active_job(state: &ShellState, id: JobId) -> bool {
 }
 
 fn resolve_wait_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
-    if state.core.interactive || state.core.options.dialect == DialectId::Bash {
+    if state.core.interactive || state.core.options.dialect.caps().bash_ext {
         return resolve_jobs_spec(state, raw);
     }
     let s = String::from_utf8_lossy(raw);
@@ -325,7 +325,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     let mut wait_any = false;
     let mut force_term = false;
     let mut pid_var: Option<SmallBytes> = None;
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let args: &[SmallBytes] = if is_bash {
         let mut fp = FlagParser::new(args);
         while let Some((_, c)) = fp.next_flag() {
@@ -543,7 +543,7 @@ pub(super) fn finish_wait_chld<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
-    if state.core.options.dialect == osh_core::DialectId::Zsh || completed == 0 {
+    if state.core.options.dialect.caps().zsh_ext || completed == 0 {
         return Ok(());
     }
     let _ = poll_wait_interrupt(state, world, host, &mut chld_fired)?;

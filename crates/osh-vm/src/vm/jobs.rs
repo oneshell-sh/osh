@@ -1,7 +1,7 @@
 //! Interactive foreground job-control coordinator (`FgJobControl`) and asynchronous
 //! background job / multi-stage pipeline launcher (`exec_async`).
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{JobState, OptId, ShellState};
@@ -287,7 +287,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
     disown: bool,
 ) -> Result<ExitStatus, VmError> {
     let monitor = ctx.state.core.options.get(OptId::Monitor);
-    let cmd_text = if ctx.state.core.options.dialect == DialectId::Bash {
+    let cmd_text = if ctx.state.core.options.dialect.caps().bash_ext {
         SmallBytes::from(format_bash_command(
             unit,
             CommandPart::Whole(stmt),
@@ -509,7 +509,7 @@ fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         state.core.interactive && monitor && state.core.subshell_depth == 0
     } else {
         monitor && state.core.subshell_depth == 0
@@ -529,6 +529,7 @@ fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use osh_core::DialectId;
     use osh_sys::{
         DirEntry, FdIo, FileMeta, FsOps, HostInfo, KillTarget, MockWorld, NetOps, ProcessOps,
         SignalOps, SignalSet, SpawnSpec, SysError, TtyOps,

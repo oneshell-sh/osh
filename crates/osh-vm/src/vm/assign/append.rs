@@ -1,6 +1,6 @@
 //! In-place `+=` append handlers for arrays, associative arrays, scalars, and numeric variables.
 
-use osh_core::{DialectId, NulPolicy, SmallBytes, Symbol};
+use osh_core::{NulPolicy, SmallBytes, Symbol};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
 use osh_state::{InPlaceOutcome, Value, strip_nul_bytes};
 use osh_sys::OsWorld;
@@ -33,7 +33,7 @@ fn prepare_in_place_append<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) {
     if !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, kind_label);
-        if ctx.state.core.options.dialect == DialectId::Zsh
+        if ctx.state.core.options.dialect.caps().zsh_ext
             && let Some(name_bytes) = tied_name
         {
             ensure_special_tied_on_assign(ctx.state, name_bytes);
@@ -63,7 +63,7 @@ fn commit_array_append_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     if uid_name.is_some() && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
     }
-    if demoted && ctx.state.core.options.dialect == DialectId::Zsh {
+    if demoted && ctx.state.core.options.dialect.caps().zsh_ext {
         clear_numeric_flags(ctx, sym);
     }
     ctx.state
@@ -171,7 +171,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let mut delta = Some(eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?);
-    let use_sparse = ctx.state.core.options.dialect == osh_core::DialectId::Bash
+    let use_sparse = ctx.state.core.options.dialect.caps().bash_ext
         || matches!(
             ctx.state
                 .core
@@ -319,7 +319,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ksh_arrays = ctx.state.core.options.array_base() == osh_core::ArrayBase::ZeroBased;
     let strip_nuls = ctx.state.core.options.nul_in_scalar() == NulPolicy::StripSilent;
-    let is_zsh = ctx.state.core.options.dialect == DialectId::Zsh;
+    let is_zsh = ctx.state.core.options.dialect.caps().zsh_ext;
     let outcome = ctx
         .state
         .core

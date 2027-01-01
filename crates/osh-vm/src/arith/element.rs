@@ -1,6 +1,6 @@
 //! Array elements as operands and targets of arithmetic.
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
 use osh_state::{InPlaceOutcome, OptId, StateError, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
@@ -47,7 +47,7 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     if is_assoc {
         return Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?));
     }
-    if ctx.state.core.options.dialect == DialectId::Zsh
+    if ctx.state.core.options.dialect.caps().zsh_ext
         && let Some((ArithExpr::Comma { lhs, rhs }, _)) = unit.arith(index)
     {
         let first = eval_arith(ctx, unit, *lhs)?.to_int();
@@ -72,7 +72,7 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Int(0));
     };
     let is_float = slot.flags.contains(VarFlags::FLOAT);
-    let is_bash = policy.dialect == DialectId::Bash;
+    let is_bash = policy.dialect.caps().bash_ext;
     // A Zsh number has no characters to select.
     if !is_bash && let Some(number) = number_of(slot.flags, val) {
         return Ok(number);
@@ -163,7 +163,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         loc = SubscriptLoc::Index(1);
     }
     let format = unit.arith_format(id);
-    if ctx.state.core.options.dialect == DialectId::Zsh
+    if ctx.state.core.options.dialect.caps().zsh_ext
         && let Some(old) = existing.and_then(|s| s.value.as_ref().filter(|v| !v.is_array()))
         && let Some(span) = loc.span()
     {
@@ -183,7 +183,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(val);
     }
 
-    let is_zsh = ctx.state.core.options.dialect == DialectId::Zsh;
+    let is_zsh = ctx.state.core.options.dialect.caps().zsh_ext;
     let text = number_text(ctx.state, coerced, format.and_then(|f| f.output));
     let mut grown = Ok(());
     let allexport = ctx.state.core.options.allexport();
@@ -232,7 +232,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         .try_get(target)?
         .and_then(|s| s.value.clone())
         .unwrap_or_else(|| {
-            if ctx.state.core.options.dialect == DialectId::Bash {
+            if ctx.state.core.options.dialect.caps().bash_ext {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())

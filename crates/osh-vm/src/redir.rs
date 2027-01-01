@@ -7,7 +7,7 @@ mod multios;
 use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError, write_all_fd};
 use std::io;
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_state::{Message, Value, VarFlags};
 
@@ -144,7 +144,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         RedirKind::Dup { target, move_fd } => {
             let expanded = expand_redir_word(ctx, unit, *target, false, *move_fd)?;
             let raw = expanded.as_bytes();
-            let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+            let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
             if raw == b"-" {
                 frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                 match ctx.world.close_fd(target_fd) {
@@ -307,7 +307,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
     frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let var_name = String::from_utf8_lossy(ctx.state.core.interner.resolve(sym)).into_owned();
     let dup_expanded = match kind {
         RedirKind::Dup { target, move_fd } => {
@@ -584,7 +584,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if mode != OpenMode::Read && ctx.state.core.options.get(osh_core::OptId::Restricted) {
-        if ctx.state.core.options.dialect == DialectId::Bash {
+        if ctx.state.core.options.dialect.caps().bash_ext {
             return Err(VmError::Runtime(format!(
                 "{}: restricted: cannot redirect output",
                 String::from_utf8_lossy(raw_path)

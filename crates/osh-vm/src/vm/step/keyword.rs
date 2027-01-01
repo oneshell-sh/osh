@@ -203,7 +203,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             .take_recycled_frame(ScopeKind::TempEnv);
         ctx.state.core.scopes.push_frame(frame);
     }
-    let outcome = if outlive_command && ctx.state.core.options.dialect == DialectId::Bash {
+    let outcome = if outlive_command && ctx.state.core.options.dialect.caps().bash_ext {
         let patched: smallvec::SmallVec<[osh_hir::Assignment; 4]> = assigns
             .iter()
             .cloned()
@@ -242,7 +242,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(PrefixEnv::Aborted)
         }
         Err(VmError::Runtime(msg))
-            if !outlive_command && ctx.state.core.options.dialect == DialectId::Bash =>
+            if !outlive_command && ctx.state.core.options.dialect.caps().bash_ext =>
         {
             if let Some(f) = frame {
                 ctx.state.core.scopes.recycle_frame(f);
@@ -252,7 +252,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(PrefixEnv::Aborted)
         }
         Err(VmError::State(se))
-            if !outlive_command && ctx.state.core.options.dialect == DialectId::Bash =>
+            if !outlive_command && ctx.state.core.options.dialect.caps().bash_ext =>
         {
             if let Some(f) = frame {
                 ctx.state.core.scopes.recycle_frame(f);

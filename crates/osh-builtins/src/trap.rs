@@ -16,7 +16,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return builtin_bash_trap(args, state, world);
     }
     let list_mode =
@@ -121,7 +121,7 @@ pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
     world: &W,
 ) {
     if state.core.interactive
-        || state.core.options.dialect == DialectId::Zsh
+        || state.core.options.dialect.caps().zsh_ext
         || state.core.traps.is_startup_probed(sig)
     {
         return;
@@ -134,7 +134,7 @@ pub(crate) fn probe_startup_signal_ignored<W: OsWorld>(
 
 /// Lazily probes signals `1..=31` when listing traps in non-interactive POSIX/Bash shells.
 pub(crate) fn probe_all_startup_signals_ignored<W: OsWorld>(state: &mut ShellState, world: &W) {
-    if state.core.interactive || state.core.options.dialect == DialectId::Zsh {
+    if state.core.interactive || state.core.options.dialect.caps().zsh_ext {
         return;
     }
     for s in 1..=31 {

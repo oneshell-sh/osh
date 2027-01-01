@@ -217,7 +217,7 @@ impl<W: OsWorld> ShellSession<W> {
         let prev_tail = self.vm.tail_exit_eligible;
         self.vm.tail_exit_eligible =
             !self.state.core.interactive && self.state.core.eval_context.is_empty();
-        let force_comments = self.state.core.options.dialect == DialectId::Zsh;
+        let force_comments = self.state.core.options.dialect.caps().zsh_ext;
         let res = self.host.eval_batch(
             &mut self.state,
             &mut self.world,
@@ -367,7 +367,7 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Reads and executes a script file via [`OsWorld`], honoring Zsh `PATH_SCRIPT`.
     pub fn run_file(&mut self, path: &[u8]) -> ExitStatus {
-        let is_bash = self.state.core.options.dialect == DialectId::Bash;
+        let is_bash = self.state.core.options.dialect.caps().bash_ext;
         if is_bash
             && let Ok(nfb) = osh_core::NulFreeBytes::new(path)
             && self.world.stat(&nfb).is_ok_and(|m| m.is_dir)
@@ -604,14 +604,14 @@ impl<W: OsWorld> ShellSession<W> {
                 ExitStatus::SUCCESS
             }
             Err(VmError::SyntaxError(msg)) => {
-                if self.state.core.options.dialect == DialectId::Zsh {
+                if self.state.core.options.dialect.caps().zsh_ext {
                     let mut line = msg.into_bytes();
                     line.push(b'\n');
                     write_stderr_all(&mut self.world, &line);
                 } else {
                     write_session_stderr(&mut self.world, &msg);
                 }
-                let code = if self.state.core.options.dialect == DialectId::Zsh {
+                let code = if self.state.core.options.dialect.caps().zsh_ext {
                     ExitStatus::FAILURE
                 } else {
                     ExitStatus::MISUSE

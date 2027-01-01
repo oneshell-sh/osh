@@ -93,7 +93,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             &mut builtins,
             source,
             // Only the lines that a user types depend on the option.
-            dialect == DialectId::Zsh,
+            dialect.caps().zsh_ext,
             ParseOrigin::Eval,
         );
         self.return_vm(nested_vm);
@@ -115,7 +115,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let target_dialect = dialect.unwrap_or(state.core.options.dialect);
         let mut preloaded_zwc = None;
         let mut skip_zwc_probe = false;
-        let can_try_deferred_zwc = target_dialect == DialectId::Zsh
+        let can_try_deferred_zwc = target_dialect.caps().zsh_ext
             && !state.core.options.no_exec()
             && self.bc_cache.is_zwc_allowed()
             && state
@@ -158,7 +158,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             read_file_with_meta_via_world(world, path.as_bytes())?
         };
         self.enter_eval()?;
-        let source_path = if state.core.options.dialect == DialectId::Bash
+        let source_path = if state.core.options.dialect.caps().bash_ext
             && state.get_bash_shopt("bash_source_fullpath") == Some(true)
             && !path.as_bytes().starts_with(b"/")
         {
@@ -192,7 +192,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.switch_dialect_options(target_dialect);
             saved
         });
-        let uninherited_traps = (state.core.options.dialect == DialectId::Bash
+        let uninherited_traps = (state.core.options.dialect.caps().bash_ext
             && !state.core.traps.is_empty())
         .then(|| state.take_uninherited_traps(false));
         let mut nested_vm = self.take_vm();
@@ -336,7 +336,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             })
             .cloned();
         if let Ok(st) = out
-            && state.core.options.dialect == DialectId::Bash
+            && state.core.options.dialect.caps().bash_ext
             && let Some(action) = return_trap
         {
             state.core.last_status = st;

@@ -333,11 +333,11 @@ impl ShellState {
                     None => self.core.disabled_patterns.clear(),
                 }
             }
-            let prev_ignoreeof = self.core.options.dialect == DialectId::Bash
+            let prev_ignoreeof = self.core.options.dialect.caps().bash_ext
                 && self.core.options.get(OptId::IgnoreEof);
             if restore_options {
                 self.restore_options(**saved_options);
-                if self.core.options.dialect == DialectId::Bash
+                if self.core.options.dialect.caps().bash_ext
                     && !prev_ignoreeof
                     && self.core.options.get(OptId::IgnoreEof)
                 {
@@ -393,7 +393,7 @@ impl ShellState {
                     self.record_trap_fn(sym);
                 }
             }
-            if self.core.options.dialect == DialectId::Bash
+            if self.core.options.dialect.caps().bash_ext
                 && !restore_options
                 && let Some(sym) = self.core.interner.lookup(b"BASH_COMPAT")
                 && popped.find_slot(sym).is_some()
@@ -595,9 +595,9 @@ impl ShellState {
                 crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
             });
         let options = self.core.options;
-        let is_zsh = options.dialect == DialectId::Zsh;
+        let is_zsh = options.dialect.caps().zsh_ext;
         let next_shlvl = cur_shlvl.saturating_add(1);
-        let shlvl = i64::from(if options.dialect == DialectId::Bash {
+        let shlvl = i64::from(if options.dialect.caps().bash_ext {
             next_shlvl.max(0)
         } else {
             next_shlvl

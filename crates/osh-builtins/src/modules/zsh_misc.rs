@@ -227,7 +227,7 @@ pub(crate) fn builtin_enable<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return crate::bash_enable::builtin_bash_enable(args, state, world, host);
     }
     crate::bash_enable::zsh_toggle_disabled("enable", args, false, state, world)
@@ -264,7 +264,7 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return super::bash_jobs::bash_disown(args, state, world);
     }
     let mut all = false;
@@ -321,7 +321,7 @@ pub(crate) fn builtin_bg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return super::bash_jobs::bash_bg(args, state, world);
     }
     if args.is_empty() {
@@ -363,7 +363,7 @@ fn resume_bg_job<W: OsWorld>(
         write_builtin_stderr(state, world, "bg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
-    if state.core.options.dialect == osh_core::DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         if !state.core.options.get(osh_core::OptId::Monitor) {
             write_builtin_stderr(state, world, "bg", "no job control");
             return Ok(ExitStatus::FAILURE);
@@ -391,7 +391,7 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return super::bash_jobs::bash_fg(args, state, world);
     }
     let Some(id) = resolve_job_or_err("fg", args.first().map(SmallBytes::as_bytes), state, world)
@@ -402,7 +402,7 @@ pub(crate) fn builtin_fg<W: OsWorld>(
         write_builtin_stderr(state, world, "fg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
-    if state.core.options.dialect == osh_core::DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         if !state.core.options.get(osh_core::OptId::Monitor) {
             write_builtin_stderr(state, world, "fg", "no job control");
             return Ok(ExitStatus::FAILURE);

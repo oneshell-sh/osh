@@ -10,7 +10,7 @@ pub(crate) mod slice_ops;
 mod trim_ops;
 mod unbraced;
 
-use osh_core::{ArrayBase, ConcatMode, DialectId, SmallBytes};
+use osh_core::{ArrayBase, ConcatMode, SmallBytes};
 use osh_hir::{
     ArrayOp, BashTransform, HirUnit, ParamExpand, ParamOp, ParamTarget, QuoteFlag, SpecialParam,
     Subscript,
@@ -205,7 +205,7 @@ pub(crate) fn expand_param_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
 ) -> Result<SmallBytes, VmError> {
     let eval = eval_param_value_full(ctx, unit, param, in_double_quotes, false, false, false)?;
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && (eval.preserve_dquote_arr || keeps_elements_in_dquotes(unit, param))
     {
         return Ok(eval.val.to_scalar(b" "));
@@ -387,7 +387,7 @@ impl ParamEval<'_> {
         let is_slice = matches!(param.op, ParamOp::Slice { .. } | ParamOp::SliceText(_));
         // A slice and the flags see the elements; they are joined afterwards if the quotes demand it.
         // Bash applies any operator to each element of `${a[*]}` before joining.
-        let is_zsh = ctx.state.core.options.dialect == DialectId::Zsh;
+        let is_zsh = ctx.state.core.options.dialect.caps().zsh_ext;
         let join_at_subscript = in_double_quotes
             && !is_slice
             && param.zsh_flags.is_none()
@@ -529,7 +529,7 @@ impl ParamEval<'_> {
                 | ParamOp::Transform(BashTransform::Assignment | BashTransform::Attributes)
         );
         if matches!(val, ParamVal::Unset)
-            && ctx.state.core.options.dialect == DialectId::Bash
+            && ctx.state.core.options.dialect.caps().bash_ext
             && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
             && reads_elements
         {

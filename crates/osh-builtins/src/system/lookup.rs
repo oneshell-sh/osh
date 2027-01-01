@@ -172,7 +172,7 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let args = if state.core.options.dialect == DialectId::Bash {
+    let args = if state.core.options.dialect.caps().bash_ext {
         let mut fp = FlagParser::new(args);
         if let Some((_, c)) = fp.next_flag() {
             return Ok(fp.bad_option(state, world, "builtin", c));
@@ -195,7 +195,7 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
         || state.core.disabled_builtins.contains(name.as_bytes())
     {
         let s = String::from_utf8_lossy(name.as_bytes());
-        let msg = if state.core.options.dialect == DialectId::Bash {
+        let msg = if state.core.options.dialect.caps().bash_ext {
             format!("{s}: not a shell builtin")
         } else {
             format!("no such builtin: {s}")
@@ -231,7 +231,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let cmd = rest[0].as_bytes();
-    if state.core.options.dialect == DialectId::Zsh
+    if state.core.options.dialect.caps().zsh_ext
         && !state.core.options.get(osh_core::OptId::PosixBuiltins)
         && state
             .core

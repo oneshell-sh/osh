@@ -1,6 +1,6 @@
 //! Arithmetic literal parsing, variable/subscript lookup, and target writes.
 
-use osh_core::{DialectId, SmallBytes, Symbol, is_valid_ident};
+use osh_core::{SmallBytes, Symbol, is_valid_ident};
 use std::borrow::Cow;
 
 use osh_hir::{ArithExpr, ArithId, ArithNumberFormat, HirUnit};
@@ -101,11 +101,9 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
 /// ordinary variable identifiers rather than floating-point literals).
 #[must_use]
 pub(super) fn is_posix_sh_arith(state: &osh_state::ShellState) -> bool {
-    (matches!(
-        state.core.options.dialect,
-        osh_core::DialectId::Posix | osh_core::DialectId::Bash
-    ) || (state.core.options.word_split_default()
-        && state.get_zsh_option("shoptionletters") == Some(true)))
+    (state.core.options.dialect.caps().posix_bash_compat
+        || (state.core.options.word_split_default()
+            && state.get_zsh_option("shoptionletters") == Some(true)))
         && !state.core.options.get(osh_core::OptId::KshGlob)
 }
 
@@ -287,7 +285,7 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(name) = ctx.state.core.interner.try_resolve(sym) else {
         return Ok(None);
     };
-    if ctx.state.core.options.dialect == DialectId::Bash && ctx.state.is_bash_dynamic_unset(name) {
+    if ctx.state.core.options.dialect.caps().bash_ext && ctx.state.is_bash_dynamic_unset(name) {
         return Ok(None);
     }
     Ok(Some(ArithVal::Int(match name {
@@ -302,7 +300,7 @@ fn read_special_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"PPID" => i64::from(ctx.world.ppid().0),
         b"LINENO" => i64::from(ctx.state.core.current_lineno),
         b"EPOCHSECONDS" => ctx.world.realtime_now().0,
-        b"BASH_MONOSECONDS" if ctx.state.core.options.dialect == DialectId::Bash => {
+        b"BASH_MONOSECONDS" if ctx.state.core.options.dialect.caps().bash_ext => {
             ctx.world.monotonic_now().0
         }
         b"EPOCHREALTIME" => {
@@ -327,7 +325,7 @@ pub(super) fn check_nounset(
         .interner
         .try_resolve(sym)
         .map(|name| String::from_utf8_lossy(name).into_owned());
-    if state.core.options.dialect == DialectId::Zsh
+    if state.core.options.dialect.caps().zsh_ext
         && let Some(name) = &mut label
     {
         match element {
@@ -344,7 +342,7 @@ pub(super) fn check_nounset(
 
 /// Reports a variable that was declared without a value, which only Zsh gives one.
 pub(super) fn check_declared_only(state: &ShellState, sym: Symbol) -> Result<(), VmError> {
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         return Ok(());
     }
     check_nounset(state, sym, None)
@@ -417,7 +415,7 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ArithVal,
     format: Option<&ArithNumberFormat>,
 ) -> Result<ArithVal, VmError> {
-    if ctx.state.core.options.dialect == osh_core::DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && let Some((_, _, None, None, nr_flags)) =
             ctx.state.core.scopes.lookup_nameref_cell(target)
     {

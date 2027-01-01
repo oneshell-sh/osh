@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::bash_text::CommandPart;
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{OptId, ShellState, TrapAction, TrapTrigger, Value, signal_arg};
@@ -116,7 +116,7 @@ pub(super) fn announce_children<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt: StmtId,
     is_async: bool,
 ) -> Result<(), VmError> {
-    if ctx.state.core.options.dialect == DialectId::Zsh || !tracks_commands(ctx.state) {
+    if ctx.state.core.options.dialect.caps().zsh_ext || !tracks_commands(ctx.state) {
         return Ok(());
     }
     let stages = match unit.stmt(stmt) {
@@ -161,7 +161,7 @@ impl ShellVm {
         world: &mut W,
         host: &mut dyn EvalHost<W>,
     ) -> Result<bool, VmError> {
-        let outcome = if state.core.options.dialect == DialectId::Zsh {
+        let outcome = if state.core.options.dialect.caps().zsh_ext {
             if !state.core.options.get(OptId::DebugBeforeCmd) || !has_debug_trap(state) {
                 return Ok(false);
             }
