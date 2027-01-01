@@ -1,6 +1,6 @@
 //! Dynamic Zsh arithmetic string evaluation, diagnostic formatting, and module math-function helpers.
 
-use osh_core::{DialectId, Fd, int_constant_len, is_valid_ident, parse_int_constant};
+use osh_core::{Fd, int_constant_len, is_valid_ident, parse_int_constant};
 use std::sync::Arc;
 
 use osh_hir::ArithText;
@@ -27,7 +27,7 @@ const MAX_SH_VALUE_DEPTH: u8 = 62;
 
 /// Words the syntax error `msg` of the parser.
 pub(super) fn syntax_error(state: &ShellState, msg: &str) -> VmError {
-    VmError::Arith(if state.core.options.dialect == DialectId::Zsh {
+    VmError::Arith(if state.core.options.dialect.caps().zsh_ext {
         format_arith_error(msg)
     } else {
         msg.to_owned()
@@ -90,7 +90,7 @@ pub(crate) fn signed_int_constant(text: &[u8]) -> Option<i64> {
 
 /// Reads the integer a variable holds, if its text is a plain number in the active dialect.
 pub(crate) fn stored_int(state: &ShellState, text: &[u8]) -> Option<i64> {
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         match parse_zsh_number(text)? {
             ArithVal::Int(n) => Some(n),
             _ => None,
@@ -174,7 +174,7 @@ pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Int(0));
     }
     let dialect = ctx.state.core.options.dialect;
-    if dialect == DialectId::Bash && raw.contains(&b'[') {
+    if dialect.caps().bash_ext && raw.contains(&b'[') {
         let key_base = ctx.state.session.bash_arith_keys.len();
         let prep_res = crate::arith::bash_dynamic::preprocess_bash_arith_str(ctx, raw);
         let res = match prep_res {
@@ -211,7 +211,7 @@ pub(crate) fn eval_arith_str_strict_preprocessed<W: OsWorld, B: BuiltinDispatche
         return Ok(ArithVal::Int(0));
     }
     let dialect = ctx.state.core.options.dialect;
-    if dialect == DialectId::Zsh
+    if dialect.caps().zsh_ext
         && (depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH)
     {
         return Ok(ArithVal::Int(0));

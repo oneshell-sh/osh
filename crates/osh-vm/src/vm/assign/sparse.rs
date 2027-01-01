@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, NulPolicy, SmallBytes, Symbol, is_valid_ident};
+use osh_core::{ArrayBase, NulPolicy, SmallBytes, Symbol, is_valid_ident};
 use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, HirUnit};
 use osh_state::{
     InPlaceOutcome, StateError, Value, VarFlags, resolve_sparse_index, strip_nul_bytes,
@@ -194,9 +194,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
     sub_bytes: &[u8],
     scope: AssignScope,
 ) -> Result<AssignOutcome, VmError> {
-    if ctx.state.core.options.dialect == DialectId::Bash
-        && matches!(assign.rhs, AssignRhs::Array(_))
-    {
+    if ctx.state.core.options.dialect.caps().bash_ext && matches!(assign.rhs, AssignRhs::Array(_)) {
         let tname = crate::vm::assign::resolve_var_name_lossy(ctx, target);
         let msg = format!(
             "`{tname}[{}]': not a valid identifier",
@@ -205,7 +203,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         return Ok(AssignOutcome::AbortCommand);
     }
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && lhs_sym == target
         && let Some((_, _, Some(nr_target), Some(_), _)) =
             ctx.state.core.scopes.lookup_nameref_cell(lhs_sym)
@@ -219,7 +217,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         return Ok(AssignOutcome::AbortCommand);
     }
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && let Some((nr_fi, _, nr_target, _, nr_flags)) =
             ctx.state.core.scopes.lookup_nameref_cell(target)
     {
@@ -295,7 +293,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         append: assign.append,
     };
     let expanded;
-    let eff_sub = if ctx.state.core.options.dialect == DialectId::Bash
+    let eff_sub = if ctx.state.core.options.dialect.caps().bash_ext
         && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
         && (sub_bytes.contains(&b'$') || sub_bytes.contains(&b'`'))
     {

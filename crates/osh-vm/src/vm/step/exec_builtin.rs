@@ -1,6 +1,6 @@
 //! Special simple-command handling (`exec` permanent redirs/`-a`/`-c`/`-l` and Zsh `NULLCMD`).
 
-use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
+use osh_core::{ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::{LaunchError, ScopeFrame, ScopeKind};
 use osh_sys::OsWorld;
@@ -124,7 +124,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if cmd.args.is_empty()
         && cmd.assigns.is_empty()
         && !cmd.redirs.is_empty()
-        && ctx.state.core.options.dialect == DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && !ctx.state.core.options.sh_nullcmd()
     {
         return super::nullcmd::try_exec_nullcmd(ctx, unit, &cmd.redirs);
@@ -234,7 +234,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     under_command: bool,
     pop_scope: bool,
 ) -> Result<Option<ExitStatus>, VmError> {
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let (mut clear_env, mut login_dash, mut argv0_override) = (false, false, None);
     let mut idx = exec_pos + 1;
     while let Some(arg) = argv.get(idx).map(SmallBytes::as_bytes) {
@@ -336,7 +336,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
             let persist_assigns = ctx.state.core.options.posix_builtins()
-                || (ctx.state.core.options.dialect == DialectId::Zsh && cmd.redirs.is_empty());
+                || (ctx.state.core.options.dialect.caps().zsh_ext && cmd.redirs.is_empty());
             let assign_res = if persist_assigns {
                 apply_assignments(ctx, unit, &cmd.assigns, false)
             } else {
@@ -381,7 +381,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     let is_zsh_fn = !clear_env
         && !login_dash
         && argv0_override.is_none()
-        && ctx.state.core.options.dialect == DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && !ctx.state.core.options.get(osh_core::OptId::PosixBuiltins)
         && ctx
             .state
@@ -531,7 +531,7 @@ fn exec_expanded_exec_body<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Err(err) if crate::redir::is_enosys(err) => {}
                 Err(mut err) => {
                     if err.is_not_found()
-                        && ctx.state.core.options.dialect == DialectId::Zsh
+                        && ctx.state.core.options.dialect.caps().zsh_ext
                         && crate::vm::external::is_exec_file(ctx.world, &replace_spec.program)
                         && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
                             ctx,

@@ -6,7 +6,7 @@ pub(crate) use super::jobs::{FgJobControl, exec_async};
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Fd, Pid, SmallBytes};
+use osh_core::{ExitStatus, Fd, Pid, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RedirId, Stmt, StmtId, format_zsh_stmt};
 use osh_sys::{ForkOutcome, OsWorld};
 
@@ -506,7 +506,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.core.last_status = run_res?;
             return Ok(strip_trailing_newlines(raw));
         }
-        let reparse_src = (ctx.state.core.options.dialect == DialectId::Zsh
+        let reparse_src = (ctx.state.core.options.dialect.caps().zsh_ext
             && cmd_subst_needs_alias_reparse(unit, body, ctx.state))
         .then(|| format_zsh_stmt(unit, body, &ctx.state.core.interner));
         if reparse_src.is_none()
@@ -530,7 +530,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 fn clear_bash_cmd_subst_errexit(state: &mut osh_state::ShellState) {
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && !state.get_bash_shopt("inherit_errexit").unwrap_or(false)
         && !state.get_bash_option("posix").unwrap_or(false)
     {
@@ -660,7 +660,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.set_cloexec(exposed, false);
             let id = ctx.state.core.private_fds.register_proc_sub(exposed);
             ctx.vm.record_proc_sub((id, child));
-            if ctx.state.core.options.dialect == DialectId::Bash {
+            if ctx.state.core.options.dialect.caps().bash_ext {
                 ctx.state.core.last_bg_pid = Some(child);
             }
             Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))

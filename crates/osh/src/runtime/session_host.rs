@@ -41,7 +41,7 @@ pub(crate) fn diag_context(state: &ShellState) -> DiagContext<'_> {
             .last()
             .is_some_and(|t| t.as_bytes() == b"eval"),
         script_is_eval: state.core.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"),
-        gnu_errfmt: state.core.options.dialect == osh_core::DialectId::Bash
+        gnu_errfmt: state.core.options.dialect.caps().bash_ext
             && state.get_bash_shopt("gnu_errfmt") == Some(true),
     }
 }
@@ -195,7 +195,7 @@ impl SessionHost {
             && origin != ParseOrigin::CommandString;
         let bash_hist_is_active = |st: &ShellState| {
             bash_hist_loop_enabled
-                && st.core.options.dialect == DialectId::Bash
+                && st.core.options.dialect.caps().bash_ext
                 && (st.get_bash_option("history") == Some(true)
                     || st.get_bash_option("histexpand") == Some(true))
         };
@@ -206,7 +206,7 @@ impl SessionHost {
             && fctx.meta.is_file
         {
             let zwc_allowed = !fctx.skip_zwc_probe
-                && state.core.options.dialect == DialectId::Zsh
+                && state.core.options.dialect.caps().zsh_ext
                 && self.bc_cache.is_zwc_allowed();
             let zwc_hit = zwc_allowed
                 .then(|| {
@@ -473,7 +473,7 @@ impl SessionHost {
                 let end_pos = cursor.pos().min(source.len());
                 let raw_slice = &source[(start_byte as usize).min(end_pos)..end_pos];
                 if raw_slice.contains(&b'\n')
-                    && state.core.options.dialect == DialectId::Bash
+                    && state.core.options.dialect.caps().bash_ext
                     && state.get_bash_option("histexpand") == Some(true)
                 {
                     let start_ln = (source[..(start_byte as usize).min(source.len())]

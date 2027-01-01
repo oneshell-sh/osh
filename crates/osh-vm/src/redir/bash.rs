@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol, is_valid_ident};
+use osh_core::{ArrayBase, ExitStatus, Fd, SmallBytes, Symbol, is_valid_ident};
 use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirId, RedirKind, Stmt, WordId};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{OsWorld, write_all_fd};
@@ -54,7 +54,7 @@ pub(super) fn bash_redir_label<'a>(
     word_id: WordId,
     expanded: &'a [u8],
 ) -> &'a [u8] {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         let written = unit.written_text(word_id);
         if !written.is_empty() {
             return written;
@@ -66,7 +66,7 @@ pub(super) fn bash_redir_label<'a>(
 /// Formats a bad-FD redirection diagnostic matching Bash (`Bad file descriptor`) or Zsh.
 pub(super) fn bad_fd_error(state: &ShellState, label: &[u8]) -> VmError {
     let text = String::from_utf8_lossy(label);
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         VmError::Runtime(format!("{text}: Bad file descriptor"))
     } else {
         VmError::Runtime(format!("{text}: bad file descriptor"))
@@ -144,7 +144,7 @@ pub(super) fn report_var_alloc_assign_err<W: OsWorld>(
 ) -> VmError {
     let msg = state.describe_error(err);
     write_diag_stderr(state, world, None, msg.as_bytes());
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         VmError::Runtime(format!("{var_name}: cannot assign fd to variable"))
     } else {
         VmError::Runtime(msg)

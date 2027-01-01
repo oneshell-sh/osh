@@ -352,7 +352,7 @@ fi
 # 9. Ratchet raw `dialect ==/!= DialectId::` checks in non-test production code (incl. test_expr.rs & file_test.rs).
 # 10. Ratchet non-test `#[path = ...]` directives and overflow-named production files.
 # 11. Enforce `osh-vm`/`osh` zero `#[path = ...]`, `osh-vm` `osh_jit` confinement, DAG purity (incl. grouped & super:: imports), and proc-op allowlist.
-MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-194}"
+MAX_RAW_DIALECT_CHECKS="${OSH_MAX_RAW_DIALECT_CHECKS:-65}"
 MAX_PATH_ATTRS="${OSH_MAX_PATH_ATTRS:-10}"
 if ! python3 - "$ROOT" "$MAX_RAW_DIALECT_CHECKS" "$MAX_PATH_ATTRS" <<'PY'
 import pathlib

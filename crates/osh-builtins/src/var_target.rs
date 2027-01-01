@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
 
 fn split_target(target: &[u8], dialect: DialectId) -> Option<(&[u8], &[u8])> {
-    if dialect == DialectId::Bash {
+    if dialect.caps().bash_ext {
         let open = target.iter().position(|&b| b == b'[')?;
         if target.ends_with(b"]") && is_valid_ident(&target[..open]) {
             return Some((&target[..open], &target[open + 1..target.len() - 1]));
@@ -32,7 +32,7 @@ pub(crate) fn check_target<W: OsWorld>(
         return true;
     }
     let text = String::from_utf8_lossy(target);
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         write_shell_stderr(state, world, &format!("not an identifier: {text}"));
     } else {
         write_builtin_stderr(
@@ -79,7 +79,7 @@ pub(crate) fn assign_target<W: OsWorld>(
     if matches!(container, Value::AssocArray(_)) {
         container.set_assoc(SmallBytes::from_slice(subscript), text);
     } else {
-        if state.core.options.dialect == DialectId::Bash && matches!(subscript, b"@" | b"*") {
+        if state.core.options.dialect.caps().bash_ext && matches!(subscript, b"@" | b"*") {
             return report_bad_element(StateError::BadSubscript, name, subscript, state, world);
         }
         let index = eval_arith_int_arg(subscript, state, world, host)?;

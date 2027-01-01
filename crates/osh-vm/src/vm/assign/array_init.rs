@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, SmallBytes};
+use osh_core::{ArrayBase, SmallBytes};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
 use osh_state::{Value, check_dense_subscript, resolve_sparse_index, strip_nul_bytes};
 use osh_sys::OsWorld;
@@ -72,7 +72,7 @@ pub(crate) fn eval_array_init_fresh<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(Value::AssocArray(Arc::new(map)))
     } else {
         let delta = eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?;
-        if ctx.state.core.options.dialect == DialectId::Bash {
+        if ctx.state.core.options.dialect.caps().bash_ext {
             let mut map = BTreeMap::new();
             apply_sparse_delta(&mut map, delta, attr, false).map_err(VmError::Runtime)?;
             return Ok(Value::SparseArray(Box::new(map)));
@@ -152,7 +152,7 @@ pub(crate) fn eval_assoc_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(delta);
     }
     match &delta {
-        AssocInitDelta::Pairs(flat) if ctx.state.core.options.dialect == DialectId::Zsh => {
+        AssocInitDelta::Pairs(flat) if ctx.state.core.options.dialect.caps().zsh_ext => {
             let elements = flat.iter().map(|text| Element::plain(text.as_bytes()));
             xtrace::record_array(ctx, elements);
         }
@@ -201,7 +201,7 @@ fn expand_assoc_items<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Ok(AssocInitDelta::Keyed(ops));
     }
-    if ctx.state.core.options.dialect == DialectId::Bash {
+    if ctx.state.core.options.dialect.caps().bash_ext {
         let mut raw = Vec::with_capacity(items.len());
         for item in items {
             if let ArrayInitItem::Value(w) = item {
@@ -334,7 +334,7 @@ fn expand_indexed_items<W: OsWorld, B: BuiltinDispatcher<W>>(
             ArrayInitItem::Keyed { key, value, append } => {
                 let k_str = expand_word_scalar(ctx, unit, *key)?;
                 let val = expand_word_scalar(ctx, unit, *value)?;
-                if ctx.state.core.options.dialect == DialectId::Bash {
+                if ctx.state.core.options.dialect.caps().bash_ext {
                     if k_str.is_empty() {
                         return Err(VmError::Runtime(format!(
                             "[]={}: bad array subscript",

@@ -1,13 +1,13 @@
 //! Shared byte, I/O, signal, escaping, and PATH helpers for `osh-builtins`.
 
 pub(crate) use osh_core::is_valid_ident;
-use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{Fd, NulFreeBytes, SmallBytes};
 use osh_state::{CommandSource, ShellState};
 use osh_sys::OsWorld;
 pub(crate) use osh_sys::write_all_fd;
 
 fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         for frame in state.core.eval_context.iter().rev() {
             match frame.as_bytes() {
                 b"shfunc" | b"file" => return state.diag_prefix(builtin),
@@ -406,12 +406,17 @@ fn scan_path_execs<W: OsWorld>(
     let path_bytes = match path_override {
         Some(p) => p,
         None => {
-            path_owned = (state.core.options.dialect == DialectId::Zsh)
+            path_owned = state
+                .core
+                .options
+                .dialect
+                .caps()
+                .zsh_ext
                 .then(|| get_var_scalar(state, b"path"))
                 .flatten()
                 .or_else(|| get_var_scalar(state, b"PATH"))
                 .unwrap_or_else(|| {
-                    if state.core.options.dialect == DialectId::Bash {
+                    if state.core.options.dialect.caps().bash_ext {
                         world
                             .getcwd()
                             .map(|p| SmallBytes::from_slice(p.as_bytes()))
@@ -503,7 +508,7 @@ pub(crate) fn count_arg<W: OsWorld>(
     world: &mut W,
     host: &mut dyn osh_vm::EvalHost<W>,
 ) -> Result<CountArg, osh_vm::VmError> {
-    if state.core.options.dialect == osh_core::DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         return match args.first() {
             None => Ok(CountArg::Absent),
             Some(arg) => {

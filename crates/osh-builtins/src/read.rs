@@ -1,6 +1,6 @@
 //! `read` builtin (`read [-rpkqszeEA] [-d delim] [-u fd] [-t [timeout]] [names...]`).
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, StateError, Value, VarFlags};
 use osh_sys::{CtypeLocale, OsWorld, SavedTermios, SysError};
@@ -70,7 +70,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     fn get_locale<'a>(cached: &'a mut Option<CtypeLocale>, st: &ShellState) -> &'a CtypeLocale {
         cached.get_or_insert_with(|| ctype_locale(st))
     }
-    let bash = state.core.options.dialect == DialectId::Bash;
+    let bash = state.core.options.dialect.caps().bash_ext;
     let multibyte = state.core.options.get(osh_core::OptId::Multibyte);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
     while let Some((_, c)) = fp.next_flag() {
@@ -507,7 +507,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     restore_read_scratch(state, s);
                 }
                 let text = String::from_utf8_lossy(name);
-                if state.core.options.dialect == DialectId::Zsh {
+                if state.core.options.dialect.caps().zsh_ext {
                     crate::util::write_shell_stderr(
                         state,
                         world,

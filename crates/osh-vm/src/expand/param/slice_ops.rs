@@ -1,6 +1,6 @@
 //! Bash/Zsh `${var:offset[:length]}` substring/subarray extraction and locale/IFS helpers.
 
-use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
+use osh_core::{ArrayBase, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
 use osh_state::{OptId, Value, VarFlags};
 
@@ -142,7 +142,7 @@ fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut quals = Vec::new();
     let mut frags = Vec::with_capacity(word.parts.len());
     let join_unquoted_at = !in_double_quotes
-        && ctx.state.core.options.dialect == DialectId::Bash
+        && ctx.state.core.options.dialect.caps().bash_ext
         && !read_ifs(ctx).is_empty();
     for part in &word.parts {
         let part_dquotes = in_double_quotes && split_override != Some(true);
@@ -321,7 +321,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let (offset, length, len_raw) =
         crate::expand::bash_ops::eval_colon_slice_args(ctx, unit, param)?;
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && let Some(neg) = length.filter(|&l| l < 0)
         && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
     {
@@ -424,7 +424,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     // Bash treats a scalar as an array with one element; elsewhere subscripts select characters.
     let val = match val {
         ParamVal::Scalar(s)
-            if ctx.state.core.options.dialect == DialectId::Bash
+            if ctx.state.core.options.dialect.caps().bash_ext
                 && !matches!(sub, Subscript::At | Subscript::Star) =>
         {
             ParamVal::Array(vec![s])
@@ -542,7 +542,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     let Some(sub) = &param.subscript else {
         return Ok(None);
     };
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let container = match ctx.state.core.scopes.try_get(sym)? {
         Some(slot) => match slot.value.as_ref() {
             Some(Value::AssocArray(_)) => {

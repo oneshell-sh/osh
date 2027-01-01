@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, Fd, SmallBytes, Symbol};
+use osh_core::{Fd, SmallBytes, Symbol};
 use osh_hir::{HirUnit, WordId, WordPart};
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, check_dense_subscript};
 use osh_sys::{OsWorld, write_all_fd};
@@ -117,7 +117,7 @@ pub(crate) fn is_unshadowed_builtin_cmd(state: &ShellState) -> bool {
 /// Returns `true` when the Zsh `-` precommand modifier is active and unshadowed.
 #[inline]
 pub(crate) fn is_unshadowed_dash_precommand(state: &ShellState) -> bool {
-    state.core.options.dialect == DialectId::Zsh
+    state.core.options.dialect.caps().zsh_ext
         && !state.core.disabled_builtins.contains(b"-".as_slice())
         && state
             .core
@@ -343,7 +343,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
 }
 
 pub(super) fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
-    state.core.options.dialect == DialectId::Posix
+    state.core.options.dialect.caps().strict_posix
         || (!state.in_function()
             && matches!(
                 state.core.options.emulation,

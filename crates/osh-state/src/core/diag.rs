@@ -37,7 +37,7 @@ pub enum Message<'a> {
 impl Message<'_> {
     #[must_use]
     pub fn text(self, dialect: DialectId) -> String {
-        let is_zsh = dialect == DialectId::Zsh;
+        let is_zsh = dialect.caps().zsh_ext;
         match self {
             Self::Readonly { name } if is_zsh => format!("read-only variable: {name}"),
             Self::Readonly { name } => format!("{name}: readonly variable"),
@@ -160,7 +160,7 @@ impl ShellState {
         if !self.core.interactive {
             let line = self.core.current_lineno.max(1);
             if builtin.is_none()
-                && self.core.options.dialect == DialectId::Bash
+                && self.core.options.dialect.caps().bash_ext
                 && self.get_bash_shopt("gnu_errfmt") == Some(true)
             {
                 buf.extend_from_slice(format!(":{line}").as_bytes());
@@ -202,7 +202,7 @@ impl ShellState {
 /// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
 #[must_use]
 pub fn zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.core.options.dialect == DialectId::Zsh
+    if state.core.options.dialect.caps().zsh_ext
         && (state.core.current_source_file.is_some() || !state.core.arg0.is_empty())
     {
         let mut top_ctx: Option<&[u8]> = None;

@@ -57,7 +57,7 @@ impl LaunchError {
     /// For a `command` without a slash that no directory of `PATH` has.
     #[must_use]
     pub fn unresolved(dialect: DialectId, command: &[u8]) -> Self {
-        if command.is_empty() && dialect == DialectId::Zsh {
+        if command.is_empty() && dialect.caps().zsh_ext {
             Self::System(SysError::PERMISSION_DENIED)
         } else {
             Self::CommandNotFound
@@ -87,7 +87,7 @@ impl LaunchError {
 
     #[must_use]
     pub fn status(&self, dialect: DialectId) -> ExitStatus {
-        let is_zsh = dialect == DialectId::Zsh;
+        let is_zsh = dialect.caps().zsh_ext;
         match self {
             Self::CommandNotFound => ExitStatus::NOT_FOUND,
             Self::Restricted => ExitStatus::FAILURE,
@@ -119,7 +119,7 @@ impl LaunchError {
         builtin: Option<&str>,
     ) -> ExitStatus {
         let dialect = state.core.options.dialect;
-        let is_zsh = dialect == DialectId::Zsh;
+        let is_zsh = dialect.caps().zsh_ext;
         let command_buf;
         let command = if is_zsh {
             command_buf = format_zsh_visible_bytes(state, command);

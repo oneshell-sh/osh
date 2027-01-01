@@ -30,7 +30,7 @@ impl StoreAttr {
             Self::Integer
         } else if flags.contains(VarFlags::FLOAT) {
             Self::Float
-        } else if dialect == DialectId::Zsh {
+        } else if dialect.caps().zsh_ext {
             Self::Plain
         } else {
             CaseMap::of(flags, dialect).map_or(Self::Plain, Self::Case)
@@ -40,7 +40,7 @@ impl StoreAttr {
     /// The conversion for the elements of an array that has `flags`.
     #[must_use]
     pub fn of_elements(flags: VarFlags, dialect: DialectId) -> Self {
-        if dialect == DialectId::Zsh {
+        if dialect.caps().zsh_ext {
             Self::Plain
         } else {
             Self::of(flags, dialect)

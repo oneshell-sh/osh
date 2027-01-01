@@ -8,7 +8,7 @@ use helpers::{
     expand_bash_cond_pattern, has_literal_cond_bracket, parse_zstrtol_prefix, pcre_cond_enabled,
     try_eval_simple_cond_pattern,
 };
-use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::{CondExpr, CondId, HirUnit, TestBinaryOp, WordId};
 use osh_pattern::{PatternEnv, PatternOpts};
 use osh_state::{eval_file_binary, eval_file_unary, is_nameref};
@@ -94,7 +94,7 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Some((CondExpr::Unary { .. } | CondExpr::Binary { .. }, _))
             );
             // Bash shows `!` with a term only.
-            if is_term || ctx.state.core.options.dialect == DialectId::Zsh {
+            if is_term || ctx.state.core.options.dialect.caps().zsh_ext {
                 xtrace::cond_operator(ctx, b"! ");
             }
             Ok(match eval_cond_outcome(ctx, unit, *inner)? {
@@ -235,7 +235,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let raw = arg.as_bytes();
     xtrace::cond_term(ctx, None, op, raw);
     if op == b"-o" {
-        if ctx.state.core.options.dialect == DialectId::Bash {
+        if ctx.state.core.options.dialect.caps().bash_ext {
             let matched = std::str::from_utf8(raw)
                 .ok()
                 .and_then(|name| ctx.state.get_bash_option(name))
@@ -325,7 +325,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             CondOutcome::False
         }
     };
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && matches!(op, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
     {
         let (lhs_text, lhs_res) = crate::arith::expand_arith_string(ctx, unit, lhs_id)?;

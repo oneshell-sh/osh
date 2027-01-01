@@ -5,7 +5,7 @@ pub(crate) mod transform;
 
 pub(crate) use transform::{apply_bash_transform, resolve_bash_nameref_cycle_expand};
 
-use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
+use osh_core::{ArrayBase, SmallBytes, Symbol};
 use osh_hir::{CaseMode, HirUnit, WordId};
 use osh_pattern::PatternOpts;
 use osh_state::ScopeCell;
@@ -96,7 +96,7 @@ pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     target_sym: Option<Symbol>,
     val: ParamVal,
 ) -> ParamVal {
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let elems = match val {
         ParamVal::Array(elems) => elems,
         ParamVal::Assoc(pairs) if is_bash => return lookup_assoc_pairs(pairs, b"0"),
@@ -162,7 +162,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
     match kind {
         None => {
             let expanded;
-            let eff_sub = if ctx.state.core.options.dialect == DialectId::Bash
+            let eff_sub = if ctx.state.core.options.dialect.caps().bash_ext
                 && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
                 && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
             {
@@ -191,7 +191,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             .map_or(ParamVal::Unset, ParamVal::Scalar)),
         Some(2) => {
             let expanded;
-            let eff_sub = if ctx.state.core.options.dialect == DialectId::Bash
+            let eff_sub = if ctx.state.core.options.dialect.caps().bash_ext
                 && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
                 && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
             {
@@ -222,7 +222,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
         }
         Some(_) => {
             let expanded;
-            let eff_sub = if ctx.state.core.options.dialect == DialectId::Bash
+            let eff_sub = if ctx.state.core.options.dialect.caps().bash_ext
                 && ctx.state.get_bash_shopt("array_expand_once") != Some(true)
                 && (sub_raw.contains(&b'$') || sub_raw.contains(&b'`'))
             {
@@ -325,7 +325,7 @@ pub(crate) fn names_with_prefix<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-    if ctx.state.core.options.dialect == DialectId::Bash {
+    if ctx.state.core.options.dialect.caps().bash_ext {
         for name in ctx.state.bash_dynamic_var_names() {
             if name.starts_with(prefix) {
                 names.push(SmallBytes::from_slice(name));
