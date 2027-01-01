@@ -17,7 +17,7 @@ pub(crate) use cond::{begin_cond, cond_operator, cond_prefix_two, cond_term, end
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, Fd, SmallBytes};
+use osh_core::{Fd, SmallBytes};
 use osh_hir::{ArithId, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
 use osh_state::{ScopeKind, ShellState, TraceSink};
 use osh_sys::{OsWorld, write_all_fd};
@@ -142,7 +142,7 @@ fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
 
 #[inline]
 fn is_zsh(state: &ShellState) -> bool {
-    state.core.options.dialect == DialectId::Zsh
+    state.core.options.dialect.caps().zsh_ext
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.

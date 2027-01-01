@@ -1,6 +1,6 @@
 //! Decides whether a hot loop or shell function can run natively and records the variables it uses.
 
-use osh_core::{DialectId, Symbol};
+use osh_core::Symbol;
 use osh_hir::{HirUnit, LoopStmt, Stmt, StmtId};
 use osh_state::{ShellState, Value, VarFlags};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -258,7 +258,7 @@ impl<'a> Analyzer<'a> {
 
     pub(super) fn match_nocase(&self) -> bool {
         self.state.core.options.glob_nocase()
-            || (self.state.core.options.dialect == DialectId::Bash
+            || (self.state.core.options.dialect.caps().bash_ext
                 && self.state.core.options.bash_nocasematch())
     }
 

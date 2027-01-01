@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use osh_core::{DialectId, ExitStatus, JobId, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, JobId, Pid, Signal, SmallBytes};
 use osh_state::{JobEntry, JobState, ShellState};
 use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
@@ -39,7 +39,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut candidates: Vec<JobId> = Vec::new();
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     if args.is_empty() {
         candidates.extend(state.session.jobs.iter().map(|(&id, _)| id));
     } else {

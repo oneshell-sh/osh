@@ -4,7 +4,7 @@
 
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 use osh_state::TrapTrigger;
 use osh_sys::OsWorld;
 
@@ -53,13 +53,13 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     name: &[u8],
 ) -> ParamVal {
-    if ctx.state.core.options.dialect == DialectId::Bash && ctx.state.is_bash_dynamic_unset(name) {
+    if ctx.state.core.options.dialect.caps().bash_ext && ctx.state.is_bash_dynamic_unset(name) {
         return ParamVal::Unset;
     }
     match name {
         b"LINENO" => return scalar(ctx.state.core.current_lineno),
         b"RANDOM" => {
-            return scalar(if ctx.state.core.options.dialect == DialectId::Bash {
+            return scalar(if ctx.state.core.options.dialect.caps().bash_ext {
                 ctx.state.core.rng.bash.next_val()
             } else {
                 ctx.state.core.rng.next_zsh_random()

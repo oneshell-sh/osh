@@ -5,7 +5,7 @@
 //! The classification is syntactic: callers still check at run time that the named builtin is not
 //! disabled or shadowed by a function.
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 
 use crate::ids::WordId;
 use crate::stmt::{HirUnit, SimpleCmd};
@@ -116,7 +116,7 @@ impl HirUnit {
                 || (i == 0
                     && bytes.starts_with(b"=")
                     && text.len() > 1
-                    && self.dialect == DialectId::Zsh)
+                    && self.dialect.caps().zsh_ext)
         });
         (!expands).then_some(text)
     }
@@ -262,7 +262,7 @@ pub fn is_zsh_decl_builtin(name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use osh_core::{SourceId, Span};
+    use osh_core::{DialectId, SourceId, Span};
     use smallvec::SmallVec;
 
     use super::*;

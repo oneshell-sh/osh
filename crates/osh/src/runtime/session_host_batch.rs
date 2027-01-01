@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, ExitStatus, SourceId, SyntaxOptions};
+use osh_core::{ExitStatus, SourceId, SyntaxOptions};
 use osh_parse::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
@@ -334,7 +334,7 @@ impl SessionHost {
         let mut cache_miss: Option<(String, FileStamp)> = None;
         if meta.is_file {
             let zwc_allowed = !wrapped
-                && state.core.options.dialect == DialectId::Zsh
+                && state.core.options.dialect.caps().zsh_ext
                 && self.bc_cache.is_zwc_allowed();
             let zwc_hit = zwc_allowed
                 .then(|| {

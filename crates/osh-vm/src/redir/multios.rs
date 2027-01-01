@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use osh_core::{DialectId, Fd, SmallBytes};
+use osh_core::{Fd, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState};
 use osh_sys::OsWorld;
@@ -128,7 +128,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let pipe_in = std::mem::replace(&mut ctx.vm.pipe_multio_in, false);
     let pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
-    let glob_redirs = ctx.state.core.options.dialect == DialectId::Zsh;
+    let glob_redirs = ctx.state.core.options.dialect.caps().zsh_ext;
 
     let mut out_counts: BTreeMap<Fd, usize> = BTreeMap::new();
     let mut in_counts: BTreeMap<Fd, usize> = BTreeMap::new();

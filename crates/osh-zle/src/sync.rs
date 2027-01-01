@@ -1,7 +1,7 @@
 //! Bidirectional synchronization between [`EditBuffer`] and Zsh ZLE special
 //! variables in [`osh_state::ShellState`].
 
-use osh_core::{DialectId, Fd, SmallBytes};
+use osh_core::{Fd, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags, ZleLineVars};
 use osh_sys::OsWorld;
 
@@ -296,7 +296,7 @@ pub(crate) fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line
     if bytes.is_empty() {
         return;
     }
-    let is_zsh = state.core.options.dialect == DialectId::Zsh;
+    let is_zsh = state.core.options.dialect.caps().zsh_ext;
     if is_zsh {
         if state.get_zsh_option("hist_ignore_space").unwrap_or(false) && bytes.starts_with(b" ") {
             return;

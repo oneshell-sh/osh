@@ -1,6 +1,6 @@
 //! Format specification parsing and Zsh numeric argument evaluation for `printf`.
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 use osh_state::{ShellState, Value};
 
 use super::c_number::{Read, read_float, read_int};
@@ -61,7 +61,7 @@ pub(super) const MAX_PAD_WIDTH: usize = 16 * 1024 * 1024;
 
 /// Converts a width or precision to a C `int`. Zsh drops the high bits; others report an error.
 fn to_c_int(value: i64, state: &ShellState) -> Result<i32, SpecErr> {
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         return Ok(value as i32);
     }
     i32::try_from(value).map_err(|_| SpecErr::TooLarge)

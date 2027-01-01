@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ArrayBase, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot, adopt_text_base};
 use osh_sys::OsWorld;
@@ -142,7 +142,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let dialect = state.core.options.dialect;
-    let is_bash = dialect == DialectId::Bash;
+    let is_bash = dialect.caps().bash_ext;
     let assoc_noexpand = is_bash && state.get_bash_shopt("assoc_expand_once") == Some(true);
     let typeset_to_unset = state.core.options.get(osh_core::OptId::TypesetToUnset) || is_bash;
     let typeset_silent = state.core.options.get(osh_core::OptId::TypesetSilent);
@@ -627,8 +627,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             }
         } else {
             let already_exists = state.core.scopes.get(sym).is_some();
-            let is_global_explicit = opts.global_flag == Some(true)
-                && state.core.options.dialect == osh_core::DialectId::Bash;
+            let is_global_explicit =
+                opts.global_flag == Some(true) && state.core.options.dialect.caps().bash_ext;
             if is_bash
                 && let Some(st) = super::inherit::promote_own_tempenv_for_non_local(
                     cmd_name,

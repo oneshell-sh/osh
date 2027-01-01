@@ -1,6 +1,6 @@
 //! The usage lines that Bash prints when a builtin cannot read its arguments.
 
-use osh_core::{DialectId, ExitStatus, Fd};
+use osh_core::{ExitStatus, Fd};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 
@@ -75,7 +75,7 @@ pub(crate) fn report_usage<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> ExitStatus {
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         return ExitStatus::FAILURE;
     }
     if let Ok(at) = ARGUMENTS.binary_search_by_key(&builtin, |entry| entry.0) {

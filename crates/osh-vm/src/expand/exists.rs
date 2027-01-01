@@ -1,6 +1,6 @@
 //! Whether a parameter or an element of it exists (`${+name[sub]}`, `-v`).
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamTarget, Subscript};
 use osh_state::{ScopeKind, Value};
 use osh_sys::OsWorld;
@@ -159,7 +159,7 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|s| s.value.as_ref())
                 .is_some_and(|v| matches!(v, Value::AssocArray(_)))
                 || is_lazy_assoc_table(&name_bytes);
-            if ctx.state.core.options.dialect == DialectId::Zsh
+            if ctx.state.core.options.dialect.caps().zsh_ext
                 && let Some(sub) = subscript
                 && selects_from_set_param(ctx, unit, *sym, sub, is_assoc)?
             {

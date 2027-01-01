@@ -1,6 +1,6 @@
 //! Extended `printf` specifiers: `%(...)T` strftime, `%ls`/`%S`, `%lc`/`%C`, and locale helpers.
 
-use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol, split_subscript};
+use osh_core::{ExitStatus, SmallBytes, Symbol, split_subscript};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{BuiltinServices, EvalHost, VmError};
@@ -335,7 +335,7 @@ pub(super) fn store_printf_scalar<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     if is_bash
         && let Ok((_, None, true, _)) = state
             .core

@@ -2,7 +2,7 @@
 
 use super::pipeline_stage;
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::{OptId, TrapTrigger};
 use osh_sys::OsWorld;
@@ -468,7 +468,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
         return None;
     }
     let mut stage_envp = Vec::new();
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
         let pgid = fg.as_deref().map(FgJobControl::next_spawn_pgid);

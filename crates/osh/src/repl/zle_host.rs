@@ -331,7 +331,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         line: &[u8],
         cursor: usize,
     ) -> Vec<CompletionItem> {
-        if state.core.options.dialect == DialectId::Bash {
+        if state.core.options.dialect.caps().bash_ext {
             return bash_complete_host::complete_bash_word(self, state, world, line, cursor);
         }
         let cursor = cursor.min(line.len());

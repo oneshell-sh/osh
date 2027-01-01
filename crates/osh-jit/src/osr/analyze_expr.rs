@@ -1,6 +1,6 @@
 //! Expression eligibility for native loops and functions.
 
-use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
+use osh_core::{ArrayBase, SmallBytes, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ParamExpand, ParamOp, ParamTarget, SpecialParam,
     Subscript, WordId, WordPart, is_glob_meta_byte, literal_text,
@@ -337,7 +337,7 @@ impl Analyzer<'_> {
         let Some(WordPart::Literal { bytes, .. }) = parts.first() else {
             return None;
         };
-        if self.unit.dialect == DialectId::Bash {
+        if self.unit.dialect.caps().bash_ext {
             return None;
         }
         let rest = bytes.as_bytes().strip_prefix(b"(e)")?;

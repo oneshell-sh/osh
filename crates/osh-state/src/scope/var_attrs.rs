@@ -101,7 +101,7 @@ pub fn bash_attribute_letters(slot: &VarSlot) -> Vec<u8> {
 
 /// Gives the Zsh integer `sym` the base of the last number in `text`, which was assigned to it.
 pub fn adopt_text_base(state: &mut ShellState, sym: Symbol, text: &[u8]) {
-    if state.core.options.dialect == DialectId::Zsh
+    if state.core.options.dialect.caps().zsh_ext
         && let Some(base) = literal_base(text)
     {
         state.core.scopes.adopt_int_base(sym, base);

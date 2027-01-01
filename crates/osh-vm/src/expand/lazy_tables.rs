@@ -1,6 +1,6 @@
 //! Declarative metadata table and builders for lazy Zsh special parameters.
 
-use osh_core::{ArrayBase, DialectId, NoMatchPolicy, Pid, SmallBytes, Symbol};
+use osh_core::{ArrayBase, NoMatchPolicy, Pid, SmallBytes, Symbol};
 use osh_hir::SpecialParam;
 use osh_state::{
     AutoloadSpec, ModuleState, OptId, ScopeKind, ShellState, Value, VarFlags, WidgetKind,
@@ -529,7 +529,7 @@ pub(super) fn shell_pid<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W
 
 /// The value of `$-`: the letters of the options that are on.
 pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
-    if state.core.options.dialect == DialectId::Posix
+    if state.core.options.dialect.caps().strict_posix
         || state.core.options.emulation == osh_state::EmulationMode::Sh
     {
         let opts = &state.core.options;

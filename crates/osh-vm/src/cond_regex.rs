@@ -1,6 +1,6 @@
 //! Regex (`=~`) and Zsh `(#b)` backreference capture helpers for `[[ ... ]]`.
 
-use osh_core::{DialectId, RematchMode, SmallBytes};
+use osh_core::{RematchMode, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, WordId, WordPart};
 use osh_pattern::regex::{PcreFlags, translate_ere_anchors};
 use osh_pattern::{PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_cached};
@@ -48,7 +48,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
             .get_or_compile_pcre(pat_str, flags, unicode_mode)
             .map_err(VmError::Runtime)?
     } else {
-        let translated = if ctx.state.core.options.dialect == DialectId::Bash {
+        let translated = if ctx.state.core.options.dialect.caps().bash_ext {
             std::borrow::Cow::Owned(
                 crate::cond::posix_ere::translate_posix_ere(pat_str)
                     .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?,

@@ -1,7 +1,7 @@
 //! Deferred Stage-A / Stage-B brace expansion so parameter/splice/`RC_EXPAND_PARAM` expansion
 //! finishes before braces expand independently on each resulting word.
 
-use osh_core::{DialectId, SmallBytes, is_ident_cont};
+use osh_core::{SmallBytes, is_ident_cont};
 use osh_hir::{BraceExpr, HirUnit, ParamExpand, ParamOp, ParamTarget, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
@@ -78,7 +78,7 @@ pub(crate) fn expand_parts_with_braces<W: OsWorld, B: BuiltinDispatcher<W>>(
         &mut open_dyn_ids,
         &mut atom_frags,
     )?;
-    let bash_mode = ctx.state.core.options.dialect == DialectId::Bash;
+    let bash_mode = ctx.state.core.options.dialect.caps().bash_ext;
     let stage_a_words = try_combine_atoms(atom_frags)?;
     let mut out = Vec::new();
     try_reserve_items(&mut out, stage_a_words.len())?;
@@ -135,7 +135,7 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut idx = 0usize;
     while idx < parts.len() {
         let part = &parts[idx];
-        if ctx.state.core.options.dialect == DialectId::Bash
+        if ctx.state.core.options.dialect.caps().bash_ext
             && !ctx.state.core.options.get(osh_core::OptId::IgnoreBraces)
             && let WordPart::Param(param) = part
             && !param.braced

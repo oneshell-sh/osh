@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol};
+use osh_core::{ExitStatus, SmallBytes, Symbol};
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
@@ -63,7 +63,7 @@ pub(super) fn promote_own_tempenv_for_non_local<W: OsWorld>(
 ) -> Option<ExitStatus> {
     let (tval, tflags) = own_tempenv_binding(sym, state)?;
     let is_global_explicit =
-        opts.global_flag == Some(true) && state.core.options.dialect == DialectId::Bash;
+        opts.global_flag == Some(true) && state.core.options.dialect.caps().bash_ext;
     let is_posix_special = (state.core.options.get(osh_core::OptId::PosixBuiltins)
         || state.core.options.get(osh_core::OptId::BashPosix))
         && matches!(cmd_name, "export" | "readonly");

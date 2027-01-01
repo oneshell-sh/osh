@@ -5,7 +5,7 @@ mod qualifiers;
 use crate::scan::Scanner;
 use crate::word::{self, ParsedPart, WordSyntax};
 use crate::{Diagnostic, SourceText, SyntaxView};
-use osh_core::{DialectId, Interner, SmallBytes, Span};
+use osh_core::{Interner, SmallBytes, Span};
 use osh_hir::{ArithId, GlobPart, HirUnit, ParamExpand, StmtId, TildePrefix, WordExpr};
 
 pub(crate) use crate::word::{
@@ -99,7 +99,7 @@ impl WordSyntax for Zsh {
         has_unbraced_zsh_prefixed_param(
             raw,
             dollar + 1,
-            options.dialect == DialectId::Posix,
+            options.dialect.caps().strict_posix,
             options.posix_identifiers,
         )
         .then(|| parse_unbraced_zsh_prefixed_param(raw, dollar + 1, in_double, span, ctx))

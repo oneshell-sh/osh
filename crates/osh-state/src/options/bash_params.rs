@@ -2,7 +2,7 @@
 //!
 //! Parameters whose value changes on its own are not here. `osh-vm` makes them when they are read.
 
-use osh_core::{BashQuoter, DialectId, SmallBytes};
+use osh_core::{BashQuoter, SmallBytes};
 
 use crate::scope::{GLOBAL_FRAME_IDX, ScopeCell, VarSlot};
 use crate::shell_state::{CommandSource, ShellState};
@@ -127,7 +127,7 @@ impl ShellState {
     pub fn init_bash_params(&mut self, host: &HostFacts) {
         let scalar = |text: &str| Value::Scalar(SmallBytes::from(text));
         let int = |number: i64| Value::Integer(number);
-        if self.core.options.dialect == DialectId::Bash {
+        if self.core.options.dialect.caps().bash_ext {
             self.seed("BASH", Value::Scalar(host.shell.clone()), VarFlags::empty());
             self.seed("BASH_VERSION", scalar("5.3.0(1)-osh"), VarFlags::empty());
             let machine = machine_type();
@@ -328,6 +328,7 @@ impl ShellState {
 mod tests {
     use super::*;
     use crate::scope::{ScopeFrame, ScopeKind};
+    use osh_core::DialectId;
     use osh_hir::AssignScope;
 
     fn set_global_str(state: &mut ShellState, name: &str, val: &str) {

@@ -61,7 +61,7 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
     let interactive = config.resolve_interactive(world.isatty(Fd::STDIN), world.isatty(Fd::STDERR));
     let (session_dialect, effective_emulate) = resolve_argv0_emulation(&config);
     let skip_zsh_rcs = config.no_rcs
-        || session_dialect == DialectId::Posix
+        || session_dialect.caps().strict_posix
         || matches!(
             effective_emulate,
             Some(EmulationMode::Sh | EmulationMode::Ksh)
@@ -75,8 +75,8 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
     session.set_jit_enabled(config.jit_enabled && !crate::invocation::env_disables_jit());
     session.set_disk_cache_enabled(true);
 
-    let is_zsh = session_dialect == DialectId::Zsh;
-    let is_bash = session_dialect == DialectId::Bash;
+    let is_zsh = session_dialect.caps().zsh_ext;
+    let is_bash = session_dialect.caps().bash_ext;
     let env_bash = import_process_env(&mut session, verified_pwd.as_deref(), is_zsh, is_bash);
 
     session.set_host_argv0(config.host_argv0.clone());
@@ -116,7 +116,7 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
             );
         }
     }
-    if session_dialect == DialectId::Zsh
+    if session_dialect.caps().zsh_ext
         && let Some(mode) = effective_emulate
     {
         session.state.emulate(mode, false);
@@ -141,7 +141,7 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
         }
     } else if interactive
         && !config.no_rcs
-        && (session_dialect == DialectId::Posix || effective_emulate == Some(EmulationMode::Sh))
+        && (session_dialect.caps().strict_posix || effective_emulate == Some(EmulationMode::Sh))
     {
         source_posix_env(&mut session);
     } else {
@@ -357,7 +357,7 @@ fn apply_cli_options(
                     session.probe_tty_for_cli_monitor(interactive, opt_name);
                     if let Err(err) = session.state.set_zsh_option(opt_name, *enable) {
                         let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
-                        let status = if session.state.core.options.dialect == DialectId::Posix {
+                        let status = if session.state.core.options.dialect.caps().strict_posix {
                             ExitStatus::MISUSE
                         } else {
                             ExitStatus::FAILURE

@@ -1,7 +1,7 @@
 //! Condition eligibility for native loops and functions.
 
 use crate::mir::{CmpOp, CompiledPattern};
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 use osh_hir::{
     BlockScopeKind, CondExpr, CondId, ListOp, Stmt, StmtId, WordId, WordPart, is_glob_meta_byte,
 };
@@ -168,7 +168,7 @@ impl Analyzer<'_> {
         }
         if word.parts.len() == 1
             && matches!(word.parts[0], WordPart::Param(_))
-            && self.unit.dialect == DialectId::Zsh
+            && self.unit.dialect.caps().zsh_ext
             && !self.state.core.options.glob_on_expansion()
         {
             return true;

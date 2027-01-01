@@ -27,7 +27,7 @@ pub(in crate::expand) fn param_label(
             format!("!{}", param_label(state, unit, sym, inner)?)
         }
         ParamTarget::Positional(n)
-            if state.core.options.dialect == DialectId::Bash && !param.braced =>
+            if state.core.options.dialect.caps().bash_ext && !param.braced =>
         {
             format!("${n}")
         }

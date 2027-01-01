@@ -108,7 +108,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let fallback = crate::expand::bash_ops::expand_bash_word_scalar(ctx, unit, word)?;
     if let Some(sym) = place.sym {
-        let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+        let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
         if let Some(sub) = &param.subscript {
             let eff_val = if is_bash {
                 let flags = crate::store_attr::StoreAttr::flags_of(ctx.state, sym);
@@ -478,7 +478,7 @@ pub(super) fn as_tested_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ParamVal,
     joined: bool,
 ) -> ParamVal {
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let len = match &val {
         ParamVal::Array(elems) => elems.len(),
         ParamVal::Assoc(pairs) => pairs.len(),

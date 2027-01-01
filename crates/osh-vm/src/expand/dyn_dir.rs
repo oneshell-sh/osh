@@ -1,6 +1,6 @@
 //! Zsh dynamic named directories (`zsh_directory_name`), `EQUALS` (`=cmd`), and `MAGIC_EQUAL_SUBST`.
 
-use osh_core::{DialectId, NoMatchPolicy, SmallBytes, is_valid_ident};
+use osh_core::{NoMatchPolicy, SmallBytes, is_valid_ident};
 use osh_hir::{TildePrefix, WordPart};
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -161,7 +161,7 @@ pub(crate) fn expand_scalar_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     quoted: bool,
 ) -> Result<SmallBytes, VmError> {
     if !quoted
-        && ctx.state.core.options.dialect == DialectId::Zsh
+        && ctx.state.core.options.dialect.caps().zsh_ext
         && ctx.state.core.options.get(osh_core::OptId::Equals)
         && let Some(cmd) = bytes.as_bytes().strip_prefix(b"=")
         && !cmd.is_empty()
