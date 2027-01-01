@@ -22,7 +22,7 @@ pub(crate) fn run_test<W: OsWorld>(
         match args.split_last() {
             Some((last, args)) if last.as_bytes() == b"]" => args,
             _ => {
-                let msg = if dialect == DialectId::Bash {
+                let msg = if dialect.caps().bash_ext {
                     "missing `]'"
                 } else {
                     "missing ']'"
@@ -35,7 +35,7 @@ pub(crate) fn run_test<W: OsWorld>(
         args
     };
     let words: Vec<&[u8]> = args.iter().map(SmallBytes::as_bytes).collect();
-    let result = if dialect == DialectId::Bash && words.len() > 4 {
+    let result = if dialect.caps().bash_ext && words.len() > 4 {
         eval_bash_parens(&words, state, world, host).and_then(|reduced| {
             parse_test(&reduced, TestToken::of)
                 .map_err(|err| {
@@ -122,7 +122,7 @@ fn describe_parse_error(
     dialect: DialectId,
     bracket: bool,
 ) -> String {
-    let bash = dialect == DialectId::Bash;
+    let bash = dialect.caps().bash_ext;
     match err {
         TestParseError::UnknownUnary(op) if bash => {
             format!("{}: unary operator expected", String::from_utf8_lossy(op))
@@ -180,7 +180,7 @@ fn eval<W: OsWorld>(
             b'z' => arg.is_empty(),
             b'n' => !arg.is_empty(),
             b'v' => host.is_set(state, world, arg).map_err(TestError::Vm)?,
-            b'R' | b'o' if dialect == DialectId::Zsh => {
+            b'R' | b'o' if dialect.caps().zsh_ext => {
                 return Err(TestError::Usage(format!(
                     "unknown unary operator: -{}",
                     char::from(*op)
@@ -190,14 +190,14 @@ fn eval<W: OsWorld>(
             b'o' => std::str::from_utf8(arg)
                 .ok()
                 .and_then(|name| {
-                    if dialect == DialectId::Bash {
+                    if dialect.caps().bash_ext {
                         state.get_bash_option(name)
                     } else {
                         state.get_zsh_option(name)
                     }
                 })
                 .unwrap_or(false),
-            b't' if dialect == DialectId::Bash => {
+            b't' if dialect.caps().bash_ext => {
                 parse_test_int(arg, dialect).map_err(TestError::Usage)?;
                 eval_file_unary(b't', arg, state, world).unwrap_or(false)
             }
@@ -211,7 +211,7 @@ fn eval<W: OsWorld>(
             let is_and = matches!(expr, TestExpr::And(..));
             let left = eval(lhs, state, world, host)?;
             // Zsh skips the right side once the result is known; Bash still reports its errors.
-            if dialect == DialectId::Zsh && left != is_and {
+            if dialect.caps().zsh_ext && left != is_and {
                 return Ok(left);
             }
             let right = eval(rhs, state, world, host)?;
@@ -252,7 +252,7 @@ fn eval_binary<W: OsWorld>(
 
 /// Parses an integer operand, which is always decimal: `010` is ten, and `0x10` is an error.
 fn parse_test_int(raw: &[u8], dialect: DialectId) -> Result<i64, String> {
-    let zsh = dialect == DialectId::Zsh;
+    let zsh = dialect.caps().zsh_ext;
     let text = if zsh {
         raw.trim_ascii_start()
     } else {

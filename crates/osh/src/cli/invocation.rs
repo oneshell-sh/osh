@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::{DialectId, ShellProfile, SmallBytes};
 use osh_state::bash_params::HostFacts;
 use osh_state::{EmulationMode, ShellState};
 use osh_sys::OsWorld;
@@ -26,6 +26,7 @@ pub enum EntryKind {
 pub struct InvocationIdentity {
     pub entry: EntryKind,
     pub dialect: DialectId,
+    pub profile: ShellProfile,
     pub argv0_emulate: Option<EmulationMode>,
     pub login: bool,
     pub restricted: bool,
@@ -66,21 +67,32 @@ fn normalize_name<'a>(clean: &[u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
 }
 
 fn match_applet(name: &[u8], login: bool) -> Option<InvocationIdentity> {
-    let make = |dialect, argv0_emulate, restricted, sh_letters| InvocationIdentity {
+    let make = |profile: ShellProfile, argv0_emulate, restricted, sh_letters| InvocationIdentity {
         entry: EntryKind::Applet,
-        dialect,
+        dialect: profile.base_dialect(),
+        profile,
         argv0_emulate,
         login,
         restricted,
         sh_letters,
     };
     match name {
-        b"sh" => Some(make(DialectId::Posix, Some(EmulationMode::Sh), false, true)),
-        b"dash" => Some(make(DialectId::Posix, None, false, true)),
-        b"bash" => Some(make(DialectId::Bash, None, false, false)),
-        b"rbash" => Some(make(DialectId::Bash, None, true, false)),
-        b"zsh" => Some(make(DialectId::Zsh, None, false, false)),
-        b"ksh" => Some(make(DialectId::Zsh, Some(EmulationMode::Ksh), false, true)),
+        b"sh" => Some(make(
+            ShellProfile::PosixSh,
+            Some(EmulationMode::Sh),
+            false,
+            true,
+        )),
+        b"dash" => Some(make(ShellProfile::Dash, None, false, true)),
+        b"bash" => Some(make(ShellProfile::Bash, None, false, false)),
+        b"rbash" => Some(make(ShellProfile::Rbash, None, true, false)),
+        b"zsh" => Some(make(ShellProfile::Zsh, None, false, false)),
+        b"ksh" => Some(make(
+            ShellProfile::Ksh,
+            Some(EmulationMode::Ksh),
+            false,
+            true,
+        )),
         _ => None,
     }
 }
@@ -136,6 +148,7 @@ pub fn resolve_invocation(raw_argv0: &[u8]) -> Result<InvocationIdentity, CliErr
     let fallback_applet = || InvocationIdentity {
         entry: EntryKind::Applet,
         dialect: DialectId::Zsh,
+        profile: ShellProfile::Zsh,
         argv0_emulate: None,
         login,
         restricted: false,
@@ -159,6 +172,7 @@ pub fn resolve_invocation(raw_argv0: &[u8]) -> Result<InvocationIdentity, CliErr
         b"osh" => Ok(InvocationIdentity {
             entry: EntryKind::MulticallHost,
             dialect: DialectId::Zsh,
+            profile: ShellProfile::Zsh,
             argv0_emulate: None,
             login: false,
             restricted: false,

@@ -1,6 +1,6 @@
 //! POSIX/Zsh `getopts` builtin.
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
@@ -22,7 +22,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let args = if state.core.options.dialect == DialectId::Bash {
+    let args = if state.core.options.dialect.caps().bash_ext {
         let mut fp = FlagParser::new(args);
         if let Some((_, c)) = fp.next_flag() {
             return Ok(fp.bad_option(state, world, "getopts", c));
@@ -32,7 +32,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         args
     };
     if args.len() < 2 {
-        if state.core.options.dialect == DialectId::Zsh {
+        if state.core.options.dialect.caps().zsh_ext {
             write_builtin_stderr(state, world, "getopts", "not enough arguments");
             return Ok(ExitStatus::FAILURE);
         }
@@ -94,7 +94,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    let allow_plus = state.core.options.dialect == DialectId::Zsh;
+    let allow_plus = state.core.options.dialect.caps().zsh_ext;
     let is_opt_word = arg_b.len() >= 2 && (arg_b[0] == b'-' || (allow_plus && arg_b[0] == b'+'));
     if !is_opt_word {
         set_optind(state, optind_sym, optind as i64)?;
@@ -117,7 +117,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
         if !silent {
             unset_getopts_optarg(state, optarg_sym);
-            if state.core.options.dialect == DialectId::Zsh {
+            if state.core.options.dialect.caps().zsh_ext {
                 write_shell_stderr(
                     state,
                     world,
@@ -195,7 +195,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
             return Ok(st);
         }
         unset_getopts_optarg(state, optarg_sym);
-        if state.core.options.dialect == DialectId::Zsh {
+        if state.core.options.dialect.caps().zsh_ext {
             write_shell_stderr(
                 state,
                 world,
@@ -224,7 +224,7 @@ fn store_getopts_var<W: OsWorld>(
     policy: &osh_core::ShellOptions,
 ) -> Result<Option<ExitStatus>, VmError> {
     if !is_valid_ident(var_name) {
-        if state.core.options.dialect == DialectId::Zsh {
+        if state.core.options.dialect.caps().zsh_ext {
             write_builtin_stderr(state, world, "getopts", "invalid identifier");
         } else {
             write_builtin_stderr(
@@ -240,7 +240,7 @@ fn store_getopts_var<W: OsWorld>(
         return Ok(Some(ExitStatus::FAILURE));
     }
     let var_sym = state.intern(var_name);
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && let Ok((_, None, true, _)) = state
             .core
             .scopes
@@ -264,7 +264,7 @@ fn store_getopts_var<W: OsWorld>(
             .scopes
             .set_var(var_sym, Value::Scalar(val), AssignScope::Default, policy)
     {
-        if state.core.options.dialect == DialectId::Bash {
+        if state.core.options.dialect.caps().bash_ext {
             write_shell_stderr(state, world, &state.describe_error(&err));
             return Ok(Some(ExitStatus::FAILURE));
         }
@@ -286,7 +286,7 @@ fn set_getopts_optarg<W: OsWorld>(
             .scopes
             .set_var(optarg_sym, Value::Scalar(val), AssignScope::Default, policy)
     {
-        if state.core.options.dialect == DialectId::Bash {
+        if state.core.options.dialect.caps().bash_ext {
             write_shell_stderr(state, world, &state.describe_error(&err));
             return Ok(());
         }
@@ -296,7 +296,7 @@ fn set_getopts_optarg<W: OsWorld>(
 }
 
 fn unset_getopts_optarg(state: &mut ShellState, optarg_sym: osh_core::Symbol) {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         for frame in state.core.scopes.frames.iter_mut().rev() {
             if let Some(idx) = frame.find_slot(optarg_sym)
                 && let osh_state::ScopeCell::Slot(slot) = &mut frame.slots[idx]

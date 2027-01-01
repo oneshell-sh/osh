@@ -1,6 +1,6 @@
 //! Error messages of the VM.
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::{HereDocBody, HirUnit, ParamOp, RedirId, RedirKind, WordPart};
 use osh_state::{CommandSource, ScopeKind, ShellState};
 pub(crate) use osh_state::{write_diag_stderr, zsh_diag_prefix as vm_zsh_diag_prefix};
@@ -23,9 +23,7 @@ pub fn report_arith_error<W: OsWorld>(
     err: VmError,
 ) -> Result<(), VmError> {
     let msg = match err {
-        VmError::Arith(msg)
-            if state.core.options.dialect == DialectId::Zsh || command.is_empty() =>
-        {
+        VmError::Arith(msg) if state.core.options.dialect.caps().zsh_ext || command.is_empty() => {
             msg
         }
         VmError::Arith(msg) => format!("{command}: {msg}"),
@@ -84,11 +82,11 @@ pub(crate) fn write_funcnest_exceeded<W: OsWorld>(
     name_s: &str,
     limit: usize,
 ) {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         let msg = format!("{name_s}: maximum function nesting level exceeded ({limit})");
         write_diag_stderr(state, world, None, msg.as_bytes());
     } else {
-        let msg = if state.core.options.dialect == DialectId::Zsh && state.core.current_lineno > 0 {
+        let msg = if state.core.options.dialect.caps().zsh_ext && state.core.current_lineno > 0 {
             format!(
                 "{name_s}:{}: maximum nested function level reached; increase FUNCNEST?\n",
                 state.core.current_lineno
@@ -225,7 +223,7 @@ pub(super) fn report_sh_error<W: OsWorld>(
 ) -> VmError {
     let err = match err {
         VmError::Runtime(msg)
-            if state.core.options.dialect == DialectId::Bash
+            if state.core.options.dialect.caps().bash_ext
                 && !state.core.interactive
                 && state.core.options.get(osh_core::OptId::BashPosix)
                 && (msg.ends_with(": bad substitution") || msg == "bad substitution") =>
@@ -245,7 +243,7 @@ pub(super) fn report_sh_error<W: OsWorld>(
         && let VmError::Runtime(ref msg) = err
         && msg == "unterminated '$(...)' command substitution"
     {
-        let shift = u32::from(state.core.options.dialect == DialectId::Bash) * 2;
+        let shift = u32::from(state.core.options.dialect.caps().bash_ext) * 2;
         format_deferred_comsub_eof(state, state.core.current_lineno.max(1) + shift)
     } else {
         format_vm_err(state, &err)
@@ -324,7 +322,7 @@ pub(crate) fn handle_bash_argv_expand_err<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if let VmError::Arith(ref msg) = err
         && msg.ends_with(": not a valid identifier")
-        && state.core.options.dialect == DialectId::Bash
+        && state.core.options.dialect.caps().bash_ext
         && !state.core.options.get(osh_core::OptId::BashPosix)
     {
         write_diag_stderr(state, world, None, msg.as_bytes());
@@ -343,7 +341,7 @@ fn format_deferred_comsub_eof(state: &ShellState, line: u32) -> Vec<u8> {
     }
     out.extend_from_slice(b": command substitution");
     if !state.core.interactive {
-        if state.core.options.dialect == DialectId::Bash
+        if state.core.options.dialect.caps().bash_ext
             && state.get_bash_shopt("gnu_errfmt") == Some(true)
         {
             out.extend_from_slice(format!(":{line}").as_bytes());

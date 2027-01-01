@@ -67,6 +67,7 @@ fn run_cli_inner(mut config: CliConfig, fast_exit: bool) -> i32 {
             Some(EmulationMode::Sh | EmulationMode::Ksh)
         );
     let mut session = ShellSession::new_fast(world, session_dialect, interactive);
+    session.state.core.options.profile = config.invocation.profile;
     session.vm.allow_exec_replace = fast_exit;
     if interactive {
         session.state.core.has_tty = Some(true);
@@ -194,6 +195,7 @@ fn import_process_env(
     let mut env_shellopts: Option<Vec<u8>> = None;
     let mut env_bashopts: Option<Vec<u8>> = None;
     let mut env_bash_argv0: Option<Vec<u8>> = None;
+    let mut env_posixly_correct = false;
     let mut env_bash_funcs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let env_count = os_environ_count();
     session.state.import_env_bulk(env_count, |insert| {
@@ -215,6 +217,7 @@ fn import_process_env(
                     b"SHELLOPTS" => env_shellopts = Some(vb.to_vec()),
                     b"BASHOPTS" => env_bashopts = Some(vb.to_vec()),
                     b"BASH_ARGV0" => env_bash_argv0 = Some(vb.to_vec()),
+                    b"POSIXLY_CORRECT" => env_posixly_correct = true,
                     _ => {}
                 }
             }
@@ -247,6 +250,9 @@ fn import_process_env(
             insert(b"OLDPWD", pwd);
         }
     });
+    if is_bash && env_posixly_correct {
+        session.state.set_bash_option("posix", true);
+    }
     BashStartupEnv {
         shellopts: env_shellopts,
         bashopts: env_bashopts,

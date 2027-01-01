@@ -30,7 +30,7 @@ pub(super) fn initial_loop_body_status(
     break_pc: u32,
     state: &osh_state::ShellState,
 ) -> ExitStatus {
-    if state.core.options.dialect == osh_core::DialectId::Bash && is_cfor_loop(chunk, break_pc) {
+    if state.core.options.dialect.caps().bash_ext && is_cfor_loop(chunk, break_pc) {
         state.core.last_status
     } else {
         ExitStatus::SUCCESS
@@ -320,7 +320,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .eval_context
                     .iter()
                     .any(|c| c.as_bytes() == b"file");
-            if ctx.state.core.options.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+            if ctx.state.core.options.dialect.caps().bash_ext && !in_func_or_source {
                 crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
@@ -330,7 +330,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ctx.state.core.last_status = ExitStatus(2);
                 return Ok(crate::error::ControlFlow::Normal);
             }
-            let mask_byte = ctx.state.core.options.dialect == osh_core::DialectId::Posix
+            let mask_byte = ctx.state.core.options.dialect.caps().strict_posix
                 || ctx.state.core.options.emulation == osh_state::EmulationMode::Sh;
             let code = eval_opt_num(ctx, *w)?.map_or(ctx.state.core.last_status, |n| {
                 ExitStatus(if mask_byte {
@@ -357,7 +357,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(n) = raw_levels
                 && n <= 0
             {
-                if ctx.state.core.options.dialect == osh_core::DialectId::Bash {
+                if ctx.state.core.options.dialect.caps().bash_ext {
                     let msg = format!("{n}: loop count out of range");
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
@@ -377,7 +377,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                 || (ctx.state.core.eval_context.len() == 1
                     && ctx.state.core.eval_context[0].as_bytes() == b"file");
             if !frames.iter().any(|f| !f.loop_stack.is_empty()) && at_top_level {
-                if ctx.state.core.options.dialect == osh_core::DialectId::Zsh {
+                if ctx.state.core.options.dialect.caps().zsh_ext {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
                         ctx.world,
@@ -387,7 +387,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.core.last_status = ExitStatus::FAILURE;
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
-                if ctx.state.core.options.dialect == osh_core::DialectId::Bash
+                if ctx.state.core.options.dialect.caps().bash_ext
                     && !ctx.state.core.options.get(osh_core::OptId::BashPosix)
                 {
                     crate::vm::diag::write_diag_stderr(

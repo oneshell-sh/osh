@@ -1,6 +1,6 @@
 //! External commands: the search in `$PATH` and the start of the program.
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{LaunchError, ScopeKind};
 use osh_sys::{OsWorld, SysError};
 
@@ -53,7 +53,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
     });
     let sym = (!has_slash && !path_in_temp_env).then(|| ctx.state.intern(cmd));
     let execignore = compile_execignore(ctx);
-    let checkhash = ctx.state.core.options.dialect == DialectId::Bash
+    let checkhash = ctx.state.core.options.dialect.caps().bash_ext
         && ctx.state.get_bash_shopt("checkhash") == Some(true);
     if let Some(s) = sym
         && let Some(entry) = ctx.state.core.path_table.get_mut(&s)
@@ -184,7 +184,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(found) = resolve_command_path(ctx, cmd) {
         found
     } else {
-        let cnf_name: &[u8] = if ctx.state.core.options.dialect == DialectId::Bash {
+        let cnf_name: &[u8] = if ctx.state.core.options.dialect.caps().bash_ext {
             b"command_not_found_handle"
         } else {
             b"command_not_found_handler"
@@ -213,7 +213,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         .export_env_pairs_cached(&ctx.state.core.interner);
     let (argv0_env, mut custom_envp) =
         crate::vm::unwind::prepare_child_env_and_argv0(ctx.state, &base_envp, ctx.vm.in_tail_exec);
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && let Ok(under) =
             NulFreeBytes::new([b"_=".as_slice(), program.as_bytes()].concat().as_slice())
     {
@@ -269,7 +269,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(err) if crate::redir::is_enosys(err) => {}
             Err(err) => {
                 if err.is_not_found()
-                    && ctx.state.core.options.dialect == DialectId::Zsh
+                    && ctx.state.core.options.dialect.caps().zsh_ext
                     && is_exec_file(ctx.world, &spec.program)
                     && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
                         ctx,
@@ -291,7 +291,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv, own_pgrp),
         Err(err) => {
             if err.is_not_found()
-                && ctx.state.core.options.dialect == DialectId::Zsh
+                && ctx.state.core.options.dialect.caps().zsh_ext
                 && is_exec_file(ctx.world, &spec.program)
                 && let Some(new_spec) =
                     crate::vm::autoload::build_slashless_shebang_spec(ctx, &spec, spawn_pgid)
@@ -468,8 +468,8 @@ pub(super) fn try_autocd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !ctx.state.core.interactive || argv.len() != 1 {
         return Ok(None);
     }
-    let enabled = (dialect == DialectId::Bash && ctx.state.get_bash_shopt("autocd") == Some(true))
-        || (dialect == DialectId::Zsh && ctx.state.core.options.get(osh_core::OptId::AutoCd));
+    let enabled = (dialect.caps().bash_ext && ctx.state.get_bash_shopt("autocd") == Some(true))
+        || (dialect.caps().zsh_ext && ctx.state.core.options.get(osh_core::OptId::AutoCd));
     let cmd = argv[0].as_bytes();
     if !enabled || cmd.is_empty() || NulFreeBytes::new(cmd).is_err() {
         return Ok(None);
@@ -481,11 +481,11 @@ pub(super) fn try_autocd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let is_direct_dir =
         NulFreeBytes::new(cmd).is_ok_and(|nfb| ctx.world.stat(&nfb).is_ok_and(|m| m.is_dir));
     let is_target = is_direct_dir
-        || (dialect == DialectId::Zsh && !has_slash && is_zsh_autocd_extra_target(ctx, cmd));
+        || (dialect.caps().zsh_ext && !has_slash && is_zsh_autocd_extra_target(ctx, cmd));
     if !is_target {
         return Ok(None);
     }
-    if dialect == DialectId::Bash {
+    if dialect.caps().bash_ext {
         let line = [b"cd -- ".as_slice(), cmd, b"\n".as_slice()].concat();
         let _ = osh_sys::write_all_fd(ctx.world, Fd::STDERR, &line);
     }
