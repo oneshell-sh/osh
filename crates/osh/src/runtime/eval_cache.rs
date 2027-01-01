@@ -23,6 +23,7 @@ const SMALL_EVAL_SLOTS: usize = 128;
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) struct SmallEvalKey {
     pub(crate) dialect: DialectId,
+    pub(crate) policy_key: u64,
     pub(crate) syntax_opts: SyntaxOptions,
     pub(crate) alias_fp: u64,
     pub(crate) disabled_reswords_fp: u64,
@@ -48,6 +49,7 @@ impl SmallEvalKey {
     ) -> Self {
         Self {
             dialect: state.core.options.dialect,
+            policy_key: state.core.options.eval_policy().policy_key(),
             syntax_opts,
             alias_fp,
             disabled_reswords_fp,
@@ -284,6 +286,17 @@ mod tests {
         let k_on =
             super::SmallEvalKey::new(&st_on, st_on.syntax_view(), 0, 0, false, b"echo $LINENO");
         assert_ne!(k_off, k_on);
+
+        // Changing ShellProfile or EvalPolicy flags produces a distinct key.
+        let mut st_sh = ShellState::new(DialectId::Posix, false);
+        let mut st_dash = ShellState::new(DialectId::Posix, false);
+        st_sh.core.options.profile = osh_core::ShellProfile::PosixSh;
+        st_dash.core.options.profile = osh_core::ShellProfile::Dash;
+        let k_sh =
+            super::SmallEvalKey::new(&st_sh, st_sh.syntax_view(), 0, 0, false, b"echo a\\nb");
+        let k_dash =
+            super::SmallEvalKey::new(&st_dash, st_dash.syntax_view(), 0, 0, false, b"echo a\\nb");
+        assert_ne!(k_sh, k_dash);
     }
 
     #[test]
