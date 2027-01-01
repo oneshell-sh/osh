@@ -32,7 +32,7 @@ pub(crate) fn builtin_getln<W: OsWorld>(
     builtin_read(&forwarded, state, world, host)
 }
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
@@ -405,7 +405,7 @@ fn write_print_output<W: OsWorld>(
     match write_all_fd(world, fd, data) {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(e) if e.is_bad_fd() => {
-            if state.core.options.dialect == DialectId::Bash {
+            if state.core.options.dialect.caps().bash_ext {
                 if !(fd == Fd::STDOUT && state.core.cmd_closed_stdout) {
                     write_builtin_stderr(
                         state,

@@ -1,6 +1,6 @@
 //! Execution of Bash 5.3 no-fork command substitutions (`${ ...; }` and `${| ...; }`).
 
-use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::{HirUnit, StmtId};
 use osh_state::VarFlags;
 use osh_sys::OsWorld;
@@ -12,7 +12,7 @@ use crate::vm::ExecCtx;
 /// Clears `errexit` inside a Bash command/function substitution unless `inherit_errexit` or
 /// `posix` mode is active, returning the previous flag when cleared so it can be restored.
 pub(super) fn save_and_clear_bash_errexit(state: &mut osh_state::ShellState) -> Option<bool> {
-    if state.core.options.dialect == DialectId::Bash
+    if state.core.options.dialect.caps().bash_ext
         && !state.get_bash_shopt("inherit_errexit").unwrap_or(false)
         && !state.get_bash_option("posix").unwrap_or(false)
     {

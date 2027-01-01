@@ -1,6 +1,6 @@
 //! Bash-specific dynamic variable assignment semantics (`BASH_ARGV0`, `noassign`, `BASH_XTRACEFD`, `BASH_COMPAT`).
 
-use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
@@ -69,7 +69,7 @@ pub(super) fn validate_bash_xtracefd_assign<W: OsWorld>(
 
 /// Synchronizes Bash side effects after assigning `IGNOREEOF`, `GLOBIGNORE`, or `BASH_COMPAT`.
 pub(super) fn sync_bash_ignoreeof(state: &mut ShellState, sym: Symbol, env_prefix: bool) {
-    if !env_prefix && state.core.options.dialect == DialectId::Bash {
+    if !env_prefix && state.core.options.dialect.caps().bash_ext {
         match state.core.interner.try_resolve(sym) {
             Some(b"IGNOREEOF") => {
                 let _ = state.set_bash_option("ignoreeof", true);

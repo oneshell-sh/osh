@@ -1,6 +1,6 @@
 //! The menu that `select` prints.
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::SmallBytes;
 use osh_state::{OptId, ShellState};
 
 use crate::expand::locale::decode_first_utf8_char;
@@ -25,7 +25,7 @@ pub(super) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Ve
         lines: dimension(b"LINES").unwrap_or(24),
         utf8: state.core.options.get(OptId::Multibyte) && state.is_utf8_locale(),
     };
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         zsh_menu(&screen, items)
     } else {
         bash_menu(&screen, items)

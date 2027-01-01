@@ -1,6 +1,6 @@
 //! Command and named-directory hash table builtins (`hash`, `rehash`, `unhash`).
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{PathEntry, ShellState};
 use osh_sys::OsWorld;
@@ -16,7 +16,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         return builtin_hash_bash(args, state, world);
     }
     let mut dir_mode = false;

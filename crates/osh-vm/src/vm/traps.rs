@@ -204,7 +204,7 @@ pub fn run_trap_text<W: OsWorld, H: EvalHost<W> + ?Sized>(
     dialect: DialectId,
     source: &SmallBytes,
 ) -> Result<ExitStatus, VmError> {
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         let line_base = std::mem::take(&mut state.core.text_line_base);
         let result = host.eval_bytes(state, world, dialect, source.as_bytes());
         state.core.text_line_base = line_base;

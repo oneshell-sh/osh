@@ -3,7 +3,7 @@
 //! Bash keeps the attributes a variable has. Zsh makes a number out of a variable that did not
 //! exist or held an array, and remembers the base its first value was written in.
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithNumberFormat, ArithOutput, AssignScope};
 use osh_state::{OptId, ShellState, Value, VarFlags, VarSlot};
 
@@ -29,7 +29,7 @@ enum Target {
 /// Returns `true` if a number stored in the variable at `slot` replaces it by a new one, with the
 /// attribute of its type.
 pub(crate) fn creates_number(state: &ShellState, slot: Option<&VarSlot>) -> bool {
-    state.core.options.dialect == DialectId::Zsh
+    state.core.options.dialect.caps().zsh_ext
         && !state.core.options.get(osh_core::OptId::PosixIdentifiers)
         && slot.is_none_or(|slot| {
             let is_array = match &slot.value {
@@ -82,7 +82,7 @@ impl NumberStore {
             });
         }
 
-        let is_zsh = state.core.options.dialect == DialectId::Zsh;
+        let is_zsh = state.core.options.dialect.caps().zsh_ext;
         let flags = slot.map_or(VarFlags::empty(), |s| s.flags);
         let mut target = Target::Kept;
         let value = if flags.contains(VarFlags::FLOAT) {

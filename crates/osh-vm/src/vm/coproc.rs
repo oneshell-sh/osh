@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use osh_core::{DialectId, ExitStatus, Fd, Pgid, SmallBytes, is_valid_ident};
+use osh_core::{ExitStatus, Fd, Pgid, SmallBytes, is_valid_ident};
 use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::{Message, PrivateFdKind, Value, VarFlags};
@@ -34,7 +34,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(&(Stmt::Coproc { name, body }, _)) = unit.stmt(stmt) else {
         return Ok(ctx.state.core.last_status);
     };
-    let is_bash = ctx.state.core.options.dialect == DialectId::Bash;
+    let is_bash = ctx.state.core.options.dialect.caps().bash_ext;
     let text = name
         .and_then(|name| ctx.state.core.interner.try_resolve(name))
         .map(String::from_utf8_lossy);

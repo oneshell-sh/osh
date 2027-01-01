@@ -40,7 +40,7 @@ pub(crate) fn parse_signal(spec: &str) -> Option<Signal> {
 /// range.
 #[must_use]
 pub(crate) fn signal_name(signal: Signal, dialect: DialectId) -> Option<String> {
-    if signal == Signal::IO && dialect == DialectId::Zsh && cfg!(target_os = "linux") {
+    if signal == Signal::IO && dialect.caps().zsh_ext && cfg!(target_os = "linux") {
         return Some("POLL".to_owned());
     }
     if let Some(name) = signal.name() {

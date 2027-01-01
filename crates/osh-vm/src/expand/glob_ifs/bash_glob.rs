@@ -139,7 +139,7 @@ pub(super) fn finish_nomatch(
         }
         NoMatchPolicy::NullGlob => Ok(()),
         NoMatchPolicy::Error => {
-            let prefix = if dialect == DialectId::Bash {
+            let prefix = if dialect.caps().bash_ext {
                 "no match"
             } else {
                 "no matches found"

@@ -8,7 +8,7 @@ pub(super) mod history;
 mod lazy_mapfile;
 pub(super) use lazy_mapfile::{ensure_term_module_loaded, mapfile_entry_exists};
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
 use osh_state::bash_params::os_type;
 use osh_state::zsh_tables::ModuleFeatureKind;
@@ -137,7 +137,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
-    if ctx.state.core.options.dialect == DialectId::Bash && !need_meta {
+    if ctx.state.core.options.dialect.caps().bash_ext && !need_meta {
         let bash_opt_name: Option<&[u8]> = match ctx.state.core.interner.try_resolve(sym) {
             Some(b"BASHOPTS") => Some(b"BASHOPTS"),
             Some(b"SHELLOPTS") => Some(b"SHELLOPTS"),

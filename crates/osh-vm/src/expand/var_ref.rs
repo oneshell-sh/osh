@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, is_valid_ident};
+use osh_core::{ArrayBase, is_valid_ident};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript, VarRef};
 use osh_sys::OsWorld;
 
@@ -192,7 +192,7 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     text: &[u8],
     allow_assoc_reexpand: bool,
 ) -> Result<bool, VmError> {
-    if ctx.state.core.options.dialect == DialectId::Bash
+    if ctx.state.core.options.dialect.caps().bash_ext
         && let Some(open) = text.iter().position(|&b| b == b'[')
         && text.ends_with(b"]")
         && is_valid_ident(&text[..open])
@@ -245,7 +245,7 @@ fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if len != text.len() {
         return Ok(false);
     }
-    if ctx.state.core.options.dialect == DialectId::Zsh {
+    if ctx.state.core.options.dialect.caps().zsh_ext {
         is_set_zsh(ctx, &unit, &param)
     } else {
         is_set_bash(ctx, &unit, &param)

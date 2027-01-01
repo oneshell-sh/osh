@@ -1,7 +1,7 @@
 //! Builtin effect classification and worst-case output-byte bounds for zero-fork
 //! in-process subshells, command substitutions, and `lastpipe` pipeline producers.
 
-use osh_core::{DialectId, Interner, SmallBytes, Symbol};
+use osh_core::{Interner, SmallBytes, Symbol};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
@@ -131,7 +131,7 @@ fn classify_print(state: &ShellState, args: &[SmallBytes]) -> BuiltinEffect {
 }
 
 fn classify_printf(state: &ShellState, args: &[SmallBytes]) -> BuiltinEffect {
-    let is_bash = state.core.options.dialect == DialectId::Bash;
+    let is_bash = state.core.options.dialect.caps().bash_ext;
     let mut i = 0usize;
     if let Some(arg) = args.first() {
         let b = arg.as_bytes();

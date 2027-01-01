@@ -1,7 +1,7 @@
 //! `zle -F` file-descriptor multiplexing and `zle -I` / `zle -R` / `zle -M`
 //! display-request handling for [`ZleEditor`].
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::{DisplayRequest, LineEnd, ShellState};
 use osh_sys::OsWorld;
 
@@ -59,7 +59,7 @@ pub(crate) fn resolve_bracketed_paste_seqs(state: &ShellState) -> Option<(SmallB
     {
         return None;
     }
-    if state.core.options.dialect == DialectId::Zsh {
+    if state.core.options.dialect.caps().zsh_ext {
         let arr = read_array(state, "zle_bracketed_paste");
         let start = arr.first()?.clone();
         let end = arr.get(1).cloned().unwrap_or_default();

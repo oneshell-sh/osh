@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use osh_core::{DialectId, NulFreeBytes, SmallBytes};
+use osh_core::{NulFreeBytes, SmallBytes};
 use osh_state::{BashCompletionSpec, ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_zle::completion::extract_word_at_cursor;
@@ -719,7 +719,7 @@ fn collect_compgen_actions<W: OsWorld>(
         VarFlags::LOCAL | VarFlags::ARRAY,
     );
 
-    if state.core.options.dialect == DialectId::Bash {
+    if state.core.options.dialect.caps().bash_ext {
         let _ = host.run_builtin_quiet(b"compgen", &args, state, world);
     }
 

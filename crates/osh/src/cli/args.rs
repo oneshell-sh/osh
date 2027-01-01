@@ -242,7 +242,7 @@ where
         1
     };
     let shell_opt_start = idx;
-    st.err_code = if st.dialect == DialectId::Zsh { 1 } else { 2 };
+    st.err_code = if st.dialect.caps().zsh_ext { 1 } else { 2 };
 
     // Phase 2: parse shell options strictly for the locked applet dialect.
     let mut seen_short_opt = false;
@@ -284,7 +284,7 @@ where
     if st.cmd_flag {
         let Some(cmd) = raw_args.get(idx).cloned() else {
             return Err(CliError {
-                message: if st.dialect == DialectId::Bash {
+                message: if st.dialect.caps().bash_ext {
                     "-c: option requires an argument".to_owned()
                 } else {
                     "string expected after -c".to_owned()
@@ -595,12 +595,12 @@ fn parse_short_cluster(
     let mut end_options = false;
     while ci < bytes.len() {
         match bytes[ci] {
-            b'b' if enable && st.dialect == DialectId::Zsh && !st.sh_letters => {
+            b'b' if enable && st.dialect.caps().zsh_ext && !st.sh_letters => {
                 end_options = true;
                 break;
             }
             b'c' if enable => st.cmd_flag = true,
-            b'f' if st.dialect == DialectId::Zsh && !st.sh_letters => {
+            b'f' if st.dialect.caps().zsh_ext && !st.sh_letters => {
                 st.no_rcs = enable;
             }
             b'i' => {
@@ -624,7 +624,7 @@ fn parse_short_cluster(
                 st.cli_opts.push(CliOption::Named(opt, enable));
                 break;
             }
-            b'O' if st.dialect == DialectId::Bash => {
+            b'O' if st.dialect.caps().bash_ext => {
                 let opt = if ci + 1 < bytes.len() {
                     String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
                 } else if let Some(next) = raw_args.get(idx + 1) {
@@ -639,17 +639,17 @@ fn parse_short_cluster(
                 st.bash_shopts.push((opt, enable));
                 break;
             }
-            b'r' if st.dialect == DialectId::Bash && enable => {
+            b'r' if st.dialect.caps().bash_ext && enable => {
                 st.restricted = true;
             }
-            b'D' if st.dialect == DialectId::Bash && enable => {
+            b'D' if st.dialect.caps().bash_ext && enable => {
                 return Err(CliError {
                     message: "-D: not supported (refusing to execute script)".to_owned(),
                     exit_code: 2,
                 });
             }
             other
-                if st.dialect == DialectId::Bash
+                if st.dialect.caps().bash_ext
                     && osh_state::ShellState::bash_option_for_letter(other).is_some() =>
             {
                 st.cli_opts.push(CliOption::Short(other, enable));
@@ -663,7 +663,7 @@ fn parse_short_cluster(
             }
             other => {
                 let flag = format!("{}{}", if enable { '-' } else { '+' }, other as char);
-                let message = if st.dialect == DialectId::Bash {
+                let message = if st.dialect.caps().bash_ext {
                     format!("{flag}: invalid option\n{BASH_INVOCATION_USAGE}")
                 } else {
                     format!("unknown option: {flag}")

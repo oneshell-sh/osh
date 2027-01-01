@@ -1,6 +1,6 @@
 //! Interactive ZLE session driver for [`ShellSession`].
 
-use osh_core::{DialectId, ExitStatus, Fd, Pgid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, Pgid, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{HistFileTracker, ShellState, Value};
 use osh_sys::{OsWorld, SavedTermios, SigDisp, SignalSet};
@@ -63,8 +63,8 @@ impl<W: OsWorld> ShellSession<W> {
         let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
         sync_terminal_size(&mut self.state, &self.world);
 
-        let is_zsh = self.state.core.options.dialect == DialectId::Zsh;
-        let is_bash = self.state.core.options.dialect == DialectId::Bash;
+        let is_zsh = self.state.core.options.dialect.caps().zsh_ext;
+        let is_bash = self.state.core.options.dialect.caps().bash_ext;
         if is_bash {
             osh_builtins::modules::load_bash_histfile_on_startup(&mut self.state, &mut self.world);
         } else if is_zsh {

@@ -58,7 +58,7 @@ impl Stopwatch {
             real: self.wall.elapsed(),
             cpu: ctx.world.cpu_times() - self.cpu,
         };
-        let mut out = if ctx.state.core.options.dialect == DialectId::Zsh {
+        let mut out = if ctx.state.core.options.dialect.caps().zsh_ext {
             let command = format_zsh_stmt(unit, stmt, &ctx.state.core.interner);
             let format = format_parameter(ctx.state, b"TIMEFMT");
             let format = format.as_ref().map_or(ZSH_FORMAT, SmallBytes::as_bytes);

@@ -1,6 +1,6 @@
 //! Statement eligibility for native loops and functions.
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{
     AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm as HirCaseArm,
     CaseTerminator, FlowControl, GlobPart, ListOp, LoopStmt, ParamOp, SimpleCmd, SimpleForm, Stmt,
@@ -404,7 +404,7 @@ impl Analyzer<'_> {
         if force_int || self.hints.ints.contains(&sym) {
             let dst = self.declare_local_int(sym)?;
             // A valueless `local -i x` reads as `0` in Zsh but as unset text in Bash.
-            if force_int && self.state.core.options.dialect == DialectId::Zsh {
+            if force_int && self.state.core.options.dialect.caps().zsh_ext {
                 self.int_assigned.insert(dst);
             }
             return Some(NativeStmt::IntAssign {
